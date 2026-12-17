@@ -535,7 +535,7 @@ pub(crate) enum ChatInput {
     Interactive(String),
     Conversation(String),
     /// Generated wire guidance retains the user's command for recovery.
-    PlanGuidance {
+    CommandGuidance {
         wire: String,
         original: String,
     },
@@ -589,12 +589,12 @@ pub(crate) async fn handle_chat_input_with_ui(
     ctx: TurnContext<'_>,
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) -> Result<InteractiveTurnOutcome, String> {
-    let (line, interactive, original_plan) = match input {
+    let (line, interactive, original_command) = match input {
         ChatInput::Interactive(line) => (line, true, None),
         ChatInput::Conversation(line) => (line, false, None),
-        ChatInput::PlanGuidance { wire, original } => (wire, false, Some(original)),
+        ChatInput::CommandGuidance { wire, original } => (wire, false, Some(original)),
     };
-    let restore_line = original_plan.as_deref().unwrap_or(&line);
+    let restore_line = original_command.as_deref().unwrap_or(&line);
     if !ctx.permits_admission(state) {
         ui.show_warning("The account or conversation changed. This instruction was not sent.");
         let _ = ui.restore_input(restore_line, state.session_id.as_deref());
@@ -711,7 +711,7 @@ pub(crate) async fn handle_chat_input_with_ui(
 
     ui.blank_line();
 
-    if original_plan.is_none()
+    if original_command.is_none()
         && crate::cli::plan::plan_lifecycle::looks_like_pending_local_plan_entry(state)
     {
         crate::cli::slash::slash_plan::enter_local_plan_mode_with_goal(state, &line);
@@ -752,7 +752,7 @@ pub(crate) async fn handle_chat_input_with_ui(
     let mut dispatch = TurnDispatch {
         ctx: &ctx,
         line: &line,
-        restore_line: original_plan.as_deref(),
+        restore_line: original_command.as_deref(),
         effective_line: &finalized_input.user_message,
         user_intent: &finalized_input.user_intent,
         input_runtime_required_texts: &finalized_input.runtime_required_texts,
@@ -1618,7 +1618,7 @@ mod tests {
         crate::cli::slash::slash_plan::ensure_local_plan_mode(&mut state, "");
         let mut ui = crate::tests::TestUi::default();
         let outcome = handle_chat_input_with_ui(
-            ChatInput::PlanGuidance {
+            ChatInput::CommandGuidance {
                 wire: "Pause implementation and prepare a plan".into(),
                 original: "/plan".into(),
             },

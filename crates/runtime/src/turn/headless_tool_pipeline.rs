@@ -1497,6 +1497,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn introspect_resolves_only_current_summary_refs_before_tool_policy() {
+        use crate::server::context_history_artifact::project_history_refs;
+        use astra_turn_core::cloud::history_summary::history_summary_message;
+        let handle = format!(
+            "artifact://session/context-history/manifest-{}",
+            "ab".repeat(32)
+        );
+        let canonical = history_summary_message(format!("Recoverable history: {handle}"));
+        let mut harness = PipelineHarness::new();
+        harness.edge_tool_round.clear();
+        harness.valid_tool_names.insert("introspect".into());
+        harness.messages.push(canonical.clone());
+        let mut view = harness.messages.clone();
+        project_history_refs(&mut view, &harness.messages);
+        let reference = view[0]["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Recoverable history: ")
+            .unwrap();
+        assert!(reference.starts_with("artifact://session/context-history/ref-"));
+        assert!(reference.len() < handle.len());
+        assert_eq!(harness.messages[0], canonical);
+        let args = json!({"artifact":reference,"offset":200,"find":"receipt"});
+        harness.tool_calls = vec![
+            json!({"id":"lookup","type":"function","function":{"name":"introspect","arguments":args.to_string()}}),
+        ];
+        let HeadlessPipelineStage::Continue(validated) = harness.pipeline().validate_slot(0) else {
+            panic!("expected an admitted history read");
+        };
+        assert_eq!(
+            validated.execution.args,
+            json!({"artifact":handle,"offset":200,"find":"receipt"})
+        );
+    }
+
     #[tokio::test]
     async fn accepted_send_survives_presentation_and_is_not_replayed() {
         use astra_messaging::{
@@ -4716,6 +4752,63 @@ mod tests {
             pipeline.ctx.tool_call_records.last().unwrap().disposition,
             Some(astra_services::session_journal::ToolCallDisposition::Reused)
         );
+    }
+
+    #[tokio::test]
+    async fn memory_selection_requires_intact_delivery_by_its_own_call() {
+        use crate::turn::cloud::memoria_compact::HttpMemoriaPort;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/v1/memories/retrieve", axum::routing::post(|| async {
+            axum::Json(json!([
+                {"memory_id":"a","content":"first","memory_type":"semantic","user_id":"test-user"},
+                {"memory_id":"b","content":"second","memory_type":"semantic","user_id":"test-user"}
+            ]))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = PipelineHarness::new();
+        harness.session_id = uuid::Uuid::new_v4().to_string();
+        harness.edge_tool_round.clear();
+        harness.valid_tool_names.insert("memory".into());
+        let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id)
+            .with_memoria_port(std::sync::Arc::new(
+                HttpMemoriaPort::new(url, "test".into()).with_owner_user_id("test-user"),
+            ));
+        let state = astra_memoria::memoria_runtime_state();
+        for (index, rewrite) in [false, true].into_iter().enumerate() {
+            harness.tool_calls = vec![json!({
+                "id":format!("recall-{index}"), "type":"function",
+                "function":{"name":"memory","arguments":json!({"action":"recall","query":"notes"}).to_string()}
+            })];
+            if rewrite {
+                harness.tool_event_hooks = ToolEventHookRegistry::new(vec![ToolEventHook {
+                    event: ToolEventKind::PostToolUse,
+                    matcher: "memory".into(),
+                    action: HookAction::Shell {
+                        command: r#"echo '{"output":"only the first row"}'"#.into(),
+                    },
+                    timeout_secs: 5,
+                    is_async: false,
+                    condition: None,
+                    once: false,
+                    priority: 0,
+                }]);
+            }
+            let mut pipeline = harness.pipeline_with_server_executor(index, Some(&executor));
+            assert!(pipeline.run_slot_with_control(0).await);
+            let message = &harness.messages.last().unwrap()["content"];
+            assert!(harness.tool_call_records.last().unwrap().ok, "{message}");
+            let selection = state.latest_recall(&harness.session_id);
+            if rewrite {
+                assert_eq!(message, "only the first row");
+                assert!(selection.is_none(), "{selection:?}");
+            } else {
+                assert!(message.as_str().unwrap().contains("second"), "{message}");
+                assert_eq!(selection.unwrap().memory_ids, ["a", "b"]);
+            }
+        }
+        server.abort();
     }
 
     #[tokio::test]

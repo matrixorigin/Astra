@@ -87,13 +87,11 @@ pub struct CaseRunReport {
     /// must remain auditable instead of replacing the first terminal outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptRecord>,
-    /// Optional session journal dump — only present when
-    /// `debug_log: true` on the case or `--capture-session` on the CLI.
+    /// Invocation-scoped journal for case-level evidence or requested capture.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session: Option<SessionCapture>,
-    /// Complete journal captures for every root attempt owned by this run.
-    /// This archive survives destructive session cleanup, including retries
-    /// that received a different server session identity.
+    /// Root attempt journals archived before cleanup, or scoped step evidence
+    /// when the run has no case-level capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_captures: Vec<SessionCapture>,
     /// Typed execution attribution derived from the captured journal. This
@@ -139,6 +137,49 @@ pub struct AttemptRecord {
 }
 
 impl CaseRunReport {
+    pub(crate) fn step_journal(&self, outcome: &RunOutcome) -> Option<SessionCapture> {
+        let session_id = outcome
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())?;
+        let run_id = outcome.run_id.as_ref().filter(|id| !id.trim().is_empty())?;
+        self.session
+            .iter()
+            .chain(&self.session_captures)
+            .filter(|capture| capture.session_id == session_id)
+            .find_map(|capture| {
+                // Run identity is immutable and unique. The report already owns
+                // its captured time window; reuse the canonical causal scoper
+                // without inventing an invocation start time at projection time.
+                let scoped = capture.scoped_to_invocation(
+                    std::slice::from_ref(run_id),
+                    chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                );
+                scoped
+                    .events
+                    .iter()
+                    .any(|event| {
+                        crate::session_capture::event_invocation_binding(&event.raw)
+                            .is_some_and(|(run, _)| run == run_id)
+                    })
+                    .then_some(scoped)
+            })
+    }
+
+    /// Root checks have no step index. Preserve the recorded index for follow-ups.
+    pub(crate) fn criteria_with_step(
+        &self,
+    ) -> impl Iterator<Item = (Option<u32>, &CriterionResult)> {
+        self.criteria
+            .iter()
+            .map(|c| (None, c))
+            .chain(self.steps.iter().flat_map(|step| {
+                step.criteria
+                    .iter()
+                    .map(move |c| (Some(step.step_index), c))
+            }))
+    }
+
     pub fn is_passed(&self) -> bool {
         self.status.is_passed()
     }
@@ -595,6 +636,39 @@ impl RootUsageCoverageTotals {
     }
 }
 
+fn render_criteria(
+    s: &mut String,
+    criteria: &[CriterionResult],
+    status: CaseRunStatus,
+    verbose: bool,
+    indent: &str,
+) {
+    for c in criteria {
+        let m = match (status, c.passed, c.severity) {
+            (CaseRunStatus::Unavailable | CaseRunStatus::Cancelled, _, _) => " N/A",
+            (_, true, _) => " ok ",
+            (_, false, crate::criteria::CriterionSeverity::Hard) => "FAIL",
+            (_, false, crate::criteria::CriterionSeverity::Soft)
+            | (_, false, crate::criteria::CriterionSeverity::Quality) => "WARN",
+        };
+        s.push_str(&format!("{indent}[{m}] {}\n", c.detail));
+        // FAIL or --verbose: dump the untruncated diagnostic if
+        // the criterion carries one (judger quorum votes, etc.).
+        // Indented block so it's visually nested under the fail.
+        if (status.is_unavailable() || !c.passed || verbose)
+            && let Some(full) = c.full_detail.as_deref()
+            && full != c.detail
+        {
+            for line in full.lines() {
+                s.push_str(indent);
+                s.push_str("    ");
+                s.push_str(line);
+                s.push('\n');
+            }
+        }
+    }
+}
+
 fn render_text(report: &SuiteReport, verbose: bool) -> String {
     let mut s = String::new();
     s.push_str("=== astra-test suite report ===\n");
@@ -730,29 +804,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
         for error in &run.cleanup_errors {
             s.push_str(&format!("    cleanup: {error}\n"));
         }
-        for c in &run.criteria {
-            let m = match (run.status, c.passed, c.severity) {
-                (CaseRunStatus::Unavailable | CaseRunStatus::Cancelled, _, _) => " N/A",
-                (_, true, _) => " ok ",
-                (_, false, crate::criteria::CriterionSeverity::Hard) => "FAIL",
-                (_, false, crate::criteria::CriterionSeverity::Soft)
-                | (_, false, crate::criteria::CriterionSeverity::Quality) => "WARN",
-            };
-            s.push_str(&format!("    [{m}] {}\n", c.detail));
-            // FAIL or --verbose: dump the untruncated diagnostic if
-            // the criterion carries one (judger quorum votes, etc.).
-            // Indented block so it's visually nested under the fail.
-            if (run.is_unavailable() || !c.passed || verbose)
-                && let Some(full) = c.full_detail.as_deref()
-                && full != c.detail
-            {
-                for line in full.lines() {
-                    s.push_str("        ");
-                    s.push_str(line);
-                    s.push('\n');
-                }
-            }
-        }
+        render_criteria(&mut s, &run.criteria, run.status, verbose, "    ");
         if verbose || !run.is_passed() {
             if !run.outcome.text.is_empty() {
                 s.push_str(&format!("    text: {}\n", truncate(&run.outcome.text, 500)));
@@ -764,7 +816,8 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 ));
             }
         }
-        // Step-level results for multi-turn cases.
+        // A step journal cannot certify execution totals for the whole case.
+        let mut has_step_journal = false;
         for step in &run.steps {
             s.push_str(&format!(
                 "    step[{}]: dur={}ms tokens={}in/{}out tools={}\n",
@@ -774,6 +827,20 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 step.outcome.completion_tokens,
                 step.outcome.tool_calls_count,
             ));
+            if run.session.is_none()
+                && let Some(journal) = run.step_journal(&step.outcome)
+            {
+                has_step_journal = true;
+                let trace = crate::pipeline_analysis::analyze_execution_trace(&journal);
+                s.push_str(&format!(
+                    "      journal: scope=step events={} tools={} executed={} failed={}\n",
+                    journal.events.len(),
+                    trace.total_tool_calls,
+                    trace.executed_tool_calls,
+                    trace.failed_tool_calls
+                ));
+            }
+            render_criteria(&mut s, &step.criteria, run.status, verbose, "      ");
             if verbose || !run.is_passed() {
                 let text_preview = truncate(&step.outcome.text, 200);
                 if !text_preview.is_empty() {
@@ -874,6 +941,8 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                             "    capture: {}\n",
                             capture.journal_path.display()
                         ));
+                    } else if has_step_journal {
+                        s.push_str("    capture: partial (step journals only)\n");
                     } else {
                         s.push_str("    capture: unavailable\n");
                     }

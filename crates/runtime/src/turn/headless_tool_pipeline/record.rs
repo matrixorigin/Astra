@@ -864,6 +864,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // failed tool cannot leak the very credential the model could not see.
         let initial_sanitized =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&execution.result_str);
+        let memory_redacted =
+            execution.name == "memory" && initial_sanitized.content != execution.result_str;
         let runtime_work_establishment_receipt = if !is_err {
             work_establishment_receipt(&execution.name, &initial_sanitized.content)
         } else {
@@ -1594,6 +1596,24 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             model_tool_result_for_followup(result_presentation, model_result_str, &journal_result)
         };
+
+        // A bulk reference covers exactly the rows delivered by its producer.
+        // Keep governed output visible, but retire the reference on loss or rewrite.
+        if execution.name == "memory"
+            && (is_err
+                || memory_redacted
+                || model_result_str != cache_observation
+                || journal_result.artifact.is_some()
+                || journal_result.delivery_unavailable)
+            && let (Some(session), Some(run)) =
+                (self.ctx.current_session_id, self.ctx.current_run_id)
+        {
+            crate::server::tool_local_execution::discard_memory_selection(
+                session,
+                run,
+                &execution.id,
+            );
+        }
 
         // Online feedback must evaluate the exact sanitized projection that
         // crossed the model boundary. `result_full` may intentionally point

@@ -302,7 +302,21 @@ pub fn on_turn_start(hub: &ObservabilityHub, session_id: &str, user_id: &str, qu
     }
 }
 
-/// Hook called after context assembly.
+/// Count a turn only when compaction actually freed tokens.
+pub fn record_context_savings(
+    session: Option<&RwLock<ObservabilitySession>>,
+    turn: u32,
+    tokens_saved: u64,
+) -> bool {
+    if tokens_saved == 0 {
+        return false;
+    }
+    if let Some(session) = session {
+        astra_core::sync_poison::recover_rwlock_write(session).record_compression(turn);
+    }
+    true
+}
+
 pub fn on_context_assembled(session: &mut ObservabilitySession, trace: ContextAssemblyTrace) {
     session.record_context_trace(trace);
 }

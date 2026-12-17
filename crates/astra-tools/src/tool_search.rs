@@ -1266,6 +1266,18 @@ mod tests {
     }
 
     #[test]
+    fn selected_memory_distinguishes_write_types_from_recall_scope() {
+        let schemas = crate::schemas::all_tool_schemas();
+        let result = tool_search(&schemas, &json!({"query": "select:memory"}));
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        let fields = &parsed["matches"][0]["parameters"]["properties"];
+        let scope = fields["scope"]["description"].as_str().unwrap();
+        let types = fields["memory_type"]["description"].as_str().unwrap();
+        assert!(scope.contains("Recall only"));
+        assert!(types.contains("profile for preferences") && types.contains("working for session"));
+    }
+
+    #[test]
     fn explicit_selection_preserves_deferred_agent_constraints() {
         let schemas = crate::schemas::all_tool_schemas();
         for (name, paths) in [

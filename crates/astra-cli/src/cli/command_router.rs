@@ -5261,6 +5261,10 @@ fn doctor_auth_issue(
             "Sign-in needs to be renewed. Run {}.",
             doctor_auth_command(api, profile, "login")
         ),
+        AccessMiss::RefreshOutcomeUnknown => format!(
+            "Astra could not confirm the sign-in refresh. Check {}.",
+            doctor_auth_command(api, profile, "auth status")
+        ),
         AccessMiss::RefreshInProgress => format!(
             "Sign-in refresh is in progress. Wait a moment, then retry {}.",
             doctor_auth_command(api, profile, "doctor")
@@ -6229,6 +6233,7 @@ mod exit_code_tests {
                 run_id: Some("failed-root".into()),
                 failure_kind: Some(astra_core::ErrorKind::StreamTransport),
                 observed_run_terminal: Some(astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal {
+                tool_ledger: None,
                     canonical_context_cursor: None,
                     last_request_context: None,
                     run_id: "failed-root".into(), owner_generation: Some(4),

@@ -29,6 +29,8 @@ pub enum ErrorKind {
     ProviderQuotaExhausted,
     /// Provider denied inference (403), without evidence of invalid credentials.
     ProviderForbidden,
+    /// Explicit provider failure without evidence that replay is safe.
+    ProviderFailure,
     /// 5xx from provider.
     ServerError,
     /// 401 or an explicit invalid-credential code; never inferred from 403 alone.
@@ -245,6 +247,7 @@ impl ErrorKind {
             Self::RateLimit => "rate_limit",
             Self::PaymentRequired => "payment_required",
             Self::ProviderQuotaExhausted => "provider_quota_exhausted",
+            Self::ProviderFailure => "provider_failure",
             Self::ProviderForbidden => "provider_forbidden",
             Self::ServerError => "server_error",
             Self::Auth => "auth",
@@ -318,6 +321,9 @@ impl ErrorKind {
             Self::ProviderQuotaExhausted => {
                 "The model provider account has exhausted its balance or quota. \
                  Do NOT retry or re-authenticate; ask the provider account owner to resolve the restriction."
+            }
+            Self::ProviderFailure => {
+                "The provider stopped the response. Check prior results before continuing in this session."
             }
             Self::ProviderForbidden => {
                 "The model provider denied inference. The cause is not known. \
@@ -441,6 +447,9 @@ impl ErrorKind {
     #[must_use]
     pub fn diagnosis_hint(self) -> &'static str {
         match self {
+            Self::ProviderFailure => {
+                "Use the request ID to check the provider failure. Try another model if it persists."
+            }
             Self::PaymentRequired => "Check the model provider balance and billing limits.",
             Self::ProviderQuotaExhausted => {
                 "Ask the model provider account owner to check its balance and quota."
@@ -568,6 +577,7 @@ impl ErrorKind {
             "rate_limit" => Some(Self::RateLimit),
             "payment_required" => Some(Self::PaymentRequired),
             "provider_quota_exhausted" => Some(Self::ProviderQuotaExhausted),
+            "provider_failure" => Some(Self::ProviderFailure),
             "provider_forbidden" => Some(Self::ProviderForbidden),
             "server_error" => Some(Self::ServerError),
             "auth" => Some(Self::Auth),
@@ -1023,10 +1033,9 @@ pub fn validated_llm_provider_request_id(value: &str) -> Option<String> {
     valid.then(|| value.to_string())
 }
 
-/// Omit diagnostics that contain a known secret or are part of one. For
-/// correlation IDs and other strict boundaries, also reject shared fragments:
-/// IDs and credentials can use different prefixes for the same token.
-pub fn overlaps_provider_secret(text: &str, secrets: &[String], match_fragments: bool) -> bool {
+/// Omit fields containing a credential or sharing a fragment with one,
+/// including partial echoes embedded in provider prose.
+pub fn overlaps_provider_secret(text: &str, secrets: &[String]) -> bool {
     if secrets
         .iter()
         .any(|secret| text.contains(secret.as_str()) || secret.contains(text))
@@ -1036,30 +1045,12 @@ pub fn overlaps_provider_secret(text: &str, secrets: &[String], match_fragments:
     if text.len() < 4 || secrets.iter().all(|secret| secret.len() < 4) {
         return false;
     }
-    let mut windows = std::collections::HashSet::new();
-    // The protocol-owned request-ID prefix is public, not credential material.
-    if match_fragments {
-        windows.extend(
-            text.as_bytes()
-                .windows(4)
-                .filter(|window| *window != b"req_"),
-        );
-    } else {
-        // In prose, only examine structurally valid ID tokens, so shared
-        // ordinary words do not hide useful logs. Collect all token windows
-        // before scanning secrets, bounding work even for ID-heavy inputs.
-        for token in text
-            .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
-            .filter(|token| validated_llm_provider_request_id(token).is_some())
-        {
-            windows.extend(
-                token
-                    .as_bytes()
-                    .windows(4)
-                    .filter(|window| *window != b"req_"),
-            );
-        }
-    }
+    // The protocol-owned request-ID prefix is public.
+    let windows: std::collections::HashSet<_> = text
+        .as_bytes()
+        .windows(4)
+        .filter(|window| *window != b"req_")
+        .collect();
     if windows.is_empty() {
         return false;
     }
@@ -1086,11 +1077,158 @@ pub fn llm_provider_response_evidence(
     (status, request_id)
 }
 
+/// Availability of a structured provider field. No provider text crosses this boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFieldState {
+    Missing,
+    Malformed,
+    Unrecognized,
+    Filtered,
+    Recognized(#[serde(deserialize_with = "deserialize_provider_label")] String),
+}
+
+fn deserialize_provider_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let label = String::deserialize(d)?;
+    crate::model_wire::responses::recognized_stream_diagnostic(&label)
+        .filter(|canonical| *canonical == label)
+        .map(str::to_owned)
+        .ok_or_else(|| serde::de::Error::custom("invalid provider label"))
+}
+
+impl ProviderFieldState {
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Recognized(label) => Some(label),
+            _ => None,
+        }
+    }
+
+    pub fn description(&self) -> &str {
+        match self {
+            Self::Missing => "missing",
+            Self::Malformed => "malformed",
+            Self::Unrecognized => "unrecognized",
+            Self::Filtered => "filtered",
+            Self::Recognized(label) => label,
+        }
+    }
+}
+
+/// First observation that prevents proving an empty response. Reasoning
+/// alone does not deliver an answer or select a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeliveryEvidence {
+    NoOutputObserved,
+    ReasoningOnly,
+    AssistantText,
+    ToolSelection,
+    UnverifiedFrame,
+    UnverifiedEvent,
+    ResponseIdChanged,
+    ExtraData,
+    TailTimeout,
+    TailInterrupted,
+}
+
+impl StreamDeliveryEvidence {
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(
+            serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value.as_str()?),
+        )
+        .ok()
+    }
+
+    pub fn before_output(self) -> bool {
+        matches!(self, Self::NoOutputObserved | Self::ReasoningOnly)
+    }
+}
+
+/// Fixed explanation derived from structured provider fields before redaction.
+/// This is display evidence only and cannot authorize a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPolicy {
+    Cybersecurity,
+    Content,
+}
+
+impl ProviderPolicy {
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "cyber_policy" => Some(Self::Cybersecurity),
+            "content_filter" | "content_policy_violation" => Some(Self::Content),
+            _ => None,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Cybersecurity => {
+                "The provider blocked this request under its cybersecurity policy."
+            }
+            Self::Content => "The provider blocked this request under its content policy.",
+        }
+    }
+}
+
+/// The status inside an error event is independent of the HTTP handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderStreamDiagnostic {
+    pub code: ProviderFieldState,
+    pub error_type: ProviderFieldState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ProviderPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_status: Option<u16>,
+    /// Process-local correlation for opaque machine labels, never retry evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<u64>,
+}
+
+impl ProviderStreamDiagnostic {
+    pub fn policy_message(&self) -> Option<&'static str> {
+        self.policy.map(ProviderPolicy::message)
+    }
+
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(value).ok().filter(Self::is_valid)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        if let Some(policy) = self.policy {
+            let fields = [&self.code, &self.error_type];
+            let mut supported = false;
+            for field in fields {
+                if let Some(visible) = field.label().and_then(ProviderPolicy::from_label) {
+                    if visible != policy {
+                        return false;
+                    }
+                    supported = true;
+                }
+                supported |= *field == ProviderFieldState::Filtered;
+            }
+            if !supported {
+                return false;
+            }
+        }
+        self.event_status.is_none_or(|s| (400..=599).contains(&s))
+            && self.fingerprint.is_none_or(|id| {
+                id < (1 << 52)
+                    && (self.code == ProviderFieldState::Unrecognized
+                        || self.error_type == ProviderFieldState::Unrecognized)
+            })
+    }
+}
+
 /// Why a failed inference stopped instead of scheduling another model call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderRecoveryBlock {
     NoTurnsRemaining,
+    InsufficientCooldownTime,
     RecoveryExhausted,
     MissingStreamEvidence,
     DoneBeforeTerminal,
@@ -1138,6 +1276,7 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "connection_aborted"
             | "broken_pipe"
             | "unexpected_eof"
+            | "eof_before_headers"
             | "provider_error_event"
             | "provider_failed_event"
             | "provider_incomplete_event"
@@ -1592,6 +1731,7 @@ mod tests {
         ErrorKind::RateLimit,
         ErrorKind::PaymentRequired,
         ErrorKind::ProviderQuotaExhausted,
+        ErrorKind::ProviderFailure,
         ErrorKind::ProviderForbidden,
         ErrorKind::ServerError,
         ErrorKind::Auth,
@@ -1641,6 +1781,23 @@ mod tests {
             assert_eq!(ErrorKind::parse_tag(kind.as_str()), Some(kind));
         }
         assert_eq!(ErrorKind::parse_tag("nonexistent"), None);
+    }
+
+    #[test]
+    fn explain_analyze_sdk_matches_reportable_error_kinds() {
+        let mut sdk: Vec<&str> = serde_json::from_str(include_str!(
+            "../../../packages/sdk/src/explain-analyze-error-kinds.json"
+        ))
+        .unwrap();
+        let mut runtime: Vec<_> = ALL_VARIANTS
+            .iter()
+            .copied()
+            .filter(|kind| *kind != ErrorKind::Unknown)
+            .map(ErrorKind::as_str)
+            .collect();
+        sdk.sort_unstable();
+        runtime.sort_unstable();
+        assert_eq!(sdk, runtime);
     }
 
     #[test]

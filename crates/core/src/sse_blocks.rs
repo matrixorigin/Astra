@@ -3,6 +3,19 @@
 use serde_json::Value;
 use std::{borrow::Cow, fmt};
 
+/// SSE uses the last event field. Absent, empty and explicit `message`
+/// names all dispatch the default event and impose no JSON type constraint.
+pub fn event_type_matches(block: &str, event: &Value) -> bool {
+    let name = block.rsplit(['\r', '\n']).find_map(|line| {
+        let (field, name) = line.split_once(':').unwrap_or((line, ""));
+        (field == "event").then(|| name.strip_prefix(' ').unwrap_or(name))
+    });
+    match name {
+        None | Some("" | "message") => true,
+        Some(name) => event["type"].as_str() == Some(name),
+    }
+}
+
 /// Return the data of one framed SSE event. Multiple data fields belong to
 /// the same event, and only one optional space after the colon is discarded.
 pub fn event_data(block: &str) -> Option<Cow<'_, str>> {

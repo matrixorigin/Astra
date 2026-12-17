@@ -555,6 +555,11 @@ async fn l2_crash_recovery_marks_running_failed() {
         .find(|event| event["event_type"] == "run_finished")
         .expect("recovery terminal event");
     assert_eq!(terminal["data"]["error_code"], "crash_recovery");
+    assert_eq!(terminal["data"]["error_kind"], "unknown");
+    assert_eq!(
+        terminal["data"]["owner_generation"].as_u64(),
+        Some(loaded.run_generation)
+    );
     assert_eq!(terminal["data"]["error"], message);
     assert!(loaded.owner_pod_id.is_none());
     assert!(loaded.owner_lease_expires_at.is_none());

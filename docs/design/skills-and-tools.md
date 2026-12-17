@@ -103,6 +103,10 @@ its contract and capability remain current. Selection is knowledge, not a
 permission grant: request projection and execution still enforce current provider
 and policy admission. After compaction removes necessary argument knowledge,
 rediscovery is legitimate; do not require or prohibit it merely by turn count.
+When only a selection survives, the next request can restore a built-in
+binding from a currently visible offer with the same native name and matching
+selection digest. Dynamic tools need their exact descriptor or a fresh search.
+An emitted invocation keeps its original binding through dispatch.
 The unused source-public `CanonicalToolInvocationBatch`,
 `canonicalize_tool_invocation_batch`, and `recordable_deferred_tool_activations`
 wrappers are retired. Runtime admission owns provider-batch partitioning and

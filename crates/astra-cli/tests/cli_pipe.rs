@@ -106,6 +106,7 @@ async fn memory_list_shows_records_and_can_continue() {
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const FIRST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
@@ -113,14 +114,14 @@ async fn memory_list_shows_records_and_can_continue() {
         (
             None,
             serde_json::json!([
-                {"memory_id":"working-1","memory_type":"working","content":"first note"},
-                {"memory_id":"working-2","memory_type":"working","content":"second note"}
+                {"memory_id":FIRST,"memory_type":"working","content":"first note"},
+                {"memory_id":CURSOR,"memory_type":"working","content":"second note"}
             ]),
             Some(CURSOR),
         ),
         (
             Some(CURSOR),
-            serde_json::json!([{"memory_id":"older-memory","memory_type":"working","content":"older user memory"}]),
+            serde_json::json!([{"memory_id":"99999999999999999999999999999999","memory_type":"working","content":"older user memory"}]),
             None,
         ),
     ] {
@@ -157,13 +158,17 @@ async fn memory_list_shows_records_and_can_continue() {
             .await
             .expect("memory list timed out")
             .unwrap();
-        assert!(output.status.success());
         let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
         if cursor.is_none() {
             assert!(text.contains("[working] first note"), "{text}");
-            assert!(text.contains("working-1"), "{text}");
-            assert!(text.contains("working-2"), "{text}");
-            assert!(text.contains(CURSOR), "{text}");
+            assert!(text.contains(FIRST), "{text}");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("second note") && line.ends_with(CURSOR)),
+                "{text}"
+            );
+            assert!(text.contains(&format!("--cursor {CURSOR}")), "{text}");
         } else {
             assert!(text.contains("older user memory"), "{text}");
             assert!(!text.contains("More memories"), "{text}");
@@ -238,6 +243,23 @@ async fn doctor_output(
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+async fn mock_refresh_keys(server: &wiremock::MockServer) {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_str!("fixtures/native_refresh_jwks.json"),
+            "application/json",
+        ))
+        .expect(1)
+        .mount(server)
+        .await;
 }
 
 #[cfg(unix)]
@@ -436,7 +458,7 @@ async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_failure() {
+async fn doctor_distinguishes_native_refresh_failure_outcomes() {
     use astra_credentials::native::{NativeStore, SignInStatus, unix_now};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -444,18 +466,41 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
     };
 
     let server = MockServer::start().await;
-    mock_doctor_health(&server, 2).await;
+    mock_doctor_health(&server, 4).await;
     Mock::given(path("/auth/me"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&server)
         .await;
     let issuer = MockServer::start().await;
+    mock_refresh_keys(&issuer).await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
-        .respond_with(ResponseTemplate::new(400))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})),
+        )
         .expect(1)
         .mount(&issuer)
+        .await;
+    let gateway = MockServer::start().await;
+    mock_refresh_keys(&gateway).await;
+    Mock::given(method("POST"))
+        .and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&gateway)
+        .await;
+    let unavailable_keys = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&unavailable_keys)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&unavailable_keys)
         .await;
     // Port zero cannot name a listening service and fails without a timeout.
     for (origin, hint, expected) in [
@@ -466,6 +511,19 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
                 server.uri()
             ),
             SignInStatus::ReauthenticationRequired,
+        ),
+        (
+            gateway.uri(),
+            "Astra could not confirm the sign-in refresh.".to_string(),
+            SignInStatus::ReauthenticationRequired,
+        ),
+        (
+            unavailable_keys.uri(),
+            format!(
+                "Could not reach the sign-in service. Retry `astra --api-url={} doctor`",
+                server.uri()
+            ),
+            SignInStatus::SignedIn,
         ),
         (
             "http://127.0.0.1:0".to_string(),
@@ -1232,9 +1290,12 @@ async fn doctor_native_recovery_keeps_the_selected_server_when_environment_diffe
         unix_now().unwrap() - 1,
     );
     mock_doctor_health(&server, 1).await;
+    mock_refresh_keys(&server).await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
-        .respond_with(ResponseTemplate::new(400))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})),
+        )
         .expect(1)
         .mount(&server)
         .await;

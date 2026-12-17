@@ -69,6 +69,13 @@ impl ComposerDraft {
 }
 
 #[derive(Debug)]
+struct PendingImageRead {
+    id: uuid::Uuid,
+    _cancel: tokio_util::sync::DropGuard,
+    pasted_text: Option<String>,
+}
+
+#[derive(Debug)]
 pub(crate) struct ChatComposer {
     textarea: TextArea,
     history: Vec<String>,
@@ -78,6 +85,8 @@ pub(crate) struct ChatComposer {
     /// The outer layout can yield the decorative frame to live content on
     /// short terminals without changing the editing model.
     frame_allowed: bool,
+    /// Width available to text after the frame and prompt are drawn.
+    rendered_text_width: Cell<u16>,
     /// Pasted blobs hidden behind short `[Pasted #N · M lines]`
     /// placeholders inside the textarea. On submit, placeholders are
     /// expanded back to the original text. Keeps the composer visually
@@ -89,8 +98,8 @@ pub(crate) struct ChatComposer {
     /// color so the user gets instant visual feedback that the message
     /// was accepted.
     last_submit_at: Option<Instant>,
-    /// Ordinary edits keep the in-flight paste. Replacing a draft drops it.
-    pending_image_read: Option<(uuid::Uuid, tokio_util::sync::DropGuard)>,
+    /// The draft owns the original file paste even if the read task is cancelled.
+    pending_image_read: Option<PendingImageRead>,
     pub(crate) images: Vec<serde_json::Value>,
     /// On-disk history file. `None` when the home dir is undetermined
     /// (keeps the struct usable in tests without touching the FS).
@@ -129,6 +138,8 @@ impl ChatComposer {
             history_search: None,
             draft: None,
             frame_allowed: true,
+            // Before the first render, only explicit newlines split rows.
+            rendered_text_width: Cell::new(u16::MAX),
             pasted_blobs: Vec::new(),
             paste_counter: 0,
             last_submit_at: None,
@@ -251,20 +262,42 @@ impl ChatComposer {
 
     pub(crate) fn begin_image_read(
         &mut self,
+        pasted_text: Option<&str>,
     ) -> Option<(uuid::Uuid, tokio_util::sync::CancellationToken)> {
         if self.pending_image_read.is_some() {
             return None;
         }
         let id = uuid::Uuid::now_v7();
         let cancel = tokio_util::sync::CancellationToken::new();
-        self.pending_image_read = Some((id, cancel.clone().drop_guard()));
+        self.dismiss_history_suggestions();
+        self.textarea.mark_paste_position();
+        self.pending_image_read = Some(PendingImageRead {
+            id,
+            _cancel: cancel.clone().drop_guard(),
+            pasted_text: pasted_text.map(str::to_owned),
+        });
         Some((id, cancel))
     }
 
-    pub(crate) fn finish_image_read(&mut self, id: uuid::Uuid) -> bool {
-        self.pending_image_read
-            .take_if(|(pending, _)| *pending == id)
-            .is_some()
+    pub(crate) fn finish_image_read(&mut self, id: uuid::Uuid) -> Option<(usize, Option<String>)> {
+        let pending = self
+            .pending_image_read
+            .take_if(|pending| pending.id == id)?;
+        Some((self.textarea.take_paste_position()?, pending.pasted_text))
+    }
+
+    /// Cancel attachment conversion and put the original paste back into its draft.
+    fn cancel_image_read_preserving_text(&mut self) -> bool {
+        let Some(pending) = self.pending_image_read.take() else {
+            return false;
+        };
+        if let (Some(position), Some(text)) =
+            (self.textarea.take_paste_position(), pending.pasted_text)
+        {
+            self.insert_paste(&text, Some(position));
+            return true;
+        }
+        false
     }
 
     pub(crate) fn image_read_pending(&self) -> bool {
@@ -309,18 +342,11 @@ impl ChatComposer {
     /// Transfer all unsent editing content before clearing its history/paste
     /// state. An unchanged recalled entry remains available in history.
     pub(crate) fn take_recoverable_drafts(&mut self) -> Vec<ComposerDraft> {
-        self.pending_image_read = None;
         self.cancel_history_search();
-        let raw = self.textarea.take_text();
-        let visible = self.expand_pastes(&raw).into_owned();
+        self.cancel_image_read_preserving_text();
         let mut drafts = Vec::with_capacity(2);
-        if self.has_visible_images()
-            || (!visible.is_empty() && !self.matches_recalled_entry(&visible))
-        {
-            drafts.push(ComposerDraft {
-                text: visible,
-                images: std::mem::take(&mut self.images),
-            });
+        if let Some(draft) = self.take_visible_draft() {
+            drafts.push(draft);
         }
         if let Some(draft) = self.take_suspended_draft()
             && !drafts.contains(&draft)
@@ -330,6 +356,16 @@ impl ChatComposer {
         self.history_entry = None;
         self.pasted_blobs.clear();
         drafts
+    }
+
+    fn take_visible_draft(&mut self) -> Option<ComposerDraft> {
+        let raw = self.textarea.take_text();
+        let text = self.expand_pastes(&raw).into_owned();
+        (self.has_visible_images() || (!text.is_empty() && !self.matches_recalled_entry(&text)))
+            .then(|| ComposerDraft {
+                text,
+                images: std::mem::take(&mut self.images),
+            })
     }
 
     pub fn clear_draft(&mut self) {
@@ -366,6 +402,10 @@ impl ChatComposer {
             self.refresh_history_search();
             return false;
         }
+        self.insert_paste(text, None)
+    }
+
+    pub(super) fn insert_paste(&mut self, text: &str, position: Option<usize>) -> bool {
         // Count line breaks: \r\n counts as one break, lone \r or \n also one.
         let mut line_breaks = 0usize;
         self.history_search = None;
@@ -385,16 +425,22 @@ impl ChatComposer {
         let line_count = if text.is_empty() { 0 } else { line_breaks + 1 };
         let char_count = text.chars().count();
         let is_small = char_count <= PASTE_INLINE_MAX_CHARS && line_count <= PASTE_INLINE_MAX_LINES;
-        if is_small {
-            self.textarea.insert_str(text);
-            return false;
+        let placeholder;
+        let visible = if is_small {
+            text
+        } else {
+            self.paste_counter += 1;
+            placeholder = format!("[Pasted #{} · {} lines]", self.paste_counter, line_count);
+            self.pasted_blobs
+                .push((placeholder.clone(), text.to_string()));
+            &placeholder
+        };
+        if let Some(position) = position {
+            self.textarea.insert_at(position, visible);
+        } else {
+            self.textarea.insert_str(visible);
         }
-        self.paste_counter += 1;
-        let placeholder = format!("[Pasted #{} · {} lines]", self.paste_counter, line_count);
-        self.pasted_blobs
-            .push((placeholder.clone(), text.to_string()));
-        self.textarea.insert_str(&placeholder);
-        true
+        !is_small
     }
 
     /// Replace every placeholder in `text` with its stored blob.
@@ -855,6 +901,13 @@ impl ChatComposer {
 
     pub(super) fn start_history_search(&mut self, now: Instant, history: &[Arc<dyn HistoryCell>]) {
         self.textarea.flush_pending_paste_at(now);
+        if self
+            .pending_image_read
+            .as_ref()
+            .is_some_and(|read| read.pasted_text.is_some())
+        {
+            self.cancel_image_read_preserving_text();
+        }
         let mut query = TextArea::new();
         self.textarea.swap_paste_burst(&mut query);
         let entries = Self::recent_session_history(history)
@@ -878,7 +931,7 @@ impl ChatComposer {
             return;
         }
         let input = self.textarea.text();
-        if input.len() >= HISTORY_SUGGESTION_SCAN_BYTES {
+        if self.image_read_pending() || input.len() >= HISTORY_SUGGESTION_SCAN_BYTES {
             self.history_search = None;
             return;
         }
@@ -1029,6 +1082,28 @@ impl ChatComposer {
             }
             return ComposerAction::Consumed;
         }
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let flushed = self.textarea.flush_pending_paste_at(now);
+            let width = self.rendered_text_width.get();
+            if self.textarea.desired_height(width) > 1 {
+                let down = key.code == KeyCode::Down;
+                let before = self.textarea.cursor_byte();
+                self.textarea.move_vertical(down, width);
+                if flushed || self.textarea.cursor_byte() != before {
+                    self.history_search = None;
+                    return ComposerAction::Edited;
+                }
+                // Only an unchanged history entry can continue browsing at
+                // the end of visual movement. A draft stays put at either edge.
+                let boundary = if down { self.textarea.text().len() } else { 0 };
+                if before != boundary
+                    || self.browsed_history_index().is_none()
+                    || !self.matches_recalled_entry(self.textarea.text())
+                {
+                    return ComposerAction::Consumed;
+                }
+            }
+        }
         if key.modifiers.is_empty()
             && let Some(search) = &mut self.history_search
             && let Some(index) = search.match_index
@@ -1069,13 +1144,14 @@ impl ChatComposer {
                 .contains(crossterm::event::KeyModifiers::CONTROL)
         {
             self.textarea.flush_pending_paste_at(now);
+            self.cancel_image_read_preserving_text();
             return ComposerAction::OpenExternalEditor;
         }
         if key.code == KeyCode::Char('x')
             && key.modifiers == KeyModifiers::CONTROL
             && (self.has_visible_images() || self.image_read_pending())
         {
-            self.pending_image_read = None;
+            self.cancel_image_read_preserving_text();
             self.images.clear();
             return ComposerAction::Edited;
         }
@@ -1097,14 +1173,16 @@ impl ChatComposer {
                 }
             }
             TextAreaAction::Quit => ComposerAction::Quit,
-            TextAreaAction::HistoryPrev => {
-                self.navigate_history_prev();
-                ComposerAction::Consumed
-            }
-            TextAreaAction::HistoryNext => {
-                self.navigate_history_next();
-                ComposerAction::Consumed
-            }
+            TextAreaAction::HistoryPrev => self
+                .navigate_history_prev()
+                .map_or(ComposerAction::Consumed, |draft| {
+                    ComposerAction::Recall(vec![draft])
+                }),
+            TextAreaAction::HistoryNext => self
+                .navigate_history_next()
+                .map_or(ComposerAction::Consumed, |draft| {
+                    ComposerAction::Recall(vec![draft])
+                }),
             TextAreaAction::Changed => {
                 // This editor inserts, removes, or moves the cursor. A
                 // boundary key that does none must keep the selected match.
@@ -1126,37 +1204,45 @@ impl ChatComposer {
         }
     }
 
-    fn navigate_history_prev(&mut self) {
-        if self.history.is_empty() {
-            return;
-        }
-        let index = match self.browsed_history_index() {
-            Some(0) => return,
-            Some(index) => index - 1,
-            None => {
-                let raw = self.textarea.take_text();
-                self.draft = Some(ComposerDraft {
-                    text: if self.matches_recalled_entry(&raw) {
-                        String::new()
-                    } else {
-                        raw
-                    },
-                    images: std::mem::take(&mut self.images),
-                });
-                self.history.len() - 1
-            }
+    fn navigate_history_prev(&mut self) -> Option<ComposerDraft> {
+        let latest = self.history.len().checked_sub(1)?;
+        let browsing = self.browsed_history_index();
+        let index = match browsing {
+            Some(index) => index.checked_sub(1)?,
+            None => latest,
+        };
+        let restored = self.cancel_image_read_preserving_text();
+        let parked = if browsing.is_none() {
+            // Keep the original draft with its attachments while recalling history.
+            let raw = self.textarea.take_text();
+            self.draft = Some(ComposerDraft {
+                text: if self.matches_recalled_entry(&raw) {
+                    String::new()
+                } else {
+                    raw
+                },
+                images: std::mem::take(&mut self.images),
+            });
+            None
+        } else if restored {
+            // A paste made into a recalled entry belongs to that edited draft.
+            self.take_visible_draft()
+        } else {
+            None
         };
         self.history_search = None;
         self.history_entry = Some(HistoryEntry::Local(index));
-        self.pending_image_read = None;
         self.textarea.set_text(&self.history[index]);
+        parked
     }
 
-    fn navigate_history_next(&mut self) {
-        let Some(index) = self.browsed_history_index().map(|index| index + 1) else {
-            return;
+    fn navigate_history_next(&mut self) -> Option<ComposerDraft> {
+        let index = self.browsed_history_index()? + 1;
+        let parked = if self.cancel_image_read_preserving_text() {
+            self.take_visible_draft()
+        } else {
+            None
         };
-        self.pending_image_read = None;
         if let Some(text) = self.history.get(index) {
             self.history_entry = Some(HistoryEntry::Local(index));
             self.textarea.set_text(text);
@@ -1169,6 +1255,7 @@ impl ChatComposer {
             self.textarea.set_text(&draft.text);
             self.images = draft.images;
         }
+        parked
     }
 
     fn history_search_line(
@@ -1320,6 +1407,7 @@ impl ChatComposer {
             content_area.height.max(1),
         );
 
+        self.rendered_text_width.set(text_area.width.max(1));
         if self.textarea.is_empty() {
             const TIP_LABEL: &str = " · Tip  ";
             let style = Style::default().fg(theme.dim).bg(panel_bg);
@@ -1399,7 +1487,11 @@ impl ChatComposer {
         search.painted.set(painted);
         if painted.contains(&true) && area.height > rows as u16 {
             let hint = Line::styled(
-                "  History · ↑↓ select · Tab insert",
+                if self.textarea.desired_height(self.rendered_text_width.get()) > 1 {
+                    "  History · Tab insert"
+                } else {
+                    "  History · ↑↓ select · Tab insert"
+                },
                 Style::default().fg(theme.dim),
             );
             buf.set_line(area.x, area.y + rows as u16, &hint, area.width);
@@ -1789,6 +1881,27 @@ mod paste_tests {
             "encoded form must be single-line for file storage, got {encoded:?}"
         );
         assert_eq!(decode_entry(&encoded), entry);
+    }
+
+    #[test]
+    fn arrows_follow_the_painted_wrap_width() {
+        let mut composer = ChatComposer::build(vec!["history".into()], None);
+        composer.set_frame_allowed(false);
+        composer.set_text("abcdefghijklmno");
+        let area = Rect::new(0, 0, 7 + composer.prefix_display_width(), 4);
+        composer.render(area, &mut Buffer::empty(area), false, None);
+        for (key, byte) in [
+            (KeyCode::Up, 8),
+            (KeyCode::Up, 1),
+            (KeyCode::Up, 1),
+            (KeyCode::Down, 8),
+            (KeyCode::Down, 15),
+            (KeyCode::Down, 15),
+        ] {
+            composer.handle_key_at(KeyEvent::new(key, KeyModifiers::NONE), Instant::now());
+            assert_eq!(composer.cursor_byte(), byte);
+            assert_eq!(composer.text(), "abcdefghijklmno");
+        }
     }
 
     #[serial_test::serial]

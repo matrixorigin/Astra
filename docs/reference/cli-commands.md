@@ -5,9 +5,36 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 ## Clipboard images
 
 With an image-capable model selected, press Ctrl+V in the idle composer to attach
-a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
-that shortcut as well. Each message accepts up to four images totaling 2 MiB
-before Base64 encoding. You can edit your draft while the clipboard is read.
+a PNG, JPEG, WebP, or GIF from the clipboard. A terminal that forwards Cmd+V as
+a key event supports that shortcut as well. Astra checks image support
+automatically using the current sign-in. If the check is temporarily
+unavailable, retry the paste once the sign-in service is reachable.
+
+When the terminal delivers a bracketed paste, Astra also accepts a single
+absolute image path such as `/tmp/my screenshot.png` or a local file URI such
+as `file:///tmp/my%20screenshot.png`. The file must be readable on the machine
+running Astra. Quoted paths and common terminal escapes such as a backslash
+before a space work too. When both the literal and shell-decoded paths exist,
+Astra attaches neither file. If the path is ambiguous or the image cannot be
+loaded, the original paste stays in the draft as editable text. Remove that
+text before retrying with a single-quoted path or local file URI.
+A quoted filename can include a space followed
+by a hash symbol. A trailing comment outside the quotes keeps the paste as text.
+When the draft starts with a shell or slash command, the path is pasted as an
+argument. Paste any description separately.
+If a turn or another image read is in progress, or another draft holds images,
+Astra keeps the pasted path as text and explains when to retry. Remove the path
+before pasting again. If loading fails while you edit, the original text
+returns at the paste position, before anything you typed there afterward.
+Starting history search or browsing another history entry during a path read
+keeps the path as text in the draft where it was pasted.
+
+In iTerm2 versions that offer a paste options dialog, use Cmd+V and choose
+**Save to Temp File and Paste Path** for a clipboard screenshot, or **Paste Path**
+for an existing image file.
+
+Each message accepts up to four images totaling 2 MiB before Base64 encoding.
+You can edit your draft while the image is read.
 While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
 the attachment confirmation before sending or pasting another image. The
 composer shows the attachment count separately from the editable text.
@@ -646,11 +673,19 @@ Navigation also preserves the draft suspended while browsing history, including
 pasted content. An unchanged recalled message remains in history; edited recall
 and distinct original drafts return for editing through the same unsent list.
 These editable drafts remain local to the running client.
+
+In a draft spanning several displayed rows, Up and Down move the cursor between
+rows, including when a long line wraps. At the top or bottom, they keep the draft
+in the editor. With an empty composer, Up still recalls the previous input.
+An unchanged recalled entry can continue browsing history at the document
+boundary.
+
 While you type ordinary text, fuzzy history matches appear below the input box
-and update as you edit. Longer queries use prefix matching. Use Up and Down to
-select a visible match, Tab to put it in the input box for editing, or Esc to
-close the list. Enter sends the text in the input box. Slash, skill and mention
-completion take priority. Ctrl+R also finds entries beyond the inline scan budget.
+and update as you edit. Longer queries use prefix matching. In a single-row
+draft, use Up and Down to select a visible match. Use Tab to put the selected
+match in the input box for editing, or Esc to close the list. Enter sends the
+text in the input box. Slash, skill and mention completion take priority.
+Ctrl+R also finds entries beyond the inline scan budget.
 Ctrl+R starts inline readline-style history search in the existing composer,
 including when it already contains a draft; no popup replaces the input box.
 The `(reverse-i-search)` line shows the query and current match. Type to filter,

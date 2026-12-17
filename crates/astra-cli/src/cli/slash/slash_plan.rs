@@ -69,7 +69,7 @@ pub(crate) async fn handle_plan_command(
     eprintln!("  {} Plan mode active.", theme::icon_ok());
     let guidance = planning_guidance(plan_request);
     crate::cli::turn::turn_entry::handle_chat_input(
-        crate::cli::turn::turn_entry::ChatInput::PlanGuidance {
+        crate::cli::turn::turn_entry::ChatInput::CommandGuidance {
             wire: guidance,
             original: if plan_request.is_empty() {
                 "/plan".to_owned()

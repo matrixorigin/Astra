@@ -42,6 +42,40 @@ command to finish; independently owned agent/fanout controls can remain availabl
 composer input still addresses the parent. Capability introspection reports
 `shell_task_controls` separately from agent and fanout task controls.
 
+A failed inference ends the current run and closes admission for new Edge
+calls. Astra cancels and drains active invocations, including pending input
+prompts. Jobs whose task handles have already been returned keep running
+under their existing deadlines, even during another callback. Check their
+status with `/tasks` or `task_output` before starting another copy. The launch
+scope also stops on explicit cancellation, policy denial, contract violation
+or exhaustion of execution budgets or resources. A provider rejection,
+including billing and authentication errors, ends only the foreground work.
+
+An explicit provider error without a more specific classification is recorded
+as `provider_failure`. It preserves partial progress for continuation and
+does not authorize automatic replay. The request ID and sanitized stream
+reason remain available for diagnosis. Live and reconnected clients use the
+same validated root-run tool receipt on failure. A receipt must match the
+run and its execution generation. Without a complete receipt, local tool
+observations remain a lower bound. A successful child launch counts as a
+tool result and does not imply that the child completed. When a failed turn
+loses live confirmation of agent status, the TUI points to `/agent` for
+the retained output and latest status.
+
+When reconnecting to a failed run, the CLI replaces the disconnect diagnosis
+with the confirmed terminal cause. The error journal retains only the bounded
+provider metadata projection. The CLI offers `/model` as an option and
+never infers retry intent from consecutive user messages.
+
+After a failure, `/session status details` shows the last turn's local
+model and tool diagnostics without another model call. In a server-backed
+session, a user can also ask why the last run stopped. The model can query
+`introspect` with `explain.target=previous` for the preceding root run, or
+select a specific run by ID. Ordinary runs expose the safe terminal fields
+without requiring an Explain capture. This query is on demand. No failure
+summary is added to the system prompt. If the provider remains unavailable,
+the local command still works with the retained last-turn record.
+
 Retaining output for a completed foreground command does not turn it into a
 background task or create a second completion notification. The task panel
 orders its bounded retained history by active work, actionable results and

@@ -276,7 +276,9 @@ pub fn temporary_server_error_code(code: &str) -> Option<&'static str> {
 /// Accept already normalized labels when projecting a stored failure.
 pub fn recognized_stream_diagnostic(value: &str) -> Option<&'static str> {
     match value {
-        "invalid_request_error" => return Some("invalid_request_error"),
+        "invalid_request" | "invalid_request_error" => return Some("invalid_request_error"),
+        "cyber_policy" => return Some("cyber_policy"),
+        "content_policy_violation" => return Some("content_policy_violation"),
         "invalid_value" => return Some("invalid_value"),
         "unsupported_parameter" => return Some("unsupported_parameter"),
         "model_not_found" => return Some("model_not_found"),

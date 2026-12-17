@@ -4,6 +4,7 @@
   "provider_quota_exhausted",
   "provider_forbidden",
   "server_error",
+  "provider_failure",
   "auth",
   "context_window",
   "invalid_request",

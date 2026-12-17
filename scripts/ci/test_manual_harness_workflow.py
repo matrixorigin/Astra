@@ -34,6 +34,8 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", workflow)
         self.assertIn("repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}", workflow)
         self.assertIn("profile: regression", workflow)
+        server = WORKFLOW.read_text().split("- name: Start disposable dependencies and candidate Server", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS: "60"', server)
         self.assertNotIn("secrets: inherit", workflow)
 
     def test_actual_trust_expression_rejects_name_or_id_spoofing(self):
@@ -123,6 +125,13 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                     self.assertEqual(json.loads(path.read_text()), expected)
+                    limits = root / "harness/compaction.yaml"
+                    self.assertEqual(limits.exists(), profile == "regression")
+                    if limits.exists():
+                        self.assertEqual(json.loads(limits.read_text()), [{
+                            "name": kimi["name"], "provider": kimi["provider"],
+                            "context_window": 32768, "max_completion_tokens": 8192,
+                        }])
 
     def test_kimi_reuses_provider_credentials_when_no_explicit_entry_exists(self):
         kimi = {"name": "kimi-k3.1-pro", "api_key": "explicit-sentinel"}
@@ -198,6 +207,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                              ("model_probe_network", "502 Bad Gateway"),
                              ("model_probe_rate_limited", "429 Too Many Requests"),
                              ("model_probe_credentials_or_access", "400 Bad Request"),
+                             ("model_probe_quota_exhausted", "400 Bad Request"),
                              ("model_probe_configuration", "400 Bad Request")):
             body = json.dumps({"error_code": code, "detail": "secret"})
             for line in (
@@ -210,15 +220,16 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         self.assertEqual(classify('  model check failed for other: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout"}', 'kimi-k3.1-pro'), 'unknown')
         self.assertEqual(classify('  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":[]}', 'kimi-k3.1-pro'), 'unknown')
 
-    def test_seed_retries_a_transient_model_probe_once(self):
+    def test_seed_retries_transient_errors_once_and_stops_on_quota(self):
         section = WORKFLOW.read_text().split("- name: Register model through the normal admin flow\n", 1)[1]
         block = section.split("run: |\n", 1)[1].split("\n      - ", 1)[0]
         script = "\n".join(line[10:] for line in block.splitlines())
         errors = (
-            '  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":"model_probe_timeout","detail":"secret-sentinel"}',
-            '  model check failed for kimi-k3.1-pro: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout","detail":"secret-sentinel"}',
+            ('  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":"model_probe_timeout","detail":"secret-sentinel"}', True),
+            ('  model check failed for kimi-k3.1-pro: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout","detail":"secret-sentinel"}', True),
+            ('  model check failed for kimi-k3.1-pro: HTTP 400 Bad Request: {"error_code":"model_probe_quota_exhausted","detail":"secret-sentinel"}', False),
         )
-        for error in errors:
+        for error, retry in errors:
             with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 private = root / "harness"
@@ -242,8 +253,11 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                     env={**os.environ, "RUNNER_TEMP": str(root), "HARNESS_MODEL": "kimi-k3.1-pro",
                          "GITHUB_OUTPUT": str(root / "outputs"), "PROBE_FAILURE": error},
                     capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("retrying once", result.stdout)
+                self.assertEqual(result.returncode, 0 if retry else 3, result.stderr)
+                self.assertEqual("retrying once" in result.stdout, retry)
+                if not retry:
+                    self.assertIn("balance and billing limits", result.stdout)
+                    self.assertIn("error_code=model_probe_quota_exhausted", (root / "outputs").read_text())
                 self.assertNotIn("secret-sentinel", result.stdout + result.stderr)
                 self.assertFalse((private / "models.yaml").exists())
 
@@ -302,6 +316,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                    "stream_transport", "stream_idle", "provider_deadline", "harness_blocked",
                    "harness_paused", "interrupted", "execution_incomplete", "executor_dropped")
         cases = [("execution", "interrupted", kind, kind) for kind in allowed]
+        cases.append(("authentication", None, None, None))
         cases += [("execution", "interrupted", kind, None) for kind in
                   (None, [], {}, 1, "private_sentinel", "x" * 256)]
         cases += [(stage, state, "provider_deadline", None) for stage, state in
@@ -326,11 +341,14 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     raw = (root / "harness/diagnostic.json").read_text()
                     failure = json.loads(raw)["preflight"]["failure"]
-                    self.assertEqual(failure["exit_code"], 5)
-                    self.assertEqual(failure["interruption_kind"], expected)
-                    expected_state = state if (stage == "execution" and isinstance(state, str)
-                        and state in ("completed", "interrupted", "failed")) else None
-                    self.assertEqual(failure["final_state"], expected_state)
+                    if stage == "authentication":
+                        self.assertEqual(failure, {"stage": "authentication"})
+                    else:
+                        self.assertEqual(failure["exit_code"], 5)
+                        self.assertEqual(failure["interruption_kind"], expected)
+                        expected_state = state if (stage == "execution" and isinstance(state, str)
+                            and state in ("completed", "interrupted", "failed")) else None
+                        self.assertEqual(failure["final_state"], expected_state)
                     self.assertNotIn("private_sentinel", raw + result.stdout + result.stderr
                                      + (root / "job-summary").read_text())
 
@@ -399,14 +417,19 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
             supervisor.mkdir()
             shutil.copyfile(WORKFLOW.parents[2] / "scripts/harness/process_supervisor.py", supervisor / "process_supervisor.py")
             filter_value = "hello* $(touch unexpected)"
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
-                                    env={**os.environ, "HARNESS_MODEL": model, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                                         "RUNNER_TEMP": str(root), "GITHUB_WORKSPACE": str(root),
-                                         "ASTRA_BUILD_SOURCE_GIT_SHA": sha,
-                                         "CASE_FILTER": filter_value, "CASE_RUNS": "1", "CASE_PROFILE": profile},
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 1, result.stderr)  # no terminal is never a pass
-            args = json.loads((root / "argv.json").read_text())
+            def invoke(block):
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", block], cwd=root,
+                    env={**os.environ, "HARNESS_MODEL": model, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                         "RUNNER_TEMP": str(root), "GITHUB_WORKSPACE": str(root),
+                         "ASTRA_BUILD_SOURCE_GIT_SHA": sha,
+                         "CASE_FILTER": filter_value, "CASE_RUNS": "1", "CASE_PROFILE": profile},
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)  # no terminal is never a pass
+                return json.loads((root / "argv.json").read_text())
+
+            args = invoke(script)
+            self.assertEqual(args.count("--fresh-owner"), 1)
             self.assertNotIn("--no-judger", args)
             self.assertEqual(args[args.index("--judger-model") + 1], model)
             self.assertEqual(args[args.index("--force-model") + 1], model)
@@ -418,6 +441,22 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in suite.iterdir()), sorted(Path(p).name for p in selected))
                 for path in selected:
                     self.assertEqual((suite / Path(path).name).read_bytes(), (harness / "cases" / path).read_bytes())
+                section = workflow.split("- name: Harness regression - 32K session continuity\n", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("inputs.profile == 'regression' && steps.seed.outcome == 'success'", section)
+                self.assertGreater(workflow.index(section), workflow.index("Harness regression - Edge WS shell contract"))
+                cli = binaries / "astra"
+                cli.write_text('#!/bin/sh\nprintf "%s\n" "$@" > admin-args\n')
+                cli.chmod(0o700)
+                block = "\n".join(line[10:] for line in section.split("run: |\n", 1)[1].splitlines())
+                pressure = invoke(block)
+                self.assertEqual((root / "admin-args").read_text().splitlines(), [
+                    "admin", "model", "load", str(root / "harness/compaction.yaml"), "--update-existing"])
+                self.assertEqual(pressure[pressure.index("--force-model") + 1], model)
+                self.assertEqual(pressure[pressure.index("--working-dir") + 1], str(root / "harness/compaction/work"))
+                cases = root / pressure[pressure.index("--suite") + 1]
+                case = pressure[pressure.index("--filter") + 1]
+                self.assertIn(f"name: {case}\n", (cases / "session_evidence.yaml").read_text())
+                self.assertTrue((root / "harness/compaction/summary.json").exists())
             self.assertFalse((root / "unexpected").exists())
             workspace = root / "harness/workspace"
             self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip(), sha)

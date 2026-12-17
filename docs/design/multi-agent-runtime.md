@@ -35,8 +35,21 @@ identity so presentation compaction cannot leave an accepted tool call open.
 Malformed, unknown, rejected, or uncertain-delivery receipts must not gain
 accepted-control authority. Existing run/call ownership checks, child completion
 barriers and Work settlement remain authoritative. Question correlation is
-advisory and does not create another lifecycle dependency. Evaluation,
-recovery, and Server result projection consume the same classification; a later
+advisory and does not create another lifecycle dependency. A queued answer
+receipt identifies the original question by `request_id` and the outgoing
+answer by `message_id`. The sender should wait for new evidence before
+assuming delivery or completion and avoid resending the answer.
+
+Questions and answers require one resolved direct recipient. Broadcast remains
+available for ordinary messages. During a live run the sender keeps
+a bounded window of recent attempts keyed by run, resolved sender, recipient
+and request ID. Repeating an answer returns an unexecuted rejection referencing
+the prior message ID. A definite transport rejection permits retry. An unknown
+outcome keeps the attempt in the window. Corrections use a text follow-up
+with the same request ID. This window does not survive restart or guarantee
+exactly-once delivery after eviction.
+
+Evaluation, recovery, and Server result projection consume the same classification; a later
 control receipt cannot erase an unrelated failed verification.
 An observation error does not establish child termination or release ownership.
 Presentation windows preserve the typed child envelope and pagination authority.

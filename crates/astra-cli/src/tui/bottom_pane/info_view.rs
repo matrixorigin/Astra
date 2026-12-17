@@ -40,6 +40,8 @@ pub(crate) struct InfoView {
     scroll: Cell<usize>,
     completed: bool,
     reopen: Option<String>,
+    memory_id: Option<String>,
+    prepare_delete: bool,
     primary_workspace: bool,
     data_rows: bool,
     // Immutable source lines need reflow only when the terminal width changes.
@@ -61,11 +63,25 @@ impl InfoView {
             scroll: Cell::new(0),
             completed: false,
             reopen: None,
+            memory_id: None,
+            prepare_delete: false,
             primary_workspace: false,
             data_rows: false,
             layout: RefCell::default(),
             visible_rows: Cell::new(MAX_VISIBLE),
         }
+    }
+
+    // Keep the identity for invalidation even when it cannot be used as a positional argument.
+    fn can_prepare_delete(&self) -> bool {
+        self.memory_id
+            .as_deref()
+            .is_some_and(|id| !id.starts_with('-'))
+    }
+
+    pub fn with_memory_id(mut self, id: &str) -> Self {
+        self.memory_id = Some(id.to_owned());
+        self
     }
 
     pub fn with_reopen(mut self, parent: &str) -> Self {
@@ -433,6 +449,10 @@ fn compact_refs(refs: &[String]) -> String {
 }
 
 impl BottomPaneView for InfoView {
+    fn references_memory(&self, id: &str) -> bool {
+        self.memory_id.as_deref() == Some(id)
+    }
+
     fn command_path(&self) -> Option<&str> {
         self.command.as_deref()
     }
@@ -500,6 +520,9 @@ impl BottomPaneView for InfoView {
         } else {
             "Esc close"
         };
+        if self.can_prepare_delete() {
+            return Some(format!("{back} · Del prepare deletion · ↑↓ scroll"));
+        }
         let rows = self.layout.borrow().rows.len().max(self.lines.len());
         if rows > 1 {
             Some(format!("{back} · ↑↓ scroll · PgUp/PgDn page"))
@@ -527,6 +550,14 @@ impl BottomPaneView for InfoView {
             KeyCode::PageDown => (scroll + page).min(last),
             KeyCode::Home => 0,
             KeyCode::End => last,
+            KeyCode::Delete if key.modifiers.is_empty() => {
+                if self.can_prepare_delete() {
+                    self.prepare_delete = true;
+                    self.reopen = None;
+                    self.completed = true;
+                }
+                return;
+            }
             KeyCode::Enter | KeyCode::Esc => {
                 self.completed = true;
                 return;
@@ -556,7 +587,16 @@ impl BottomPaneView for InfoView {
     fn completion(&self) -> Option<ViewCompletion> {
         if self.completed {
             Some(ViewCompletion {
-                result: None,
+                result: self
+                    .memory_id
+                    .as_ref()
+                    .filter(|_| self.prepare_delete)
+                    .map(|id| {
+                        super::view::ViewResult::InsertCommand(format!(
+                            "/memory forget {}",
+                            shell_words::quote(id)
+                        ))
+                    }),
                 reopen: self.reopen.clone(),
             })
         } else {

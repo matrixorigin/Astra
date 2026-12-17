@@ -869,6 +869,17 @@ impl BottomPane {
         self.refresh_history_suggestions(history);
     }
 
+    pub(super) fn restore_image_paste(
+        &mut self,
+        text: &str,
+        position: usize,
+        history: &[Arc<dyn crate::tui::history_cell::HistoryCell>],
+    ) {
+        self.composer.insert_paste(text, Some(position));
+        self.sync_popups();
+        self.refresh_history_suggestions(history);
+    }
+
     /// Project an intent that was accepted by the active run's control plane.
     #[cfg(test)]
     pub fn accept_user_intent(
@@ -2642,6 +2653,11 @@ impl BottomPane {
         })
     }
 
+    pub(crate) fn dismiss_memory_views(&mut self, id: &str) {
+        // A detail may cover a retained list. Both snapshots can predate the receipt.
+        self.view_stack.retain(|view| !view.references_memory(id));
+    }
+
     pub fn close_active_view(&mut self) -> bool {
         self.pop_active_view().is_some()
     }
@@ -3589,7 +3605,10 @@ impl BottomPane {
                 // A detail already has a live parent. Esc reveals it without
                 // reloading. A committed Work action leaves both panels.
                 outcome.reopen = None;
-                if matches!(outcome.result, Some(view::ViewResult::WorkAction { .. })) {
+                if matches!(
+                    outcome.result,
+                    Some(view::ViewResult::WorkAction { .. } | view::ViewResult::InsertCommand(_))
+                ) {
                     self.pop_active_view_at(now);
                 }
             }
@@ -4110,10 +4129,7 @@ impl BottomPane {
         let style = Style::default().fg(super::theme::current().warn);
         let mut lines = Vec::new();
         if self.composer.image_read_pending() {
-            lines.push(Line::styled(
-                "Reading clipboard image… Send when attached.",
-                style,
-            ));
+            lines.push(Line::styled("Reading image… Send when attached.", style));
         }
         if self.composer.has_visible_images() {
             lines.push(Line::styled(

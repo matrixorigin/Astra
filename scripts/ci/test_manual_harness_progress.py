@@ -65,6 +65,13 @@ def write_events(root, data, tail=b""):
 
 
 class ManualHarnessProgressTests(unittest.TestCase):
+    def test_reportable_runtime_errors_survive_diagnostic_validation(self):
+        # The SDK contract test checks this vocabulary against Rust ErrorKind.
+        tags = SCRIPT.parents[2] / "packages/sdk/src/explain-analyze-error-kinds.json"
+        for kind in json.loads(tags.read_text()):
+            with self.subTest(kind=kind):
+                h.safe_execution_diagnostic({**execution_diagnostic(), "error_kind": kind})
+
     def test_successful_case_with_efficiency_warning_is_visible_without_regrading(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -230,6 +237,8 @@ class ManualHarnessProgressTests(unittest.TestCase):
 
     def test_journal_diagnostics_survive_public_summary_without_raw_payload(self):
         diagnostics = [
+            ("journal_tool_argument_set", {"kind":"journal_coverage", "expected":3,
+             "matched":2, "unexpected":1, "invalid":0}, "matched 2/3"),
             ("journal_tool_call_count", {"kind":"journal_count", "min":1, "max":1,
              "actual":2, "considered":5, "outcome_matches":5, "missing":1,
              "type_mismatch":1, "value_mismatch":1}, "observed 2"),
@@ -265,7 +274,9 @@ class ManualHarnessProgressTests(unittest.TestCase):
         ratio = {"kind":"journal_ratio", "min":0.9, "min_calls":3,
                  "allowed_failures":1, "terminal":4, "succeeded":2,
                  "failed":2, "pending":0, "adjusted_terminal":3}
-        for value, changes in [(count, {"actual":1}), (count, {"considered":0}),
+        coverage = {"kind":"journal_coverage", "expected":3, "matched":3, "unexpected":0, "invalid":0}
+        for value, changes in [(coverage, {"matched":4}), (coverage, {"invalid":-1}),
+                               (count, {"actual":1}), (count, {"considered":0}),
                                (ratio, {"terminal":3}), (ratio, {"adjusted_terminal":4}),
                                (ratio, {"min":float("nan")}), (ratio, {"min_calls":0})]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):

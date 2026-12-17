@@ -52,6 +52,9 @@ const COMPACT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct MemoryListPage {
+    /// Preserve completion indicators until the caller validates the page.
+    #[serde(flatten)]
+    pub metadata: Value,
     pub items: Vec<Value>,
     /// A final page explicitly returns null; an absent cursor is not proof of completion.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -1276,6 +1279,13 @@ impl ThinClient {
             .await
     }
 
+    pub async fn get_memory_detail(&self, token: &str, id: &str) -> Result<Value, ThinClientError> {
+        let path = paths::memory_expand(id)
+            .ok_or_else(|| ThinClientError::InvalidInput("Invalid memory ID".into()))?;
+        self.memory_rows(token, self.http.get(self.url(&path)?))
+            .await
+    }
+
     async fn memory_rows<T: DeserializeOwned>(
         &self,
         token: &str,
@@ -1286,6 +1296,12 @@ impl ThinClient {
             .timeout(authed_text_request_timeout())
             .send()
             .await?;
+        if response.status().is_success() && response.status() != reqwest::StatusCode::OK {
+            return Err(ThinClientError::Api {
+                status: response.status(),
+                body: "Memory read did not complete.".into(),
+            });
+        }
         if !response.status().is_success() {
             return Err(Self::bounded_api_error(
                 response,

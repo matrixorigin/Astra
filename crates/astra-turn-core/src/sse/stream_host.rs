@@ -399,6 +399,9 @@ pub trait SseStreamObserver: Send {
     /// a final root failure or terminal. Already-started work remains owned and settles.
     fn on_edge_admission_closed(&mut self) {}
 
+    /// Wake active invocations without cancelling jobs already handed to the user.
+    fn on_foreground_failure(&mut self) {}
+
     /// Called when the server emits bounded, typed inter-agent communication
     /// evidence. This observation lane is intentionally separate from prompt
     /// messages and from rendering effects.
@@ -1476,14 +1479,24 @@ async fn process_sse_event_block<H: SseStreamObserver>(
         ));
     }
     if lifecycle == Some("run_finished")
-        && accum
-            .run_terminal
-            .as_ref()
-            .and_then(durable_terminal_abort_kind)
-            .is_some()
-        && let Some(token) = cancel_token
+        && let Some(kind) = root_terminal_abort(accum)
     {
-        token.cancel();
+        use astra_core::ErrorKind;
+        // A failed run owns its outstanding calls. Only explicit cancellation
+        // or a revoked execution boundary also stops handed-off jobs.
+        match kind {
+            ErrorKind::Cancelled
+            | ErrorKind::ContractViolation
+            | ErrorKind::PolicyDenied
+            | ErrorKind::BudgetExhausted
+            | ErrorKind::ToolRoundsExhausted
+            | ErrorKind::ResourceLimit => {
+                if let Some(token) = cancel_token {
+                    token.cancel();
+                }
+            }
+            _ => host.on_foreground_failure(),
+        }
     }
     if pending_cleared {
         // A root terminal revokes executable work, not already accepted
@@ -2095,6 +2108,7 @@ struct RecordingObserver {
     stream_completed: bool,
     fail_observer_on_tick: bool,
     fail_observer_on_render: bool,
+    foreground: tokio_util::sync::CancellationToken,
     admission_closures: usize,
     admission_closed: Option<std::sync::Arc<tokio::sync::Notify>>,
     observer_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2137,6 +2151,7 @@ impl RecordingSseStreamHost {
                 stream_completed: false,
                 fail_observer_on_tick: false,
                 fail_observer_on_render: false,
+                foreground: Default::default(),
                 admission_closures: 0,
                 admission_closed: None,
                 observer_failed: observer_failed.clone(),
@@ -2201,6 +2216,10 @@ impl SseStreamObserver for RecordingObserver {
 
     fn requires_sse_done(&self) -> bool {
         self.require_sse_done
+    }
+
+    fn on_foreground_failure(&mut self) {
+        self.foreground.cancel();
     }
 
     fn on_edge_admission_closed(&mut self) {
@@ -3170,12 +3189,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_terminal_limits_cancellation_to_its_execution_scope() {
+        use astra_core::ErrorKind;
+        for (status, kind, stopped) in [
+            ("failed", ErrorKind::ProviderFailure, false),
+            ("failed", ErrorKind::StreamTransport, false),
+            ("failed", ErrorKind::ProviderQuotaExhausted, false),
+            ("failed", ErrorKind::ProviderForbidden, false),
+            ("failed", ErrorKind::PaymentRequired, false),
+            ("failed", ErrorKind::Auth, false),
+            ("failed", ErrorKind::InvalidRequest, false),
+            ("failed", ErrorKind::Unknown, false),
+            ("failed", ErrorKind::PolicyDenied, true),
+            ("failed", ErrorKind::BudgetExhausted, true),
+            ("failed", ErrorKind::ToolRoundsExhausted, true),
+            ("failed", ErrorKind::ResourceLimit, true),
+            ("failed", ErrorKind::ContractViolation, true),
+            ("cancelled", ErrorKind::Cancelled, true),
+        ] {
+            let (tx, mut source) = test_channel();
+            let mut host = RecordingSseStreamHost::new();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let detached = cancel.child_token();
+            let wire = [
+                sse_event("session_info", ",\"session_id\":\"s\",\"run_id\":\"r\""),
+                sse_event("tool_request", ",\"request_id\":\"pending\",\"tool\":\"bash\",\"args\":{}"),
+                sse_event("run_finished", &format!(
+                    ",\"run_id\":\"r\",\"owner_generation\":4,\"status\":\"{status}\",\"error_kind\":\"{}\"", kind.as_str())),
+            ].concat();
+            tx.send(Ok(wire.into_bytes())).await.unwrap();
+            drop(tx);
+            let (result, abort) = consume_sse_stream_cancellable(
+                &mut source,
+                &mut host,
+                stream_idle_timeout(),
+                Some(&cancel),
+                None,
+            )
+            .await;
+            assert_eq!(abort, Some(kind));
+            assert!(result.tool_results.is_empty());
+            assert_eq!(
+                host.observer.foreground.is_cancelled(),
+                !stopped,
+                "{kind:?}"
+            );
+            assert_eq!(detached.is_cancelled(), stopped, "{kind:?}");
+            cancel.cancel();
+            assert!(detached.is_cancelled());
+        }
+    }
+
+    #[tokio::test]
     async fn large_observation_before_failed_terminal_is_accepted_and_cancels_work() {
         let (tx, mut source) = test_channel();
         let started = std::sync::Arc::new(tokio::sync::Notify::new());
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut host = RecordingSseStreamHost::new();
-        host.edge.tool_gate = Some((started.clone(), cancel.clone()));
+        let detached = cancel.child_token();
+        host.observer.foreground = cancel.child_token();
+        host.edge.tool_gate = Some((started.clone(), host.observer.foreground.clone()));
         let bridge = tokio::spawn(async move {
             tx.send(Ok(format!(
                 "{}{}",
@@ -3222,6 +3295,10 @@ mod tests {
                 .any(|event| { event.get("type").and_then(Value::as_str) == Some("context_meta") })
         );
         assert!(result.accum.has_authoritative_failed_terminal());
+        assert!(host.observer.foreground.is_cancelled());
+        assert!(!detached.is_cancelled());
+        cancel.cancel();
+        assert!(detached.is_cancelled());
         bridge.await.unwrap();
     }
 

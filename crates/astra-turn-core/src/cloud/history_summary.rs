@@ -56,6 +56,11 @@ pub fn summary_evidence_message(message: &Value) -> Option<Value> {
 /// Parse the existing machine-owned history handle grammar. A handle is a
 /// reference only; the artifact reader still enforces owner/session authority.
 pub fn context_history_artifact_handles(text: &str) -> impl Iterator<Item = &str> {
+    context_history_artifact_links(text).map(|(_, handle)| handle)
+}
+
+/// Byte positions let history readers keep complete links on one page.
+pub fn context_history_artifact_links(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let prefix = astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
     text.match_indices(prefix).filter_map(move |(offset, _)| {
         let id = &text[offset + prefix.len()..];
@@ -72,7 +77,7 @@ pub fn context_history_artifact_handles(text: &str) -> impl Iterator<Item = &str
             uuid::Uuid::parse_str(id.get(..36)?).ok()?;
             36
         };
-        Some(&text[offset..offset + prefix.len() + length])
+        Some((offset, &text[offset..offset + prefix.len() + length]))
     })
 }
 

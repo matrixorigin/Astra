@@ -27,7 +27,7 @@ use crate::cli::session::{
 };
 use crate::cli::stream::stream_render::{
     agent_control_action, agent_control_label, agent_id_from_args, agent_id_from_output,
-    normalized_server_tool_completion_status, server_tool_completion_output,
+    memory_completion, normalized_server_tool_completion_status, server_tool_completion_output,
     server_tool_start_fields, work_task_board_update_from_server_event,
 };
 use crate::cli::stream::streaming_types::UsageAttribution;
@@ -41,9 +41,9 @@ struct ReplayedUsage {
 
 struct RecoveredRun {
     terminal: DurableRunTerminal,
+    provider_error: Option<astra_services::models::ModelErrorMetadata>,
     answer: Option<String>,
     model_item_id: Option<String>,
-    ledger: Option<astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt>,
     usage: Option<ReplayedUsage>,
     request_usage: Option<astra_turn_types::RequestTokenUsage>,
 }
@@ -742,7 +742,11 @@ fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEven
         .get("duration_ms")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let description = name.clone();
+    let description = if name == "memory" {
+        memory_completion(&args, &status, &output)
+    } else {
+        name.clone()
+    };
     let parent_tool_use_id = event
         .get("parent_tool_use_id")
         .and_then(serde_json::Value::as_str)
@@ -765,12 +769,12 @@ fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEven
     }
 
     recovered.push(StreamEvent::ToolCompleted {
+        output: (name != "memory").then_some(output),
         name,
         description,
         status,
         duration_ms,
         output_summary: None,
-        output: Some(output),
         tool_use_id,
         parent_tool_use_id,
         server_terminal: None,
@@ -1084,7 +1088,6 @@ async fn observe(
                     if outcome.owner_generation.is_none() {
                         return Err("The Server did not confirm the task owner.".into());
                     }
-                    let ledger = serde_json::from_value(event["tool_ledger_receipt"].clone()).ok();
                     // The observed endpoint emits these projections only for
                     // its root, immediately before the durable terminal.
                     projection.accum.usage_is_run_total = true;
@@ -1094,9 +1097,11 @@ async fn observe(
                     });
                     let run = RecoveredRun {
                         terminal: outcome,
+                        provider_error: event
+                            .as_object()
+                            .and_then(astra_services::models::ModelErrorMetadata::from_details),
                         answer: answer.take(),
                         model_item_id: model_item_id.take(),
-                        ledger,
                         usage: usage.take(),
                         request_usage,
                     };
@@ -1315,12 +1320,7 @@ pub(super) async fn recover_interactive_attempt(
             usage: recovered.request_usage,
         })
         .await;
-    let aggregate = if let Some(receipt) = recovered.ledger.filter(|receipt| {
-        Some(receipt.owner_generation) == terminal.owner_generation
-            && receipt.run_id == terminal.run_id
-            && receipt.validate().is_ok()
-    }) {
-        let aggregate = receipt.canonical_aggregate();
+    let aggregate = if let Some(aggregate) = terminal.tool_ledger {
         partial.tool_calls_count = aggregate.attempted;
         partial.tool_outcomes = crate::cli::stream::streaming_types::canonical_tool_outcomes(
             aggregate,
@@ -1385,7 +1385,10 @@ pub(super) async fn recover_interactive_attempt(
             failure.error.push(' ');
             failure.error.push_str(unknown_warning);
         }
+        // The owner terminal supersedes the disconnect that led to replay.
         partial.failure_kind = terminal.error_kind;
+        partial.error_code = terminal.error_kind.map(|kind| kind.as_str().to_owned());
+        partial.error_metadata = recovered.provider_error.map(|e| e.wire_fields().into());
         partial.interruption = terminal
             .interruption
             .as_ref()

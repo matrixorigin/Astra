@@ -956,8 +956,12 @@ memory work while explicit memory operations retain owner and grant checks.
 The live CI regression list runs `memory_preference_lookup` (a successful recall
 with the project name before reporting an absent preference),
 `memory_one_turn_exception` (use local context without calling the memory
-tool), and `memory_full_lifecycle` (one exact ID across
-store, recall and deletion). Follow-up steps reuse the original session.
+tool), `memory_full_lifecycle` (one exact ID across store, recall and deletion),
+and `memory_organize` (two successive organization requests without rewriting
+the saved note, followed by an exact-ID read checking both saved identifiers).
+The workflow uses `--fresh-owner` to register one isolated
+account on its disposable Server before running the suite. Follow-up steps
+reuse the original session.
 These cases do not measure cross-session recall or semantic ranking.
 
 ### Cross-session preference check with a live model

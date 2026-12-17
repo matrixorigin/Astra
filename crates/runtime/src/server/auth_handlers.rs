@@ -299,7 +299,7 @@ async fn memory_proxy_call(
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let principal = state.auth_service.current_principal(headers).await?;
-    memory_proxy_call_for_user(state, &principal, operation, method, endpoint, body).await
+    memory_proxy_call_for_user(state, &principal, operation, method, endpoint, body, &[]).await
 }
 
 async fn memory_proxy_call_for_user(
@@ -309,8 +309,16 @@ async fn memory_proxy_call_for_user(
     method: reqwest::Method,
     endpoint: &str,
     body: serde_json::Value,
+    mutation_ids: &[String],
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let user_id = &principal.user.user_id;
+    if operation == MemoryAction::Update {
+        astra_tools::memory_tool_contract::validate_correction_request(
+            &body,
+            mutation_ids.first().map(String::as_str),
+        )
+        .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
+    }
     if operation == MemoryAction::Recall {
         astra_memoria::validate_recall_filters(&body)
             .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
@@ -371,7 +379,17 @@ async fn memory_proxy_call_for_user(
         .and_then(|scope| strict_working_list_request(&body, user_id, &scope.session_id));
 
     let write_only = authority.write_only();
-    let receipt_args = write_only.then(|| body.clone());
+    let single_delete = method == reqwest::Method::DELETE;
+    // Only the authenticated owner and route-resolved IDs define the mutation.
+    let _mutation = if astra_tools::memoria::changes_memory_records(operation.as_str()) {
+        Some(
+            astra_memoria::memoria_runtime_state()
+                .begin_mutation(Some(user_id), mutation_ids, None)
+                .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?,
+        )
+    } else {
+        None
+    };
     let (status, mut response) =
         forward_memoria_with_authority(state, &authority, method, endpoint, body)
             .await
@@ -389,20 +407,45 @@ async fn memory_proxy_call_for_user(
                 );
                 map_memoria_forward_error(MemoriaForwardError::Backend(error))
             })?;
+    // Preserve the expand contract without forwarding retired content.
+    if operation == MemoryAction::Expand
+        && status == StatusCode::OK
+        && response["is_active"] == false
+        && response["error"].is_null()
+    {
+        return Ok(Json(Value::Null));
+    }
+    if requires_write {
+        require_memory_write_status(status)?;
+        if matches!(operation, MemoryAction::Remember | MemoryAction::Update)
+            && response.get("memory_id").is_some()
+            && astra_memoria::confirmed_memory_id(&response).is_err()
+        {
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "Memory service returned an invalid record receipt",
+            ));
+        }
+    } else {
+        require_completed_memory_read(status, &response)?;
+    }
     if write_only || (requires_write && status == StatusCode::ACCEPTED) {
+        // DELETE /{id} has no count. POST /purge always requires one.
+        if single_delete && status == StatusCode::NO_CONTENT {
+            return Ok(Json(serde_json::json!({"status":"completed"})));
+        }
         let receipt = astra_tools::memoria::memory_write_receipt(
             operation.as_str(),
-            receipt_args.as_ref().unwrap_or(&serde_json::Value::Null),
+            mutation_ids,
             status,
-            &response.to_string(),
-        )
-        .filter(|receipt| receipt.get("error").is_none())
-        .ok_or_else(|| {
-            error_response(
+            response,
+        );
+        if receipt.get("error").is_some() {
+            return Err(error_response(
                 StatusCode::BAD_GATEWAY,
                 "Memory service did not confirm the write",
-            )
-        })?;
+            ));
+        }
         return Ok(Json(receipt));
     }
 
@@ -435,8 +478,8 @@ async fn memory_proxy_call_for_user(
             )
             .await
             {
-                Ok((_, working)) => {
-                    if working.get("error").is_some_and(|error| !error.is_null()) {
+                Ok((status, working)) => {
+                    if require_completed_memory_read(status, &working).is_err() {
                         astra_memoria::note_strict_recall_working_unavailable(&mut response);
                     } else if let Err(error) =
                         astra_memoria::validate_strict_recall_payload(&working, scope)
@@ -868,32 +911,13 @@ async fn ensure_memory_proxy_session_owner(
 }
 
 fn exact_memory_ids_for_user_purge(body: &serde_json::Value) -> Result<Vec<String>, &'static str> {
-    const MAX_IDS: usize = 64;
-    if body.get("topic").is_some() {
-        return Err(
-            "topic purge is not available through the multi-tenant user endpoint; delete exact memory_ids instead",
-        );
+    use astra_tools::memory_tool_contract::{ForgetTarget, forget_target};
+    if body.get("memory_ids").is_some()
+        && let ForgetTarget::Ids(ids) = forget_target(body)?
+    {
+        return Ok(ids);
     }
-    let Some(ids) = body.get("memory_ids").and_then(serde_json::Value::as_array) else {
-        return Err("memory purge requires a non-empty memory_ids array");
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut exact = Vec::new();
-    for id in ids {
-        let Some(id) = id.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
-            return Err("memory_ids must contain only non-empty strings");
-        };
-        if seen.insert(id.to_string()) {
-            exact.push(id.to_string());
-        }
-    }
-    if exact.is_empty() {
-        return Err("memory purge requires a non-empty memory_ids array");
-    }
-    if exact.len() > MAX_IDS {
-        return Err("memory purge accepts at most 64 distinct memory_ids");
-    }
-    Ok(exact)
+    Err("memory purge requires a non-empty memory_ids array")
 }
 
 fn normalize_exact_memory_purge_receipt(
@@ -904,17 +928,24 @@ fn normalize_exact_memory_purge_receipt(
         response.get("status").and_then(serde_json::Value::as_str),
         Some("accepted" | "pending" | "queued")
     ) {
-        return astra_tools::memoria::memory_write_receipt(
+        let receipt = astra_tools::memoria::memory_write_receipt(
             "forget",
-            &serde_json::Value::Null,
+            memory_ids,
             StatusCode::OK,
-            &response.to_string(),
-        )
-        .filter(|receipt| receipt.get("error").is_none())
-        .ok_or("memory backend returned an invalid pending purge receipt");
+            response,
+        );
+        return if receipt.get("error").is_none() {
+            Ok(receipt)
+        } else {
+            Err("memory backend returned an invalid pending purge receipt")
+        };
     }
     let requested_count = memory_ids.len() as u64;
-    let (deleted_count, status) = astra_memoria::exact_purge_outcome(&response, requested_count)?;
+    let astra_memoria::ExactPurgeOutcome {
+        deleted_count,
+        status,
+        identity_resolution,
+    } = astra_memoria::exact_purge_outcome(&response, memory_ids)?;
     let unresolved_count = requested_count - deleted_count;
     let message = match status {
         "completed" => format!(
@@ -927,12 +958,7 @@ fn normalize_exact_memory_purge_receipt(
             "memory_purge: backend confirmed {deleted_count}/{requested_count} exact entries removed; {unresolved_count} remain unresolved"
         ),
     };
-    let identity_resolution = match status {
-        "completed" => "all_requested_confirmed",
-        "not_found" => "none_requested_confirmed",
-        _ => "aggregate_count_only",
-    };
-    Ok(serde_json::json!({
+    let mut receipt = serde_json::json!({
         "status": status,
         "requested_count": requested_count,
         "deleted_count": deleted_count,
@@ -941,7 +967,11 @@ fn normalize_exact_memory_purge_receipt(
         "identity_resolution": identity_resolution,
         "receipt_source": "memoria_purge",
         "message": message,
-    }))
+    });
+    if let Some(warning) = astra_tools::memoria::purge_warning(&response) {
+        receipt["warning"] = warning.into();
+    }
+    Ok(receipt)
 }
 
 fn parse_memoria_forward_status(error: &str) -> Option<StatusCode> {
@@ -1039,7 +1069,7 @@ pub(super) async fn memory_proxy_list_handler(
     }
     if let Some(cursor) = query.cursor {
         // Memoria ignores malformed cursors, which would silently repeat page one.
-        if cursor.len() != 32 || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !astra_memoria::valid_list_cursor(&cursor) {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "memory list cursor must be a 32-character hexadecimal memory ID",
@@ -1103,6 +1133,7 @@ pub(super) async fn memory_proxy_purge_handler(
         reqwest::Method::POST,
         "/v1/memories/purge",
         request,
+        &memory_ids,
     )
     .await?
     .0;
@@ -1150,14 +1181,16 @@ pub(super) async fn memory_proxy_correct_by_id_handler(
     Path(memory_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let memory_id = encode_memoria_memory_id(&memory_id);
-    memory_proxy_call(
+    let principal = state.auth_service.current_principal(&headers).await?;
+    let encoded = encode_memoria_memory_id(&memory_id);
+    memory_proxy_call_for_user(
         &state,
-        &headers,
+        &principal,
         MemoryAction::Update,
         reqwest::Method::PUT,
-        &format!("/v1/memories/{memory_id}/correct"),
+        &format!("/v1/memories/{encoded}/correct"),
         body,
+        std::slice::from_ref(&memory_id),
     )
     .await
 }
@@ -1185,14 +1218,16 @@ pub(super) async fn memory_proxy_delete_by_id_handler(
     headers: HeaderMap,
     Path(memory_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let memory_id = encode_memoria_memory_id(&memory_id);
-    memory_proxy_call(
+    let principal = state.auth_service.current_principal(&headers).await?;
+    let encoded = encode_memoria_memory_id(&memory_id);
+    memory_proxy_call_for_user(
         &state,
-        &headers,
+        &principal,
         MemoryAction::Forget,
         reqwest::Method::DELETE,
-        &format!("/v1/memories/{memory_id}"),
+        &format!("/v1/memories/{encoded}"),
         serde_json::json!({}),
+        std::slice::from_ref(&memory_id),
     )
     .await
 }
@@ -1228,6 +1263,33 @@ pub(super) async fn memory_proxy_reflect_handler(
     .await
 }
 
+fn require_memory_write_status(
+    status: StatusCode,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if !astra_tools::memoria::valid_memory_write_status(status) {
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "Memory service did not confirm the write",
+        ));
+    }
+    Ok(())
+}
+
+// The proxy returns JSON with HTTP 200. Do not erase a pending or partial
+// upstream status, or let a typed client discard a negative envelope.
+fn require_completed_memory_read(
+    status: StatusCode,
+    response: &Value,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if status != StatusCode::OK || !astra_memoria::usable_read(response) {
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "Memory service did not return a completed read",
+        ));
+    }
+    Ok(())
+}
+
 async fn memoria_management_proxy_call(
     state: &AppState,
     headers: &HeaderMap,
@@ -1241,6 +1303,17 @@ async fn memoria_management_proxy_call(
         resolve_memoria_user_authority(state, &principal, None, !requires_write, requires_write)
             .await
             .map_err(map_memoria_forward_error)?;
+    // Rollbacks, branch changes and governance can replace records without
+    // naming them. Creating the pre-write snapshot must preserve the selection.
+    let _mutation = if requires_write && endpoint != "/v1/snapshots" {
+        Some(
+            astra_memoria::memoria_runtime_state()
+                .begin_mutation(Some(&principal.user.user_id), &[], None)
+                .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?,
+        )
+    } else {
+        None
+    };
     let (status, response) = forward_memoria_with_authority(
         state,
         &authority,
@@ -1263,6 +1336,11 @@ async fn memoria_management_proxy_call(
         );
         map_memoria_forward_error(MemoriaForwardError::Backend(error))
     })?;
+    if requires_write {
+        require_memory_write_status(status)?;
+    } else if endpoint == "/v1/memories" {
+        require_completed_memory_read(status, &response)?;
+    }
     Ok(Json(if authority.write_only() {
         astra_tools::memoria::memory_management_receipt(status, &response)
             .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?
@@ -1457,6 +1535,7 @@ mod tests {
         apply_memory_proxy_identity, encode_memoria_memory_id, exact_memory_ids_for_user_purge,
         is_strict_session_recall, memory_access_for_scopes, memory_proxy_scope,
         normalize_exact_memory_purge_receipt, parse_memoria_forward_status,
+        require_completed_memory_read,
     };
     use axum::http::StatusCode;
     use serde_json::json;
@@ -1657,7 +1736,7 @@ mod tests {
             super::strict_working_list_request(&request, "owner", "session-7").unwrap();
         assert_eq!(limit, 100);
         assert_eq!(list["limit"], 50);
-        let mut ranked = json!({"items": (0..80).map(|id| json!({"memory_id":format!("ranked-{id}")})).collect::<Vec<_>>()});
+        let mut ranked = json!({"items": (0..80).map(|id| json!({"memory_id":format!("ranked-{id}"),"content":"ranked fact"})).collect::<Vec<_>>()});
         let working = json!({"items":[{"memory_id":"new-working", "memory_type":"working", "content":"new fact"}]});
         assert!(astra_memoria::merge_strict_recall_working_memory(
             &mut ranked,
@@ -1674,6 +1753,7 @@ mod tests {
         let mut response = json!({
             "items": [{
                 "memory_id": "existing",
+                "content": "existing fact",
                 "memory_type": "episodic",
                 "user_id": "user-3",
                 "session_id": "session-7"
@@ -1747,7 +1827,70 @@ mod tests {
         assert_eq!(noop["identity_resolution"], "none_requested_confirmed");
 
         assert!(normalize_exact_memory_purge_receipt(json!({}), &ids).is_err());
-        assert!(normalize_exact_memory_purge_receipt(json!({"purged": 2}), &ids).is_err());
+        for invalid in [
+            json!({"purged": 2}),
+            json!({"purged":1,"skipped":true}),
+            json!({"purged":1,"skipped":"yes"}),
+            json!({"purged":1,"requested_memory_ids":["other"]}),
+        ] {
+            assert!(normalize_exact_memory_purge_receipt(invalid, &ids).is_err());
+        }
+        let receipt = normalize_exact_memory_purge_receipt(
+            json!({"purged":1,"skipped":false,"warning":"private backend detail"}),
+            &ids,
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "completed");
+        assert!(receipt["warning"].is_string());
+        assert!(!receipt.to_string().contains("private backend detail"));
+    }
+
+    #[test]
+    fn correction_receipts_use_only_the_route_target() {
+        use astra_tools::memory_tool_contract::validate_correction_request;
+        let ids = ["note-1".to_owned()];
+        let row = json!({"memory_id":"new","content":"private"});
+        for (targets, body, previous) in [
+            (&ids[..], json!({"new_content":"corrected"}), Some("note-1")),
+            (
+                &[][..],
+                json!({"query":"style","new_content":"corrected"}),
+                None,
+            ),
+        ] {
+            validate_correction_request(&body, targets.first().map(String::as_str)).unwrap();
+            let receipt = astra_tools::memoria::memory_write_receipt(
+                "update",
+                targets,
+                StatusCode::OK,
+                row.clone(),
+            );
+            assert_eq!(receipt["replaces_memory_id"].as_str(), previous);
+            assert_eq!(receipt["memory_id"], "new");
+            assert!(receipt.get("content").is_none());
+        }
+        assert!(
+            validate_correction_request(&json!({"memory_id":"note-2"}), Some("note-1")).is_err()
+        );
+        assert!(
+            validate_correction_request(&json!({"memory_id":"note-2","query":"style"}), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_proxy_does_not_turn_incomplete_responses_into_success() {
+        assert!(super::require_memory_write_status(StatusCode::PARTIAL_CONTENT).is_err());
+        assert!(super::require_memory_write_status(StatusCode::CREATED).is_ok());
+        let page = json!({"items":[], "next_cursor":null});
+        assert!(require_completed_memory_read(StatusCode::OK, &page).is_ok());
+        for status in [StatusCode::ACCEPTED, StatusCode::PARTIAL_CONTENT] {
+            assert!(require_completed_memory_read(status, &page).is_err());
+        }
+        assert!(
+            require_completed_memory_read(StatusCode::OK, &json!({"skipped":true,"items":[]}))
+                .is_err()
+        );
     }
 
     #[test]
@@ -1799,7 +1942,13 @@ mod tests {
             (["found1", "found2"], "completed", 2),
         ] {
             let session = format!("server-purge-projection-{status}");
-            MemoriaToolGateway::record_seen(&session, ids.map(str::to_owned));
+            MemoriaToolGateway::record_recall_for_producer(
+                &session,
+                None,
+                "test",
+                1,
+                ids.map(str::to_owned).to_vec(),
+            );
             let result = gateway
                 .call(
                     "forget",
@@ -1812,10 +1961,8 @@ mod tests {
                     "status":status, "requested_count":2, "deleted_count":deleted, "unresolved_count":2-deleted
                 })
             );
-            assert_eq!(
-                MemoriaToolGateway::seen_snapshot(&session).len(),
-                if deleted == 2 { 0 } else { 2 }
-            );
+            // Even partial or absent matches make the original selection stale.
+            assert!(MemoriaToolGateway::latest_recall(&session).is_none());
             MemoriaToolGateway::reset_session_process_state(&session);
         }
         server.abort();

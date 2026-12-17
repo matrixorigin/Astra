@@ -375,7 +375,11 @@ fn models_discovery_is_easy_from_resident_and_selected_model_catalog() {
     // Every retained field preserves its canonical executable structure.
     let canonical = without_descriptions(full["function"]["parameters"]["properties"].clone());
     for (name, property) in params.as_object().unwrap() {
-        assert_eq!(property, &canonical[name]);
+        assert_eq!(without_descriptions(property.clone()), canonical[name]);
+        assert_eq!(
+            property.get("description"),
+            full["function"]["parameters"]["properties"][name].get("x-astra-discovery-summary")
+        );
     }
     for args in [
         // Advanced observations remain callable through the selected contract.
@@ -581,6 +585,14 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         &[],
     );
     let resident = surface.always_load_schemas();
+    let limit =
+        &find(&resident, "agent")["function"]["parameters"]["properties"]["max_output_tokens"];
+    assert!(
+        limit["description"]
+            .as_str()
+            .unwrap()
+            .contains("First-request cap including reasoning")
+    );
     let agent_description = find(&resident, "agent")["function"]["description"]
         .as_str()
         .expect("resident agent description");
@@ -670,7 +682,7 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         .expect("memory properties");
     assert_eq!(
         memory_properties["action"]["enum"],
-        serde_json::json!(["remember", "recall"])
+        serde_json::json!(["remember", "recall", "expand", "profile"])
     );
     assert!(memory_properties.contains_key("content"));
     assert!(memory_properties.contains_key("query"));
@@ -678,7 +690,22 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         memory_properties["scope"]["enum"],
         serde_json::json!(["all", "session"])
     );
-    assert!(!memory_properties.contains_key("memory_id"));
+    for args in [
+        json!({"action":"profile","cursor":"a".repeat(32)}),
+        json!({"action":"recall","query":"repository conventions","view":"compact"}),
+        json!({"action":"expand","memory_id":"p1"}),
+    ] {
+        astra_tools::schemas::validate_tool_arguments_against_schema("memory", &args, memory)
+            .unwrap();
+    }
+    assert!(
+        astra_tools::schemas::validate_tool_arguments_against_schema(
+            "memory",
+            &json!({"action":"expand"}),
+            memory,
+        )
+        .is_err()
+    );
 
     let agent = find(&resident, "agent");
     let agent_params = &agent["function"]["parameters"];
@@ -1052,6 +1079,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     for memory in [find(&resident, "memory"), find(&full, "memory")] {
         let properties = &memory["function"]["parameters"]["properties"];
         assert!(properties.get("visibility").is_none());
+        assert!(properties.get("project").is_some());
         assert!(properties.get("team_id").is_none());
         assert!(
             astra_tools::schemas::validate_tool_arguments_against_schema(
@@ -1082,7 +1110,20 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let description = find(&resident, "memory")["function"]["description"]
         .as_str()
         .unwrap();
-    assert!(description.contains("remember/recall"));
+    let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
+    let selected =
+        astra_tools::tool_search::tool_selection_contract(find(&full, "memory")).unwrap();
+    assert_eq!(selected["description"], cue);
+    assert_eq!(description.matches(cue).count(), 1);
+    for guidance in [
+        "profile",
+        "expand",
+        "scope is recall-only",
+        "Current instructions and verified facts win",
+        "Never store secrets",
+    ] {
+        assert!(description.contains(guidance), "missing {guidance}");
+    }
 
     let resident_reflect = json!({
         "question": "What durable evidence explains the last failed turn?"
@@ -1651,7 +1692,10 @@ fn observation_recovery_is_eager_and_reflection_can_be_pinned() {
     for field in ["question", "artifact"] {
         assert_eq!(properties[field]["type"], "string");
     }
-    for field in ["explain", "artifact", "offset", "max_bytes"] {
+    let find = properties["find"]["description"].as_str().unwrap();
+    assert!(find.contains("tool-result") || find.contains("Tool-result"));
+    assert!(find.contains("context-history"));
+    for field in ["explain", "artifact", "find", "offset", "max_bytes"] {
         assert!(
             properties.get(field).is_some(),
             "eager introspect schema must expose artifact recovery field {field}"

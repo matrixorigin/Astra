@@ -965,7 +965,6 @@ pub(crate) fn is_server_mutator_tool_name(name: &str) -> bool {
             | "mo_query"
             // session state
             | "adjust_config"
-            | "compress_context"
     )
 }
 
@@ -980,12 +979,9 @@ fn server_database_mutator_in_round(tool_calls: &[Value]) -> bool {
 }
 
 fn server_session_state_mutator_in_round(tool_calls: &[Value]) -> bool {
-    tool_calls.iter().any(|tool_call| {
-        matches!(
-            tool_call_name(tool_call),
-            Some("adjust_config" | "compress_context")
-        )
-    })
+    tool_calls
+        .iter()
+        .any(|tool_call| matches!(tool_call_name(tool_call), Some("adjust_config")))
 }
 
 fn append_session_journal_event(
@@ -1667,6 +1663,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         )
         .map_err(|error| format!("tool admission contract violation: {error}"))?;
 
+        let host_generated = admission.is_host_generated();
         let mut admitted_tool_calls = admission.admitted;
         let mut admitted_logical_calls = admitted_tool_calls
             .iter()
@@ -1995,7 +1992,11 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 );
             }
         }
-        host.attest_model_messages(state, transcript_append_start);
+        if host_generated {
+            host.attest_runtime_messages(state, transcript_append_start);
+        } else {
+            host.attest_model_messages(state, transcript_append_start);
+        }
         state.record_appended_prompt_history_from(transcript_append_start);
         // Freeze schema-addressed selection evidence before post-tool policy or
         // any compaction/checkpoint can rewrite the just-appended pair.  The
@@ -2011,6 +2012,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.is_synthetic_placeholder() {
                     continue;
                 }
+                if rec.ok && rec.name == "compress_context" {
+                    state.manual_compaction_requested = true;
+                }
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
@@ -2025,6 +2029,23 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             }
             new_records.to_vec()
         };
+        // A repeated request alone adds no useful material to summarize.
+        // Automatic pressure handling and explicit /compact stay independent.
+        if state.manual_compaction_requested
+            && state.compaction_effectiveness.consecutive_futile_attempts > 0
+            && state.stall.tool_call_records[..round_records_start]
+                .last()
+                .is_some_and(|rec| rec.ok && rec.name == "compress_context")
+            && state.stall.tool_call_records[round_records_start..]
+                .iter()
+                .all(|rec| rec.name == "compress_context")
+        {
+            state.manual_compaction_requested = false;
+            state.push_volatile(
+                super::host::VolatileKind::CompactResume,
+                "Skipped repeated compaction after no savings. Continue the task.",
+            );
+        }
         let policy_history_error = state
             .stall
             .runtime_policy_evaluation
@@ -3868,6 +3889,7 @@ mod tests {
             &error,
             12,
             true,
+            None,
         );
         state.step_recorder.end_turn(false);
         let workspace = tempfile::TempDir::new().unwrap();
@@ -5075,7 +5097,7 @@ esac
         assert!(is_server_mutator_tool_name("mo_query"));
         // Session-state mutators
         assert!(is_server_mutator_tool_name("adjust_config"));
-        assert!(is_server_mutator_tool_name("compress_context"));
+        assert!(!is_server_mutator_tool_name("compress_context"));
 
         // Common read-only tools must NOT be classified as mutators.
         for name in [

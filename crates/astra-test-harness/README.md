@@ -193,6 +193,18 @@ CLI-local token threshold cannot prove Server compaction. The default live suite
 therefore does not manufacture compaction pressure; compaction mechanics and
 `CompactionFired` are certified by deterministic Server-owned runtime gates.
 
+Cases with `cleanup_memory_records: true` require `--fresh-owner` on a
+disposable Server. The CLI registers one new user for the suite and keeps its
+credentials in a temporary directory. Registration failure or a change of
+account stops execution. The server account lasts until the deployment is
+discarded. Use a separate disposable deployment for each run.
+Cleanup reads each candidate under the selected account and verifies its
+session before deleting by exact ID. Each invocation needs a distinct run ID
+and a matching turn in the captured journal. Each memory call in a turn must
+have a corresponding round record. A successful execution still needs a write
+receipt when result delivery fails. Missing evidence, uncertain writes
+and unreadable records fail cleanup and retain the session for diagnosis.
+
 ## Quick start
 
 ### Manual GitHub Actions run
@@ -300,9 +312,9 @@ is disposable. Keep this lane optional in branch protection: offline required
 checks retain existing coverage. Superseded runs are cancelled by PR number.
 Allowlist changes take effect only after they reach the trusted base branch.
 
-The authoritative selection is [ci-regression.txt](ci-regression.txt). The
+The standard-window selection is [ci-regression.txt](ci-regression.txt). The
 selector stages those original files unchanged into one suite; it does not copy
-prompts into the workflow or implement another grader. The 22 roots cover
+prompts into the workflow or implement another grader. The 23 roots cover
 distinct delivery, tool, observability, context, memory and delegation boundaries; child
 communication and inherited-model checks bind to the selected model rather than
 requiring an obsolete hard-coded provider version.
@@ -324,11 +336,12 @@ requiring an obsolete hard-coded provider version.
 | `multi_turn_local_followup_focus` | Topic change, local follow-up and explicit historical recall |
 | `flash_rejected_delegation_preserves_parent_tools` | Parent remains usable after a rejected child request |
 | `flash_fanout_invalid_final_slot` | Atomic rejection: an invalid slot must not launch any child |
-| `flash_child_question_parent_answer` | Correlated child question, parent answer and actual result adoption |
+| `flash_child_question_parent_answer` | One correlated child question, one parent answer and actual result adoption |
 | `agent_workspace_evidence_chain` | Child reaches the inherited workspace, parent uses its evidence |
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
 | `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
 | `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
+| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A final read of the saved ID must return the original review group and checklist code without intervening writes. Only harness cleanup deletes the verified ID. |
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 
@@ -341,16 +354,28 @@ The same CI harness job also runs the standalone Edge WS shell contract against
 a synthetic provider and an actual `astra-edge` process. It verifies the exact
 model-facing shell schema and executes a normal command; it is reported
 separately from the live-model case counts.
+
+After the standard suite and Edge check, the regression job runs
+[`session_evidence_after_compaction`](cases/compaction/session_evidence.yaml)
+once in a fresh workspace. It updates only the disposable model registration
+through the admin CLI (32,768 context tokens and 8,192 output tokens). The
+provider and credentials stay in place. Using a separate step keeps the
+standard cases at their configured window. At least three pre-turn summaries,
+successful coverage of the diagnostic files and an exact handoff are required. The step has seven
+minutes plus one minute for cancellation and publishes its own sanitized
+summary and progress under `compaction/`. Full manual runs keep their original
+model configuration.
+
 An explicit `deepseek-v4.1-flash` entry in `HARNESS_ADDITIONAL_MODELS_JSON`
 replaces its default configuration unchanged; other additional models remain
 self-contained. Missing/unavailable models fail preflight;
 they are never silently substituted or omitted. No Jev configuration is required.
 
-Run once, serially, with an aggregate **55-minute execution budget** plus at most
+The standard suite runs once, serially, with a **55-minute execution budget** plus at most
 two minutes for cancellation/settlement. This is a budget, not a measured
 performance claim: build, service startup, registration and artifact publication
 are separate and may make the entire workflow longer. Follow-up turns within
-the 22 cases do not count as additional roots. Per-case timings, results, error classes, usage
+the 23 cases do not count as additional roots. Per-case timings, results, error classes, usage
 coverage and partial-timeout summaries use the same safe live progress as the
 manual workflow. There is no retry-until-green policy. This sample does not
 replace full-suite, long-task, capacity or deterministic protocol coverage.
@@ -364,7 +389,7 @@ python3 scripts/ci/select_harness_cases.py \
   --list crates/astra-test-harness/ci-regression.txt \
   --destination "$run_dir/cases"
 # Against a fresh, same-revision Server and a disposable checkout as workspace:
-target/debug/astra-test --suite "$run_dir/cases" \
+target/debug/astra-test --fresh-owner --suite "$run_dir/cases" \
   --astra-bin "$PWD/target/debug/astra" --working-dir "$HARNESS_WORKSPACE" \
   --force-model kimi-k3.1-pro --judger-model kimi-k3.1-pro --parallel 1 --runs 1 \
   --progress-file "$run_dir/progress.jsonl" --report-file "$run_dir/report.json"
@@ -452,6 +477,8 @@ their parent `models` matrix. These are checked by the existing fail-fast
 preflight after filtering and are not replaced by `--force-model`.
 Prompts and assertion string values can use the explicit `{{model}}` marker,
 bound independently to each resolved matrix model (including `--force-model`).
+Prompts keep the full selector. Assertions use its configured model name, since
+reasoning effort is recorded separately and can be checked with `initial_thinking`.
 This includes follow-up prompts and criteria, nested assertions and exact child
 model identity checks. Unknown or malformed markers fail before execution.
 Model lists, grader model overrides, shell hooks and environment are literal,
@@ -496,13 +523,13 @@ from agent-reported duration; token counters keep the existing coverage limits.
 # Local smoke: one case, no judger, parallel 4
 ./target/release/astra-test \
     --suite crates/astra-test-harness/cases \
-    --force-model qwen-flash \
+    --filter hello_text_contains --force-model qwen-flash \
     --no-judger --parallel 4
 
 # Cross-family judger (recommended: different family than tested models)
 ./target/release/astra-test \
     --suite crates/astra-test-harness/cases \
-    --models MiniMax-M2.7 \
+    --fresh-owner --models MiniMax-M2.7 \
     --judger-model us.anthropic.claude-sonnet-4-6 \
     --judger-n 3 --judger-agg median
 
@@ -614,7 +641,8 @@ focus without duplicating the whole scripted journey.
 | `journal_tool_call_count { name, min, max, root_only? }` | complete durable calls for `name` are within the range; `root_only: true` excludes child runs and fails on unattributed matching calls | journal |
 | `journal_tool_success_ratio { min, min_calls, allowed_failures? }` | raw and expected-negative-adjusted typed tool success meet the minimum | journal |
 | `journal_tool_json { name, document, path, equals, where_match? }`| arguments, result, or bounded runtime metadata has the exact JSON-pointer value; optional `{ document, path, equals }` predicate constrains the same call | journal     |
-| `journal_tool_json_contains { name, document, path, contains }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; formatting remains provider data | journal |
+| `journal_tool_json_contains { name, document, path, contains, ok? }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; optional `ok` requires an executed call with that outcome | journal |
+| `journal_tool_argument_set { name, path, values, allow_extra? }` | All calls must have an explicit `executed` disposition and succeed. The string arguments at the JSON pointer must cover `values`. Extra values fail unless `allow_extra: true`. Order and repetitions are immaterial. | journal |
 | `journal_tool_sequence { tools }` | durable tool calls contain the ordered lifecycle subsequence | journal |
 | `journal_tool_precedence { predecessor, successor }` | every durable successor call happens after its predecessor | journal |
 | `journal_artifact_consumed { producer, consumer }` | consumer used the exact session artifact advertised by a prior producer result | journal |
@@ -655,7 +683,7 @@ Each criterion has a severity that controls how failures are treated:
 | Severity    | Meaning                                                                                                                            | Criteria types                                                                                                                                  |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Hard**    | Fundamental correctness — failure means the case did not work. The judger still runs for diagnostics.                              | envelope correctness, `hard_judger`, strict journal checks, durable tool JSON/count checks                                                     |
-| **Soft**    | Efficiency / performance bounds — failure means the case worked but outside acceptable limits. Does NOT block the judger.          | `tools_count_between`, `tokens_between`, `duration_between`, `turn_rounds_between`, `cache_rate_above`, provider prompt-cache checks, `stderr_matches` |
+| **Soft**    | Efficiency / performance bounds — failure means the case worked but outside acceptable limits. Does NOT block the judger.          | `tools_count_between`, `tokens_between`, `duration_between`, `turn_rounds_between`, `cache_rate_above`, provider prompt-cache checks, `journal_distinct_artifact_reads`, `stderr_matches` |
 | **Quality** | Advisory quality signal; failure is a warning rather than a product failure.                                                       | `judger`, optional journal checks                                                                                                               |
 
 Severity is assigned automatically based on criterion type (see
@@ -703,7 +731,10 @@ and `journal_tool_json` always fail without complete durable evidence. The JSON
 criterion parses `args_full`/`result_full` and applies an RFC 6901 pointer, so
 truncated previews and assistant self-reports cannot satisfy it.
 
-Enable capture by either:
+The runner automatically loads journal evidence for checks that require it.
+When only follow-up checks or judges need journals, the report retains those
+steps’ evidence. Text and CI progress show it under the corresponding step.
+Case-wide execution totals require a case-wide capture. To request one, use
 
 - `debug_log: true` on the case, or
 - `--capture-session` on the CLI (forces capture for every case).
@@ -767,8 +798,12 @@ runtime contracts. Each entry has two independent proofs:
 
 The audit also rejects a model probe that has only process success, generic
 lifecycle/efficiency bounds, or LLM judgement. Every complete journey—including
-follow-up steps—must contain at least one deterministic product oracle; semantic
-judging may supplement that evidence but cannot replace it.
+follow-up steps—must contain a mandatory, deterministic product check.
+Standalone soft and quality checks cannot establish coverage. A hard `all_of`
+requires every child to pass, including cache checks that are normally advisory.
+Every alternative in an `any_of` must provide product evidence. A cache rate
+that can skip when no calls ran (`min_calls: 0`) and an alert ceiling that can
+pass with no pipeline events cannot establish coverage alone.
 
 Audit the bridge without starting a server:
 
@@ -1046,6 +1081,7 @@ astra-test [OPTIONS] --suite <DIR>
 
 Main options:
   --suite <DIR>                case YAML directory (flat)
+  --fresh-owner                register a new suite account on a disposable server
   --models <CSV>               fallback model list (case `models:` wins)
   --force-model <MODEL>        override all cases to use this model
   --prompt-variants            run meaning-preserving user-turn rewrites with shared criteria
@@ -1261,3 +1297,49 @@ child's normal Completed fence. PendingReply owns stable parent mailbox identity
 recipient spellings and an additional root Sent transcript mirror are not proof
 requirements. Correlated Sent observations, when present, must remain consistent.
 A queued answer alone cannot prove delivery or successful model consumption.
+
+### Session evidence after compaction
+
+To reproduce locally, run the [pressure pilot](cases/compaction/session_evidence.yaml) on a dedicated
+small-window Server with session artifacts, direct `introspect` and memory off.
+Use a fresh CLI workspace and the same seed, model, cache policy and context
+window on both revisions. Each follow-up starts another CLI process bound to
+the same session. Python 3.9+ is required for the local simulated submission.
+
+```sh
+run_dir=$(mktemp -d)
+mkdir "$run_dir/work"
+ASTRA_PILOT_SEED=continuity-01 target/debug/astra-test \
+  --suite crates/astra-test-harness/cases/compaction \
+  --astra-bin "$PWD/target/debug/astra" --working-dir "$run_dir/work" \
+  --force-model "$MODEL" --parallel 1 --runs 1 --report-file "$run_dir/report.json"
+```
+
+Compare correct handoffs, successful history reads, submission counts, elapsed
+time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
+separately in the Server trace. Missing counters are unknown. Fewer than three
+summary replacements fails the pressure requirement even with a correct answer.
+Each diagnostic step must read its own four files successfully within that run.
+Revisiting another group’s files is allowed. The session-wide check rejects
+paths outside the twelve logs. The handoff run must
+recover session history and write the answer without reading files. Submission
+and writing must each occur once across the session.
+The ledger and JSON fixture check the original receipt, site, quota and latest
+requirements. A step-level LLM judge scores the explanation of the correction
+and the expired exception. It cannot override incorrect recorded facts. The text report shows each step’s
+checks and warnings. Capability scoring includes quality grades from both the
+root and follow-up steps. `--summarize` includes follow-up checks with their
+`step_index`, severity, verdict, detail and score. It omits step prompts and full
+diagnostic traces. The harness sends the prompt via `chat --stdin` and retains
+up to 512 characters of each check’s detail, split between the beginning and end
+when truncated. The full report is unchanged.
+
+More than four calls per diagnostic step or five during handoff produce efficiency
+warnings. `journal_distinct_artifact_reads` warns about failed consumer calls and
+repeated (artifact, offset, find) positions. A failed probe followed by a successful
+history read can pass. A failed read followed only by a successful overview still
+fails the handoff check. Missing offset means zero. Changing the question or page size
+does not move the cursor. Inspect read arguments and summaries for evidence of
+actual recovery. The deterministic runtime test
+`pre_turn_summary_continuity_survives_three_generations_and_resume` deliberately
+omits the receipt and rationale and follows the links through `introspect`.

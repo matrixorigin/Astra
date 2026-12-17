@@ -1143,6 +1143,12 @@ struct CliSseStreamHost<'a> {
     edge: CliSseEdgeHost<'a>,
 }
 
+#[derive(Clone, Default)]
+struct EdgeStop {
+    admission: tokio_util::sync::CancellationToken,
+    foreground: tokio_util::sync::CancellationToken,
+}
+
 #[derive(Clone)]
 struct CliSseShared<'a> {
     executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
@@ -1163,7 +1169,7 @@ struct CliSseShared<'a> {
     pending_superseded_approval_notice: Arc<Mutex<bool>>,
     strict_stream_json: bool,
     has_permission_owner: bool,
-    edge_admission_stop: tokio_util::sync::CancellationToken,
+    edge_stop: EdgeStop,
 }
 
 struct CliSseObserver<'a> {
@@ -2455,7 +2461,7 @@ impl<'a> CliSseStreamHost<'a> {
                 pending_superseded_approval_notice: Arc::new(Mutex::new(false)),
                 strict_stream_json: false,
                 has_permission_owner: ctx.perm_manager.is_some(),
-                edge_admission_stop: tokio_util::sync::CancellationToken::new(),
+                edge_stop: EdgeStop::default(),
             };
         let observer = CliSseObserver {
             shared: shared.clone(),
@@ -3061,7 +3067,7 @@ impl CliSseObserver<'_> {
         let description = self.render().format_tool_description_with_output(
             &state.name,
             &state.args,
-            Some(&output),
+            Some((&status, &output)),
         );
         let output_summary = self
             .render()
@@ -3093,13 +3099,15 @@ impl CliSseObserver<'_> {
                 "terminal_event_type": "tool_call_rejected",
             })
         });
+        let visible_output =
+            (state.name != "memory").then(|| tool_output_event_text(&state.name, &output));
         self.emit_stream_event(chat_stream::StreamEvent::ToolCompleted {
             name: state.name,
             description,
             status,
             duration_ms,
             output_summary,
-            output: Some(tool_output_event_text("server_tool", &output)),
+            output: visible_output,
             tool_use_id: id,
             parent_tool_use_id: state.parent_tool_use_id,
             server_terminal,
@@ -3541,7 +3549,7 @@ impl CliSseEdgeHost<'_> {
             }
         }
         if previous_failures == 0 && !failures.is_empty() {
-            self.edge_admission_stop.cancel();
+            self.edge_stop.admission.cancel();
             let message =
                 "A tool result could not be confirmed. Finishing work already in progress.";
             // A full diagnostic channel or stderr must not prevent already
@@ -3850,7 +3858,7 @@ impl CliSseEdgeHost<'_> {
             != 0
         {
             "Stream observer unavailable before tool dispatch; the tool was not executed"
-        } else if self.edge_admission_stop.is_cancelled() {
+        } else if self.edge_stop.admission.is_cancelled() {
             "Execution admission closed after the server run ended or a callback failed; the tool was not executed"
         } else {
             "Execution cancelled before tool dispatch"
@@ -3986,7 +3994,11 @@ impl CliSseEdgeHost<'_> {
                 .format_output_summary(&req.tool, output, status)
                 .map(|summary| summary.text)
                 .unwrap_or_default();
-            let description = self.render().format_tool_description(&req.tool, &req.args);
+            let description = self.render().format_tool_description_with_output(
+                &req.tool,
+                &req.args,
+                Some((status, output)),
+            );
             if req.tool == "agent"
                 && let Some(action) = agent_control_action(&req.args)
             {
@@ -4012,7 +4024,8 @@ impl CliSseEdgeHost<'_> {
                     } else {
                         Some(output_summary)
                     },
-                    output: Some(tool_output_event_text(&req.tool, output)),
+                    output: (req.tool != "memory")
+                        .then(|| tool_output_event_text(&req.tool, output)),
                     tool_use_id: req.request_id.clone(),
                     parent_tool_use_id: None,
                     server_terminal: None,
@@ -4163,7 +4176,7 @@ impl CliSseEdgeHost<'_> {
         sandbox_msg: &str,
         scope: &astra_sandbox::SandboxApprovalScope,
     ) -> Result<(), String> {
-        if self.edge_admission_stop.is_cancelled()
+        if self.edge_stop.admission.is_cancelled()
             || self
                 .effective_tool_cancel_token()
                 .is_some_and(|token| token.is_cancelled())
@@ -4269,7 +4282,7 @@ impl CliSseEdgeHost<'_> {
                 };
 
                 if response.is_approved() {
-                    if self.edge_admission_stop.is_cancelled()
+                    if self.edge_stop.admission.is_cancelled()
                         || self
                             .effective_tool_cancel_token()
                             .is_some_and(|token| token.is_cancelled())
@@ -4482,7 +4495,7 @@ impl CliSseEdgeHost<'_> {
         tokio::select! {
             biased;
             _ = self.wait_for_permission_selection() => Err(ApprovalWaitError::PermissionModePending),
-            _ = self.edge_admission_stop.cancelled() => Err(ApprovalWaitError::AdmissionClosed),
+            _ = self.edge_stop.admission.cancelled() => Err(ApprovalWaitError::AdmissionClosed),
             _ = async { if let Some(cancel) = cancel { cancel.cancelled().await } else { std::future::pending::<()>().await } } => Err(ApprovalWaitError::AdmissionClosed),
             result = response => result.map_err(|_| ApprovalWaitError::InterfaceUnavailable(chat_stream::InteractiveRequestEnqueueError::Unavailable)),
             _ = async {
@@ -4507,7 +4520,7 @@ impl CliSseEdgeHost<'_> {
         if self.pending_permission_selection() {
             return Err(ApprovalWaitError::PermissionModePending);
         }
-        if self.edge_admission_stop.is_cancelled() {
+        if self.edge_stop.admission.is_cancelled() {
             return Err(ApprovalWaitError::AdmissionClosed);
         }
         if self.stream_observer_error().is_some() {
@@ -4524,7 +4537,7 @@ impl CliSseEdgeHost<'_> {
                 match tokio::select! {
                     biased;
                     _ = self.wait_for_permission_selection() => return Err(ApprovalWaitError::PermissionModePending),
-                    _ = self.edge_admission_stop.cancelled() => return Err(ApprovalWaitError::AdmissionClosed),
+                    _ = self.edge_stop.admission.cancelled() => return Err(ApprovalWaitError::AdmissionClosed),
                     _ = async { if let Some(cancel) = &cancel { cancel.cancelled().await } else { std::future::pending::<()>().await } } => return Ok(ApprovalDecision::Deny.into()),
                     outcome = self.executor.resolve_exit_plan_mode_via_overlay(detail) => outcome,
                     _ = async {
@@ -4734,6 +4747,7 @@ impl CliSseEdgeHost<'_> {
         let response = tokio::select! {
             biased;
             _ = async { if let Some(token) = &cancel { token.cancelled().await } else { std::future::pending::<()>().await } } => AskUserResponse::Cancelled,
+            _ = self.edge_stop.foreground.cancelled() => AskUserResponse::Cancelled,
             r = response_rx => r.unwrap_or(AskUserResponse::Cancelled),
             _ = async { if let Some(tx) = &self.stream_event_tx { tx.closed().await } else { std::future::pending::<()>().await } } => {
                 self.fail_stream_observer(StreamObserverFailure::Closed);
@@ -4759,7 +4773,11 @@ impl CliSseEdgeHost<'_> {
                 answers.to_tool_result_value().to_string()
             }
             AskUserResponse::Cancelled => {
-                let error = "Error: ask_user was cancelled by the user";
+                let error = if self.edge_stop.foreground.is_cancelled() {
+                    "Error: ask_user stopped because the run failed"
+                } else {
+                    "Error: ask_user was cancelled by the user"
+                };
                 self.emit_stream_event(chat_stream::StreamEvent::AskUserResolved {
                     request_id,
                     resolution: serde_json::json!({
@@ -4859,7 +4877,7 @@ async fn execute_edge_attempt(
     invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
     cancel: Option<tokio_util::sync::CancellationToken>,
     deadline: tokio::time::Instant,
-    stop: tokio_util::sync::CancellationToken,
+    stop: EdgeStop,
 ) -> (crate::edge_tools::ToolExecutionOutcome, u64) {
     use crate::edge_tools::ToolExecutionOutcome;
     use astra_turn_core::parallel_tool_exec::{
@@ -4877,13 +4895,13 @@ async fn execute_edge_attempt(
     let permit = if is_tool_concurrency_safe(&tool, Some(&args)) {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => Err(ToolPermitError::AdmissionClosed),
+            _ = stop.admission.cancelled() => Err(ToolPermitError::AdmissionClosed),
             result = acquire_tool_permit(shared_tool_semaphore(), cancel.as_ref(), Some(deadline)) => result.map(Some),
         }
     } else {
         check_tool_admission(cancel.as_ref(), Some(deadline)).map(|_| None)
     };
-    if stop.is_cancelled() {
+    if stop.admission.is_cancelled() {
         return rejected(
             "Execution admission closed after the server run ended or a callback failed; this tool was not started",
         );
@@ -4907,13 +4925,34 @@ async fn execute_edge_attempt(
         }
         Err(_) => return rejected(EDGE_EXECUTION_DEADLINE_UNCONFIRMED),
     };
+    // Direct dispatch can pass the stream token itself. Never cancel it
+    // when only this invocation needs to settle.
+    let invocation_cancel = cancel
+        .as_ref()
+        .map(tokio_util::sync::CancellationToken::child_token)
+        .unwrap_or_default();
     // Keep the executor's large future out of the enclosing SSE batch,
     // deadline and retry futures. Poll it here so cancellation and the
     // capacity permit still cover child and workspace settlement.
     let execution = Box::pin(execute_with_invocation_metadata_responsive(
-        executor, tool, args, invocation, cancel,
+        executor,
+        tool,
+        args,
+        invocation,
+        Some(invocation_cancel.clone()),
     ));
-    catch_tool_execution_panic(execution).await
+    // Only an outstanding invocation belongs to the failed inference. Once
+    // it has returned a task handle, its user cancellation link stays live.
+    let result = catch_tool_execution_panic(execution);
+    tokio::pin!(result);
+    tokio::select! {
+        biased;
+        outcome = &mut result => outcome,
+        _ = stop.foreground.cancelled() => {
+            invocation_cancel.cancel();
+            result.await
+        }
+    }
 }
 
 async fn execute_server_budgeted(
@@ -5455,8 +5494,12 @@ impl SseStreamObserver for CliSseObserver<'_> {
         Some(CliSseControl::Session(session_id.to_string()))
     }
 
+    fn on_foreground_failure(&mut self) {
+        self.edge_stop.foreground.cancel();
+    }
+
     fn on_edge_admission_closed(&mut self) {
-        self.edge_admission_stop.cancel();
+        self.edge_stop.admission.cancel();
     }
 
     fn on_accum_update(&mut self, accum: &ChatTurnSseAccum) {
@@ -6273,7 +6316,7 @@ impl CliSseEdgeHost<'_> {
                     invocation,
                     self.effective_tool_cancel_token(),
                     deadline,
-                    self.edge_admission_stop.clone(),
+                    self.edge_stop.clone(),
                 )
                 .await;
                 measured_duration = Some(duration);
@@ -6282,7 +6325,7 @@ impl CliSseEdgeHost<'_> {
                 // boundary and retry the tool.
                 if let Some(sandbox_msg) = normalize_sandbox_denied_outcome(&mut outcome) {
                     tool_result_fields = outcome.tool_result_fields.clone();
-                    if self.edge_admission_stop.is_cancelled() {
+                    if self.edge_stop.admission.is_cancelled() {
                         tool_execution_marked_error = outcome.is_error;
                         outcome.output
                     } else if let Some(scope) =
@@ -6293,7 +6336,7 @@ impl CliSseEdgeHost<'_> {
                             .await
                         {
                             Ok(())
-                                if !self.edge_admission_stop.is_cancelled()
+                                if !self.edge_stop.admission.is_cancelled()
                                     && self.stream_observer_error().is_none() =>
                             {
                                 let (retry, duration) = execute_edge_attempt(
@@ -6301,7 +6344,7 @@ impl CliSseEdgeHost<'_> {
                                     astra_tools::tool_engine::ToolInvocationMetadata {
                                         admission_source: Some(astra_tools::tool_engine::ToolInvocationAdmissionSource::ParentApproval),
                                         ..invocation
-                                    }, self.effective_tool_cancel_token(), deadline, self.edge_admission_stop.clone(),
+                                    }, self.effective_tool_cancel_token(), deadline, self.edge_stop.clone(),
                                 ).await;
                                 outcome = retry;
                                 measured_duration = Some(duration);
@@ -6415,7 +6458,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
     fn should_abort_edge_work(&self) -> bool {
         self.stream_observer_error().is_some()
-            || self.edge_admission_stop.is_cancelled()
+            || self.edge_stop.admission.is_cancelled()
             || self.callback_delivery_closed()
             || self
                 .effective_tool_cancel_token()
@@ -6830,7 +6873,7 @@ impl CliSseEdgeHost<'_> {
         let executor = std::sync::Arc::clone(&self.executor);
         // A failed result must not start more work, but does not cancel already
         // started executions or their independent callback settlement.
-        let stop_new_executions = self.edge_admission_stop.clone();
+        let edge_stop = self.edge_stop.clone();
         // Explicit-path sandbox expansion may require an interactive approval.
         // It therefore runs only through the per-invocation retry path below,
         // after that invocation's immutable deadline has been armed.
@@ -6852,7 +6895,7 @@ impl CliSseEdgeHost<'_> {
                     });
                 let expired_before_start = tokio::time::Instant::now() >= deadline_at;
                 let executor = std::sync::Arc::clone(&executor);
-                let stop_new_executions = stop_new_executions.clone();
+                let edge_stop = edge_stop.clone();
                 let cancel_token_for_tool = self
                     .cancel_token
                     .map(tokio_util::sync::CancellationToken::child_token)
@@ -6883,7 +6926,7 @@ impl CliSseEdgeHost<'_> {
                         invocation,
                         Some(cancel_token_for_tool),
                         deadline_at,
-                        stop_new_executions,
+                        edge_stop,
                     )
                     .await;
                     (pos, result, result_deadline, deadline_at, deadline_task)
@@ -6997,7 +7040,7 @@ impl CliSseEdgeHost<'_> {
                 continue;
             };
             'resolve: {
-                if stop_new_executions.is_cancelled() {
+                if edge_stop.admission.is_cancelled() {
                     break 'resolve;
                 }
                 self.drain_parallel_callbacks(
@@ -7028,7 +7071,7 @@ impl CliSseEdgeHost<'_> {
                             biased;
                             verified = &mut verify => break verified,
                             _ = retry_cancel.cancelled() => break false,
-                            _ = stop_new_executions.cancelled() => break false,
+                            _ = edge_stop.admission.cancelled() => break false,
                             Some(result) = callback_tasks.join_next(), if !callback_tasks.is_empty() => {
                                 let failed = matches!(&result, Ok((_, (Err(_), _), _)) | Err(_));
                                 completed.push(result);
@@ -7058,7 +7101,7 @@ impl CliSseEdgeHost<'_> {
                     parallel_outcome_mut(&mut outputs[pos].0).is_error = true;
                     break 'resolve;
                 }
-                if stop_new_executions.is_cancelled() {
+                if edge_stop.admission.is_cancelled() {
                     break 'resolve;
                 }
                 if !owner_verified || self.stream_observer_error().is_some() {
@@ -7241,7 +7284,7 @@ impl CliSseEdgeHost<'_> {
                                     "Error: {sandbox_msg} (sandbox expansion denied: user denied)"
                                 );
                             }
-                            if stop_new_executions.is_cancelled() {
+                            if edge_stop.admission.is_cancelled() {
                                 break 'resolve;
                             }
                             response.is_approved()
@@ -7264,7 +7307,7 @@ impl CliSseEdgeHost<'_> {
                         }
                     }
                 };
-                if !approved || stop_new_executions.is_cancelled() {
+                if !approved || edge_stop.admission.is_cancelled() {
                     break 'resolve;
                 }
                 if self.stream_observer_error().is_some() {
@@ -7355,7 +7398,7 @@ impl CliSseEdgeHost<'_> {
                     },
                     Some(retry_cancel.clone()),
                     execution_deadline,
-                    stop_new_executions.clone(),
+                    edge_stop.clone(),
                 );
                 tokio::pin!(retry);
                 let (retried, retry_dur) = loop {
@@ -7657,6 +7700,79 @@ fn tool_output_has_platform_warning_banner(output: &str) -> bool {
         let t = line.trim_start();
         str_starts_with_any_prefix(t, PLATFORM_WARNING_PREFIXES)
     })
+}
+
+/// Describe only what the normalized tool receipt proves. Never echo a note,
+/// query or backend error into terminal history.
+pub(crate) fn memory_completion(args: &Value, status: &str, output: &str) -> String {
+    let Ok(mut receipt) = serde_json::from_str::<Value>(output) else {
+        return "Memory result unconfirmed".into();
+    };
+    if !receipt["error"].is_null() || receipt["success"] == false {
+        return match receipt["error"]["code"].as_str() {
+            Some("memory_service_failure") => "Memory service unavailable",
+            Some("memory_content_blocked") => "Sensitive memory blocked",
+            Some("memory_access_disabled" | "memory_self_hosted_access_disabled") => {
+                "Memory access disabled"
+            }
+            Some("memory_read_denied" | "memory_consent_denied" | "memory_write_scope_missing") => {
+                "Memory access denied"
+            }
+            _ => "Memory result unconfirmed",
+        }
+        .into();
+    }
+    if !crate::cli::tool_result_status::tool_result_status_is_canonical_success(status) {
+        return "Memory".into();
+    }
+    let action = args["action"].as_str().unwrap_or_default();
+    let outcome = receipt["status"].as_str();
+    match (action, outcome) {
+        ("remember" | "update" | "forget", Some("pending" | "accepted" | "queued")) => {
+            "Memory change pending · /memory".into()
+        }
+        ("remember" | "update", Some("completed"))
+            if astra_memoria::confirmed_memory_id(&receipt).is_ok() =>
+        {
+            if action == "remember" {
+                "Saved memory · /memory".into()
+            } else {
+                "Updated memory · /memory".into()
+            }
+        }
+        ("forget", Some("completed"))
+            if receipt["warning"].is_null()
+                && receipt
+                    .get("purged")
+                    .or_else(|| receipt.get("deleted_count"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0) =>
+        {
+            "Removed memory · /memory".into()
+        }
+        ("forget", Some("not_found")) => "Memory not found".into(),
+        ("forget", Some("partial")) => "Some memories remain · /memory".into(),
+        ("recall" | "profile", None) => {
+            if !receipt["astra_memory_reconciliation"].is_null() {
+                return "Memory search incomplete".into();
+            }
+            let Some(rows) = astra_memoria::strict_recall_entries_mut(&mut receipt) else {
+                return "Memory result unconfirmed".into();
+            };
+            match rows.len() {
+                0 => "No matching memories".into(),
+                1 => "Found 1 memory".into(),
+                n => format!("Found {n} memories"),
+            }
+        }
+        ("expand", _)
+            if receipt["memory_id"].is_string() && receipt["memory_id"] == args["memory_id"] =>
+        {
+            "Read memory".into()
+        }
+        ("remember" | "update" | "forget", _) => "Memory change unconfirmed · /memory".into(),
+        _ => "Memory".into(),
+    }
 }
 
 /// Tool completion icon: optional empty→warn (see below), platform banners, slow runs; else ok.
@@ -8005,8 +8121,13 @@ impl StreamRenderState {
         &self,
         tool: &str,
         args: &Value,
-        output: Option<&str>,
+        completion: Option<(&str, &str)>,
     ) -> String {
+        if tool == "memory"
+            && let Some((status, output)) = completion
+        {
+            return memory_completion(args, status, output);
+        }
         // Dynamic budget based on terminal width.
         // Layout: "  ✓ {description} {duration}" — prefix ~6 chars, duration ~6 chars.
         let term_w = self.term_width;
@@ -8019,8 +8140,8 @@ impl StreamRenderState {
         // cross-cuts args + output so it lives here, not in the pure
         // previewer.
         if tool == "read_file" {
-            let auto_expanded = output
-                .map(|o| o.starts_with("[Auto-expanded to full file"))
+            let auto_expanded = completion
+                .map(|(_, o)| o.starts_with("[Auto-expanded to full file"))
                 .unwrap_or(false);
             if auto_expanded {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -8078,7 +8199,8 @@ impl StreamRenderState {
         };
         if self.tool_ui_on_stderr() {
             self.stop_tool_stderr_running();
-            let description = self.format_tool_description_with_output(tool, args, Some(output));
+            let description =
+                self.format_tool_description_with_output(tool, args, Some((status, output)));
             let styled_desc = style_tool_description(tool, &description);
             let dur_display = format!("{}", duration_suffix.dim());
             let mut out_lines = usize::from(Self::write_tool_stderr_line(format!(
@@ -8100,7 +8222,8 @@ impl StreamRenderState {
             return;
         }
         self.stop_tool_stdout_anim();
-        let description = self.format_tool_description_with_output(tool, args, Some(output));
+        let description =
+            self.format_tool_description_with_output(tool, args, Some((status, output)));
         let styled_desc = style_tool_description(tool, &description);
         let dur_display = format!("{}", duration_suffix.dim());
         let mut g = astra_core::sync_poison::recover_mutex_lock(&self.tool_ui);
@@ -8134,7 +8257,8 @@ impl StreamRenderState {
     ) {
         let output_summary = self.format_output_summary(tool, output, status);
         let duration_suffix = format_duration_suffix(duration_ms);
-        let description = self.format_tool_description_with_output(tool, args, Some(output));
+        let description =
+            self.format_tool_description_with_output(tool, args, Some((status, output)));
         let styled_desc = style_tool_description(tool, &description);
         let dur_display = format!("{}", duration_suffix.dim());
 
@@ -8193,6 +8317,9 @@ impl StreamRenderState {
         output: &str,
         status: &str,
     ) -> Option<ToolOutputSummary> {
+        if tool == "memory" {
+            return None;
+        }
         let structural = |text: String| ToolOutputSummary {
             kind: ToolOutputSummaryKind::Structural,
             text,
@@ -14553,49 +14680,101 @@ mod tests {
         fixture.assert_settlements(&requests, &results).await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn observer_closure_settles_waiting_ask_user_without_cancelling_run() {
-        let (fixture, _arrivals) = ParallelBatchFixture::new().await;
+    async fn provider_failure_drains_active_shell_without_cancelling_launch_scope() {
         let workspace = tempdir().unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let mut host = fixture.host(workspace.path(), Some(&cancel));
-        host.executor
-            .accept_server_tool_surface_admission("ask_user")
-            .unwrap();
-        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
-        let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel(1);
-        host.stream_event_tx = Some(stream_tx);
-        host.ask_user_request_tx = Some(ask_tx);
-        let mut request = parallel_batch_request(
-            "owner",
-            "ask-one",
-            "ask_user",
-            serde_json::json!({
-                "questions": [{"id":"choice","header":"Choice","question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]
-            }),
+        let launch = tokio_util::sync::CancellationToken::new();
+        let detached = launch.child_token();
+        let stop = super::EdgeStop::default();
+        let attempt = super::execute_edge_attempt(
+            std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(workspace.path())),
+            "bash".into(),
+            serde_json::json!({"command":"touch started; exec sleep 30","timeout":35}),
+            Default::default(),
+            Some(launch.clone()),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(40),
+            stop.clone(),
         );
-        request.run_id = "root-observer-failure".into();
-        host.last_bound_run_id = Some(request.run_id.clone());
-        let requests = vec![request];
-        let observe = async {
-            while !matches!(
-                stream_rx.recv().await,
-                Some(chat_stream::StreamEvent::AskUserPrompted { .. })
-            ) {}
-            let prompt = ask_rx.recv().await.expect("question was displayed");
-            drop(stream_rx);
-            prompt
+        let fail = async {
+            while !workspace.path().join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            stop.foreground.cancel();
+            stop.admission.cancel();
         };
-        let (results, prompt) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(host.execute_tools_batch(requests.clone()), observe)
+        let ((outcome, _), ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(attempt, fail)
         })
         .await
-        .expect("closed observer must unblock ask_user");
-        assert!(prompt.response_tx.is_closed());
-        assert_eq!(results[0].status, "failed");
-        assert!(results[0].output.contains("observer is unavailable"));
-        assert!(!cancel.is_cancelled());
-        fixture.assert_settlements(&requests, &results).await;
+        .expect("the active shell should settle before its deadline");
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(!detached.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn waiting_ask_user_settles_without_cancelling_detached_work() {
+        for provider_failed in [false, true] {
+            let (fixture, _arrivals) = ParallelBatchFixture::new().await;
+            let workspace = tempdir().unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut host = fixture.host(workspace.path(), Some(&cancel));
+            host.executor
+                .accept_server_tool_surface_admission("ask_user")
+                .unwrap();
+            let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(4);
+            let (ask_tx, mut ask_rx) = tokio::sync::mpsc::channel(1);
+            host.stream_event_tx = Some(stream_tx);
+            host.ask_user_request_tx = Some(ask_tx);
+            let mut request = parallel_batch_request(
+                "owner",
+                "ask-one",
+                "ask_user",
+                serde_json::json!({
+                    "questions": [{"id":"choice","header":"Choice","question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]
+                }),
+            );
+            request.run_id = "root-observer-failure".into();
+            host.last_bound_run_id = Some(request.run_id.clone());
+            let requests = vec![request];
+            let detached = cancel.child_token();
+            let (observer, edge) = host.split();
+            let observe = async {
+                while !matches!(
+                    stream_rx.recv().await,
+                    Some(chat_stream::StreamEvent::AskUserPrompted { .. })
+                ) {}
+                let prompt = ask_rx.recv().await.expect("question was displayed");
+                if provider_failed {
+                    observer.on_foreground_failure();
+                    observer.on_edge_admission_closed();
+                } else {
+                    stream_rx.close();
+                }
+                prompt
+            };
+            let (results, prompt) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(edge.execute_tools_batch(requests.clone()), observe)
+                })
+                .await
+                .expect("failed stream must unblock ask_user");
+            assert!(prompt.response_tx.is_closed());
+            assert_eq!(results[0].status, "failed");
+            let expected = if provider_failed {
+                "run failed"
+            } else {
+                "observer is unavailable"
+            };
+            assert!(
+                results[0].output.contains(expected),
+                "{}",
+                results[0].output
+            );
+            assert!(!detached.is_cancelled());
+            assert!(!cancel.is_cancelled());
+            fixture.assert_settlements(&requests, &results).await;
+        }
     }
 
     #[tokio::test]
@@ -15717,7 +15896,7 @@ mod tests {
                     .unwrap();
                 drop(reserved);
                 assert_eq!(results.len(), count as usize);
-                assert!(!host.edge_admission_stop.is_cancelled());
+                assert!(!host.edge_stop.admission.is_cancelled());
                 assert!(host.callback_failure.is_none());
                 assert!(host.cloud_pre_approved.is_empty());
                 let posts = fixture.callbacks.received_requests().await.unwrap();
@@ -19958,13 +20137,28 @@ mod tests {
         edge_tool_result_401_refresh_acknowledges_once(Some("test"), "unchanged", false).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "unchanged", false).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "unchanged", true).await;
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn edge_callback_refresh_respects_cancellation_deadline_and_owner_change() {
         edge_tool_result_401_refresh_acknowledges_once(None, "cancel_during_refresh", false).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "refresh_timeout", false).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "owner_during_refresh", false).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "owner_during_refresh", true).await;
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn edge_approval_retry_revalidates_ownership_before_replay() {
         edge_tool_result_401_refresh_acknowledges_once(None, "retry_unauthorized", true).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "retry_superseded", true).await;
         edge_tool_result_401_refresh_acknowledges_once(None, "rotation_before_replay", true).await;
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn edge_callbacks_respect_profile_and_account_transitions() {
         for transition in [
             "current_profile",
             "replacement",
@@ -20933,6 +21127,90 @@ mod tests {
     }
 
     // ── Skill/MCP format_tool_description tests ──
+
+    #[test]
+    fn memory_completion_reports_receipts_without_private_text() {
+        let render = StreamRenderState::new();
+        for (action, status, output, expected) in [
+            (
+                "recall",
+                "failed",
+                r#"{"error":{"code":"memory_service_failure","message":"private"}}"#,
+                "Memory service unavailable",
+            ),
+            (
+                "recall",
+                "failed",
+                r#"{"error":{"code":"memory_consent_denied"}}"#,
+                "Memory access denied",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[]}"#,
+                "No matching memories",
+            ),
+            (
+                "remember",
+                "completed",
+                r#"{"status":"completed","memory_id":"p1"}"#,
+                "Saved memory · /memory",
+            ),
+            (
+                "update",
+                "completed",
+                r#"{"status":"completed","memory_id":"p2"}"#,
+                "Updated memory · /memory",
+            ),
+            (
+                "remember",
+                "completed",
+                r#"{"status":"queued","memory_id":"p1"}"#,
+                "Memory change pending · /memory",
+            ),
+            (
+                "remember",
+                "completed",
+                r#"{"status":"completed"}"#,
+                "Memory change unconfirmed · /memory",
+            ),
+            (
+                "forget",
+                "completed",
+                r#"{"status":"partial","purged":1}"#,
+                "Some memories remain · /memory",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[{"memory_id":"p1","content":"private"}]}"#,
+                "Found 1 memory",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[],"astra_memory_reconciliation":{"message":"private"}}"#,
+                "Memory search incomplete",
+            ),
+            (
+                "update",
+                "failed",
+                r#"{"status":"completed","memory_id":"p1"}"#,
+                "Memory",
+            ),
+        ] {
+            let args = serde_json::json!({"action":action,"content":"private"});
+            assert_eq!(
+                render.format_tool_description_with_output("memory", &args, Some((status, output))),
+                expected
+            );
+            assert!(
+                render
+                    .format_output_summary("memory", output, status)
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn format_tool_description_skill_and_mcp() {
@@ -22114,7 +22392,7 @@ mod tests {
             "tok",
             &mut failures,
         );
-        assert!(host.edge.edge_admission_stop.is_cancelled());
+        assert!(host.edge.edge_stop.admission.is_cancelled());
         assert!(matches!(
             rx.recv().await,
             Some(chat_stream::StreamEvent::StatusLine(_))

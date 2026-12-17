@@ -677,6 +677,8 @@ impl DurableRunTerminalStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableRunTerminal {
+    /// Validated against this run and generation, independent of assistant completion.
+    pub tool_ledger: Option<crate::tool_ledger_receipt::ToolLedgerCanonicalAggregate>,
     /// Latest physical request evidence from the reliable root terminal.
     pub last_request_context: Option<astra_turn_types::TerminalRequestContext>,
     pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
@@ -751,7 +753,18 @@ pub fn durable_run_terminal_from_event(
     {
         return Err("terminal interruption is inconsistent with the failed run".into());
     }
+    let owner_generation = event.get("owner_generation").and_then(Value::as_u64);
+    let tool_ledger = event
+        .get("tool_ledger_receipt")
+        .and_then(|value| <ToolLedgerReceipt as serde::Deserialize>::deserialize(value).ok())
+        .filter(|receipt| {
+            receipt.run_id == run_id
+                && Some(receipt.owner_generation) == owner_generation
+                && receipt.validate().is_ok()
+        })
+        .map(|receipt| receipt.canonical_aggregate());
     Ok(Some(DurableRunTerminal {
+        tool_ledger,
         last_request_context: event
             .get("last_request_context")
             .and_then(|value| serde::Deserialize::deserialize(value).ok())
@@ -762,7 +775,7 @@ pub fn durable_run_terminal_from_event(
             .transpose()
             .map_err(|error| format!("Invalid terminal Context cursor: {error}"))?,
         run_id: run_id.to_string(),
-        owner_generation: event.get("owner_generation").and_then(Value::as_u64),
+        owner_generation,
         status,
         error: event
             .get("error")
@@ -770,7 +783,8 @@ pub fn durable_run_terminal_from_event(
             .map(ToString::to_string),
         error_kind,
         recovery_block: if status == DurableRunTerminalStatus::Failed
-            && error_kind.is_some_and(astra_core::ErrorKind::allows_provider_recovery)
+            && (error_kind.is_some_and(astra_core::ErrorKind::allows_provider_recovery)
+                || error_kind == Some(astra_core::ErrorKind::ProviderFailure))
         {
             event
                 .as_object()
@@ -1213,6 +1227,8 @@ fn event_error_metadata(event: &Value) -> Option<Value> {
         "provider_http_status",
         "provider_request_id",
         "stream_failure_reason",
+        "stream_delivery",
+        "provider_diagnostic",
         "recovery_block",
     ] {
         fields.remove(key);
@@ -2947,6 +2963,32 @@ mod tests {
             crate::tool_ledger_receipt::EMPTY_TOOL_LEDGER_ROOT,
             true,
         )
+    }
+
+    #[test]
+    fn failed_root_only_accepts_its_own_valid_tool_receipt() {
+        let mut event = serde_json::json!({
+            "type":"run_finished", "status":"failed", "run_id":"run-1",
+            "owner_generation":1, "tool_ledger_receipt":server_summary_tool_receipt(2),
+        });
+        let read = |event: &Value| {
+            durable_run_terminal_from_event(event)
+                .unwrap()
+                .unwrap()
+                .tool_ledger
+        };
+        assert_eq!(read(&event).unwrap().attempted, 2);
+        for (field, value) in [
+            ("run_id", serde_json::json!("other")),
+            ("owner_generation", serde_json::json!(2)),
+            ("owner_generation", Value::Null),
+        ] {
+            let mut other = event.clone();
+            other[field] = value;
+            assert!(read(&other).is_none());
+        }
+        event["tool_ledger_receipt"]["digest"] = serde_json::json!("0".repeat(64));
+        assert!(read(&event).is_none());
     }
 
     #[test]

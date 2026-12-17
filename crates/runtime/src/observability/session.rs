@@ -16,48 +16,6 @@ use astra_turn_core::context_assembly_trace::ContextAssemblyTrace;
 
 use super::types::*;
 
-fn record_observability_rollback_history(
-    site: astra_core::history_work::HistoryWorkSite,
-    original_query: &Option<String>,
-    recent_queries: &[String],
-    compressed_turns: &[u32],
-    user_corrections: &[u32],
-    context_traces: &[ContextAssemblyTrace],
-) {
-    astra_core::history_work::record_serialized_value(
-        site,
-        &(
-            original_query,
-            recent_queries,
-            compressed_turns,
-            user_corrections,
-            context_traces,
-        ),
-    );
-}
-
-impl Clone for ObservabilitySessionRollbackSnapshot {
-    fn clone(&self) -> Self {
-        record_observability_rollback_history(
-            astra_core::history_work::HistoryWorkSite::ObservabilityRollbackSnapshotClone,
-            &self.original_query,
-            &self.recent_queries,
-            &self.compressed_turns,
-            &self.user_corrections,
-            &self.context_traces,
-        );
-        Self {
-            config: self.config.clone(),
-            original_query: self.original_query.clone(),
-            recent_queries: self.recent_queries.clone(),
-            compressed_turns: self.compressed_turns.clone(),
-            user_corrections: self.user_corrections.clone(),
-            context_traces: self.context_traces.clone(),
-            last_query_at: self.last_query_at,
-        }
-    }
-}
-
 impl ObservabilitySession {
     /// Create a new session with loaded user profile.
     pub fn new(
@@ -350,8 +308,8 @@ impl ObservabilitySession {
     ///
     /// Called by the compression pipeline when turns are compressed/dropped.
     pub fn record_compression(&mut self, turn: u32) {
-        if !self.compressed_turns.contains(&turn) {
-            self.compressed_turns.push(turn);
+        if let Err(index) = self.compressed_turns.binary_search(&turn) {
+            self.compressed_turns.insert(index, turn);
         }
     }
 
@@ -417,49 +375,21 @@ impl ObservabilitySession {
     pub fn duration(&self) -> Duration {
         self.started_at.elapsed()
     }
-
-    pub fn rollback_snapshot(&self) -> ObservabilitySessionRollbackSnapshot {
-        record_observability_rollback_history(
-            astra_core::history_work::HistoryWorkSite::ObservabilityRollbackSnapshotClone,
-            &self.original_query,
-            &self.recent_queries,
-            &self.compressed_turns,
-            &self.user_corrections,
-            &self.context_traces,
-        );
-        ObservabilitySessionRollbackSnapshot {
-            config: self.config.clone(),
-            original_query: self.original_query.clone(),
-            recent_queries: self.recent_queries.clone(),
-            compressed_turns: self.compressed_turns.clone(),
-            user_corrections: self.user_corrections.clone(),
-            context_traces: self.context_traces.clone(),
-            last_query_at: self.last_query_at,
-        }
-    }
-
-    pub fn restore_rollback_snapshot(&mut self, snapshot: &ObservabilitySessionRollbackSnapshot) {
-        record_observability_rollback_history(
-            astra_core::history_work::HistoryWorkSite::ObservabilityRollbackRestoreClone,
-            &snapshot.original_query,
-            &snapshot.recent_queries,
-            &snapshot.compressed_turns,
-            &snapshot.user_corrections,
-            &snapshot.context_traces,
-        );
-        self.config = snapshot.config.clone();
-        self.original_query = snapshot.original_query.clone();
-        self.recent_queries = snapshot.recent_queries.clone();
-        self.compressed_turns = snapshot.compressed_turns.clone();
-        self.user_corrections = snapshot.user_corrections.clone();
-        self.context_traces = snapshot.context_traces.clone();
-        self.last_query_at = snapshot.last_query_at;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compression_receipts_merge_with_restored_turns_in_order() {
+        let mut session = ObservabilitySession::new_simple("resumed");
+        session.compressed_turns = vec![2, 7];
+        for turn in [7, 5, 9, 2] {
+            session.record_compression(turn);
+        }
+        assert_eq!(session.compressed_turns, [2, 5, 7, 9]);
+    }
+
     #[test]
     fn observe_query_behavior_records_timing_without_classifying_text() {
         let mut session = ObservabilitySession::new_simple("s-correction");
@@ -468,25 +398,5 @@ mod tests {
 
         assert_eq!(behavior.delay_since_last_query_ms, None);
         assert!(session.user_corrections.is_empty());
-    }
-
-    #[test]
-    fn rollback_snapshot_clone_and_restore_preserve_structured_history() {
-        let mut session = ObservabilitySession::new_simple("s-rollback");
-        session.original_query = Some("原始问题".to_string());
-        session.recent_queries = vec!["first".to_string(), "第二个".to_string()];
-        session.compressed_turns = vec![2, 7];
-        session.user_corrections = vec![3];
-
-        let snapshot = session.rollback_snapshot();
-        let retained = snapshot.clone();
-        session.original_query = Some("changed".to_string());
-        session.recent_queries.clear();
-        session.restore_rollback_snapshot(&retained);
-
-        assert_eq!(session.original_query.as_deref(), Some("原始问题"));
-        assert_eq!(session.recent_queries, ["first", "第二个"]);
-        assert_eq!(session.compressed_turns, [2, 7]);
-        assert_eq!(session.user_corrections, [3]);
     }
 }

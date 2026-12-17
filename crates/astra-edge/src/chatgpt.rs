@@ -1086,9 +1086,8 @@ mod tests {
             assert_eq!(tokens.refresh_token(), "synthetic-new-refresh");
         }
         let requests = server.received_requests().await.unwrap();
-        // Joining the contenders can exhaust this task's cooperative budget.
-        // Wiremock verifies expectations synchronously in Drop using a Tokio
-        // lock. Let it block outside this task and propagate verification failures.
+        // Joining the burst can exhaust Tokio's cooperative budget. Wiremock
+        // blocks on async verification in Drop, so run it off the executor.
         tokio::task::spawn_blocking(move || drop(server))
             .await
             .unwrap();

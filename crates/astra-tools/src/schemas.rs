@@ -1234,6 +1234,20 @@ pub fn validate_tool_arguments_against_schema(
             validate_invocation_fields(args, parameter_schema, parameters, arguments, action, true);
     }
 
+    if issues.is_empty()
+        && tool_name == "memory"
+        && let Err(message) = match action {
+            Some("forget") => crate::memory_tool_contract::forget_target(args).map(|_| ()),
+            Some("update") => crate::memory_tool_contract::correction_target(args).map(|_| ()),
+            _ => Ok(()),
+        }
+    {
+        issues.push(ValidationIssue::new(
+            ValidationCode::ActionFields,
+            &[],
+            message.into(),
+        ));
+    }
     if issues.is_empty() {
         Ok(())
     } else {
@@ -1954,6 +1968,16 @@ macro_rules! heap_schema_vec {
 
 const CHILD_INITIAL_TURNS_DESCRIPTION: &str = "Optional initial execution-slice hint, not a total round limit. The slice may renew; when complexity is also present, the smaller initial slice wins.";
 
+fn child_output_limit_schema() -> Value {
+    let guidance = "First-request cap including reasoning. Omit unless explicitly requested. Native children reject caps.";
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": guidance,
+        "x-astra-discovery-summary": guidance,
+    })
+}
+
 fn delegation_agent_type_schema() -> Value {
     let selection = "Omit to inherit the parent-authorized capabilities. Choose explore/code-review explicitly for read-only work without shell. A read-only ancestor cannot grant shell. Never search workspace files for profiles.";
     json!({
@@ -2128,7 +2152,7 @@ fn agent_parameters_schema() -> Value {
             "name": {"type": "string", "description": "Action label when accepted by the selected action."},
             "input": {"type": "object", "description": "Optional run_chain template input."},
             "initial_turns": {"type": "integer", "minimum": 1, "description": CHILD_INITIAL_TURNS_DESCRIPTION},
-            "max_output_tokens": {"type": "integer", "minimum": 1, "description": "Optional first internal child request output-token ceiling. Current provider-owned native execution cannot honor this limit and rejects it before launch; omit it for that execution, or report that a required limit is unsupported.", "x-astra-discovery-summary": "Internal; native:no caps."},
+            "max_output_tokens": child_output_limit_schema(),
             "inherit_prefix": {
                 "type": ["object", "null"],
                 "description": "Parent prefix inheritance request. The Server child executor does not support inheritance and rejects explicit requests regardless of required. Omit for a fresh child context.",
@@ -2180,6 +2204,9 @@ fn agent_parameters_schema() -> Value {
 }
 
 fn all_tool_schemas_core() -> Vec<Value> {
+    const MEMORY_TYPE: &str =
+        "Remember/recall only: profile for preferences, working for session notes.";
+    const MEMORY_SCOPE: &str = "Recall only.";
     heap_schema_vec![
         start_work_schema(),
         run_next_work_item_schema(),
@@ -2533,32 +2560,37 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Use recall for a topic, profile for a short preference index without a query. Expand by ID for detail. Current instructions override memory. Update stale facts by ID. Confirm writes only on success."
+                            "description": "Query for recall only. Expand and update by ID. Confirm completed writes only."
                         },
-                        "content": {"type": "string"},
+                        "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
-                        "memory_id": {"type": "string", "description": "Exact opaque ID from evidence; never invent."},
+                        "project": {"type":"string", "minLength":1, "maxLength":120,
+                            "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
+                        "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
+                        "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
                         "memory_ids": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 64,
+                            "maxItems": astra_memoria::MAX_EXACT_PURGE_IDS,
                             "items": {"type": "string"},
-                            "description": "Exact IDs from one surfaced selection; max 64."
+                            "description": "Exact IDs from one shown selection."
                         },
                         "selection_id": {
                             "type": "string",
-                            "description": "Session-scoped receipt for referential follow-ups; never invent."
+                            "description": format!("All rows only. Narrow partial or >{} results.", astra_memoria::MAX_EXACT_PURGE_IDS)
                         },
                         "memory_type": {
                             "type": "string",
                             "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
-                            "description": "Remember category or recall filter. Use profile for lasting preferences and working for session notes. Include project scope in project facts."
+                            "description": MEMORY_TYPE,
+                            "x-astra-discovery-summary": MEMORY_TYPE
                         },
                         "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
-                            "description": "Recall scope: all is owner-scoped; session is strict current-session isolation."
+                            "description": MEMORY_SCOPE,
+                            "x-astra-discovery-summary": MEMORY_SCOPE
                         },
                         "view": {
                             "type": "string",
@@ -2573,7 +2605,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "trust_tier": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
-                        "reason": {"type": "string", "description": "Required audit reason for correction or intentional deletion."},
+                        "reason": {"type": "string", "description": "Required for update and forget."},
                         "level": {
                             "type": "string",
                             "enum": ["abstract","overview","detail","linked"],
@@ -2582,7 +2614,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "signal": {
                             "type": "string",
                             "enum": ["useful","irrelevant","outdated","wrong"],
-                            "description": "Attributed quality evidence: outdated means once-valid but stale; wrong means false."
+                            "description": "Outdated: once valid. Wrong: false."
                         },
                         "context": {"type": "string"},
                         "agent_type": {
@@ -2596,12 +2628,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "recall": ["query"],
                         "expand": ["memory_id"],
                         "forget": ["reason"],
-                        "update": ["content", "reason"],
+                        "update": ["memory_id", "content", "reason"],
                         "feedback": ["memory_id", "signal"]
                     },
                     "x-astra-per-action-any-of-required": {
-                        "forget": [["memory_id"], ["memory_ids"], ["selection_id"]],
-                        "update": [["memory_id"], ["query"]]
+                        "forget": [["memory_id"], ["memory_ids"], ["selection_id"]]
                     }
                 }
             }
@@ -2633,13 +2664,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "compress_context",
-                "description": "Record a manual context-compression request for the current turn. Use when the session is carrying stale or bulky context and future turns should prefer a compacted history.",
+                "description": "Request context compaction before the next model call. Use for bulky history. A request is not proof of reduction. Wait for the outcome before requesting again.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "properties": {
-                        "reason": {"type": "string", "description": "Short reason for manual compression. Defaults to manual_request."}
-                    }
+                    "properties": {}
                 }
             }
         }),
@@ -2647,7 +2676,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "rollback_session_state",
-                "description": "List or restore server-side session-state mutations such as config overrides, task-state snapshots, and manual context-compression markers. This is for session state, not file contents; use rollback_file_edits for file rollback.",
+                "description": "List or restore session configuration changes. Use rollback_file_edits for file changes. Context compaction cannot be undone with this tool.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2765,7 +2794,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                                     "prompt": {"type": "string", "maxLength": crate::agent_tool_contract::AGENT_FANOUT_SLOT_PROMPT_MAX_CHARS, "description": "Preserve user constraints and exact output in each brief. Keep parent-only reporting outside: use runtime model/status receipts, not child self-report. Inherits provider bindings; use only exposed tools. If needed, include concise parent-observed facts with their source.", "x-astra-discovery-summary": "Preserve exact child output; parent uses model/status receipts."},
                                     "agent_type": delegation_agent_type_schema(),
                                     "initial_turns": {"type": "integer", "minimum": 1, "description": CHILD_INITIAL_TURNS_DESCRIPTION},
-                                    "max_output_tokens": {"type": "integer", "minimum": 1, "description": "First internal child request output-token ceiling; current provider-owned native execution rejects this limit before launch.", "x-astra-discovery-summary": "Internal; native:no caps."},
+                                    "max_output_tokens": child_output_limit_schema(),
                                     "complexity": {"type": "string", "enum": ["light","normal","deep"]},
                                     "isolated": {"type": "boolean", "description": "Create an isolated Git worktree for a writable child. Omit or set false for read-only children (such as explore or code-review), or when the parent has a read-only execution ceiling; those executions cannot provision worktrees. Requires the selected workspace provider to support isolation.", "x-astra-discovery-summary": "Writable child and isolation-capable provider only; omit/false for read-only children or a read-only parent ceiling."},
                                     "allowed_tools": {"type": "array", "items": {"type": "string"}},
@@ -2784,7 +2813,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "properties": {
                                 "agent_type": delegation_agent_type_schema(),
                                 "initial_turns": {"type": "integer", "minimum": 1, "description": CHILD_INITIAL_TURNS_DESCRIPTION},
-                                "max_output_tokens": {"type": "integer", "minimum": 1, "description": "First internal child request output-token ceiling; current provider-owned native execution rejects this limit before launch.", "x-astra-discovery-summary": "Internal; native:no caps."},
+                                "max_output_tokens": child_output_limit_schema(),
                                 "complexity": {"type": "string", "enum": ["light","normal","deep"]},
                                 "isolated": {"type": "boolean", "description": "Create an isolated Git worktree for a writable child. Omit or set false for read-only children (such as explore or code-review), or when the parent has a read-only execution ceiling; those executions cannot provision worktrees. Requires the selected workspace provider to support isolation.", "x-astra-discovery-summary": "Writable child and isolation-capable provider only; omit/false for read-only children or a read-only parent ceiling."},
                                 "allowed_tools": {"type": "array", "items": {"type": "string"}},
@@ -2848,7 +2877,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "source_policy": {"type": "string", "enum": ["auto","live_only","live_first","durable_first","local_only","cloud_only"], "description": "Source preference; unavailable coverage is reported."},
                         "include_context": {"type": "boolean", "description": "Include available observed prompt/context facts."},
                         "format": {"type": "string", "enum": ["text","json"], "description": "Output format; default text."},
-                        "artifact": {"type": "string", "description": "Opaque tool-result or Explain handle; paginate with offset/max_bytes. Never a file path."},
+                        "artifact": {"type": "string", "description": "Opaque history, tool-result or Explain handle. Page with offset/max_bytes."},
+                        "find": {"type":"string", "minLength":1, "maxLength":256, "x-astra-discovery-summary":"Tool-result or context-history artifact only. Find literal from offset (1–256 bytes). Omit to page onward."},
                         "explain": {
                             "type": "object",
                             "properties": {
@@ -3150,6 +3180,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
         }}),
     ]
 }
+
+/// The settled tool round owns scheduling. Only the context pipeline can report savings.
+pub const COMPACTION_REQUEST_RECEIPT: &str =
+    r#"{"status":"requested","when":"before_next_model_call"}"#;
 
 #[cfg(test)]
 #[allow(dead_code, unused_imports, clippy::empty_line_after_doc_comments)]
@@ -5320,7 +5354,7 @@ mod tests {
             ],
             "introspect facet schema must expose canonical leaf facets"
         );
-        for key in [
+        let fields = [
             "topic",
             "facet",
             "depth",
@@ -5330,10 +5364,12 @@ mod tests {
             "include_context",
             "format",
             "artifact",
+            "find",
             "explain",
             "offset",
             "max_bytes",
-        ] {
+        ];
+        for key in fields {
             assert!(
                 properties.contains_key(key),
                 "introspect schema should expose normalized observation parameter `{key}`"
@@ -5341,7 +5377,7 @@ mod tests {
         }
         assert_eq!(
             properties.len(),
-            12,
+            fields.len(),
             "introspect prose compression must not add or remove parameters"
         );
         assert!(

@@ -166,6 +166,22 @@ pub struct ToolCallAdmission {
     pub(crate) completion_action_applied: bool,
 }
 
+impl ToolCallAdmission {
+    /// Only these singleton batches are synthesized by the host. Settlement
+    /// can use a provider carrier and must retain its provider replay proof.
+    pub(crate) fn is_host_generated(&self) -> bool {
+        use astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::*;
+        let [call] = self.admitted.as_slice() else {
+            return false;
+        };
+        self.rejected.is_empty()
+            && matches!(
+                call.runtime_control_kind(),
+                Some(WorkEstablishment | WorkScheduler)
+            )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnIntentJudgeOutcome {
     /// The caller explicitly selected the request's deterministic baseline
@@ -737,7 +753,13 @@ pub trait AgenticLoopHost: Send {
 
     /// Observe a bounded recovery reserved by the shared owner, before the
     /// next provider wait. This is progress evidence, never retry authority.
-    fn on_provider_recovery(&mut self, _state: &AgenticLoopState, _reason: astra_core::ErrorKind) {}
+    fn on_provider_recovery(
+        &mut self,
+        _state: &AgenticLoopState,
+        _reason: astra_core::ErrorKind,
+        _delay: std::time::Duration,
+    ) {
+    }
 
     /// Asynchronous hosts publish admission at the background task's boundary.
     fn owns_semantic_admission_timing(&self) -> bool {
@@ -979,7 +1001,7 @@ pub trait AgenticLoopHost: Send {
     /// against the current history, not the historical tier. Lifecycle
     /// accounting and delivery are owned by the caller, independently of
     /// quiet rendering.
-    /// Default is a no-op so non-server hosts preserve legacy behavior.
+    /// Errors are safe, static explanations that can be shown to the model.
     async fn maybe_pre_turn_compact(
         &mut self,
         _state: &mut AgenticLoopState,
@@ -1467,6 +1489,12 @@ fn recent_provider_failures(
                 error_kind: kind.as_str().into(),
                 failure_stage: stage.into(),
                 stream_reason: reason.map(str::to_owned),
+                stream_delivery: astra_core::error_kind::StreamDeliveryEvidence::from_value(
+                    &payload["stream_delivery"],
+                ),
+                provider_diagnostic: astra_core::error_kind::ProviderStreamDiagnostic::from_value(
+                    &payload["provider_diagnostic"],
+                ),
                 provider_request_id: payload
                     .get("provider_request_id")
                     .and_then(Value::as_str)
@@ -2758,6 +2786,7 @@ pub(crate) struct OriginalLoopExecutionFacts {
     pub evaluation_thresholds: crate::turn::runtime_policy::PolicyThresholds,
     pub loop_entry: LoopEntry,
     pub context_compression_triggered: bool,
+    pub manual_compaction_requested: bool,
     #[serde(
         serialize_with = "serialize_pending_context",
         deserialize_with = "deserialize_pending_context"
@@ -2844,6 +2873,7 @@ impl OriginalLoopExecutionFacts {
             evaluation_thresholds: state.evaluation_thresholds,
             loop_entry: state.loop_entry.clone(),
             context_compression_triggered: state.context_compression_triggered,
+            manual_compaction_requested: state.manual_compaction_requested,
             pending_context,
             skill_execution: state.skills.execution.clone(),
             runtime_policy_evaluation: state.stall.runtime_policy_evaluation.clone(),
@@ -3926,6 +3956,8 @@ pub struct AgenticLoopState {
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
     pub consecutive_context_window_errors: u32,
 
+    /// Coalesce accepted tool requests until the next preparation boundary.
+    pub manual_compaction_requested: bool,
     /// Tracks compaction effectiveness across retries within a turn.
     /// Records tokens freed per attempt and detects "insufficient compaction"
     /// patterns where compaction runs but the next call still fails.
@@ -4194,6 +4226,7 @@ impl AgenticLoopState {
             last_measured_prompt_tokens: None,
             prompt_measurement_current: false,
             consecutive_context_window_errors: 0,
+            manual_compaction_requested: false,
             compaction_effectiveness: Default::default(),
             pinned_tool_schema_tokens: 0,
             sticky_tool_schemas: Vec::new(),
@@ -5039,6 +5072,14 @@ impl AgenticLoopState {
     /// budget), taken from the most recent LLM round.
     pub fn current_model_hint(&self) -> Option<&str> {
         self.recent_rounds.last().map(|round| round.model.as_str())
+    }
+
+    pub(super) fn record_context_savings(&mut self, tokens_saved: u64) {
+        self.context_compression_triggered |= crate::observability::record_context_savings(
+            self.telemetry.observability_session.as_deref(),
+            self.current_session_turn_number(),
+            tokens_saved,
+        );
     }
 
     /// 1-based session turn number for the turn currently in progress.
@@ -6570,6 +6611,7 @@ pub(crate) mod tests {
         pub(crate) valid_tools: HashSet<String>,
         pub(crate) emitted_lines: Vec<String>,
         pub(crate) compaction_events: Vec<CompactionEvent>,
+        summary_error: Option<&'static str>,
         pub(crate) cancel_after_compaction: Option<Arc<CancellationToken>>,
         pub(crate) history_artifacts: Vec<astra_turn_types::ContextHistoryArtifactV1>,
         pub(crate) history_artifact_error: bool,
@@ -6642,6 +6684,7 @@ pub(crate) mod tests {
                 valid_tools: HashSet::new(),
                 emitted_lines: Vec::new(),
                 compaction_events: Vec::new(),
+                summary_error: None,
                 cancel_after_compaction: None,
                 history_artifacts: Vec::new(),
                 history_artifact_error: false,
@@ -7080,6 +7123,15 @@ pub(crate) mod tests {
 
         fn emit_headless_line(&mut self, _style: HeadlessStderrStyle, line: String) {
             self.emitted_lines.push(line);
+        }
+
+        async fn maybe_pre_turn_compact(
+            &mut self,
+            _state: &mut AgenticLoopState,
+            _pressure: f64,
+            _kind: CompactionKind,
+        ) -> Result<Option<CompactionEvent>, &'static str> {
+            self.summary_error.map_or(Ok(None), Err)
         }
 
         fn on_compaction(&mut self, event: CompactionEvent) {
@@ -13798,6 +13850,137 @@ pub(crate) mod tests {
         assert_eq!(state.final_text, "Done — summary of progress.");
     }
 
+    #[tokio::test]
+    async fn model_compaction_changes_the_next_request_only_after_an_accepted_call() {
+        for (accepted, bulky, error) in [
+            (true, true, None),
+            (false, true, None),
+            (true, false, None),
+            (
+                true,
+                false,
+                Some("Context summary inference is unavailable."),
+            ),
+        ] {
+            let call = json!({"id":"compact","type":"function","function":{
+                "name":"compress_context","arguments":"{}"
+            }});
+            let mut responses = vec![server_tool_result(
+                vec![call.clone()],
+                vec![],
+                100,
+                20,
+                None,
+            )];
+            if error.is_some() {
+                let mut repeat = call;
+                repeat["id"] = json!("repeat");
+                responses.push(server_tool_result(vec![repeat], vec![], 100, 20, None));
+            }
+            responses.push(text_result("Done.", 100, 20, None));
+            let mut host = MockHost::new(responses).with_valid_tools(&["compress_context"]);
+            host.summary_error = error;
+            if !accepted {
+                host.pre_execution_rejection = Some(
+                    json!({"status":"rejected",
+                    "error_kind":"policy_denied","error":"Denied by policy."})
+                    .to_string(),
+                );
+            }
+            let workspace = tempfile::tempdir().unwrap();
+            let mut state = make_state();
+            state.max_turn_input_tokens = 200_000;
+            state.owner_user_id = Some("test-user".into());
+            state.canonical_turn_chain_id = Some("compact-turn".into());
+            state.session_turn = 18;
+            let session = make_hub().start_session("test-user", "test-session");
+            state.telemetry.observability_session = Some(session.clone());
+            let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                workspace.path().to_path_buf(),
+                "test-user".into(),
+                "test-session".into(),
+                None,
+                None,
+            );
+            executor.set_current_selected_tool_offers(std::collections::HashMap::from([(
+                "compress_context".into(),
+                crate::server::tool_execution_binding::SelectedToolOfferSnapshot::new_with_route(
+                    "compress_context",
+                    "server-control-plane",
+                    crate::server::tool_route_selection::ToolExecutionRouteKind::ServerControlPlane,
+                ),
+            )]));
+            executor.enable_durable_invocations();
+            state.runtime_tool_executor = Some(Arc::new(executor));
+            if bulky {
+                for i in 0..16 {
+                    state
+                        .messages
+                        .push(json!({"role":"user","content":format!("prior task {i}")}));
+                    state
+                        .messages
+                        .push(json!({"role":"assistant","content":"old evidence ".repeat(200)}));
+                }
+            }
+            state
+                .messages
+                .push(json!({"role":"user","content":"preserve this active goal"}));
+            admit_history_recovery(&mut host, &mut state);
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(
+                host.executed_messages.len(),
+                2 + usize::from(error.is_some())
+            );
+            if error.is_some() {
+                assert_eq!(state.compaction_effectiveness.attempt_count, 1);
+                assert!(host.executed_volatile[2].iter().any(|item| {
+                    item.payload
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Skipped repeated compaction"))
+                }));
+            }
+            let before = serde_json::to_string(&host.executed_messages[0]).unwrap();
+            let after = serde_json::to_string(&host.executed_messages[1]).unwrap();
+            assert!(after.contains("preserve this active goal"));
+            assert_eq!(
+                after.len() < before.len(),
+                accepted && bulky,
+                "accepted={accepted} bulky={bulky} calls={:?} events={:?} feedback={:?}",
+                state.stall.tool_call_records,
+                host.compaction_events,
+                state.volatile_pending
+            );
+            assert_eq!(
+                host.compaction_events.iter().any(|e| e.kind
+                    == astra_turn_core::compaction_types::CompactionKind::Manual
+                    && e.tokens_freed > 0),
+                accepted && bulky
+            );
+            assert_eq!(
+                session.read().unwrap().compressed_turns,
+                if accepted && bulky { vec![18] } else { vec![] }
+            );
+            let feedback = host.executed_volatile[1]
+                .iter()
+                .filter_map(|inj| inj.payload.as_str())
+                .find(|text| {
+                    text.starts_with("Context compacted.")
+                        || text.starts_with("Context unchanged.")
+                        || text.starts_with("Context compaction unavailable.")
+                });
+            assert_eq!(feedback.is_some(), accepted);
+            if let Some(text) = feedback {
+                assert_eq!(text.starts_with("Context compacted."), bulky);
+                if let Some(reason) = error {
+                    assert!(text.contains(reason));
+                }
+            }
+            assert!(!state.manual_compaction_requested);
+        }
+    }
+
     // Session 0e37eb46 regression: after preparation compresses history,
     // the model often
     // produces a "progress summary" instead of resuming work —
@@ -14632,14 +14815,26 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 "invocation",
                 0,
             );
-            let error = astra_core::ClassifiedError::new(kind, "private error")
-                .with_details_json(serde_json::json!({"stream_failure_reason": reason, "request_id":"req_0123456789abcdef", "partial_reasoning":"private reasoning"}).to_string());
+            let diagnostic = if turn == 1 {
+                serde_json::json!({"code":"unrecognized","error_type":"missing","fingerprint":1234567})
+            } else {
+                serde_json::json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}})
+            };
+            let error = astra_core::ClassifiedError::new(kind, "private error").with_details_json(
+                serde_json::json!({
+                    "stream_failure_reason": reason, "request_id":"req_0123456789abcdef",
+                    "partial_reasoning":"private reasoning","stream_delivery":"unverified_event",
+                    "provider_diagnostic":diagnostic
+                })
+                .to_string(),
+            );
             state.step_recorder.fail_llm_round(
                 "model",
                 astra_turn_types::InferencePurpose::PrimaryAgent,
                 &error,
                 12,
                 true,
+                None,
             );
             state.step_recorder.end_turn(false);
         }
@@ -14668,6 +14863,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
             &settlement_error,
             8,
             true,
+            None,
         );
         state.step_recorder.end_turn(false);
         state.step_recorder.begin_turn(4);
@@ -14714,6 +14910,8 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         assert!(report.contains("invalid_sse_frame_json_eof"));
         assert!(report.contains("provider_incomplete_event"));
+        assert!(report.contains("unverified_event") && report.contains("1234567"));
+        assert!(report.contains("cyber_policy") && report.contains("invalid_request_error"));
         assert!(report.contains("req_0123456789abcdef"));
         assert!(!report.contains("private reasoning"));
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(
@@ -14723,6 +14921,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
         assert!(local_reflect.contains("provider_http_status=200"));
+        assert!(local_reflect.contains("unverified_event") && local_reflect.contains("1234567"));
         assert!(!local_reflect.contains("private reasoning"));
         assert!(recent_provider_failures(&state.step_recorder, Some("another-run")).is_empty());
     }

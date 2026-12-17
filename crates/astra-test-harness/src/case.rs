@@ -131,7 +131,7 @@ pub struct Case {
     /// Remove only memory records that this case demonstrably created.
     ///
     /// The harness derives exact IDs from the case session's structured
-    /// `ToolCallCompleted` events, then invokes the normal authenticated
+    /// executed round receipts, then invokes the normal authenticated
     /// `astra memory forget` command. This deliberately avoids broad topic
     /// purges and avoids a separate privileged Memoria credential.
     #[serde(default)]
@@ -151,7 +151,7 @@ pub struct CaseStep {
     /// Prompt for this turn.
     pub prompt: String,
     /// Per-step criteria evaluated against this step's outcome.
-    /// If any step criterion fails, the overall case FAILs.
+    /// Hard checks gate the case. Journal checks use this step’s run only.
     #[serde(default)]
     pub criteria: Vec<super::criteria::Criterion>,
     /// Optional per-step timeout override.
@@ -538,10 +538,18 @@ impl Case {
         }
         let mut bound = self.clone();
         text(&mut bound.prompt, model)?;
-        criteria(&mut bound.criteria, model)?;
+        // Prompts request the full selector. Execution evidence records the
+        // configured model name separately from its reasoning settings.
+        let (model_name, _) = astra_turn_core::thinking_config::resolve_model_thinking(model);
+        criteria(&mut bound.criteria, model_name)?;
         for step in &mut bound.steps {
-            text(&mut step.prompt, model)?;
-            criteria(&mut step.criteria, model)?;
+            // The interactive client expands this slash command before submission.
+            if step.prompt.trim() == "/memory organize" {
+                step.prompt = astra_prompts::memory_types::organize_memory_prompt();
+            } else {
+                text(&mut step.prompt, model)?;
+            }
+            criteria(&mut step.criteria, model_name)?;
         }
         Ok(bound)
     }
@@ -706,14 +714,6 @@ impl Case {
                     path.display()
                 );
             }
-            if crate::criteria::requires_session_capture(&step.criteria) {
-                anyhow::bail!(
-                    "case {}: steps[{i}] contains a session/journal criterion; \
-                     step outcomes are evaluated before the complete session is captured, so \
-                     move this assertion to case-level criteria",
-                    path.display(),
-                );
-            }
         }
         Ok(case)
     }
@@ -781,7 +781,13 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/multi_turn_delegation_followup.yaml");
         let mut original = Case::from_path(&path).unwrap();
         original.setup_cmd = Some("literal {{model}}".into());
-        for model in ["glm-5.3", "another-provider/model", "quoted\"\\$()`模型"] {
+        for model in [
+            "example(thinking:max)",
+            "glm-5.3",
+            "another-provider/model",
+            "quoted\"\\$()`模型",
+        ] {
+            let identity = model.strip_suffix("(thinking:max)").unwrap_or(model);
             let bound = original.bind_model(model).unwrap();
             assert!(bound.prompt.contains(model));
             assert_eq!(bound.setup_cmd, original.setup_cmd);
@@ -799,7 +805,7 @@ mod tests {
                 .collect();
             assert_eq!(checks.len(), 1);
             let mut session = SessionCapture::default();
-            for (actual, passes) in [(model, true), ("wrong-model", false)] {
+            for (actual, passes) in [(identity, true), ("wrong-model", false)] {
                 session.events = vec![JournalEvent {
                     event_type: "agent_spawned".into(),
                     raw: serde_json::json!({"metadata":{"model_configuration":{
@@ -817,7 +823,7 @@ mod tests {
                 );
             }
             let projection = serde_json::to_value(&bound).unwrap();
-            assert_eq!(projection["steps"][0]["criteria"][1]["needle"], model);
+            assert_eq!(projection["steps"][0]["criteria"][1]["needle"], identity);
             let adopted = bound
                 .criteria
                 .iter()
@@ -828,7 +834,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(adopted.equals, serde_json::json!(model));
+            assert_eq!(adopted.equals, serde_json::json!(identity));
         }
         assert!(original.prompt.contains("{{model}}"));
         for model in ["", " ", " padded"] {
@@ -1409,31 +1415,6 @@ criteria:
     }
 
     #[test]
-    fn rejects_step_level_session_criteria_before_execution() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("step-session.yaml");
-        std::fs::write(
-            &path,
-            r#"name: invalid-step-session
-prompt: first
-steps:
-  - prompt: second
-    criteria:
-      - type: journal_tool_called
-        name: memory
-"#,
-        )
-        .unwrap();
-
-        let error = Case::from_path(&path).expect_err("step journal criteria must fail fast");
-        assert!(
-            error
-                .to_string()
-                .contains("steps[0] contains a session/journal criterion")
-        );
-    }
-
-    #[test]
     fn semantic_child_adoption_requires_one_case_level_execution_boundary() {
         let dir = tempdir().unwrap();
         let valid = r#"name: semantic
@@ -1543,6 +1524,36 @@ steps:
             !case.prompt.contains("DASHMAP_VERSION: 6.1.0"),
             "the capability prompt must not disclose the answer it is meant to recover"
         );
+    }
+
+    #[test]
+    fn compaction_pilot_requires_three_summary_rewrites() {
+        use crate::criteria::{Criterion, evaluate_deterministic_with_session};
+        use crate::runner::RunOutcome;
+        use crate::session_capture::{JournalEvent, SessionCapture};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/compaction/session_evidence.yaml");
+        let case = Case::from_path(&path).unwrap();
+        let check = case.criteria.iter().find(|c| matches!(c, Criterion::SessionEventCount { event_type, .. } if event_type == "CompactionFired")).unwrap();
+        let mut session = SessionCapture::default();
+        for (kind, expected) in [
+            ("pressure_warning", false),
+            ("pre_turn_summary", false),
+            ("pre_turn_summary", false),
+            ("pre_turn_summary", true),
+        ] {
+            session.events.push(JournalEvent {
+                event_type: "CompactionFired".into(),
+                raw: serde_json::json!({"payload":{"kind":kind}}),
+            });
+            let results = evaluate_deterministic_with_session(
+                std::slice::from_ref(check),
+                &RunOutcome::new("fixture"),
+                Some(&session),
+            );
+            assert_eq!(results[0].passed, expected);
+        }
     }
 
     #[test]

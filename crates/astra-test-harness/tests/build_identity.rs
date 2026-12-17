@@ -307,3 +307,69 @@ fn case_routing_overrides_are_rejected_before_preflight_or_model_execution() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn memory_writes_require_registration_before_any_chat_or_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let cli = root.join("astra");
+    test_support::write_executable_shim(&cli, r#"#!/bin/sh
+set -eu
+[ "$1" = --profile ]
+[ "$ASTRA_CLI_CREDENTIALS_DIR" != "$FIXTURE_HOME" ]
+printf '%s\n' "$3" >> "$FIXTURE_HOME/calls"
+case "$3" in
+  health) echo '{"status":"healthy","database":"connected","interaction_api_major":"3","build_git_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","build_git_dirty":false}' ;;
+  register) exit 1 ;;
+  *) exit 99 ;;
+esac
+"#).unwrap();
+    for fresh in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_astra-test"));
+        cmd.arg("--suite")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/cases"))
+            .args([
+                "--filter",
+                "memory_organize",
+                "--report-file",
+                "report.json",
+                "--models",
+                "fixture",
+                "--no-judger",
+                "--astra-bin",
+            ])
+            .arg(&cli)
+            .current_dir(root)
+            .env("ASTRA_CLI_CREDENTIALS_DIR", root)
+            .env("FIXTURE_HOME", root)
+            .env_remove("ASTRA_EXPECTED_BUILD_GIT_SHA");
+        if fresh {
+            cmd.arg("--fresh-owner");
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("report.preflight.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            report["failure"],
+            serde_json::json!({"stage":"authentication"})
+        );
+        std::fs::remove_file(root.join("report.preflight.json")).unwrap();
+        if fresh {
+            assert!(
+                stderr.contains("fresh owner registration failed"),
+                "{stderr}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("calls")).unwrap(),
+                "health\nregister\n"
+            );
+        } else {
+            assert!(stderr.contains("require --fresh-owner"), "{stderr}");
+            assert!(!root.join("calls").exists());
+        }
+    }
+}

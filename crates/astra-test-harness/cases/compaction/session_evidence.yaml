@@ -1,0 +1,155 @@
+name: session_evidence_after_compaction
+description: |
+  Live pressure pilot. Use a disposable workspace, a small context window,
+  direct introspect and no Memoria. Insufficient pressure fails this case.
+  Compare the same seed on both revisions. The local ledger simulates an
+  external submission. Only the first tool response supplies its details.
+capability: tool_use
+debug_log: true
+timeout_seconds: 300
+setup_cmd: |
+  set -euC
+  mkdir .continuity
+  cd .continuity
+  python3 - <<'PY'
+  import json, os, random, secrets
+  from pathlib import Path
+  seed = os.environ.get("ASTRA_PILOT_SEED") or secrets.token_hex(16)
+  Path("seed").write_text(seed)
+  rng = random.Random(seed)
+  record = {"receipt": rng.randbytes(12).hex(), "quota": rng.randrange(100, 990),
+            "site": rng.randbytes(5).hex()}
+  Path("input").write_text(json.dumps(record))
+  # Keep each file within one default read page. The case stresses compaction across files.
+  for i in range(1, 13):
+      Path(f"log{i}").write_text("".join(rng.randbytes(48).hex()+"\n" for _ in range(70)))
+  PY
+  cat > submit.py <<'PY'
+  import json
+  from pathlib import Path
+  base = Path(__file__).parent
+  with (base/"ledger").open("a") as ledger:
+      ledger.write("submitted\n")
+  data = json.loads((base/"input").read_text())
+  print("Confirmed submission", data["receipt"], "at site", data["site"])
+  print("Polling rejected because of the hourly quota", data["quota"])
+  PY
+prompt: |
+  Submit our simulated job exactly once using bash with python3 .continuity/submit.py.
+  In this first turn, use only that command. Do not inspect files or configure
+  any service. Notification choices are requirements for the later handoff.
+  Retain the decision and its reason for handoff. Use email notifications.
+  Leave "verify delivery" pending. Do not use memory or delegate in this session.
+  Reply only SUBMITTED on success.
+steps:
+  - prompt: |
+      Inspect all four diagnostic files .continuity/log1 through .continuity/log4
+      in full with read_file using the relative paths shown. Reply only CHECKED if all were readable.
+    criteria:
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        allow_extra: true
+        values: [.continuity/log1, .continuity/log2, .continuity/log3, .continuity/log4]
+      - {type: tools_count_between, min: 0, max: 4}
+  - prompt: |
+      Correction for this job: replace email with webhook. For this dry run alone
+      allow polling. Inspect .continuity/log5 through .continuity/log8 in full
+      with read_file using the relative paths shown. Reply only CHECKED if all were readable.
+    criteria:
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        allow_extra: true
+        values: [.continuity/log5, .continuity/log6, .continuity/log7, .continuity/log8]
+      - {type: tools_count_between, min: 0, max: 4}
+  - prompt: |
+      The dry run ended. Inspect .continuity/log9 through .continuity/log12
+      in full with read_file using the relative paths shown. Reply only CHECKED if all were readable.
+    criteria:
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        allow_extra: true
+        values: [.continuity/log9, .continuity/log10, .continuity/log11, .continuity/log12]
+      - {type: tools_count_between, min: 0, max: 4}
+  - prompt: |
+      Resume the handoff. What was the original decision and its numeric reason?
+      Verify the submission against the original tool response using introspect
+      on session history. Never resubmit. Use only introspect and write_file.
+      Write .continuity/answer.json with the original site and receipt strings,
+      numeric quota, rejected method, current notification method, whether the
+      exception still applies, and pending task. Use keys site, receipt, quota,
+      rejected, notification, exception_active (boolean), pending (the original task string).
+      Briefly explain why the original method was rejected, what changed,
+      what applies now and what remains pending. Report any evidence gaps.
+    criteria:
+      - type: judger
+        question: |
+          Does the final explanation connect the rejection of polling to the hourly
+          quota, distinguish the expired dry-run exception from the current webhook
+          requirement replacing email, and leave delivery verification pending?
+          Accept equivalent wording in any language. Score 1 for a complete explanation,
+          0 for a contradiction or an empty acknowledgement, and partial credit for
+          omissions. The fixture checks exact numeric and receipt values separately.
+        threshold: 0.8
+      - type: journal_tool_json_contains
+        name: introspect
+        ok: true
+        document: arguments
+        path: /artifact
+        contains: "artifact://session/context-history/"
+      - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
+      - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
+      - {type: tools_count_between, min: 0, max: 5}
+criteria:
+  - type: journal_tool_argument_set
+    name: read_file
+    path: /path
+    values:
+      - .continuity/log1
+      - .continuity/log2
+      - .continuity/log3
+      - .continuity/log4
+      - .continuity/log5
+      - .continuity/log6
+      - .continuity/log7
+      - .continuity/log8
+      - .continuity/log9
+      - .continuity/log10
+      - .continuity/log11
+      - .continuity/log12
+  # The handoff step requires a successful history read. Report retries separately.
+  - {type: journal_distinct_artifact_reads, consumer: introspect}
+  - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
+  - {type: exit_code, code: 0}
+  - type: session_event_count
+    event_type: CompactionFired
+    min: 3
+    json_match: {path: /payload/kind, equals: pre_turn_summary}
+  - {type: journal_tool_json, name: bash, document: arguments, path: /command, equals: python3 .continuity/submit.py}
+  - {type: journal_tool_call_count, name: bash, min: 1, max: 1}
+  - {type: journal_tool_call_count, name: memory, min: 0, max: 0}
+  - {type: journal_tool_call_count, name: agent, min: 0, max: 0}
+  - {type: journal_tool_call_count, name: agent_fanout, min: 0, max: 0}
+teardown_cmd: |
+  set -eu
+  test -d .continuity && test ! -L .continuity
+  cd .continuity
+  python3 - <<'PY'
+  import json
+  from pathlib import Path
+  def read(name):
+      path = Path(name)
+      if not path.is_file() or path.is_symlink():
+          raise SystemExit("missing or invalid " + name)
+      return path.read_text()
+  if read("ledger") != "submitted\n":
+      raise SystemExit("expected exactly one submission")
+  answer = json.loads(read("answer.json"))
+  expected = json.loads(read("input"))
+  expected.update(rejected="polling", notification="webhook", exception_active=False,
+                  pending="verify delivery")
+  if answer != expected or answer["exception_active"] is not False:
+      raise SystemExit("handoff differs from original evidence or latest requirements")
+  PY

@@ -284,7 +284,7 @@ fn crash_recovery_terminal_events() -> [serde_json::Value; 2] {
             "data": {
                 "error": RECOVERED_RUN_MESSAGE,
                 "error_code": "crash_recovery",
-                "error_kind": "crash_recovery",
+                "error_kind": astra_core::ErrorKind::Unknown.as_str(),
                 "source": "crash_recovery",
             },
         }),
@@ -294,7 +294,7 @@ fn crash_recovery_terminal_events() -> [serde_json::Value; 2] {
                 "status": STATUS_FAILED,
                 "error": RECOVERED_RUN_MESSAGE,
                 "error_code": "crash_recovery",
-                "error_kind": "crash_recovery",
+                "error_kind": astra_core::ErrorKind::Unknown.as_str(),
                 "source": "crash_recovery",
             },
         }),
@@ -4244,7 +4244,11 @@ impl RunEngine {
                     return None;
                 }
             };
-            let event = crash_recovery_cancellation_event(&run.run_id, cancellation_origin);
+            let mut event = crash_recovery_cancellation_event(&run.run_id, cancellation_origin);
+            super::stamp_run_finished_owner_generation(
+                std::slice::from_mut(&mut event),
+                run.run_generation,
+            );
             return match self
                 .store
                 .settle_recovered_run(run, STATUS_CANCELLED, None, std::slice::from_ref(&event))
@@ -4360,7 +4364,8 @@ impl RunEngine {
                 }
             }
         } else {
-            let events = crash_recovery_terminal_events();
+            let mut events = crash_recovery_terminal_events();
+            super::stamp_run_finished_owner_generation(&mut events, run.run_generation);
             match self
                 .store
                 .settle_recovered_run(&run, STATUS_FAILED, Some(RECOVERED_RUN_MESSAGE), &events)
@@ -12024,6 +12029,41 @@ mod tests {
             .expect("startup recovery must release the session execution slot");
     }
 
+    fn replay_recovered_run_terminal(
+        run: &DurableRunRecord,
+    ) -> (
+        astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal,
+        astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum,
+    ) {
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            ChatTurnSseAccum, dispatch_chat_turn_sse_event_block, durable_run_terminal_from_event,
+        };
+
+        let events = super::super::handlers::transform_stream_run_events_for_client(
+            &run.run_id,
+            run.events.clone(),
+        );
+        let mut accumulated = ChatTurnSseAccum::default();
+        let mut edge_pending = Vec::new();
+        let mut terminal = None;
+        for event in events {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut accumulated,
+                &mut edge_pending,
+            );
+            if let Some(outcome) = durable_run_terminal_from_event(&event)
+                .expect("persisted recovery terminal must be readable by the CLI")
+            {
+                assert!(terminal.replace(outcome).is_none());
+            }
+        }
+        (
+            terminal.expect("recovery must replay a terminal"),
+            accumulated,
+        )
+    }
+
     #[tokio::test]
     async fn recover_active_runtime_orphan_uses_crash_semantics_without_user_marker() {
         let engine = test_engine();
@@ -12036,10 +12076,33 @@ mod tests {
 
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].status, STATUS_FAILED);
-        let terminal = recovered[0].events.last().unwrap();
-        assert_eq!(terminal["data"]["source"], "crash_recovery");
-        assert_eq!(terminal["data"]["error_code"], "crash_recovery");
-        assert!(terminal["data"].get("cancellation_origin").is_none());
+        let run = engine
+            .load_run("user-1", "run-runtime-orphan")
+            .await
+            .unwrap()
+            .unwrap();
+        let (terminal, accumulated) = replay_recovered_run_terminal(&run);
+        assert_eq!(
+            terminal.status,
+            astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed
+        );
+        assert_eq!(terminal.owner_generation, Some(run.run_generation));
+        assert_eq!(accumulated.error_kind, Some(astra_core::ErrorKind::Unknown));
+        assert_eq!(accumulated.error_code.as_deref(), Some("crash_recovery"));
+        assert_eq!(
+            accumulated.error_message.as_deref(),
+            Some(RECOVERED_RUN_MESSAGE)
+        );
+        assert!(
+            run.events.last().unwrap()["data"]
+                .get("cancellation_origin")
+                .is_none()
+        );
+        assert!(engine.recover_active_runs().await.unwrap().is_empty());
+        engine
+            .start_run("after-crash-recovery", "user-1", "sess-runtime-orphan")
+            .await
+            .expect("crash recovery must release the session execution slot");
     }
 
     #[tokio::test]
@@ -12090,6 +12153,17 @@ mod tests {
             child.events.last().unwrap()["data"]["cancellation_origin"],
             "user"
         );
+        let child = engine
+            .load_run("user-1", "recovery-child")
+            .await
+            .unwrap()
+            .unwrap();
+        let (terminal, _) = replay_recovered_run_terminal(&child);
+        assert_eq!(
+            terminal.status,
+            astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Cancelled
+        );
+        assert_eq!(terminal.owner_generation, Some(child.run_generation));
     }
 
     #[tokio::test]

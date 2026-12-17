@@ -17,6 +17,7 @@ const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 pub(crate) struct TextArea {
     text: String,
     cursor_pos: usize,
+    paste_anchor: Option<usize>,
     preferred_col: Option<usize>,
     wrap_cache: RefCell<Option<WrapCache>>,
     kill_buffer: String,
@@ -35,6 +36,7 @@ impl TextArea {
         Self {
             text: String::new(),
             cursor_pos: 0,
+            paste_anchor: None,
             preferred_col: None,
             wrap_cache: RefCell::new(None),
             kill_buffer: String::new(),
@@ -53,6 +55,7 @@ impl TextArea {
 
     pub fn clear(&mut self) {
         self.text.clear();
+        self.paste_anchor = None;
         self.cursor_pos = 0;
         self.preferred_col = None;
         self.paste_burst.reset_preserving_enter_guard();
@@ -61,6 +64,7 @@ impl TextArea {
 
     pub fn set_text(&mut self, text: &str) {
         self.text = text.to_string();
+        self.paste_anchor = None;
         self.cursor_pos = self.text.len();
         self.preferred_col = None;
         self.paste_burst.reset_preserving_enter_guard();
@@ -372,11 +376,19 @@ impl TextArea {
 
     // ─── Text mutation ──────────────────────────────────────────────────
 
+    /// Keep a deferred paste before subsequent input at the same position.
+    pub(super) fn mark_paste_position(&mut self) {
+        self.flush_pending_paste();
+        self.paste_burst.release_focus();
+        self.paste_anchor = Some(self.cursor_pos);
+    }
+
+    pub(super) fn take_paste_position(&mut self) -> Option<usize> {
+        self.paste_anchor.take()
+    }
+
     fn insert_char(&mut self, c: char) {
-        self.text.insert(self.cursor_pos, c);
-        self.cursor_pos += c.len_utf8();
-        self.preferred_col = None;
-        self.invalidate_wrap();
+        self.insert_str_raw(c.encode_utf8(&mut [0; 4]));
     }
 
     pub(super) fn insert_str(&mut self, s: &str) {
@@ -388,8 +400,19 @@ impl TextArea {
     }
 
     fn insert_str_raw(&mut self, s: &str) {
-        self.text.insert_str(self.cursor_pos, s);
-        self.cursor_pos += s.len();
+        self.insert_at(self.cursor_pos, s);
+    }
+
+    pub(super) fn insert_at(&mut self, position: usize, s: &str) {
+        self.text.insert_str(position, s);
+        if let Some(anchor) = &mut self.paste_anchor
+            && position < *anchor
+        {
+            *anchor += s.len();
+        }
+        if position <= self.cursor_pos {
+            self.cursor_pos += s.len();
+        }
         self.preferred_col = None;
         self.invalidate_wrap();
     }
@@ -412,6 +435,9 @@ impl TextArea {
 
     fn delete_range(&mut self, range: Range<usize>) {
         self.cursor_pos = range.start;
+        if let Some(anchor) = &mut self.paste_anchor {
+            *anchor -= anchor.saturating_sub(range.start).min(range.len());
+        }
         self.text.drain(range);
         self.preferred_col = None;
         self.invalidate_wrap();
@@ -426,10 +452,7 @@ impl TextArea {
             return;
         }
         self.kill_buffer = self.text[line_start..self.cursor_pos].to_string();
-        self.text.drain(line_start..self.cursor_pos);
-        self.cursor_pos = line_start;
-        self.preferred_col = None;
-        self.invalidate_wrap();
+        self.delete_range(line_start..self.cursor_pos);
     }
 
     fn kill_to_end_of_line(&mut self) {
@@ -438,16 +461,14 @@ impl TextArea {
             .map(|i| self.cursor_pos + i)
             .unwrap_or(self.text.len());
 
-        if line_end == self.cursor_pos && self.cursor_pos < self.text.len() {
-            // At EOL: kill the newline
-            self.kill_buffer = self.text[self.cursor_pos..self.cursor_pos + 1].to_string();
-            self.text.drain(self.cursor_pos..self.cursor_pos + 1);
+        // At EOL kill the newline as well.
+        let end = if line_end == self.cursor_pos && line_end < self.text.len() {
+            line_end + 1
         } else {
-            self.kill_buffer = self.text[self.cursor_pos..line_end].to_string();
-            self.text.drain(self.cursor_pos..line_end);
-        }
-        self.preferred_col = None;
-        self.invalidate_wrap();
+            line_end
+        };
+        self.kill_buffer = self.text[self.cursor_pos..end].to_string();
+        self.delete_range(self.cursor_pos..end);
     }
 
     fn yank(&mut self) {
@@ -464,10 +485,7 @@ impl TextArea {
         }
         let target = self.beginning_of_previous_word();
         self.kill_buffer = self.text[target..self.cursor_pos].to_string();
-        self.text.drain(target..self.cursor_pos);
-        self.cursor_pos = target;
-        self.preferred_col = None;
-        self.invalidate_wrap();
+        self.delete_range(target..self.cursor_pos);
     }
 
     // ─── Cursor movement ────────────────────────────────────────────────
@@ -654,7 +672,7 @@ impl TextArea {
         0
     }
 
-    /// Move within an editor without changing the composer's history keys.
+    /// Move the caret to an adjacent displayed row, preserving its preferred column.
     pub(super) fn move_vertical(&mut self, down: bool, width: u16) {
         let width = width.max(1);
         let lines = self.wrapped_lines(width);

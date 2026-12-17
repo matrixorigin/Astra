@@ -218,8 +218,7 @@ pub(crate) enum SlashBackgroundRead {
         api: astra_thin_client::ThinClient,
         auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
         owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
-        memory_id: String,
-        reason: Option<String>,
+        args: crate::cli::cli_config::cli_args::MemoryForgetArgs,
     },
     Mcp {
         manager: McpManagerHandle,
@@ -239,6 +238,7 @@ pub(crate) enum SlashBackgroundRead {
         auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
         owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
         request: astra_server_types::CompactSessionRequest,
+        journal: Option<Box<astra_services::session_journal::JournalWriter>>,
         session_id: String,
         attachment_epoch: u64,
     },
@@ -1018,6 +1018,13 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 auth: Box::new(auth),
                 owner: Box::new(owner),
                 request,
+                journal: ctx
+                    .state
+                    .journal
+                    .as_ref()
+                    .filter(|writer| writer.session_id() == session_id)
+                    .cloned()
+                    .map(Box::new),
                 session_id,
                 attachment_epoch: ctx.state.session_attachment_epoch,
             })
@@ -1025,10 +1032,16 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
         // ── Session display name ─────────────────────────────────────
         "/rename" => {
+            let has_session = ctx.state.session_id.is_some();
             match crate::cli::slash::slash_session::rename_session(ctx.state, args) {
                 Ok(name) => {
                     crate::tui::terminal::set_session_title(Some(&name));
-                    ctx.show_response(format!("Renamed session to {name}"));
+                    let message = if has_session {
+                        format!("Renamed session to {name}")
+                    } else {
+                        format!("Named new session {name}")
+                    };
+                    ctx.show_response(message);
                 }
                 Err(error) => ctx.show_error(error),
             }
@@ -1095,7 +1108,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             match sub {
                 "status" if rest == "details" => {
                     ctx.chat_widget
-                        .commit_system(tool_delivery_details_cell(ctx.state));
+                        .commit_system(last_turn_details_cell(ctx.state));
                     SlashResult::Handled
                 }
                 "history" => match resolve_session_arg(ctx, rest) {
@@ -1191,7 +1204,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         }
         // ── /memory ─────────────────────────────────────────────────────
         "/memory" => match memory_command_route(args) {
-            Ok(MemoryCommandRoute::Forget { memory_id, reason }) => {
+            Ok(MemoryCommandRoute::Forget(args)) => {
                 let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
                 let Some(auth) = crate::cli::session::session_runtime::capture_presented_auth(
                     ctx.profile,
@@ -1200,13 +1213,12 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     ctx.show_error("Sign in with /login to delete a memory.".into());
                     return SlashResult::Handled;
                 };
-                ctx.show_response(format!("Deleting memory {memory_id}…"));
+                ctx.show_response(format!("Deleting memory {}…", args.memory_id));
                 SlashResult::background_read(SlashBackgroundRead::MemoryForget {
                     api: ctx.api.clone().without_bearer_provider(),
                     auth: Box::new(auth),
                     owner: Box::new(owner),
-                    memory_id,
-                    reason,
+                    args,
                 })
             }
 
@@ -1470,17 +1482,77 @@ fn resume_session_id(args: &str) -> Result<Option<&str>, String> {
     Ok(Some(session_id))
 }
 
-/// Interpret typed view intent; root admission still owns execution authority.
-/// Apply display/composer actions without borrowing an executing session.
+pub(super) fn memory_picker(title: &str, action: Option<&str>) -> ListSelectionView {
+    let mut items = Vec::new();
+    let mut results = Vec::new();
+    let mut add = |name: &str, hint: &str, command: String| {
+        items.push(SelectionItem {
+            name: name.into(),
+            description: Some(hint.into()),
+            is_current: false,
+        });
+        results.push(ViewResult::InsertCommand(command));
+    };
+    if action.is_none() {
+        add(
+            "Search",
+            "Find saved memories by topic",
+            "/memory search".into(),
+        );
+        add(
+            "Organize this chat",
+            "Ask Astra to save or correct lasting facts",
+            "/memory organize".into(),
+        );
+        add("All memories", "Browse every type", "/memory list".into());
+    }
+    for &kind in astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES {
+        let hint = match kind {
+            "profile" => "Your preferences and defaults",
+            "semantic" => "Facts and project decisions",
+            "procedural" => "Workflows and conventions",
+            "episodic" => "Past events and outcomes",
+            "working" => "Session notes",
+            _ => "",
+        };
+        add(
+            kind,
+            hint,
+            format!("/memory {} --type {kind}", action.unwrap_or("list")),
+        );
+    }
+    ListSelectionView::new(items, Some(title.into()))
+        .with_command("/memory")
+        .with_results(results)
+        .with_footer_hint("↑↓ select · Enter fill command · Esc cancel · Type to filter")
+}
+
 pub(crate) fn memory_detail_view(
     memory: &serde_json::Value,
     parent: Option<&str>,
 ) -> crate::tui::bottom_pane::info_view::InfoView {
-    let view = crate::tui::bottom_pane::info_view::InfoView::from_plain(
-        "Memory detail",
-        crate::cli::slash::slash_memory::memory_detail_lines(memory),
-    )
-    .with_command("/memory show");
+    use ratatui::{
+        style::Style,
+        text::{Line, Span},
+    };
+    let theme = crate::tui::theme::current();
+    use crate::cli::slash::slash_memory::{memory_body, memory_metadata};
+    let mut body: Vec<_> = memory_body(memory)
+        .map(|line| Line::styled(line, Style::default().fg(theme.fg)))
+        .collect();
+    body.push(Line::default());
+    for (label, value) in memory_metadata(memory) {
+        body.push(Line::from(vec![
+            Span::styled(format!("{label}: "), Style::default().fg(theme.accent)),
+            Span::styled(value, Style::default().fg(theme.dim)),
+        ]));
+    }
+    let view = crate::tui::bottom_pane::info_view::InfoView::new("Memory detail".into(), body)
+        .with_command("/memory show");
+    let view = match crate::cli::slash::slash_memory::memory_result_id(memory) {
+        Some(id) => view.with_memory_id(id),
+        _ => view,
+    };
     match parent {
         Some(parent) => view.with_reopen(parent),
         None => view,
@@ -1489,6 +1561,9 @@ pub(crate) fn memory_detail_view(
 
 pub(crate) fn handle_display_view_result(result: ViewResult, bottom_pane: &mut BottomPane) {
     match result {
+        ViewResult::MemoryActions => {
+            bottom_pane.push_view(Box::new(memory_picker("Memory · Actions and types", None)))
+        }
         ViewResult::Memory(memory) => {
             bottom_pane.push_view(Box::new(memory_detail_view(
                 &memory.memory,
@@ -1565,7 +1640,9 @@ pub(crate) fn handle_view_result(
         ViewResult::PermissionConfirmation {
             confirmed: false, ..
         } => {}
-        result @ (ViewResult::Memory(_) | ViewResult::InsertCommand(_)) => {
+        result @ (ViewResult::Memory(_)
+        | ViewResult::MemoryActions
+        | ViewResult::InsertCommand(_)) => {
             handle_display_view_result(result, bottom_pane);
         }
         // These results have async or state-transition handling in the event
@@ -3018,10 +3095,7 @@ enum MemoryCommandRoute {
     List(crate::cli::cli_config::cli_args::MemoryListArgs),
     Search(crate::cli::cli_config::cli_args::MemorySearchArgs),
     Show(String),
-    Forget {
-        memory_id: String,
-        reason: Option<String>,
-    },
+    Forget(crate::cli::cli_config::cli_args::MemoryForgetArgs),
     Health,
     Unsupported,
 }
@@ -3208,10 +3282,7 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
                     Some(MemorySubcommand::Show(args)) => {
                         Ok(MemoryCommandRoute::Show(args.memory_id))
                     }
-                    Some(MemorySubcommand::Forget(args)) => Ok(MemoryCommandRoute::Forget {
-                        memory_id: args.memory_id,
-                        reason: args.reason,
-                    }),
+                    Some(MemorySubcommand::Forget(args)) => Ok(MemoryCommandRoute::Forget(args)),
                     _ => unreachable!("parsed a memory command"),
                 },
                 _ => unreachable!("parsed a memory list command"),
@@ -4354,7 +4425,20 @@ pub(super) fn dispatch_panel(
                 }
             }
         }
+        // Run as a regular turn after the current one settles.
+        "/memory" if args == "organize" => return None,
         "/memory" => {
+            let (action, rest) = split_sub(args.trim());
+            if matches!(
+                (action, rest),
+                ("list", "--type" | "type") | ("search", "--type")
+            ) {
+                ctx.bottom_pane.push_view(Box::new(memory_picker(
+                    "Memory · Choose a type",
+                    Some(action),
+                )));
+                return Some(SlashResult::Handled);
+            }
             let route = match memory_command_route(args) {
                 Ok(route) => route,
                 Err(message) => {
@@ -4367,7 +4451,7 @@ pub(super) fn dispatch_panel(
                     ctx.show_error("Use /memory to browse saved memories or /memory search [--type profile] <query> to find one.".into());
                     SlashResult::Handled
                 }
-                MemoryCommandRoute::Forget { .. } => return None,
+                MemoryCommandRoute::Forget(_) => return None,
                 MemoryCommandRoute::Health => {
                     ctx.account_read(|read| SlashBackgroundRead::Memory {
                         read,
@@ -4431,15 +4515,27 @@ impl SessionHubSnapshot {
     }
 }
 
-pub(super) fn requests_tool_delivery_details(text: &str) -> bool {
+pub(super) fn requests_last_turn_details(text: &str) -> bool {
     let (command, args) = resolved_slash(text);
     command == "/session" && args.split_whitespace().eq(["status", "details"])
 }
 
-pub(super) fn tool_delivery_details_cell(state: &SessionState) -> SystemCell {
-    match crate::cli::turn::turn_failure_reporting::last_tool_delivery_details(state) {
-        Some(details) => SystemCell::response(format!("Last tool delivery\n{details}")),
-        None => SystemCell::info("The last turn has no tool delivery details on this device."),
+pub(super) fn last_turn_details_cell(state: &SessionState) -> SystemCell {
+    use crate::cli::turn::turn_failure_reporting::{
+        last_provider_details, last_tool_delivery_details,
+    };
+    let details = [
+        last_provider_details(state),
+        last_tool_delivery_details(state).map(|text| format!("Last tool delivery\n{text}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    if details.is_empty() {
+        SystemCell::info("No model or tool diagnostics for the last turn on this device.")
+    } else {
+        SystemCell::response(details)
     }
 }
 
@@ -4782,6 +4878,23 @@ fn parse_slash(text: &str) -> (&str, &str) {
     split_sub(text)
 }
 
+pub(super) fn is_memory_organization(text: &str) -> bool {
+    resolved_slash(text) == ("/memory", "organize")
+}
+
+pub(super) fn check_memory_organization(state: &SessionState) -> Result<(), &'static str> {
+    if !state.runtime_config.memory.enabled {
+        return Err("Memory is off. Enable memory in /config before organizing.");
+    }
+    if state.session_id.as_deref().is_none_or(str::is_empty) {
+        return Err("Start or resume a conversation before organizing its memories.");
+    }
+    if state.plan_mode_active() {
+        return Err("Leave Plan mode before organizing memories.");
+    }
+    Ok(())
+}
+
 /// Active controls accept the same unique root prefixes as idle dispatch.
 /// Keep literal, ambiguous and conversational text out of the control path.
 pub(super) fn resolved_slash(text: &str) -> (&str, &str) {
@@ -5107,10 +5220,11 @@ mod routing_tests {
         BackgroundTasksCommandRoute, CONTEXT_USAGE_MESSAGE, ConfigCommandRoute, HelpCommandRoute,
         HistoryCommandRoute, MODEL_PICKER_FOOTER_HINT, MODEL_THINKING_PICKER_FOOTER_HINT,
         MemoryCommandRoute, SkillCommandRoute, WorkCommandRoute, background_tasks_command_route,
-        config_command_route, context_breakdown_for_panel, context_dump_argument,
-        explain_command_for_command, explain_mode_for_command, help_command_route,
-        history_command_route, is_compact_command, is_model_picker_request,
-        keyboard_shortcut_pairs, memory_command_route, skill_command_route, work_command_route,
+        check_memory_organization, config_command_route, context_breakdown_for_panel,
+        context_dump_argument, explain_command_for_command, explain_mode_for_command,
+        help_command_route, history_command_route, is_compact_command, is_memory_organization,
+        is_model_picker_request, keyboard_shortcut_pairs, memory_command_route,
+        skill_command_route, work_command_route,
     };
     use crate::cli::command_registry;
     use crate::cli::session::session_state::{ExplainMode, SessionState};
@@ -5548,6 +5662,33 @@ mod routing_tests {
     }
 
     #[test]
+    fn memory_organization_requires_an_enabled_bound_chat_outside_plan_mode() {
+        assert!(is_memory_organization(" /memory  organize "));
+        for other in [
+            "//memory organize",
+            "/memory organize extra",
+            "/memory",
+            "/memory search organize",
+        ] {
+            assert!(!is_memory_organization(other));
+        }
+        let mut state = SessionState::default();
+        state.runtime_config.memory.enabled = true;
+        assert!(check_memory_organization(&state).is_err());
+        state.set_session_id("chat");
+        assert_eq!(check_memory_organization(&state), Ok(()));
+        state.runtime_config.memory.enabled = false;
+        assert!(
+            check_memory_organization(&state)
+                .unwrap_err()
+                .contains("/config")
+        );
+        state.runtime_config.memory.enabled = true;
+        crate::cli::slash::slash_plan::ensure_local_plan_mode(&mut state, "plan");
+        assert!(check_memory_organization(&state).is_err());
+    }
+
+    #[test]
     fn memory_route_keeps_discovery_actions_native_and_marks_the_rest_unsupported() {
         for args in ["", "list", "ls"] {
             assert_eq!(
@@ -5568,6 +5709,11 @@ mod routing_tests {
             })
         );
         assert!(memory_command_route("list --limit 0").is_err());
+        assert!(
+            memory_command_route("list --type bad")
+                .unwrap_err()
+                .contains("procedural")
+        );
         assert_eq!(
             memory_command_route("search auth preferences"),
             Ok(MemoryCommandRoute::Search(
@@ -5587,11 +5733,14 @@ mod routing_tests {
             Ok(MemoryCommandRoute::Show("mem_123".into()))
         );
         assert_eq!(
-            memory_command_route("forget mem_123 --reason 'no longer true'"),
-            Ok(MemoryCommandRoute::Forget {
-                memory_id: "mem_123".into(),
-                reason: Some("no longer true".into()),
-            })
+            memory_command_route("forget mem_123 --reason 'no longer true' --if-session-id case"),
+            Ok(MemoryCommandRoute::Forget(
+                crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "mem_123".into(),
+                    reason: Some("no longer true".into()),
+                    if_session_id: Some("case".into()),
+                }
+            ))
         );
         assert!(memory_command_route("forget").is_err());
         assert_eq!(
@@ -7181,7 +7330,9 @@ mod model_catalog_loading_tests {
         // The already-bound operation below can still finish with that owner.
         assert!(matches!(
             fetch_admitted_model_catalog(&api, &AdmittedAuth::Owner(owner.clone())).await,
-            Err(ModelCatalogError::NotAuthenticated)
+            Err(ModelCatalogError::Credential(
+                astra_credentials::native::AccessMiss::AccountChanged
+            ))
         ));
         assert!(server.received_requests().await.unwrap().is_empty());
 
@@ -7649,6 +7800,7 @@ mod session_hub_tests {
         ));
         for command in [
             "/memory forget stored-id",
+            "/memory organize",
             "/work start goal",
             "/resume session-2",
             "/session history",

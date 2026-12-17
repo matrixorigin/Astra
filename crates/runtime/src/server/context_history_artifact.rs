@@ -11,6 +11,121 @@ use serde_json::Value;
 
 pub(crate) const SOURCE_HISTORY_BYTES: u64 = astra_turn_types::MAX_CONTEXT_HISTORY_BYTES as u64;
 
+/// A manifest is sufficient only while it still covers the removed prefix.
+/// Otherwise capture the public conversation, including the live tail that
+/// earlier duplicate references can point into.
+pub(crate) struct HistorySource {
+    pub handle: String,
+    pub snapshot: Option<(String, ContextHistoryArtifactV1)>,
+}
+
+pub(crate) fn prepare_source(
+    state: &crate::turn::agentic_loop::host::AgenticLoopState,
+    permit: &crate::turn::canonical_commit::CanonicalRewritePermit,
+    head: Option<&astra_turn_types::SessionContextHeadV1>,
+    count: usize,
+) -> Option<HistorySource> {
+    let session = state.current_session_id.as_deref()?;
+    let proof = state.canonical_rewrite_proof()?;
+    if let Some(head) = head
+        && let Some(len) = proof.unchanged_durable_prefix(permit)
+        && count <= len
+        && head.key.session_id == session
+        && head.latest_manifest_root == proof.base_manifest_root()
+        && head.total_canonical_bytes <= SOURCE_HISTORY_BYTES
+        && let Ok((_, transcript)) = project_public_history(state.messages.get(..len)?)
+        && transcript.len() <= astra_turn_types::MAX_CONTEXT_HISTORY_BYTES
+    {
+        return Some(HistorySource {
+            handle: format!(
+                "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{CONTEXT_HISTORY_MANIFEST_ID_PREFIX}{}",
+                head.latest_manifest_root
+            ),
+            snapshot: None,
+        });
+    }
+    let (size, transcript) = project_public_history(&state.messages).ok()?;
+    let history =
+        ContextHistoryArtifactV1::new(session, state.current_run_id.as_deref()?, size, transcript)
+            .ok()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    Some(HistorySource {
+        handle: format!("{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{id}"),
+        snapshot: Some((id, history)),
+    })
+}
+
+const SHORT_REF: &str = "ref-";
+
+fn short_ref(handle: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(handle.as_bytes()));
+    format!(
+        "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{SHORT_REF}{:.16}",
+        digest
+    )
+}
+
+// Only typed summaries in the current conversation supply bindings. Never
+// search user text, tool output, or storage for a plausible match.
+fn summary_handles(history: &[Value]) -> impl Iterator<Item = &str> {
+    use astra_turn_core::cloud::history_summary::{
+        context_history_artifact_handles, history_summary_text,
+    };
+    history
+        .iter()
+        .filter_map(history_summary_text)
+        .flat_map(context_history_artifact_handles)
+}
+
+/// Shorten only the disposable request view. Request-local summaries can
+/// contain links not present in canonical history; leave those links intact.
+pub(crate) fn project_history_refs(view: &mut [Value], history: &[Value]) {
+    use astra_turn_core::cloud::history_summary::{
+        context_history_artifact_links, history_summary_text,
+    };
+    let handles = std::cell::LazyCell::new(|| {
+        summary_handles(history).collect::<std::collections::HashSet<_>>()
+    });
+    for message in view {
+        let Some(text) = history_summary_text(message) else {
+            continue;
+        };
+        let mut projected = String::new();
+        let mut cursor = 0;
+        for (start, handle) in context_history_artifact_links(text) {
+            if !handles.contains(handle) {
+                continue;
+            }
+            projected.push_str(&text[cursor..start]);
+            projected.push_str(&short_ref(handle));
+            cursor = start + handle.len();
+        }
+        if cursor > 0 {
+            projected.push_str(&text[cursor..]);
+            message["content"] = Value::String(projected);
+        }
+    }
+}
+
+pub(crate) fn expand_history_ref(args: &mut Value, history: &[Value]) {
+    let Some(reference) = args.get("artifact").and_then(Value::as_str) else {
+        return;
+    };
+    if !reference
+        .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+        .is_some_and(|id| id.starts_with(SHORT_REF))
+    {
+        return;
+    }
+    let mut matches = summary_handles(history).filter(|handle| short_ref(handle) == reference);
+    if let Some(handle) = matches.next()
+        && matches.all(|other| other == handle)
+    {
+        args["artifact"] = Value::String(handle.to_owned());
+    }
+}
+
 pub(crate) fn manifest_history_root(handle: &str) -> Option<&str> {
     handle
         .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)?
@@ -18,8 +133,24 @@ pub(crate) fn manifest_history_root(handle: &str) -> Option<&str> {
 }
 
 pub(crate) fn project_public_history(messages: &[Value]) -> Result<(usize, String), String> {
-    let public = crate::turn::llm::model_origin::public_summary_history(messages)
+    let mut public = crate::turn::llm::model_origin::public_summary_history(messages)
         .map_err(|_| "Previous context contains invalid conversation evidence")?;
+    // Live advisory frames can dwarf the evidence and describe a different
+    // request. Keep the canonical transcript and summary input untouched.
+    public.retain_mut(|message| {
+        // Internal attribution belongs to the canonical ledger. In a text
+        // page it looks like a credential and triggers a spurious warning.
+        if message["role"] == "tool"
+            && message
+                .get(astra_turn_core::tool_result_storage::TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD)
+                .is_none()
+            && let Some(fields) = message.as_object_mut()
+        {
+            fields.remove(astra_turn_core::tool_result_storage::TOOL_RESULT_RUN_ID_FIELD);
+        }
+        !astra_turn_types::runtime_authority_kind(message)
+            .is_some_and(crate::turn::wire_assembly::is_advisory_snapshot_kind)
+    });
     let count = public.len();
     let transcript = serde_json::to_string(&public).map_err(|error| error.to_string())?;
     Ok((count, transcript))
@@ -33,6 +164,12 @@ pub(crate) async fn resolve_manifest_request(
 ) -> Result<String, String> {
     let handle = args["artifact"].as_str().ok_or("missing history handle")?;
     let root = manifest_history_root(handle).ok_or("invalid history handle")?;
+    if astra_turn_core::cloud::history_summary::context_history_artifact_handles(handle).next()
+        != Some(handle)
+        || root.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return Err("Malformed history link. Copy the complete artifact URI exactly from the summary or previous page.".into());
+    }
     let (offset, max_bytes) = artifact_window_arguments(args)?;
     let pool = pool.ok_or("Session history is unavailable")?;
     let key = crate::server::session::session_handlers::server_session_key(user_id, session_id);
@@ -41,12 +178,175 @@ pub(crate) async fn resolve_manifest_request(
         .await
         .map_err(|_| "Previous context is unavailable for this Session")?;
     let (_, transcript) = project_public_history(&history.messages)?;
-    let (window, total, next) = read_artifact_window(&transcript, offset, max_bytes)?;
-    let continuation = if next == total {
-        "Transcript complete.".into()
+    let page = history_window(handle, &transcript, args, offset, max_bytes)?;
+    if offset == 0
+        && args.get("find").is_none()
+        && transcript.len() > max_bytes.min(16 * 1024)
+        && let Some(tools) = snapshot_tools(&history.messages)
+    {
+        return Ok(format!(
+            "Tool calls in this snapshot (excluding linked history): {tools}\n{page}"
+        ));
+    }
+    Ok(page)
+}
+
+// The admitted manifest is already decoded. Give the model a bounded index
+// without fetching any linked snapshots or parsing large tool outputs again.
+fn snapshot_tools(messages: &[Value]) -> Option<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for message in messages.iter().filter(|m| m["role"] == "assistant") {
+        for call in message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = call["function"]["name"].as_str()?;
+            if name.is_empty()
+                || name.len() > 48
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            {
+                return None;
+            }
+            names.insert(name);
+            if names.len() > 8 {
+                return None;
+            }
+        }
+    }
+    (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// Inspect at most the first page of the serialized message array. Once a
+/// tool result is available, leave subsequent user turns for the next read.
+fn first_turn_end(prefix: &str) -> Option<(usize, &'static str)> {
+    let mut rest = prefix.strip_prefix('[')?;
+    let mut has_result = false;
+    loop {
+        let mut messages = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        // Keep the comma for the next page, even if that message is
+        // too large to identify its role within the current budget.
+        let boundary = prefix.len() - rest.len() - 1;
+        let message = match messages.next()? {
+            Ok(message) => message,
+            Err(error) if has_result && error.is_eof() => {
+                return Some((boundary, "The next message did not fit. "));
+            }
+            Err(_) => return None,
+        };
+        if has_result && astra_turn_types::is_human_user_message(&message) {
+            return Some((
+                boundary,
+                "End of this turn. This snapshot may predate later user messages. ",
+            ));
+        }
+        has_result |= astra_turn_types::tool_result_count(&message) > 0;
+        rest = rest[messages.byte_offset()..].strip_prefix(',')?;
+    }
+}
+
+fn history_window(
+    handle: &str,
+    transcript: &str,
+    args: &Value,
+    mut offset: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(needle) = astra_turn_core::tool_result_storage::artifact_find(args)? {
+        let remaining = transcript
+            .get(offset..)
+            .ok_or("Invalid UTF-8 history offset")?;
+        let Some(hit) = remaining.find(needle) else {
+            return Ok(format!(
+                "No literal match in this history artifact from byte {offset}."
+            ));
+        };
+        offset += hit;
+    }
+    // A large replay can immediately exhaust the window that triggered
+    // compaction. Keep the transcript intact and bound just this page.
+    let max_bytes = if args.get("find").is_some() && args.get("max_bytes").is_none() {
+        2048
     } else {
+        max_bytes.min(16 * 1024)
+    };
+    // A summary links backwards, whereas byte pagination moves forwards.
+    // Keep the first page focused on that choice before replaying newer logs.
+    let mut page_bytes = max_bytes;
+    let mut hint = "";
+    if args.get("find").is_none() {
+        let remaining = transcript
+            .get(offset..)
+            .ok_or("Invalid UTF-8 history offset")?;
+        if offset == 0 && remaining.len() > max_bytes {
+            let page = &remaining[..remaining.floor_char_boundary(max_bytes)];
+            (page_bytes, hint) = first_turn_end(page).unwrap_or((max_bytes, ""));
+        }
+        let lookahead = CONTEXT_HISTORY_ARTIFACT_URI_PREFIX.len()
+            + CONTEXT_HISTORY_MANIFEST_ID_PREFIX.len()
+            + 64;
+        let end = remaining.floor_char_boundary((max_bytes + lookahead).min(remaining.len()));
+        let prefix = &remaining[..end];
+        let mut links =
+            astra_turn_core::cloud::history_summary::context_history_artifact_links(prefix);
+        while let Some((start, link)) = links.next() {
+            if link == handle {
+                continue;
+            }
+            if start >= page_bytes {
+                break;
+            }
+            if start + link.len() > page_bytes {
+                if start == 0 {
+                    return Err(format!(
+                        "Increase max_bytes to at least {} to read this history link",
+                        link.len()
+                    ));
+                }
+                page_bytes = start;
+                hint = "";
+                break;
+            }
+            if offset == 0 || start == 0 {
+                // The transcript is JSON, so the footer newline is escaped.
+                // Keep both navigation choices together when the page allows.
+                let end = start + link.len();
+                (page_bytes, hint) = match links.next() {
+                    Some((next, earliest))
+                        if next + earliest.len() <= page_bytes
+                            && prefix[end..next].strip_prefix(r"\n")
+                                == Some(
+                                    astra_turn_core::cloud_summary::EARLIEST_LINK.trim_start(),
+                                ) =>
+                    {
+                        (
+                            next + earliest.len(),
+                            "For original evidence near the start, use Earliest linked history. For intermediate turns, use Recoverable history. The offset moves forward here. ",
+                        )
+                    }
+                    _ => (
+                        end,
+                        "For evidence behind a previous summary, use its history link. The offset moves forward here. ",
+                    ),
+                };
+                break;
+            }
+        }
+    }
+    let (window, total, next) = read_artifact_window(transcript, offset, page_bytes)?;
+    let continuation = if next == total {
+        "End of transcript.".into()
+    } else {
+        let search_hint = if args.get("question").is_some() && args.get("find").is_none() {
+            "History pages ignore question. Use find with exact text to skip unrelated pages. "
+        } else {
+            ""
+        };
         format!(
-            "Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
+            "{hint}{search_hint}Later content in this same snapshot: offset={next}, max_bytes={max_bytes}."
         )
     };
     Ok(format!(
@@ -96,6 +396,15 @@ pub(crate) async fn resolve_request(
         .get("artifact")
         .and_then(Value::as_str)
         .ok_or("context history artifact must be a string handle")?;
+    if handle
+        .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+        .is_some_and(|id| id.starts_with(SHORT_REF))
+    {
+        return Err(
+            "Unknown or ambiguous history reference. Use the exact link in the current summary."
+                .into(),
+        );
+    }
     let id = handle
         .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -118,16 +427,9 @@ pub(crate) async fn resolve_request(
     let history: ContextHistoryArtifactV1 = serde_json::from_value(record.content)
         .map_err(|e| format!("invalid context history artifact: {e}"))?;
     history.validate(session_id).map_err(str::to_owned)?;
-    let (window, total, next) = read_artifact_window(&history.transcript_json, offset, max_bytes)?;
-    let continuation = if next == total {
-        "Transcript complete.".into()
-    } else {
-        format!(
-            "Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
-        )
-    };
+    let page = history_window(handle, &history.transcript_json, args, offset, max_bytes)?;
     Ok(format!(
-        "<context-history-artifact>\nArtifact: {handle}\nSource run: {}\nMessages: {}\nBytes: [{offset}..{next}) of {total}\n\n{window}\n\n{continuation}\n</context-history-artifact>",
+        "<context-history-artifact>\nArtifact: {handle}\nSource run: {}\nMessages: {}\n{page}\n</context-history-artifact>",
         history.source_run_id, history.message_count
     ))
 }
@@ -137,6 +439,261 @@ mod tests {
     use super::*;
     use crate::server::explain_analyze_artifact::tests::MemoryStore;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn stale_short_refs_cannot_bind_to_quoted_or_request_only_history() {
+        use astra_turn_core::cloud::history_summary::history_summary_message;
+        let old = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
+            uuid::Uuid::new_v4()
+        );
+        let current = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
+            uuid::Uuid::new_v4()
+        );
+        let history = vec![
+            json!({"role":"user","content":old}),
+            json!({"role":"tool","content":old}),
+            history_summary_message(current.clone()),
+        ];
+        let mut view = history.clone();
+        view.push(history_summary_message(old.clone()));
+        project_history_refs(&mut view, &history);
+        assert_eq!(view[0..2], history[0..2]);
+        assert_eq!(view[2]["content"], short_ref(&current));
+        assert_eq!(view[3]["content"], old);
+        let mut args = json!({"artifact":short_ref(&old)});
+        expand_history_ref(&mut args, &history);
+        let error = resolve_request(None, "owner", "session", &args)
+            .await
+            .unwrap_err();
+        assert!(error.contains("current summary"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_manifest_link_reports_a_copy_error_before_storage_access() {
+        let link = |root: String| {
+            format!(
+                "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{CONTEXT_HISTORY_MANIFEST_ID_PREFIX}{root}"
+            )
+        };
+        for invalid in [link("a".repeat(62)), link("A".repeat(64))] {
+            let err =
+                resolve_manifest_request(None, "user", "session", &json!({"artifact": invalid}))
+                    .await
+                    .unwrap_err();
+            assert!(err.contains("Copy the complete artifact URI"));
+        }
+        assert_eq!(
+            resolve_manifest_request(
+                None,
+                "user",
+                "session",
+                &json!({"artifact": link("a".repeat(64))})
+            )
+            .await
+            .unwrap_err(),
+            "Session history is unavailable"
+        );
+    }
+
+    #[test]
+    fn public_history_keeps_tool_evidence_without_internal_attribution_or_advisory_frames() {
+        use crate::turn::wire_assembly::{
+            RuntimeAuthorityKind, required_append_only_runtime_authority_message,
+        };
+        let frame = |kind, text: &str| {
+            required_append_only_runtime_authority_message(
+                text,
+                kind,
+                astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let feedback = frame(
+            RuntimeAuthorityKind::RuntimeFeedbackSnapshot,
+            "old feedback",
+        );
+        let evidence = vec![
+            json!({"role":"user","content":feedback["content"]}),
+            frame(
+                RuntimeAuthorityKind::ActiveWorkAttemptStart,
+                "required control",
+            ),
+            json!({"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"original result"}),
+        ];
+        let mut history = evidence.clone();
+        astra_turn_core::tool_result_storage::mark_tool_result_run_id(
+            history.last_mut().unwrap(),
+            Some("run-history-1"),
+        )
+        .unwrap();
+        history.splice(
+            1..1,
+            [
+                feedback,
+                frame(
+                    RuntimeAuthorityKind::RuntimeContextSnapshot,
+                    &"stale ".repeat(2000),
+                ),
+            ],
+        );
+        let (count, transcript) = project_public_history(&history).unwrap();
+        assert_eq!(count, evidence.len());
+        assert_eq!(transcript, serde_json::to_string(&evidence).unwrap());
+        assert_eq!(
+            astra_turn_core::tool_result_storage::tool_result_run_id(history.last().unwrap()),
+            Some("run-history-1")
+        );
+        let page = history_window("current", &transcript, &json!({}), 0, 2048).unwrap();
+        use astra_turn_core::safety_middleware::sanitize_tool_output_for_llm;
+        assert_eq!(sanitize_tool_output_for_llm(&page).content, page);
+        assert!(page.contains("original result"));
+        let secret = "x".repeat(32);
+        let sensitive = page.replace(
+            "original result",
+            &format!("Authorization: Bearer {secret}"),
+        );
+        let filtered = sanitize_tool_output_for_llm(&sensitive);
+        assert!(filtered.credential_redactions > 0);
+        assert!(!filtered.content.contains(&secret));
+    }
+
+    #[test]
+    fn initial_history_read_keeps_the_receipt_without_loading_the_next_turn() {
+        let transcript = json!([
+            {"role":"user","content":"perform action"},
+            {"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]},
+            {"role":"tool","tool_call_id":"a","content":"中文 },{ receipt A"},
+            {"role":"tool","tool_call_id":"b","content":"receipt B"},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"inspect logs"},
+            {"role":"tool","content":"large log".repeat(920)}
+        ])
+        .to_string();
+        let large_request = transcript
+            .replace("large log", "")
+            .replace("inspect logs", &"inspect logs".repeat(800));
+        for (transcript, boundary) in [
+            (&transcript, "End of this turn"),
+            (&large_request, "The next message did not fit"),
+        ] {
+            let first = history_window(
+                "current",
+                transcript,
+                &json!({"question":"where is the receipt?"}),
+                0,
+                8192,
+            )
+            .unwrap();
+            assert!(first.contains(boundary));
+            assert!(!first.contains("introspect("));
+            assert!(first.contains("Use find with exact text"));
+            let page = first
+                .split_once("\n\n")
+                .unwrap()
+                .1
+                .rsplit_once("\n\n")
+                .unwrap()
+                .0;
+            assert!(
+                page.contains("receipt A") && page.contains("receipt B") && page.contains("done")
+            );
+            assert!(!page.contains("inspect logs"));
+            assert!(first.contains(&format!("offset={},", page.len())));
+            let next =
+                history_window("current", transcript, &json!({}), page.len(), 65536).unwrap();
+            let tail = next
+                .split_once("\n\n")
+                .unwrap()
+                .1
+                .rsplit_once("\n\n")
+                .unwrap()
+                .0;
+            assert_eq!(format!("{page}{tail}"), *transcript);
+        }
+        let hit = history_window(
+            "current",
+            &transcript,
+            &json!({"find":"inspect logs"}),
+            0,
+            128,
+        )
+        .unwrap();
+        assert!(hit.contains("inspect logs"));
+    }
+
+    #[test]
+    fn earlier_link_and_forward_page_do_not_replay_the_same_history() {
+        let older = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
+            uuid::Uuid::new_v4()
+        );
+        let earliest = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{CONTEXT_HISTORY_MANIFEST_ID_PREFIX}{}",
+            "a".repeat(64)
+        );
+        let recent = format!("Recoverable history: {older}");
+        let summary = format!(r"{recent}\nEarliest linked history: {earliest}");
+        let tight = history_window("current", &summary, &json!({}), 0, summary.len() - 1).unwrap();
+        assert!(tight.contains(&format!("offset={},", recent.len())));
+        assert!(!tight.contains("Earliest linked history"));
+        let transcript = format!("{summary} 新しいログ");
+        let split = format!("{}{older} tail", "x".repeat(8190));
+        let before = history_window("current", &split, &json!({}), 0, 8192).unwrap();
+        assert!(before.contains("offset=8190,"));
+        let error = history_window("current", &split, &json!({}), 8190, 8).unwrap_err();
+        assert!(error.contains(&format!("at least {}", older.len())));
+        let linked = history_window("current", &split, &json!({}), 8190, 8192).unwrap();
+        assert!(linked.contains(&older));
+        assert!(linked.contains("previous summary"));
+        let first = history_window("current", &transcript, &json!({}), 0, 8192).unwrap();
+        assert!(first.contains(&summary));
+        assert!(first.contains("use Earliest linked history"));
+        assert!(first.contains(&format!("offset={}", summary.len())));
+        assert!(!first.contains("新しいログ"));
+        let next = history_window("current", &transcript, &json!({}), summary.len(), 8192).unwrap();
+        assert!(next.contains(" 新しいログ"));
+        assert!(!next.contains(&older));
+    }
+
+    #[test]
+    fn snapshot_index_uses_only_actual_calls_and_never_reports_a_partial_list() {
+        let call =
+            |name: &str| json!({"role":"assistant","tool_calls":[{"function":{"name":name}}]});
+        let summary = json!({"role":"system","content":"previous bash output"});
+        assert_eq!(
+            snapshot_tools(&[summary, call("read_file"), call("read_file")]).as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            snapshot_tools(&[call("read_file"), call("bad\nname")]),
+            None
+        );
+        assert_eq!(
+            snapshot_tools(
+                &(0..9)
+                    .map(|i| call(&format!("tool{i}")))
+                    .collect::<Vec<_>>()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn oversized_history_reads_resume_at_the_last_complete_character() {
+        let text = format!("{}中receipt", "x".repeat(16 * 1024 - 1));
+        let hit = history_window("history", &text, &json!({"find":"xx"}), 0, 8192).unwrap();
+        assert!(hit.contains("offset=2048, max_bytes=2048"));
+        let first = history_window("history", &text, &json!({}), 0, 65536).unwrap();
+        assert!(first.contains("offset=16383, max_bytes=16384"));
+        assert!(!first.contains("receipt"));
+        let next = history_window("history", &text, &json!({}), 16383, 65536).unwrap();
+        assert!(next.contains("中receipt"));
+        assert!(next.contains("End of transcript."));
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
@@ -265,6 +822,23 @@ mod tests {
                     .is_err()
             );
         }
+        let mut search = json!({"artifact":short_ref(handle),"find":"中文","max_bytes":6});
+        expand_history_ref(&mut search, &restored);
+        let hit = resolve_request(Some(&store), "owner", "session", &search)
+            .await
+            .unwrap();
+        assert!(hit.contains("\n中文\n"));
+        assert!(!hit.contains("中文 history"));
+        assert!(
+            resolve_request(Some(&store), "other", "session", &search)
+                .await
+                .is_err()
+        );
+        assert!(
+            history_window(handle, &transcript, &json!({"find":"missing"}), 0, 64)
+                .unwrap()
+                .contains("No literal match")
+        );
         let prefix = json!({"artifact":args["artifact"],"max_bytes":10});
         let output = resolve_request(Some(&store), "owner", "session", &prefix)
             .await

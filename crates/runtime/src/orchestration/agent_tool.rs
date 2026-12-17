@@ -811,6 +811,15 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
             Err(error) => return rejected_delivery_message(error.to_string()).into(),
         };
 
+    if matches!(&payload, MessagePayload::Response { .. })
+        && !matches!(&target, MessageTarget::Direct { .. })
+    {
+        return rejected_agent_message(
+            "an answer needs one direct recipient; broadcast is unsupported",
+        )
+        .into();
+    }
+
     if matches!(&payload, MessagePayload::Request { .. })
         && capabilities.is_none_or(|capabilities| !capabilities.accepts_structured_requests)
     {
@@ -855,6 +864,14 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
     } else {
         None
     };
+    let answer = if let MessagePayload::Response { request_id, .. } = &message.payload {
+        match question_correlations.reserve_answer(run_id, &message, request_id) {
+            Ok(attempt) => Some(attempt),
+            Err(reason) => return rejected_agent_message(reason).into(),
+        }
+    } else {
+        None
+    };
     // Bound the evidence from the original envelope before transport takes
     // ownership, but grant accepted-send custody only after explicit success.
     let event = astra_messaging::agent_communication_event(
@@ -872,8 +889,12 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
                 | astra_messaging::types::MailboxError::Protocol(_)
                 | astra_messaging::types::MailboxError::DeliveryRejected(_)
         );
-        if message_type == "question" && definitely_rejected {
-            question_correlations.reject(run_id, &message_id);
+        if definitely_rejected {
+            if let Some(attempt) = &answer {
+                question_correlations.reject_answer(attempt);
+            } else if message_type == "question" {
+                question_correlations.reject(run_id, &message_id);
+            }
         }
         return (if definitely_rejected {
             rejected_delivery_message(error.to_string())
@@ -913,8 +934,12 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
             "The question is queued asynchronously. Continue independent work, or call agent action wait for bounded observation when the answer is needed. A send does not suspend or prevent completion; transport acceptance does not prove observation, and a response still in transit may not reach a finished run."
         );
     } else if message_type == "answer" {
-        result["instruction"] = json!(format!(
-            "The answer is queued, not applied or completed. {CHILD_OUTCOME_GUIDANCE}"
+        result["request_id"] = json!(request_id);
+        result["instruction"] = json!(concat!(
+            "Answer queued for this request_id. Do not resend it. For corrections, send a text follow-up with the same request_id. ",
+            "Delivery and completion are unconfirmed. ",
+            astra_tools::agent_parent_scope_guidance!(),
+            " If blocked, use agent(action='wait') for new messages or results. Report only observed results."
         ));
     }
     AgentToolOutcome {
@@ -3835,6 +3860,28 @@ pub(crate) mod tests {
             assert_eq!(receipt["status"], "rejected", "{receipt}");
             assert_eq!(receipt["executed"], false, "{receipt}");
             assert!(receiver.try_recv().is_none(), "{receipt}");
+        }
+        let mut answer =
+            json!({"to":"member","message_type":"answer","request_id":"q","message":"reply"});
+        for target in ["member", "*", "broadcast"] {
+            answer["to"] = json!(target);
+            let outcome = handle_agent_send_message_with_router_observed(
+                &answer,
+                &router,
+                "parent-run",
+                "lead",
+                &obligations,
+            )
+            .await;
+            let receipt: Value = serde_json::from_str(&outcome.output).unwrap();
+            if target == "member" {
+                assert_eq!(receipt["status"], "queued");
+                assert_eq!(receiver.try_recv().unwrap().id, receipt["message_id"]);
+            } else {
+                assert_eq!(receipt["executed"], false);
+                assert!(outcome.accepted_send.is_none());
+                assert!(receiver.try_recv().is_none());
+            }
         }
         let content = "界".repeat(3_000);
         let output = handle_agent_send_message_with_router(

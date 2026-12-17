@@ -196,7 +196,9 @@ fn classify_error_kind_outcome(
             ExecutionOutcome::Failure,
             Some(FailureCategory::NonProgress),
         ),
-        ErrorKind::Cancelled => (ExecutionOutcome::Failure, Some(FailureCategory::Unknown)),
+        ErrorKind::ProviderFailure | ErrorKind::Cancelled => {
+            (ExecutionOutcome::Failure, Some(FailureCategory::Unknown))
+        }
         ErrorKind::MissingModelSelection | ErrorKind::ToolUnavailable | ErrorKind::ToolBinding => {
             (ExecutionOutcome::Failure, Some(FailureCategory::Unknown))
         }
@@ -451,10 +453,6 @@ fn adjust_config_compensation_summary(path: Option<&str>) -> String {
     )
 }
 
-fn compress_context_compensation_summary() -> &'static str {
-    "prefer `rollback_session_state` with scope=`current_turn` to restore session-local compression state; manual compression journal markers remain append-only if you inspect the persisted journal later"
-}
-
 fn session_state_action_profile(
     category: ActionCategory,
     compensation_summary: impl Into<String>,
@@ -691,9 +689,10 @@ pub fn tool_action_profile(tool_name: &str, args: &Value) -> ActionCompensationP
             ActionCategory::Write,
             adjust_config_compensation_summary(string_arg(&normalized_args, "path")),
         ),
-        "compress_context" => session_state_action_profile(
+        "compress_context" => ActionCompensationProfile::manual(
+            true,
             ActionCategory::Write,
-            compress_context_compensation_summary(),
+            "Compaction changes active context. Consult the original transcript for earlier details.",
         ),
 
         "notebook_edit" => ActionCompensationProfile::compensated(
@@ -942,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn session_state_tools_use_session_rollback_compensation() {
+    fn session_state_tools_use_session_rollback_only_for_configuration() {
         let adjust = tool_action_profile(
             "adjust_config",
             &json!({"path": "memory.retrieval_top_k", "value": 6}),
@@ -962,21 +961,10 @@ mod tests {
                 .contains("rollback_session_state")
         );
 
-        let compress = tool_action_profile("compress_context", &json!({"turns": 4}));
-        assert!(compress.bounded);
-        assert_eq!(compress.category, ActionCategory::Write);
-        assert!(compress.reversible);
-        assert_eq!(
-            compress.compensation_kind,
-            Some(CompensationKind::RestoreSessionState)
-        );
-        assert!(
-            compress
-                .compensation_summary
-                .as_deref()
-                .unwrap_or_default()
-                .contains("session-local compression state")
-        );
+        let compact = tool_action_profile("compress_context", &json!({}));
+        assert_eq!(compact.category, ActionCategory::Write);
+        assert!(!compact.reversible);
+        assert_eq!(compact.compensation_kind, Some(CompensationKind::Manual));
     }
 
     #[test]

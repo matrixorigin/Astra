@@ -1,9 +1,25 @@
+use serde_json::Value;
+
 pub mod binding_resolution;
 pub(crate) mod cloud_workspace_provisioning;
 pub mod engine;
 pub(crate) mod handlers;
 pub mod lifecycle;
 pub(crate) mod workspace_provisioning;
+
+fn stamp_run_finished_owner_generation(events: &mut [Value], owner_generation: u64) {
+    for data in events.iter_mut().filter_map(|event| {
+        (event.get("event_type").and_then(Value::as_str) == Some("run_finished"))
+            .then(|| event.get_mut("data"))
+            .flatten()
+            .and_then(Value::as_object_mut)
+    }) {
+        data.insert(
+            "owner_generation".to_string(),
+            Value::from(owner_generation),
+        );
+    }
+}
 
 #[cfg(test)]
 pub(crate) async fn insert_active_run_session_fixture(
