@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("multi_cli_capacity_probe.py")
@@ -928,6 +929,45 @@ class CapacityProbeTests(unittest.TestCase):
         )
         self.assertEqual(summary["error_codes"], {"none": 1, "run_admission_timeout": 1})
         self.assertEqual(summary["failures_missing_error_code"], 1)
+
+    def test_main_rejects_prior_probe_output_before_bootstrap(self) -> None:
+        for name in (
+            "metrics.jsonl", "metrics-snapshots.prom", "requests.jsonl", "summary.json",
+            "registered-tokens.json",
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / name
+                previous = b'{"unix_ms":1,"metrics":{"astra_capacity_run_slots_total":1}}\n'
+                path.write_bytes(previous)
+                argv = ["--output-dir", tmp, "--model", "capacity-mock", "--require-metrics"]
+                if name == "registered-tokens.json":
+                    argv.append("--register-users")
+                stderr = io.StringIO()
+                with patch.object(probe, "bootstrap_tokens", return_value=[]) as bootstrap:
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertEqual(probe.main(argv), 1)
+                    bootstrap.assert_not_awaited()
+                self.assertIn("--output-dir", stderr.getvalue())
+                self.assertIn(name, stderr.getvalue())
+                self.assertEqual(list(Path(tmp).iterdir()), [path])
+                self.assertEqual(path.read_bytes(), previous)
+
+    def test_output_writer_preserves_other_files_and_rejects_competing_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            note = output / "notes.txt"
+            note.write_text("keep", encoding="utf-8")
+            writer = probe.OutputWriter(output)
+            try:
+                # Simulate two preflight checks finishing before either probe creates files.
+                with patch.object(Path, "exists", return_value=False):
+                    with self.assertRaisesRegex(probe.ProbeError, "--output-dir"):
+                        probe.OutputWriter(output).close()
+                writer.write_summary({"completed": 1})
+            finally:
+                writer.close()
+            self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(json.loads((output / "summary.json").read_text(encoding="utf-8")), {"completed": 1})
 
     def test_output_writer_keeps_jsonl_handles_open_until_closed(self) -> None:
         async def run(path: Path) -> probe.OutputWriter:

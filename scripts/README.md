@@ -123,6 +123,11 @@ Runs a stdlib-only concurrent `POST /chat/stream` SSE capacity probe for the
 100 CLI / 500 CLI rollout model. The probe records per-request JSONL, samples
 `/metrics`, and writes a summary under `tmp/capacity-probe/`.
 
+Use a fresh `--output-dir` for each run. The probe stops before sending requests
+if the directory already contains `requests.jsonl`, `metrics.jsonl`,
+`metrics-snapshots.prom`, `summary.json`, or (with `--register-users`)
+`registered-tokens.json`. Other files can stay in the directory.
+
 Use `--auth-token` or `--token-file` for existing users. Use `--register-users`
 only against a disposable environment; distinct user testing requires distinct
 real access tokens because the runtime derives ownership from auth, not from a
