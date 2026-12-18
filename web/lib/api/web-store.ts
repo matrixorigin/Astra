@@ -1096,6 +1096,7 @@ export async function queueDeferredRunInput(
     payload.options?.webSearch,
   );
   if (!chat.messages.some(message => message.id === userMessageId && message.role === "user")) {
+    const submittedBinding = storedRunBinding(chat);
     try {
       await client.sdk.submitRunInput(activeRunId, {
         idempotencyKey: deferredRunInputIdempotencyKey(
@@ -1109,12 +1110,16 @@ export async function queueDeferredRunInput(
         },
       });
     } catch (error) {
+      // The SDK reports terminal guidance races directly. Other 409s, such
+      // as an intent identity conflict, do not establish that the run ended.
       if (
-        error instanceof RuntimeClientError &&
-        error.status &&
-        [404, 409, 410].includes(error.status)
+        (error instanceof AstraApiError && error.status === 409 && error.code === "run_intent_run_terminal") ||
+        (error instanceof RuntimeClientError && error.status && [404, 409, 410].includes(error.status))
       ) {
-        chat.activeRun = undefined;
+        const current = findChat();
+        if (current && sameRunBinding(storedRunBinding(current), submittedBinding)) {
+          current.activeRun = undefined;
+        }
         throw new StaleDeferredRunError("The previous run is no longer active.");
       }
       throw error;
