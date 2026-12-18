@@ -3244,6 +3244,125 @@ async fn responses_transport_recovery_and_credential_fencing() {
 }
 
 #[test]
+fn responses_mixed_tool_results_plan_and_prepare_the_same_next_round() {
+    use crate::turn::wire_assembly::runtime_system_context_message;
+    use astra_core::model_wire::responses::CONTINUATION_KEY;
+    use astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+
+    let continuation = ResponseOutput {
+        items: vec![
+            json!({"type":"reasoning","summary":[],"encrypted_content":"private-canary"}),
+            json!({"type":"function_call","name":"introspect","call_id":"cloud"}),
+            json!({"type":"function_call","name":"bash","call_id":"edge"}),
+        ],
+        ..Default::default()
+    }
+    .continuation("scope", "model");
+    let assistant = json!({"role":"assistant", CONTINUATION_KEY:continuation,"tool_calls":[
+        {"id":"local-a", PROVIDER_TOOL_CALL_ID_FIELD:"cloud", "type":"function","function":{"name":"introspect","arguments":"{}"}},
+        {"id":"local-b", PROVIDER_TOOL_CALL_ID_FIELD:"edge", "type":"function","function":{"name":"bash","arguments":"{\"command\":\"rg\"}"}}
+    ]});
+    let mut history = vec![
+        json!({"role":"user","content":"inspect"}),
+        assistant,
+        json!({"role":"tool","tool_call_id":"local-a","content":"ok"}),
+        json!({"role":"tool","tool_call_id":"local-b","content":"exit 127: rg not found"}),
+        runtime_system_context_message("not a human turn", true).unwrap(),
+    ];
+    let plan = |messages: &[Value], model: &str| {
+        project_responses_input(messages, "openai", None, model, "scope", false)
+    };
+    let prepare_next = |messages: &[Value], model: &str| {
+        let call = LlmCall {
+            purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+            messages,
+            tools: &[],
+            cache_capability: None,
+            route: LlmExecutionRoute {
+                wire_model_name: Some(model),
+                ..test_responses_route()
+            },
+            max_output_tokens: Some(1024),
+            temperature: None,
+            thinking: &ThinkingConfig::ModelDefault,
+        };
+        prepare_streaming_call(call, RuntimeToolChoice::Auto).map(|prepared| {
+            let body: Value = serde_json::from_slice(&prepared.request.body).unwrap();
+            body["input"].clone()
+        })
+    };
+    for _ in 0..2 {
+        let input = prepare_next(&history, "model").unwrap();
+        assert_eq!(input, Value::Array(plan(&history, "model").unwrap()));
+        let outputs: Vec<_> = input
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        for (item, result) in outputs.into_iter().zip(&history[2..4]) {
+            let id = if result["tool_call_id"] == "local-a" {
+                "cloud"
+            } else {
+                "edge"
+            };
+            assert_eq!(item["call_id"], id);
+            assert_eq!(item["output"], result["content"]);
+        }
+        history.swap(2, 3);
+    }
+
+    let check = |messages: &[Value], model: &str, reason: &str| {
+        for failure in [
+            plan(messages, model).unwrap_err(),
+            prepare_next(messages, model).unwrap_err(),
+        ] {
+            assert_eq!(failure.kind, astra_core::ErrorKind::InvalidRequest);
+            let details: Value =
+                serde_json::from_str(failure.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["stage"], "active_continuation");
+            assert_eq!(details["reason"], reason);
+            assert!(
+                failure
+                    .to_string()
+                    .contains(&format!("[responses:active_continuation:{reason}]"))
+            );
+            for private in ["private-canary", "local-a", "exit 127", "command"] {
+                assert!(!failure.to_string().contains(private));
+                assert!(!details.to_string().contains(private));
+            }
+        }
+    };
+    let mut bad = history.clone();
+    bad.remove(3);
+    check(&bad, "model", "missing_result");
+    let mut bad = history.clone();
+    bad[3]["tool_call_id"] = json!("local-a");
+    check(&bad, "model", "duplicate_result");
+    bad[3]["tool_call_id"] = json!("edge");
+    check(&bad, "model", "unmatched_result");
+    let mut bad = history.clone();
+    bad[1]["tool_calls"][1]["id"] = json!("local-a");
+    check(&bad, "model", "duplicate_call_id");
+    let mut bad = history.clone();
+    bad[1]["tool_calls"][1][PROVIDER_TOOL_CALL_ID_FIELD] = json!("cloud");
+    check(&bad, "model", "duplicate_call_id");
+    check(&history, "changed-model", "scope_changed");
+
+    // Only a real human boundary makes this a previous turn. The old
+    // encrypted state stays off the new route; public tool pairs survive.
+    history.push(json!({"role":"user", "content":"continue"}));
+    let switched = prepare_next(&history, "changed-model").unwrap();
+    assert_eq!(
+        switched,
+        Value::Array(plan(&history, "changed-model").unwrap())
+    );
+    assert!(!switched.to_string().contains("private-canary"));
+    assert!(switched.to_string().contains("exit 127"));
+}
+
+#[test]
 fn responses_and_openai_share_runtime_role_projection() {
     use crate::turn::wire_assembly::{
         RuntimeAuthorityKind, required_runtime_preamble_message, runtime_system_context_message,

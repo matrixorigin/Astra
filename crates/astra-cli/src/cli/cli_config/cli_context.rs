@@ -1,3 +1,4 @@
+use crate::cli::permission_manager::PermissionMode;
 use std::path::{Path, PathBuf};
 
 pub(crate) const NO_TOOLS_POLICY_MARKER: &str = "__astra_internal_no_tools__";
@@ -11,8 +12,8 @@ pub(crate) struct CliContext {
     pub(crate) disallowed_tools: Vec<String>,
     pub(crate) add_dirs: Vec<PathBuf>,
     pub(crate) auto_approve: bool,
-    pub(crate) danger_full_access: bool,
-    pub(crate) permission_mode: Option<String>,
+    /// Validated local launch choice. Session and workspace data never set it.
+    pub(crate) permission_mode: Option<PermissionMode>,
     pub(crate) session_id: Option<String>,
     pub(crate) session_name: Option<String>,
 }
@@ -67,16 +68,14 @@ impl CliContext {
             disallowed_tools: resolve_tool_list(disallowed_tools, "ASTRA_CLI_DISALLOWED_TOOLS"),
             add_dirs: resolve_add_dirs(add_dirs),
             auto_approve,
-            danger_full_access: false,
             permission_mode: None,
             session_id,
             session_name,
         })
     }
 
-    pub(crate) fn with_permission_mode(mut self, permission_mode: Option<String>) -> Self {
-        self.permission_mode = permission_mode;
-        self
+    pub(crate) fn danger_full_access(&self) -> bool {
+        self.permission_mode == Some(PermissionMode::DangerFullAccess)
     }
 
     /// Called only by an explicit model flag or picker/clear action, never by a resolver.

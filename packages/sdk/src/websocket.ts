@@ -395,17 +395,24 @@ export class AstraWebSocket {
 
   /** Cancel the currently running agent run. */
   cancelRun(runId?: string): void {
-    this.send({ type: "cancel_run", ...(runId && { run_id: runId }) });
+    this.sendRunControl("cancel_run", runId);
   }
 
   /** Pause the currently running agent run. */
   pauseRun(runId?: string): void {
-    this.send({ type: "pause_run", ...(runId && { run_id: runId }) });
+    this.sendRunControl("pause_run", runId);
   }
 
   /** Resume a paused agent run. */
   resumeRun(runId?: string): void {
-    this.send({ type: "resume_run", ...(runId && { run_id: runId }) });
+    this.sendRunControl("resume_run", runId);
+  }
+
+  private sendRunControl(type: "cancel_run" | "pause_run" | "resume_run", runId?: string): void {
+    if (!this.isConnected) return;
+    const target = runId === undefined ? this.runId : runId;
+    if (!target?.trim()) throw new Error("runId is required");
+    this.send({ type, run_id: target });
   }
 
   /** Attach to an owned run; resolves when the server accepts lastIndex. */
@@ -477,6 +484,9 @@ export class AstraWebSocket {
   }
 
   private applyEvent(event: StreamEvent): boolean {
+    // A control acknowledgement for another run is observable but does not
+    // belong to the attached run's replay history.
+    if (event.type === "run_cancelled" && event.run_id !== this.runId) return true;
     // Track session/run state from events
     if (event.type === "session_info" && "session_id" in event) {
       this.sessionId = (event as { session_id: string }).session_id;

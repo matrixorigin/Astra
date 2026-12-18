@@ -21,6 +21,39 @@ struct CachedSkill {
     loaded: tokio::sync::OnceCell<LoadedSkill>,
 }
 
+// Local discovery reads the full front matter. A cold load may pick up
+// edited prose, but must not silently change what the caller authorized.
+// Hosted directories only advertise names and resolve the contract on use.
+fn matches_discovery(before: &SkillManifest, after: &SkillManifest) -> bool {
+    before.name == after.name
+        && before.source == after.source
+        && before.user_invocable == after.user_invocable
+        && (before.source != SkillSourceKind::Local
+            || (before.paths == after.paths
+                && before
+                    .aliases
+                    .iter()
+                    .all(|alias| after.aliases.contains(alias))
+                && before.arguments == after.arguments
+                && before.required_capabilities == after.required_capabilities
+                && before.dependencies == after.dependencies
+                && before.execution_context == after.execution_context
+                && before.execution_topology() == after.execution_topology()
+                && before.allowed_tools == after.allowed_tools
+                && before.max_tokens == after.max_tokens
+                && before.hooks == after.hooks
+                && before.trust_tier == after.trust_tier
+                && before.composition == after.composition
+                && before.input_schema == after.input_schema
+                && before.output_schema == after.output_schema
+                && before.success_criteria == after.success_criteria
+                && before.remote_url == after.remote_url
+                && before.forward_headers == after.forward_headers
+                && before.required_headers == after.required_headers
+                && before.agent_type == after.agent_type
+                && before.effort == after.effort))
+}
+
 /// One provider that could not participate in a discovery pass.
 ///
 /// Discovery is intentionally partial: a remote catalog outage must not erase
@@ -255,10 +288,7 @@ impl UnifiedSkillRegistry {
             .loaded
             .get_or_try_init(|| async {
                 let mut skill = entry.provider.load(&entry.manifest.name).await?;
-                if skill.manifest.name != entry.manifest.name
-                    || skill.manifest.source != entry.manifest.source
-                    || skill.manifest.user_invocable != entry.manifest.user_invocable
-                {
+                if !matches_discovery(&entry.manifest, &skill.manifest) {
                     return Err(SkillError::LoadFailed(format!(
                         "Skill '{}' changed since discovery. Refresh the catalog.",
                         entry.manifest.name
@@ -964,13 +994,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("review");
         std::fs::create_dir(&dir).unwrap();
-        let write = |public| {
-            std::fs::write(
-            dir.join("SKILL.md"),
-            format!("---\nname: review\nuser_invocable: {public}\ncomposition:\n  composable: true\n---\nPrivate body."),
-        ).unwrap()
+        let write = |settings: &str| {
+            std::fs::write(dir.join("SKILL.md"),
+                format!("---\nname: review\n{settings}\ncomposition:\n  composable: true\n---\nReview body."),
+            ).unwrap()
         };
-        write(true);
+        write("description: Original");
         let mut registry = UnifiedSkillRegistry::new();
         registry.add_provider(Box::new(
             astra_skills::providers::local::LocalSkillProvider::with_paths(vec![
@@ -978,9 +1007,23 @@ mod tests {
             ]),
         ));
         registry.discover_all().await.unwrap();
-        write(false);
-        assert!(registry.load("review").await.is_err());
-        assert!(registry.get_loaded_skill("review").is_none());
+        for settings in [
+            "context: fork",
+            "paths: ['src/**']",
+            "max_tokens: 100",
+            "allowed_tools: [bash]",
+            "user_invocable: false",
+        ] {
+            write(settings);
+            assert!(registry.load("review").await.is_err(), "{settings}");
+            assert!(registry.get_loaded_skill("review").is_none());
+        }
+        write("description: Updated");
+        assert_eq!(
+            registry.load("review").await.unwrap().manifest.description,
+            "Updated"
+        );
+        write("user_invocable: false");
         registry.discover_all().await.unwrap();
         let resolver = UnifiedSkillResolver::new(Arc::new(registry));
         use crate::turn::skill_tool::SkillResolver;

@@ -87,6 +87,24 @@ The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
 
+### Authorize Danger Full Access for a stdio turn
+
+Only enable this for clients trusted to run unrestricted commands as the
+local OS account. Both steps are required.
+
+1. Start the worker with `astra --dangerously-bypass-approvals-and-sandbox serve stdio`
+   or set the [user-level opt-in](#approval-and-sandbox-flags) before starting
+   `astra serve stdio`. Restart existing workers after changing the setting.
+2. Include `"permissionMode": "danger_full_access"` in the parameters of
+   each `turn/start` that needs this access.
+
+Without local authorization, or when the worker uses `--yes`, a Danger request
+fails before turn admission. If a turn omits `permissionMode`, the worker uses
+the ordinary user default, falling back to `auto` when there is no setting or
+the local selection is Danger. Each turn is independent. An explicit ordinary
+turn mode overrides the configured default. Workers started with `--yes` retain
+their existing `auto` behavior.
+
 ### Send guidance while a turn is running
 
 When `initialize` reports `capabilities.activeRunGuidance: true`, send
@@ -497,12 +515,48 @@ denials. The danger flag cannot be combined with an explicit
 resuming a session. Remove one option so the requested permission mode is
 unambiguous.
 
-A persisted DangerFullAccess mode does not renew this opt-in across processes.
-Resuming without the danger flag restores that session as `Auto`; pass the flag
-again to resume with DangerFullAccess. This restored-session behavior is
-separate from the explicit `--permission-mode` conflict check. Child agents do
-not inherit a parent's DangerFullAccess: each child invocation keeps its own
-permission mode as a ceiling on both approval and sandbox checks.
+Set a default in `~/.astra/settings.json` or in `settings.json` under an
+absolute `ASTRA_LOCAL_STATE_ROOT`. The `permission_mode` key accepts `auto`,
+`bypass`, `plan`, `accept_edits`, `prompt`, `deny` and `danger_full_access`.
+Use `astra permissions` to inspect the effective interactive default.
+A relative state root cannot supply or store `permission_mode`. If Astra
+reports a relative path, set `ASTRA_LOCAL_STATE_ROOT` to an absolute path or
+unset it to use the default user directory.
+
+```bash
+astra config set permission_mode deny
+astra permissions
+```
+
+Explicit CLI permission options take precedence over the user setting. The
+user setting takes precedence over the saved session mode. When switching
+sessions with `/resume`, Astra reapplies the launch choice even if the target
+session has no saved mode. With no selection, the existing defaults for each
+command apply. Invalid permission settings fail before chat startup. Use
+`astra config set permission_mode prompt` to repair an invalid value, or remove
+the key to restore the original defaults.
+
+**Review existing settings before upgrading.** A value saved by an older CLI
+takes effect at the next launch. This example grants local chat and interactive
+sessions unrestricted execution under the current OS account.
+
+```json
+{"permission_mode": "danger_full_access"}
+```
+
+Use a dedicated state root for a gateway that needs separate permissions.
+The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) also
+requires an explicit Danger request on every turn. Restart existing workers
+after changing the setting.
+
+Print mode (`--print`) is text-only. It disables tools, requires no approval
+channel and sends no Danger authorization, regardless of launch options,
+user defaults or saved session permissions.
+
+Project files, runtime `--settings` overlays and saved sessions cannot grant
+Danger. A saved Danger session resumes as `Auto` when no launch mode is
+selected. Child agents retain their own permission ceilings for both approval
+and sandbox checks.
 
 Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
 In the workbench, press `Alt+S` with the cursor in the composer or enter

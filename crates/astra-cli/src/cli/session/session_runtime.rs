@@ -1,6 +1,6 @@
 use crate::cli::auth_flow::{parse_auth_tokens, save_refreshed_profile_tokens};
 use crate::cli::cli_config::cli_utils::{load_credentials, normalize_model_override, profile_name};
-use crate::cli::permission_manager::{PermissionManager, PermissionMode};
+use crate::cli::permission_manager::PermissionManager;
 use crate::cli::session::session_state::SessionState;
 use crate::cli::theme;
 use crate::{manifest_loader, mcp_client};
@@ -2315,26 +2315,13 @@ pub(crate) fn initialize_session_state(
     state.ingestion_user_id = account_id.clone();
     state.cli_context = cli_context.clone();
     let project_root = std::env::current_dir().unwrap_or_default();
-    state.perm_manager = if cli_context.danger_full_access {
-        PermissionManager::with_workspace_trust_mode(
-            PermissionMode::DangerFullAccess,
-            &project_root,
-        )
-    } else {
-        match cli_context.permission_mode.as_deref() {
-            Some(mode) => PermissionManager::with_workspace_trust_mode(
-                mode.parse::<PermissionMode>()
-                    .unwrap_or_else(|err| panic!("invalid permission mode in CliContext: {err}")),
-                &project_root,
-            ),
-            None => {
-                PermissionManager::with_workspace_trust(cli_context.auto_approve, &project_root)
-            }
-        }
+    state.perm_manager = match cli_context.permission_mode {
+        Some(mode) => PermissionManager::with_workspace_trust_mode(mode, &project_root),
+        None => PermissionManager::with_workspace_trust(cli_context.auto_approve, &project_root),
     };
     state
         .perm_manager
-        .set_danger_full_access_opt_in(cli_context.danger_full_access);
+        .set_danger_full_access_opt_in(cli_context.danger_full_access());
     if let Some(session_id) = &cli_context.session_id {
         state.set_session_id(session_id.clone());
     }

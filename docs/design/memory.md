@@ -143,7 +143,15 @@ evidence. This is not a deletion ledger. A removal outside the conversation
 may leave the original fact in chat history.
 
 Astra keeps the original user and assistant roles for these plain-text
-excerpts. Saved notes and compaction summaries remain historical evidence.
+excerpts. The fresh session notes follow those excerpts, just before the
+command. On consecutive requests the view also indicates that there was no
+new conversation. The earlier request alone cannot establish a successful
+save. The model can still reconcile missed topics or retry a failed check.
+Before a plain `remember`, Astra checks for a complete note with the same
+content, type and storage subject in the current snapshot. An exact match
+prevents a redundant write. A partial preview or a matching project name
+alone is insufficient: different Git roots and plain projects can share a
+name. The model judges paraphrases and corrections.
 The model should reply in the language of the latest user conversation.
 The snapshot and memory schema remain stable across tool rounds.
 The command keeps its own tool results. The next ordinary request returns to
@@ -202,7 +210,12 @@ On a fresh interactive chat the runtime can read up to five unscoped profile
 excerpts and up to three matching Git project excerpts. Each read requests
 up to twice its display limit (ten profiles or six project records), then
 validates the entire page before counting each eligible ID once in page order.
-Conflicting copies invalidate the page. This tolerates a full window of
+Within each page, opening hints also keep just the first eligible copy of a
+complete note of the same type and subject, ignoring outer whitespace. Compare
+full text before clipping: matching prefixes, partial records and notes in
+other scopes remain independent. Explicit profile browsing and organization
+still expose distinct IDs. Conflicting copies of one ID invalidate the page.
+This tolerates a full window of
 excluded records without another query. Older notes can still require
 explicit recall. The project page requires an exact local Git subject and
 excludes working notes. The CLI
@@ -317,8 +330,26 @@ guide relevance within the account and do not enforce repository isolation. Pass
 returns guidance to use `recall` before any backend read. This account-level browse
 does not change the latest ranked recall selection or request aggregate stats. No client cache survives a change of account.
 
-Each recall returns the top matches (10 by default, at most 100). The default
-overview includes up to 280 characters of each note. Compact uses 96. Longer
+Each recall returns up to the requested number of matches (10 by default,
+at most 100). For general recall the tool requests one candidate window of
+up to twice that limit, capped at 100. It validates the full response, keeps
+one hit per ID and puts exact ID and complete text matches first. Additional
+IDs with the same complete text, type and subject (also session for working
+notes) fill spare slots after distinct matches. For cross-project previews with
+a valid runtime Git hint, exact matches are followed by that
+Git subject, then unscoped profiles, then other candidates. A matching name
+alone does not qualify. Backend order wins within each tier. No hint adds a
+filter or another read. Full and explicitly project-filtered reads do not use
+these hints.
+
+A cross-project preview can mark `previously_recalled_id: true` when that ID
+was in the preceding live selection for the same known owner and session.
+This is not evidence of an unchanged version, an opening excerpt, or text
+still in context. Returning the latest text takes precedence over suppressing
+repeats; an ID match alone never hides or demotes a correction.
+Only returned IDs enter the selection. Strict session recall keeps its original
+request limit and order so unranked additions never displace ranked hits.
+The default overview includes up to 280 characters of each note. Compact uses 96. Longer
 notes carry `truncated: true`. Use `expand` with the returned ID for the
 current record or request `view: full` explicitly. Previews are excerpts,
 not generated summaries. They are derived on read, so a correction cannot

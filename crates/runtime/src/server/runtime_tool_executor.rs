@@ -10892,7 +10892,7 @@ pub(crate) mod tests {
                         expected_result: "later result".into(),
                     })
                     .unwrap();
-                Err(astra_skills::SkillError::Internal(
+                Err(astra_skills::SkillError::ExecutionFailed(
                     "execution failed after advancing custody".into(),
                 ))
             }

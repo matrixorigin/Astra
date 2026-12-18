@@ -122,6 +122,10 @@ deadline. Each request still passes the ordinary approval
 and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
+A blocking `task_output` wait can time out while the shell keeps running.
+When a live handle still reports a running or stopping process, the CLI
+returns that status and available controls even if it has no output snapshot.
+This status-only observation supplies no output offset or completion receipt.
 
 The foreground Edge executor has no task reader. It returns a bounded, redacted
 preview and states when output is truncated or incomplete. Neither executor

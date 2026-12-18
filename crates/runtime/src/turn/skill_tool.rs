@@ -894,10 +894,14 @@ impl SkillCallResult {
     }
 
     fn interrupted(reason: &str) -> Self {
+        Self::unknown(format!("Skill {reason} during execution."))
+    }
+
+    fn unknown(detail: String) -> Self {
         Self {
             disposition: ToolCallDisposition::Unknown,
             ..Self::failed(format!(
-                "Skill {reason} during execution. Outcome unknown. Check for partial effects before retrying."
+                "Outcome unknown. {detail} Check for partial effects before retrying."
             ))
         }
     }
@@ -1226,7 +1230,10 @@ async fn execute_pipeline(
         {
             disposition = result.disposition;
         }
+        // Optional failures may continue. An unknown effect cannot supply
+        // dependable input to the next step, even if the step was optional.
         if skill_ctx.cancelled()
+            || disposition == ToolCallDisposition::Unknown
             || (!passed && step.required)
             || composition_ctx.check_timeout().is_err()
         {
@@ -1573,24 +1580,26 @@ fn resolve_remote_forward_headers(
 async fn read_remote_skill_body_limited(
     response: reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, SkillCallResult> {
     use futures_util::StreamExt;
 
     if let Some(content_length) = response.content_length() {
         if content_length > max_bytes as u64 {
-            return Err(format!(
+            return Err(SkillCallResult::failed(format!(
                 "response body too large: {content_length} bytes (max {max_bytes})"
-            ));
+            )));
         }
     }
 
     let mut stream = response.bytes_stream();
     let mut collected = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| format!("failed to read response body: {err}"))?;
+        let chunk = chunk.map_err(|_| SkillCallResult::interrupted("lost the response body"))?;
         let remaining = max_bytes.saturating_sub(collected.len());
         if chunk.len() > remaining {
-            return Err(format!("response body exceeds max {max_bytes} bytes"));
+            return Err(SkillCallResult::failed(format!(
+                "response body exceeds max {max_bytes} bytes"
+            )));
         }
         collected.extend_from_slice(&chunk);
     }
@@ -1687,9 +1696,7 @@ async fn execute_remote_skill(
             })
         })?;
     let status = response.status();
-    let body = read_remote_skill_body_limited(response, REMOTE_SKILL_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(SkillCallResult::failed)?;
+    let body = read_remote_skill_body_limited(response, REMOTE_SKILL_MAX_RESPONSE_BYTES).await?;
 
     if !status.is_success() {
         let detail = String::from_utf8_lossy(&body).trim().to_string();
@@ -2046,12 +2053,16 @@ async fn execute_fork(
     let result = match exec.execute(&loaded, &ctx).await {
         Ok(result) if result.success => result,
         Ok(result) => return SkillCallResult::failed(result.output),
-        Err(error) => {
-            return SkillCallResult::failed(format!(
-                "Fork execution of skill '{}' failed: {error}",
-                skill.name
-            ));
+        Err(crate::skills::SkillError::OutcomeUnknown(detail)) => {
+            return SkillCallResult::unknown(detail);
         }
+        Err(crate::skills::SkillError::ExecutionFailed(detail)) => {
+            return SkillCallResult::failed(detail);
+        }
+        Err(crate::skills::SkillError::ExecutionRejected(detail)) => {
+            return SkillCallResult::rejected(detail);
+        }
+        Err(error) => return SkillCallResult::unknown(error.to_string()),
     };
     let (output, verification) = validate_skill_output_schema(skill, result.output, None);
     if verification
@@ -3952,6 +3963,7 @@ mod tests {
             &SkillContext::default(),
         )
         .await;
+        assert_eq!(result.disposition, ToolCallDisposition::Executed);
         assert!(
             result.output.contains("response body too large")
                 || result.output.contains("response body exceeds"),
@@ -4124,10 +4136,38 @@ mod tests {
         server.abort();
     }
 
+    #[derive(Default)]
+    struct RecordingFork(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl SkillExecutor for RecordingFork {
+        async fn execute(
+            &self,
+            _skill: &LoadedSkill,
+            context: &SkillExecutionContext,
+        ) -> Result<crate::skills::traits::SkillExecutionResult, crate::skills::traits::SkillError>
+        {
+            if let Some(id) = context.arguments.get("__astra_invocation_id") {
+                self.0.lock().unwrap().push(id.clone());
+            }
+            Ok(crate::skills::traits::SkillExecutionResult {
+                output: "fork completed".into(),
+                tokens_used: 0,
+                turns: 1,
+                duration_ms: 1,
+                success: true,
+                verification_results: Vec::new(),
+                error_category: None,
+            })
+        }
+
+        fn supports(&self, _context: &ExecutionContext) -> bool {
+            true
+        }
+    }
+
     #[tokio::test]
     async fn execute_skill_fork_returns_verification_outcome() {
-        use async_trait::async_trait;
-
         struct ForkResolver {
             skill_dir: String,
             criterion: Value,
@@ -4162,37 +4202,9 @@ mod tests {
             }
         }
 
-        struct StubExecutor;
-
-        #[async_trait]
-        impl SkillExecutor for StubExecutor {
-            async fn execute(
-                &self,
-                _skill: &LoadedSkill,
-                _context: &SkillExecutionContext,
-            ) -> Result<
-                crate::skills::traits::SkillExecutionResult,
-                crate::skills::traits::SkillError,
-            > {
-                Ok(crate::skills::traits::SkillExecutionResult {
-                    output: "fork completed".into(),
-                    tokens_used: 0,
-                    turns: 1,
-                    duration_ms: 1,
-                    success: true,
-                    verification_results: Vec::new(),
-                    error_category: None,
-                })
-            }
-
-            fn supports(&self, _context: &ExecutionContext) -> bool {
-                true
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("output.txt"), "ok").unwrap();
-        let executor: Arc<dyn SkillExecutor> = Arc::new(StubExecutor);
+        let executor: Arc<dyn SkillExecutor> = Arc::new(RecordingFork::default());
         let check = |verifier: Value| {
             serde_json::json!({
                 "id": "acceptance", "description": "Acceptance check",
@@ -4289,6 +4301,7 @@ mod tests {
             > {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if self.return_error {
+                    // An unclassified executor error supplies no dispatch evidence.
                     return Err(crate::skills::SkillError::Internal(
                         "child executed but settlement failed".into(),
                     ));
@@ -4345,6 +4358,7 @@ mod tests {
             assert!(!result.success);
             assert!(result.activation.is_none());
             if return_error {
+                assert_eq!(result.disposition, ToolCallDisposition::Unknown);
                 assert!(
                     result
                         .output
@@ -5803,6 +5817,44 @@ mod tests {
         );
         assert!(!result.succeeded());
         assert!(result.activation.is_none());
+    }
+
+    #[tokio::test]
+    async fn pipeline_fork_identity_is_stable_and_scoped_to_each_step() {
+        struct Workflow;
+        impl SkillResolver for Workflow {
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                let mut skill = PipelineResolver.resolve(name)?;
+                if name != "pipeline-skill" {
+                    skill.execution_context = ExecutionContext::Fork;
+                }
+                Ok(skill)
+            }
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+        }
+        let recording = Arc::new(RecordingFork::default());
+        let executor: Arc<dyn SkillExecutor> = recording.clone();
+        let mut ctx = SkillContext::default();
+        for id in ["first", "first", "next"] {
+            ctx.set_invocation_id(id);
+            let result = execute_skill(
+                &Workflow,
+                Some(&executor),
+                "pipeline-skill",
+                "run it",
+                None,
+                &ctx,
+            )
+            .await;
+            assert!(result.succeeded(), "{}", result.output);
+        }
+        let ids = recording.0.lock().unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[..2], ids[2..4]);
+        assert!(ids[4..].iter().all(|id| !ids[..2].contains(id)));
     }
 
     #[tokio::test]

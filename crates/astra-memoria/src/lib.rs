@@ -1008,19 +1008,35 @@ impl MemoriaRuntimeState {
     /// selection immediately. The returned token is the producer's authority
     /// to complete this invocation; late completions after reset are ignored.
     pub fn begin_recall(&self, session_id: &str, owner: Option<&str>) -> Option<String> {
+        self.begin_recall_with_previous_ids(session_id, owner)
+            .map(|(token, _)| token)
+    }
+
+    /// Take only the IDs from the selection this invocation invalidates. They
+    /// prove neither that its text is unchanged nor that it remains in context.
+    pub fn begin_recall_with_previous_ids(
+        &self,
+        session_id: &str,
+        owner: Option<&str>,
+    ) -> Option<(String, Vec<String>)> {
         let session_id = Self::session_key(session_id)?;
         let mut inner = self.inner.write().ok()?;
         let owner = owner.map(str::to_owned);
         let writing = inner.writers.contains_key(&owner);
         let state = Self::session_mut(&mut inner.sessions, session_id, Instant::now());
         let token = uuid::Uuid::now_v7().to_string();
-        state.latest_recall = None;
+        let previous_ids = state
+            .latest_recall
+            .take()
+            .filter(|previous| !writing && owner.is_some() && previous.user_id == owner)
+            .map(|previous| previous.memory_ids)
+            .unwrap_or_default();
         // Keep the read result, but never publish a selection for a racing read.
         state.active_recall = (!writing).then(|| (token.clone(), owner));
         state
             .in_flight_recall_tokens
             .insert(token.clone(), Instant::now());
-        Some(token)
+        Some((token, previous_ids))
     }
 
     pub fn record_recall_for_producer(
@@ -1685,6 +1701,24 @@ mod tests {
         drop(state.begin_mutation(Some("alice"), &[], None).unwrap());
         assert!(state.latest_recall("third").is_none());
         assert!(state.latest_recall("other").is_some());
+    }
+
+    #[test]
+    fn recall_previous_ids_require_the_same_known_owner_and_live_selection() {
+        for (first, next, expected) in [
+            (Some("alice"), Some("alice"), vec!["m1"]),
+            (Some("alice"), Some("bob"), vec![]),
+            (Some("alice"), None, vec![]),
+            (None, None, vec![]),
+        ] {
+            let state = MemoriaRuntimeState::default();
+            state.record_recall_for_producer("s", first, "one", 1, vec!["m1".into()]);
+            let (_, ids) = state.begin_recall_with_previous_ids("s", next).unwrap();
+            assert_eq!(ids, expected);
+            assert!(state.latest_recall("s").is_none());
+            let (_, ids) = state.begin_recall_with_previous_ids("s", first).unwrap();
+            assert!(ids.is_empty());
+        }
     }
 
     #[test]

@@ -817,9 +817,46 @@ fn model_tool_result_session_dir(
     }
 }
 
-fn truncate_tool_error(result_str: &str) -> String {
-    // Take the first non-empty line as the error summary, truncated to 200 chars.
-    result_str
+// A handoff is not an exit. Even without an exit code the script may
+// warrant a caution, but the advisory must never assert execution success.
+fn shell_status_needs_caution(
+    args: &Value,
+    fields: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    !astra_tools::execution_outcome::outcome_is_unknown(fields)
+        && !fields.is_some_and(|fields| {
+            fields.get("bash_detached").and_then(Value::as_bool) == Some(true)
+                || fields
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|code| code != 0)
+        })
+        && args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+}
+
+fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
+    // An edge wrapper can put a generic status line ahead of the diagnostic.
+    // Only the process owner can attest the exit, never the command's text.
+    if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
+        && record.was_executed()
+        && !record.outcome_is_unknown()
+        && matches!(
+            record.error_kind,
+            None | Some(astra_core::ErrorKind::Unknown)
+        )
+        && let Some(code) = astra_tools::exit_semantics::observed_failure_code(
+            execution.tool_result_fields.as_ref(),
+        )
+    {
+        let mut summary = astra_tools::exit_semantics::process_exit_status(code);
+        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
+        return summary;
+    }
+    execution
+        .result_str
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("(no output)")
@@ -1111,13 +1148,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         };
         if !is_err
             && execution.name == "bash"
-            && execution
-                .args
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+            && shell_status_needs_caution(&execution.args, execution.tool_result_fields.as_ref())
         {
-            runtime_advisories.push("The shell reported success, but individual commands may have failed. Check uncertain results without repeating successful changes.".into());
+            runtime_advisories.push("This script can hide individual command failures. Check uncertain results without repeating successful changes.".into());
         }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
@@ -1407,7 +1440,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         format!(
                             "tool '{}' failed: {}",
                             execution.name,
-                            truncate_tool_error(&execution.result_str)
+                            journal_error_summary(&execution, rec)
                         )
                     };
                     let event = astra_services::session_journal::JournalEvent::tool_call_error(
@@ -1717,6 +1750,27 @@ mod tests {
     use super::*;
     use astra_services::session_journal::JournalDirGuard;
     use astra_services::session_journal::ToolCallDisposition;
+
+    #[test]
+    fn shell_caution_skips_handoffs_and_unknown_or_failed_exits() {
+        let args = json!({"command":"false; echo done"});
+        assert!(shell_status_needs_caution(&args, None));
+        assert!(shell_status_needs_caution(
+            &args,
+            json!({"exit_code":0}).as_object()
+        ));
+        for fields in [
+            json!({"bash_detached":true}),
+            json!({"bash_detached":true,"exit_code":0}),
+            json!({"exit_code":1}),
+            json!({"exit_code":0,"execution_fact":"unknown"}),
+        ] {
+            assert!(
+                !shell_status_needs_caution(&args, fields.as_object()),
+                "{fields}"
+            );
+        }
+    }
 
     #[test]
     fn mcp_model_projection_keeps_both_content_channels_without_duplication() {

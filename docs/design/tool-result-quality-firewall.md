@@ -103,6 +103,10 @@ prove every operation succeeded. Keep stderr visible alongside stdout. A
 nonzero aggregate status cannot prove which command in a script ran, whether a
 search had no matches, or why a pipeline stopped. In particular, status 141 can
 be associated with an early pipe close, but a later command may not have run.
+A shell can also use status 127 for an unavailable command. These hints use
+spare inline space, including alongside large previews. For confirmed Bash
+failures the journal summary prefers the process owner's nonzero exit over
+text in a wrapper or command output. An unknown outcome stays unknown.
 Dedicated search tools may report an empty result using their own backend's
 documented status contract. Timeouts and cancellations come from the process
 owner rather than guesses based on command text or output. An observed nonzero
@@ -111,6 +115,11 @@ session error pressure. Model context uses current tool results and typed
 diagnostics instead of ranking tools by a score derived from past calls.
 An observed exit outside a recognized validation remains an observation in
 turn evaluation. It does not certify a check or clear an earlier failure.
+For explicit checks, a successful tail cannot prove the preceding steps
+succeeded if a builtin could have changed `errexit` or `pipefail`. This
+also applies to commands with assignments or redirections. A child shell
+must have a resolvable script for its exit to verify the checks inside it.
+Dynamic arguments after a literal script do not make the script ambiguous.
 Scripts can inspect `ToolCallError.exit_code` for a known command exit. The field
 is absent (`None` in Python) for timeouts and unknown outcomes.
 

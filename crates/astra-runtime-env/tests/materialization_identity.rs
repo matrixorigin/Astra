@@ -87,7 +87,7 @@ fn an_isolated_cache_cannot_replace_the_canonical_identity() {
         )
         .unwrap_err()
         .code(),
-        None
+        astra_runtime_env::WORKSPACE_IDENTITY_UNAVAILABLE
     );
     assert!(error.contains("only this conflicting cache .id"));
     assert_eq!(
@@ -175,7 +175,7 @@ fn a_replacement_directory_at_the_same_path_cannot_reuse_the_identity() {
             device.path(),
         )
         .unwrap_err();
-        assert_eq!(typed.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
+        assert_eq!(typed.code(), WORKSPACE_CHECKOUT_BINDING_MISMATCH);
         assert_eq!(typed.message(), error);
         assert_eq!(fs::read(&canonical_path).unwrap(), original_bytes);
         assert_eq!(
@@ -250,7 +250,7 @@ fn a_different_volume_with_the_same_inode_cannot_reuse_the_identity() {
         )
         .unwrap_err()
         .code(),
-        Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH)
+        WORKSPACE_CHECKOUT_BINDING_MISMATCH
     );
     assert_eq!(fs::read_to_string(binding_path).unwrap(), prior_binding);
     assert_eq!(fs::read_to_string(canonical_path).unwrap(), original);

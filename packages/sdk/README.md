@@ -125,7 +125,9 @@ Delegation requires a configured **delegation engine** on the server; otherwise 
 ### Streaming (SSE)
 
 Calling `SSEClient.close()` or aborting its external signal interrupts a pending
-live body read or retry delay and settles `connect()` without another fetch attempt. Explicitly
+stream read, HTTP error body read, or retry delay and settles `connect()` without
+another fetch attempt. This includes error bodies returned by custom transports
+that do not observe the fetch signal. Explicitly
 calling `connect()` again can reopen a closed client if its external signal has
 not been aborted.
 Heartbeat timeouts abort the stalled fetch and use the same bounded retry
@@ -376,6 +378,7 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 | `on` / `off` | Event subscription |
 | `sendMessage` | Chat message (`session_id` in payload when given) |
 | `attachRun(runId, lastIndex?)` | Observe an existing Run and its live interactions |
+| `cancelRun(runId?)` / `pauseRun(runId?)` / `resumeRun(runId?)` | Target the supplied Run or default to the attached Run. A connected socket throws if neither supplies a nonblank ID. |
 | `approveToolCall` | Tool approval |
 
 ### Utilities

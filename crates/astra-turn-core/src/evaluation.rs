@@ -2540,9 +2540,22 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
             }
         }
     }
-    // A bare wait can exit zero even when a background job failed.
+    // A dynamic script (bash -c "$script") can hide control operators.
+    // Standalone substitutions in assignments were checked above.
     const CONTROL: [char; 4] = [';', '\n', '|', '&'];
-    if !command.contains(CONTROL) {
+    if !command.contains(CONTROL)
+        && (!command.contains('$')
+            || (shell_assignment(command)
+                && matches!(shell_outer_words(command).as_deref(), Some([_]))))
+    {
+        return false;
+    }
+    // Inside a single [[ ... ]], && and || combine predicates, not
+    // commands. Check the complete AST before splitting on those tokens.
+    if command.len() <= MAX_SHELL_LEX_BYTES
+        && command.trim_start().starts_with("[[")
+        && astra_sandbox::bash_command_for_status(command).is_some_and(|(name, _)| name == "[[")
+    {
         return false;
     }
     if command.contains("<<")
@@ -2591,22 +2604,16 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
             return true;
         }
         for part in parts {
-            if strict {
-                let Some(words) = split_static_shell_words(part) else {
-                    return true;
-                };
-                if matches!(
-                    words
-                        .iter()
-                        .find(|word| !shell_assignment(word))
-                        .map(String::as_str),
-                    Some("set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!")
-                ) {
-                    return true;
-                }
+            if !strict && !part.contains(CONTROL) && !part.contains('$') {
+                continue;
             }
-            if part.contains(CONTROL)
-                && let Some(script) = astra_sandbox::literal_shell_script(part)
+            let Some((name, script)) = astra_sandbox::bash_command_for_status(part) else {
+                return true;
+            };
+            if strict && shell_may_change_status_handling(&name) {
+                return true;
+            }
+            if let Some(script) = script
                 && (depth >= 8 || shell_status_may_mask_failure_at(&script, depth + 1))
             {
                 return true;
@@ -2614,6 +2621,14 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
         }
     }
     !shell_command_preserves_pipeline_status(command)
+}
+
+// The same builtins can change errexit and pipefail directly or indirectly.
+fn shell_may_change_status_handling(name: &str) -> bool {
+    matches!(
+        name,
+        "set" | "shopt" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "enable" | "!"
+    )
 }
 
 /// Bash executors enable pipefail for real pipelines. Commands that can
@@ -2649,15 +2664,17 @@ pub fn shell_command_preserves_pipeline_status(command: &str) -> bool {
             let Some(words) = split_static_shell_words(bracket.as_deref().unwrap_or(part)) else {
                 return false;
             };
-            match words.first().map(String::as_str) {
-                Some(
-                    "source" | "." | "eval" | "builtin" | "command" | "shopt" | "trap" | "enable",
-                ) => false,
+            match words
+                .iter()
+                .find(|word| !shell_assignment(word))
+                .map(String::as_str)
+            {
                 Some("set") => {
                     shell_control_segment_is_static_and_neutral(part)
                         && !words.iter().skip(1).any(|word| word.starts_with('+'))
                 }
-                _ => true,
+                Some(name) => !shell_may_change_status_handling(name),
+                None => false,
             }
         })
     })
@@ -3442,6 +3459,23 @@ mod tests {
             ("set -e; set +e; false; true", true),
             ("set -e; CI=1 DEBUG=x set +e; false; echo done", true),
             ("set -e; CI=1 check; report", false),
+            ("set -e; > /dev/null CI=1 set +e; false; echo done", true),
+            ("set -e; CI=1 2>/dev/null set +e; false; echo done", true),
+            (
+                "set -e; shopt -u -o errexit </dev/null; false; echo done",
+                true,
+            ),
+            ("set -e; CI=1 shopt -ou errexit; false; echo done", true),
+            ("CI=1 shopt -ou pipefail; false | true", true),
+            ("set -e; < /dev/null CI=1 check; report", false),
+            (r#"set -e; bash -c "false; echo $PWD""#, true),
+            (r#"CI=1 env bash -c "$script""#, true),
+            (r#"[[ -d "$PWD" || -r "$PWD" ]]"#, false),
+            (r#"[[ -d "$PWD" ]] || true"#, true),
+            (r#"[[ -d "$PWD" ]]; echo done"#, true),
+            (r#"set -e; bash -c 'check "$1"' _ "$arg"; report"#, false),
+            (r#"set -e; check "$arg" </dev/null; report"#, false),
+            ("set -e; \"$mode\" +e; false; echo done", true),
             ("set -e; false && build; true", true),
             ("set -e; build && check", false),
             ("false & wait", true),

@@ -4783,12 +4783,6 @@ impl BashOutputRenderer {
             result =
                 astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
         }
-        let limit = if truncated {
-            self.preview_budget()
-        } else {
-            self.inline_limit()
-        };
-        exit_semantics::append_shell_exit_hint(&mut result, exit_code, limit);
         (result, truncated)
     }
 
@@ -5166,17 +5160,28 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let executor = test_executor_in(&root);
         executor.apply_runtime_permission_sandbox(PermissionMode::Bypass);
+        for command in [
+            "touch started; rm -r ../checkout # cleanup",
+            "touch started; git -C .. worktree remove --force checkout",
+            "touch started; git -C \"$UNKNOWN_BASE\" worktree remove --force checkout",
+        ] {
+            let outcome = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":command}))
+                .await;
+            assert_preparation_rejected(outcome);
+            assert!(root.is_dir() && !root.join("started").exists(), "{command}");
+        }
+        std::fs::create_dir(root.join("scratch")).unwrap();
         let outcome = executor
             .execute_with_metadata(
                 "bash",
-                &serde_json::json!({
-                    "command": "touch started; rm -r ../checkout # cleanup"
-                }),
+                &serde_json::json!({"command":"touch started; rm -r scratch"}),
             )
             .await;
-        assert!(outcome.output.contains("active workspace"), "{outcome:?}");
-        assert_preparation_rejected(outcome);
-        assert!(root.is_dir() && !root.join("started").exists());
+        assert!(
+            root.join("started").exists() && !root.join("scratch").exists(),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
@@ -9205,17 +9210,22 @@ mod tests {
     async fn bash_pipeline_reports_unexecuted_followup() {
         let dir = tempfile::tempdir().unwrap();
         let executor = test_executor_in(dir.path());
-        let result = executor
-            .execute_with_metadata(
-                "bash",
-                &serde_json::json!({"command":"yes match | head -1 && cat missing-input > followup-ran"}),
-            )
-            .await;
-        assert!(result.is_error, "{result:?}");
-        assert!(result.output.contains("match"), "{result:?}");
-        assert!(result.output.contains("may not have run"), "{result:?}");
-        assert_eq!(result.tool_result_fields.unwrap()["exit_code"], 141);
-        assert!(!dir.path().join("followup-ran").exists());
+        for lines in [1, 10_000] {
+            let command =
+                format!("yes match | head -n {lines} && cat missing-input > followup-ran");
+            let result = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":command}))
+                .await;
+            assert!(result.is_error);
+            assert!(result.output.contains("match"));
+            assert!(
+                result.output.contains("SIGPIPE"),
+                "missing hint for {lines} lines"
+            );
+            assert!(result.output.contains("may not have run"));
+            assert_eq!(result.tool_result_fields.unwrap()["exit_code"], 141);
+            assert!(!dir.path().join("followup-ran").exists());
+        }
     }
 
     #[tokio::test]

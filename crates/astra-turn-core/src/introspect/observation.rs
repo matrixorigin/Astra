@@ -162,7 +162,7 @@ pub fn build_introspect_report(
                 ),
             );
             format!(
-                "snapshot_cutoff=before_current_introspect_execution pressure={} prompt_cache_read_share={} prompt_cache_scope=current_runtime_snapshot input_total={} cached_read={} cache_create={} turns={} signals={} tool_failures={}{}",
+                "snapshot_cutoff=before_current_introspect_execution pressure={} prompt_cache_read_share={} prompt_cache_scope=current_runtime_snapshot input_total={} cached_read={} cache_create={} turns={} signals={} recent_tool_error_samples={}{}",
                 pressure,
                 cache_share,
                 input_total,
@@ -762,7 +762,7 @@ fn introspect_summary(snapshot: &IntrospectSnapshot, request: &IntrospectRequest
     let mut summary = match request.facet {
         ObservationFacet::Errors => {
             if snapshot.tool_errors.is_empty() {
-                "No recent tool errors recorded".to_string()
+                super::missing_error_samples(snapshot)
             } else {
                 format!("{} recent tool errors recorded", snapshot.tool_errors.len())
             }

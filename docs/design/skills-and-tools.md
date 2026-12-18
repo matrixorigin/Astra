@@ -116,6 +116,11 @@ to eight names from the catalog into
 listed. Invalid lists are rejected before dispatch. MCP names are case
 sensitive. Only an unambiguous provider-declared alias can expand a name.
 
+The catalog budget includes the instructions and both tags. An oversized
+name can be skipped to fit a shorter one. If no names fit, the entire block
+is omitted. When a tool is missing, use a visible alternative or explain
+the limitation. A larger context window can make more names available.
+
 The result records the selection in `names` and the canonical names in
 `resolved`. Use the contracts in `matches`. Entries in `missing`, including
 those with several candidates in `ambiguous`, grant no activation.
@@ -427,9 +432,10 @@ header declarations remain subject to runtime validation. Publisher metadata
 cannot grant trust, run hooks, invoke hidden steps or access Server files
 for verification. Unsupported executable declarations reject the load.
 
-If a local skill changes public visibility between discovery and first
-load, the stale entry must be refreshed. An internal composable step can
-still be invoked by a trusted pipeline after refresh.
+Refresh a local catalog if the loaded skill has changed visibility,
+activation paths, execution mode, restrictions, composition or checks
+since discovery. Description edits alone keep the entry usable. A trusted
+pipeline can still invoke an internal composable step after refresh.
 
 ## Skill execution
 
@@ -452,16 +458,22 @@ not authorize repeating the work in the parent context.
 Only successful invocations that pass the applicable checks may activate a
 skill. The same rule governs automatic selection and explicit calls. A
 pipeline step consumes one level of depth. The earlier of the inherited
-deadline and the step timeout covers resolution and execution. A failed
-optional step lets later steps run, but the pipeline cannot claim success
-or activate its accumulated changes.
+deadline and the step timeout covers resolution and execution. A confirmed
+optional failure lets later steps run without certifying the pipeline.
+An unconfirmed outcome stops dispatch even for an optional step. Explicit
+and automatic invocations share the same result and journal path, including
+failed calls. Each fork in a pipeline carries its own step identity.
 
 Automatic routing assigns its invocation ID before dispatch. The receipt
 and the isolated child's invocation ledger use that same ID so replay can
 recover the original result. A timeout during admission rejects the step.
-After dispatch, an unconfirmed timeout or cancellation records an unknown
-outcome and carries no Work attribution. A later successful step cannot
-resolve it.
+After dispatch, a lost response body, timeout or cancellation can leave
+the outcome unknown. Replay also preserves uncertainty when the original
+fork is unresolved, the same invocation ID has conflicting inputs, or the
+result envelope is missing. Even an optional step stops the pipeline in
+these cases, without activating the skill or attributing Work. A confirmed
+failure, such as a response rejected for exceeding the size limit, still
+follows the step's normal failure policy.
 
 MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
 a ten-second budget. A timed-out pre-invocation hook stops the skill. A

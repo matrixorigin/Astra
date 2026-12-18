@@ -34,6 +34,9 @@ pub struct ContextNote {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The displayed name would address a different subject on this request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub different_project_scope: bool,
     #[serde(skip)]
     pub profile_cursor: bool,
 }
@@ -110,9 +113,8 @@ impl MemoriaToolGateway {
         };
         let mut notes = Vec::new();
         if let Ok((rows, next)) = profiles {
-            let mut profiles = distinct_rows(&rows)
-                .filter(|row| row["subject_id"].is_null())
-                .filter_map(preview);
+            let mut profiles =
+                opening_previews(distinct_rows(&rows).filter(|row| row["subject_id"].is_null()));
             notes.extend(profiles.by_ref().take(PROFILE_INDEX_LIMIT));
             // Resume from the last displayed ID, never past an unseen note.
             if let Some(last) = notes.last_mut() {
@@ -122,10 +124,10 @@ impl MemoriaToolGateway {
         }
         if let Some(Ok((rows, _))) = scoped {
             notes.extend(
-                distinct_rows(&rows)
-                    .filter(|row| row["memory_type"] != "working")
-                    .filter_map(preview)
-                    .take(PROJECT_INDEX_LIMIT),
+                opening_previews(
+                    distinct_rows(&rows).filter(|row| row["memory_type"] != "working"),
+                )
+                .take(PROJECT_INDEX_LIMIT),
             );
         }
         fit_opening_notes(&mut notes);
@@ -146,7 +148,18 @@ impl MemoriaToolGateway {
         let (rows, _) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
-        Ok(distinct_rows(&rows).filter_map(preview).collect())
+        Ok(distinct_rows(&rows)
+            .filter_map(|row| {
+                let mut note = preview(row)?;
+                // A session can span checkouts. Compare before discarding the
+                // raw subject; only the scope distinction belongs in the prompt.
+                if let Some(name) = note.project.as_deref() {
+                    note.different_project_scope = row["subject_id"]
+                        != super::project_subject(name, self.git_project.as_deref());
+                }
+                Some(note)
+            })
+            .collect())
     }
 
     async fn index_reader(&self, budget: Duration) -> Result<IndexReader, IndexError> {
@@ -298,6 +311,21 @@ fn distinct_rows(rows: &[Value]) -> impl Iterator<Item = &Value> {
         .filter_map(move |row| seen.insert(row["memory_id"].as_str()?).then_some(row))
 }
 
+/// Opening hints spend slots on distinct facts, not distinct storage IDs.
+/// Compare only eligible rows and only within the current validated page.
+/// Explicit organization must still see every ID it can inspect or correct.
+fn opening_previews<'a>(
+    rows: impl Iterator<Item = &'a Value>,
+) -> impl Iterator<Item = ContextNote> {
+    let mut seen = std::collections::HashSet::new();
+    rows.filter_map(move |row| {
+        let note = preview(row)?;
+        super::complete_note_key(row)
+            .is_none_or(|key| seen.insert(key))
+            .then_some(note)
+    })
+}
+
 fn preview(row: &Value) -> Option<ContextNote> {
     let id = row["memory_id"].as_str()?;
     let kind = row["memory_type"].as_str()?;
@@ -330,6 +358,7 @@ fn preview(row: &Value) -> Option<ContextNote> {
         truncated: end.is_some() || text != content || row["truncated"] == true,
         content,
         project,
+        different_project_scope: false,
         profile_cursor: false,
     })
 }
@@ -337,6 +366,30 @@ fn preview(row: &Value) -> Option<ContextNote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_previews_compare_full_notes_only_after_eligibility() {
+        let prefix = "文".repeat(300);
+        let rows = [
+            json!({"memory_id":"bad[id]", "memory_type":"profile", "content":"Keep CASE"}),
+            json!({"memory_id":"first", "memory_type":"profile", "content":"Keep CASE"}),
+            json!({"memory_id":"copy", "memory_type":"profile", "content":" Keep CASE "}),
+            json!({"memory_id":"case", "memory_type":"profile", "content":"Keep case"}),
+            json!({"memory_id":"negated", "memory_type":"profile", "content":"Do not keep CASE"}),
+            json!({"memory_id":"partial", "memory_type":"profile", "content":"Keep CASE", "truncated":true}),
+            json!({"memory_id":"long-a", "memory_type":"profile", "content":format!("{prefix}A")}),
+            json!({"memory_id":"long-b", "memory_type":"profile", "content":format!("{prefix}B")}),
+        ];
+        let notes = opening_previews(rows.iter()).collect::<Vec<_>>();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| n.memory_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "case", "negated", "partial", "long-a", "long-b"]
+        );
+        assert_eq!(notes[4].content, notes[5].content);
+    }
 
     #[test]
     fn opening_budget_finishes_notes_without_crowding_out_other_topics() {

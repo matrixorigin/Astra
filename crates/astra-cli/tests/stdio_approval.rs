@@ -140,6 +140,264 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permissions_reports_user_mode_and_bad_settings_can_be_repaired() {
+    let mock = start_mock().await;
+    let home = isolated_home();
+    let settings = home.path().join(".astra/settings.json");
+    let run = |args: &[&str]| {
+        let mut cmd = fixture_command(&mock, &home);
+        cmd.args(args).stdin(Stdio::null());
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for (mode, label) in [
+        ("danger_full_access", "Danger"),
+        ("deny", "Deny"),
+        ("plan", "Read-only"),
+    ] {
+        assert!(
+            run(&["config", "set", "permission_mode", mode])
+                .await
+                .status
+                .success()
+        );
+        let output = run(&["permissions"]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains(&format!("Permission mode: {label}")),
+            "{stderr}"
+        );
+    }
+
+    let previous = std::fs::read(&settings).unwrap();
+    let rejected = run(&["config", "set", "permission_mode", "typo"]).await;
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read(&settings).unwrap(), previous);
+    for invalid in [json!("typo"), json!(true), Value::Null] {
+        std::fs::write(&settings, json!({"permission_mode":invalid}).to_string()).unwrap();
+        let output = run(&["chat", "-m", "hello"]).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("permission_mode"));
+    }
+    assert!(
+        run(&["config", "set", "permission_mode", "auto"])
+            .await
+            .status
+            .success()
+    );
+    assert!(mock.received_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_root_cannot_read_or_write_user_permission_mode() {
+    let mock = start_mock().await;
+    let home = isolated_home();
+    let dir = home.path().join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let initial = r#"{"permission_mode":"deny"}"#;
+    std::fs::write(&path, initial).unwrap();
+    for args in [
+        &["config", "set", "permission_mode", "auto"][..],
+        &["config", "get", "permission_mode"],
+        &["config", "list"],
+        &["permissions"],
+        &["serve", "stdio"],
+    ] {
+        let output = fixture_command(&mock, &home)
+            .env("ASTRA_LOCAL_STATE_ROOT", "state")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr.contains("absolute") && stderr.contains("ASTRA_LOCAL_STATE_ROOT"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+    assert!(mock.received_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_needs_no_approval_channel_and_never_sends_executor_authority() {
+    for mode in ["prompt", "accept_edits", "danger_full_access", "flag"] {
+        let mock = MockLlmServer::start_with_held_slow_answer(common_routes(), RAW_ROOT_ANSWER)
+            .await
+            .unwrap();
+        mock.release_held_response();
+        let home = isolated_home();
+        let mut cmd = fixture_command(&mock, &home);
+        if mode == "flag" {
+            cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+        } else {
+            std::fs::write(
+                home.path().join(".astra/settings.json"),
+                json!({"permission_mode":mode}).to_string(),
+            )
+            .unwrap();
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            cmd.args(["--print", "Report the saved result."])
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(DISPLAY_ROOT_ANSWER));
+        let requests = mock.received_requests();
+        assert_eq!(requests.len(), 1, "{mode}");
+        let tools = &requests[0]["context"]["edge_tools"];
+        assert!(
+            tools.is_null() || tools.as_array().is_some_and(Vec::is_empty),
+            "{mode}"
+        );
+        assert!(
+            requests[0]["context"]
+                .get(astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY)
+                .is_none(),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_danger_setting_yields_to_explicit_cli_mode() {
+    use astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY as MODE;
+
+    for explicit_auto in [false, true] {
+        let mock = MockLlmServer::start_with_held_slow_answer(common_routes(), RAW_ROOT_ANSWER)
+            .await
+            .unwrap();
+        mock.release_held_response();
+        let home = isolated_home();
+        std::fs::write(
+            home.path().join(".astra/settings.json"),
+            r#"{"permission_mode":"danger_full_access"}"#,
+        )
+        .unwrap();
+        let mut command = fixture_command(&mock, &home);
+        command.args([
+            "chat",
+            "--no-resume",
+            "--message",
+            "Report the saved result.",
+        ]);
+        if explicit_auto {
+            command.args(["--permission-mode", "auto"]);
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            command.stdin(Stdio::null()).output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = mock.received_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["context"].get(MODE).and_then(Value::as_str),
+            (!explicit_auto).then_some("danger_full_access")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_danger_requires_user_opt_in_and_a_fresh_turn_request() {
+    use astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY as MODE;
+
+    for (user_setting, flag) in [(false, false), (true, false), (false, true)] {
+        let authorized = user_setting || flag;
+        let mock = MockLlmServer::start_with_held_slow_answer(common_routes(), RAW_ROOT_ANSWER)
+            .await
+            .unwrap();
+        mock.release_held_response();
+        let home = isolated_home();
+        let project = home.path().join("workspace");
+        std::fs::create_dir_all(project.join(".astra")).unwrap();
+        let settings = r#"{"permission_mode":"danger_full_access"}"#;
+        std::fs::write(project.join(".astra/settings.json"), settings).unwrap();
+        if user_setting {
+            std::fs::write(home.path().join(".astra/settings.json"), settings).unwrap();
+        }
+        let mut command = fixture_command(&mock, &home);
+        if flag {
+            command.arg("--dangerously-bypass-approvals-and-sandbox");
+        }
+        let mut child = command
+            .current_dir(&project)
+            .args(["serve", "stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        send(&mut stdin, 1, "initialize", json!({})).await;
+        until(&mut lines, |event| event["id"] == 1).await;
+        send(&mut stdin, 2, "thread/start", json!({})).await;
+        let thread = until(&mut lines, |event| event["id"] == 2).await;
+        let mut params = json!({
+            "threadId": thread["result"]["thread"]["id"],
+            "input": [{"type":"text","text":"Report the saved result."}],
+            "permissionMode":"danger_full_access"
+        });
+        send(&mut stdin, 3, "turn/start", params.clone()).await;
+        if !authorized {
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], 3);
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("local opt-in")
+            );
+            assert!(mock.received_requests().is_empty());
+        } else {
+            until(&mut lines, |event| event["method"] == "turn/completed").await;
+            assert_eq!(
+                mock.received_requests()[0]["context"][MODE],
+                "danger_full_access"
+            );
+        }
+        mock.release_held_response();
+        // An ordinary turn on the same worker must still be admitted without Danger.
+        params.as_object_mut().unwrap().remove("permissionMode");
+        send(&mut stdin, 4, "turn/start", params).await;
+        until(&mut lines, |event| event["method"] == "turn/completed").await;
+        let requests = mock.received_requests();
+        assert_eq!(requests.len(), if authorized { 2 } else { 1 });
+        assert!(requests.last().unwrap()["context"].get(MODE).is_none());
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_response_waits_for_server_without_blocking_guidance() {
     use axum::{Json, http::StatusCode, routing::post};
     use std::sync::Arc;

@@ -866,82 +866,51 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
         return;
     }
 
-    let composition_ctx = crate::skills::composition::CompositionContext::root();
-    let mut skill_ctx = crate::turn::agentic::tool_interception::build_skill_context(state);
-    skill_ctx.set_invocation_id(&tool_call_id);
-    let result = crate::turn::skill_tool::execute_skill_direct(
-        resolver.as_ref(),
-        state.skills.executor.as_ref(),
-        &skill_name,
-        &query,
-        Some(&composition_ctx),
-        &skill_ctx,
+    let call = serde_json::json!({
+        "id": tool_call_id, "type":"function",
+        "function":{
+            "name": crate::turn::skill_tool::SKILL_TOOL_NAME,
+            "arguments": serde_json::json!({"skill_name":skill_name, "task":query}).to_string()
+        }
+    });
+    let record_start = state.stall.tool_call_records.len();
+    let Some(result) = crate::turn::agentic::tool_interception::intercept_and_record_skills(
+        state,
+        std::slice::from_ref(&call),
+        false,
     )
-    .await;
-    if !result.succeeded() {
+    .await
+    .pop() else {
         return;
-    }
-
-    let mut skill_result =
-        crate::turn::skill_tool::append_skill_loaded_marker(&result.output, &skill_name);
-    if let Some(activation) = result.activation {
-        crate::turn::agentic::tool_interception::apply_skill_activation(state, activation);
-    }
-    if let Some(notice) =
-        crate::turn::agentic::tool_interception::runtime_tool_allowlist_notice(state)
-    {
-        skill_result.push_str("\n\n");
-        skill_result.push_str(&notice);
-    }
-    let skill_result =
-        astra_turn_core::tool_result_sanitize::tool_result_content_for_model_unbounded(
-            crate::turn::skill_tool::SKILL_TOOL_NAME,
-            &skill_result,
-        );
-    let content_for_model = astra_turn_core::tool_result_sanitize::truncate_tool_result_for_model(
-        crate::turn::skill_tool::SKILL_TOOL_NAME,
-        &skill_result,
+    };
+    // Synthetic calls bypass provider ingest. Count the same physical
+    // attempt and terminal record before any provider recovery decision.
+    let attempts = super::host::ToolLedgerAttemptBatch::from_validated_provider_calls(
+        std::slice::from_ref(&call),
     );
-
+    state.total_tool_calls = state.total_tool_calls.saturating_add(1);
+    state
+        .tool_ledger_receipt
+        .observe_round(&attempts, &state.stall.tool_call_records[record_start..]);
+    let content = astra_turn_core::tool_result_sanitize::truncate_tool_result_for_model(
+        &result.source_tool_name,
+        &result.content,
+    );
     let synthetic_start = state.messages.len();
     state.messages.push(serde_json::json!({
-        "role": "assistant",
-        "content": null,
-        "tool_calls": [{
-            "id": tool_call_id,
-            "type": "function",
-            "function": {
-                "name": crate::turn::skill_tool::SKILL_TOOL_NAME,
-                "arguments": serde_json::json!({
-                    "skill_name": skill_name.clone(),
-                    "task": query,
-                }).to_string(),
-            }
-        }]
+        "role": "assistant", "content": null, "tool_calls": [call]
     }));
     host.attest_runtime_messages(state, synthetic_start);
     state.record_appended_prompt_history_from(synthetic_start);
     let (tool_msg, tool_result) =
         astra_turn_core::headless_tool_assembly::openai_tool_roundtrip_values(
-            &tool_call_id,
-            crate::turn::skill_tool::SKILL_TOOL_NAME,
-            &content_for_model,
-            astra_turn_core::tool_result_semantics::ToolResultStatus::Completed,
+            &result.call_id,
+            &result.source_tool_name,
+            &content,
+            result.status,
         );
     state.push_prompt_history_message(tool_msg);
     state.tool_results.push(tool_result);
-    state.telemetry.all_selected_skills.push(skill_name.clone());
-    let execution_topology =
-        crate::turn::skill_tool::declared_execution_topology(resolver.as_ref(), &skill_name);
-    state.skills.execution.invoked.insert(
-        skill_name.clone(),
-        crate::turn::skill_tool::InvokedSkill {
-            name: skill_name,
-            content: skill_result,
-            invoked_at_turn: session_turn_number(state),
-            execution_topology,
-        },
-    );
 }
 
 fn default_budget_exhaustion_completion_text(state: &AgenticLoopState) -> String {
@@ -2084,11 +2053,14 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
         .compaction_effectiveness
         .record_compaction(total_freed);
     if outcome.total_tokens_freed > 0 {
-        let descriptions = outcome
+        let mut descriptions: Vec<_> = outcome
             .layer_results
             .iter()
             .map(|(name, r)| format!("{}: ~{} tokens", name, r.estimated_tokens_freed))
             .collect();
+        if let Some(reason) = summary_error {
+            descriptions.push(format!("No model summary: {reason}"));
+        }
         let event = CompactionEvent::new(
             kind,
             pressure,
@@ -2100,6 +2072,10 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
             descriptions,
         );
         record_context_compaction(host, state, event, outcome.layer_results.len() as u32);
+    }
+    // A rewrite can leave the warning interval before the next request.
+    if total_freed > 0 {
+        state.last_preparation_pressure = estimate_context_pressure_with_measurement(state).0;
     }
     if total_freed > 0 && kind == CompactionKind::ReactiveBudget {
         if let Some(ref mut sess) = state.pipeline_session {
@@ -2606,7 +2582,17 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
     let requested = std::mem::take(&mut state.manual_compaction_requested);
     if requested || turn_index > 0 || state.messages.len() > 1 {
         let (pressure, tokens) = estimate_context_pressure_with_measurement(state);
-        if pressure >= CompactionTier::pre_turn_warning(state.max_turn_input_tokens) {
+        let budget = state.max_turn_input_tokens;
+        let previous = std::mem::replace(&mut state.last_preparation_pressure, pressure);
+        if [
+            CompactionTier::pre_turn_warning(budget),
+            CompactionTier::pre_turn_trigger(budget),
+            CompactionTier::aggressive_trigger(budget),
+            1.0,
+        ]
+        .into_iter()
+        .any(|threshold| previous < threshold && pressure >= threshold)
+        {
             host.on_compaction(CompactionEvent::new(
                 CompactionKind::PressureWarning,
                 pressure,
@@ -2618,7 +2604,7 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 vec![],
             ));
         }
-        if requested || pressure >= CompactionTier::pre_turn_trigger(state.max_turn_input_tokens) {
+        if requested || pressure >= CompactionTier::pre_turn_trigger(budget) {
             let kind = if requested {
                 CompactionKind::Manual
             } else if state.prompt_measurement_current
@@ -2714,6 +2700,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn pressure_warning_rearms_only_after_leaving_the_warning_interval() {
+        let mut host = MockHost::new(Vec::new());
+        let mut state = make_state();
+        state.messages = vec![json!({"role":"user", "content":"continue"})];
+        state.max_turn_input_tokens = 100_000;
+        let high = (CompactionTier::pre_turn_warning(100_000) * 100_000.0) as u64 + 100;
+        for (measured, expected) in [(high, 1), (high + 1, 1), (100, 1), (high, 2)] {
+            state.last_measured_prompt_tokens = Some(measured);
+            state.prompt_measurement_current = true;
+            prepare_turn_iteration(&mut host, &mut state, 1)
+                .await
+                .unwrap();
+            assert_eq!(host.compaction_events.len(), expected);
+            assert!(
+                host.compaction_events
+                    .iter()
+                    .all(|e| e.kind == CompactionKind::PressureWarning && e.tokens_freed == 0)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn exact_duplicates_relieving_pressure_do_not_write_a_history_artifact() {
@@ -5146,7 +5154,7 @@ mod tests {
 
         assert!(matches!(prepared, PreparedTurnIteration::Ready(_)));
         assert_eq!(state.skills.execution.auto_route_attempts.len(), 1);
-        assert!(state.tool_results.is_empty());
+        assert_eq!(state.tool_results.len(), 1);
         assert!(state.skills.execution.invoked.is_empty());
 
         let prepared = prepare_turn_iteration(&mut host, &mut state, 0)
@@ -5159,15 +5167,23 @@ mod tests {
             1,
             "same intent+skill failure should not create repeated auto-route attempts"
         );
-        assert!(state.tool_results.is_empty());
+        assert_eq!(state.tool_results.len(), 1);
         assert!(state.skills.execution.invoked.is_empty());
+        assert_eq!(host.skill_auto_route_queries.len(), 1);
+        assert_eq!(state.total_tool_calls, 1);
+        assert!(
+            state
+                .tool_ledger_receipt
+                .canonical_aggregate()
+                .is_complete_for(1)
+        );
+        let [record] = state.stall.tool_call_records.as_slice() else {
+            panic!("expected one failed skill receipt")
+        };
+        assert!(!record.ok && record.work_attribution.is_none());
         assert_eq!(
-            host.skill_auto_route_queries,
-            vec![
-                "review changes on current branch".to_string(),
-                "review changes on current branch".to_string()
-            ],
-            "the semantic judge may be consulted again, but the repeated failed decision must not execute"
+            record.tool_call_id.as_deref(),
+            state.messages.last().unwrap()["tool_call_id"].as_str()
         );
     }
 

@@ -54,9 +54,7 @@ use crate::{
     edge_tools::ToolExecutor,
 };
 
-use crate::cli::chat_stream::edge_executor::{
-    edge_executor_instance_id, try_edge_executor_instance_id_classified,
-};
+use crate::cli::chat_stream::edge_executor::try_edge_executor_instance_id_classified;
 
 /// Plan-mode escape hatches must remain callable while that policy overlay is
 /// active. Outside plan mode they remain deferred behind `tool_search`: making
@@ -788,7 +786,10 @@ mod root_executor_permission_mode_tests {
     }
 }
 
-async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedChatTurnPayload {
+async fn prepare_chat_turn_payload(
+    ctx: PrepareChatTurnRequest<'_>,
+    edge_executor_id: &str,
+) -> PreparedChatTurnPayload {
     let timing = ctx.timing_phases;
     let mut mark = Instant::now();
     let prep_wall = mark;
@@ -856,7 +857,6 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         astra_core::history_work::HistoryWorkSite::CliPromptPayloadClone,
         &prompt_messages,
     );
-    let edge_executor_id = edge_executor_instance_id();
     // Prepare only client-owned admission facts. Model messages and turn
     // identities are restored and advanced by the Server.
     let mut payload = json!({
@@ -1709,9 +1709,9 @@ async fn chat_turn_post_payload_after_prepare(
             budget(),
         )
     } else {
-        try_edge_executor_instance_id_classified()?;
+        let edge_executor_id = try_edge_executor_instance_id_classified().await?;
         let executor = Arc::clone(&prepare.executor);
-        let mut prepared = prepare_chat_turn_payload(prepare).await;
+        let mut prepared = prepare_chat_turn_payload(prepare, edge_executor_id).await;
         attach_root_executor_permission_mode(
             &mut prepared.payload,
             current_permission_mode,
@@ -2024,7 +2024,7 @@ pub(crate) async fn fetch_chat_turn_sse(
         executor_id: if crate::cli::runner_terminal_auth::is_terminal_token(token) {
             ""
         } else {
-            try_edge_executor_instance_id_classified()?
+            try_edge_executor_instance_id_classified().await?
         },
         executor,
         render_policy,
@@ -2093,8 +2093,8 @@ mod tests {
     use super::{
         PrepareChatTurnRequest, PrepareTurnTelemetry, append_deferred_tool_invocation_carrier,
         attach_typed_edge_skill_catalog, build_retained_history_turns, chat_turn_budget_pressure,
-        inject_runtime_turn_overrides, msg_content, prepare_chat_turn_payload,
-        retained_history_messages, runtime_filter_turn_schemas_and_report,
+        inject_runtime_turn_overrides, msg_content, retained_history_messages,
+        runtime_filter_turn_schemas_and_report,
         server_loop_admission_payload_with_execution_time_budget,
         surface_report_from_visible_schemas,
     };
@@ -2107,6 +2107,12 @@ mod tests {
         EDGE_PROFILE_KEY_DEFERRED_TOOL_SCHEMAS, EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS,
         EDGE_PROFILE_KEY_RUNTIME_VOLATILE_INJECTIONS, EDGE_PROFILE_KEY_RUNTIME_VOLATILE_TEXTS,
     };
+
+    async fn prepare_chat_turn_payload(
+        ctx: PrepareChatTurnRequest<'_>,
+    ) -> super::PreparedChatTurnPayload {
+        super::prepare_chat_turn_payload(ctx, "edge-fixture").await
+    }
 
     #[test]
     fn no_tools_policy_omits_the_deferred_invocation_carrier() {

@@ -867,19 +867,28 @@ fn persist_resumed_workspace_metadata(
 
 fn parse_restored_permission_mode(
     restored: &RestoredSession,
-    renewed_danger_full_access_opt_in: bool,
+    launch_mode: Option<PermissionMode>,
 ) -> Result<Option<PermissionMode>, String> {
-    restored
+    let saved = restored
         .permission_mode
         .as_deref()
-        .map(|mode| PermissionMode::from_persisted_str(mode, renewed_danger_full_access_opt_in))
+        .map(|mode| {
+            PermissionMode::from_persisted_str(
+                mode,
+                launch_mode == Some(PermissionMode::DangerFullAccess),
+            )
+        })
         .transpose()
         .map_err(|error| {
             format!(
                 "Session {} has invalid persisted permission mode: {error}",
                 restored.session_id
             )
-        })
+        })?;
+    // A local continuation can omit saved controls. Reapply the launch
+    // choice even then, so a temporary mode from the previous session
+    // does not displace the configured default.
+    Ok(launch_mode.or(saved))
 }
 
 fn build_step_resume_guidance(
@@ -1215,7 +1224,7 @@ async fn apply_restored_session(
         restored.permission_mode = None;
     }
     let restored_permission_mode =
-        parse_restored_permission_mode(&restored, state.cli_context.danger_full_access)?;
+        parse_restored_permission_mode(&restored, state.cli_context.permission_mode)?;
     let restored_resume_messages = if use_typed_continuation {
         typed_continuation
             .as_ref()
@@ -2136,12 +2145,21 @@ mod resume_tests {
             ..Default::default()
         };
         assert_eq!(
-            super::parse_restored_permission_mode(&restored, false).unwrap(),
+            super::parse_restored_permission_mode(&restored, None).unwrap(),
             Some(PermissionMode::Auto)
         );
         assert_eq!(
-            super::parse_restored_permission_mode(&restored, true).unwrap(),
+            super::parse_restored_permission_mode(
+                &restored,
+                Some(PermissionMode::DangerFullAccess)
+            )
+            .unwrap(),
             Some(PermissionMode::DangerFullAccess)
+        );
+
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, Some(PermissionMode::Deny)).unwrap(),
+            Some(PermissionMode::Deny)
         );
 
         let restored = RestoredSession {
@@ -2149,7 +2167,7 @@ mod resume_tests {
             ..restored
         };
         assert_eq!(
-            super::parse_restored_permission_mode(&restored, false).unwrap(),
+            super::parse_restored_permission_mode(&restored, None).unwrap(),
             Some(PermissionMode::Plan)
         );
     }
@@ -2329,6 +2347,31 @@ mod resume_tests {
             }))
         );
         assert_eq!(state.runtime_consecutive_context_window_errors, 2);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn resume_without_saved_permission_mode_reapplies_launch_choice() {
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let session_id = format!("resume-mode-{}", uuid::Uuid::new_v4());
+        write_local_resumable_session(&session_id, 2);
+        let restored = RestoredSession {
+            session_id: session_id.clone(),
+            turn_count: 2,
+            last_status: "active".into(),
+            ..Default::default()
+        };
+        let mut state = SessionState::default();
+        state.cli_context.permission_mode = Some(PermissionMode::Deny);
+        state.set_session_id("previous-session");
+        state.perm_manager.set_mode(PermissionMode::Bypass);
+
+        apply_restored_session(None, &mut state, restored)
+            .await
+            .unwrap();
+
+        assert_eq!(state.session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(state.perm_manager.mode(), PermissionMode::Deny);
     }
 
     #[serial_test::serial]

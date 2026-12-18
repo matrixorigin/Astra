@@ -23,11 +23,11 @@ mod shell_hardening;
 pub use astra_skills::manifest::TrustTier;
 
 pub use bash_ast::{
-    BashLiteralPaths, BashSafetyFinding, BashSafetyReport, bash_has_stable_working_directory,
-    bash_is_single_redirected_command, bash_path_syntax, bash_safety_findings,
-    check_workspace_removal, first_bash_command_named, has_literal_bash_write_redirect,
-    literal_shell_script, parse_bash_commands_for_path_analysis, parse_bash_literal_paths,
-    parse_plain_bash_commands, strip_benign_bash_redirects,
+    BashLiteralPaths, BashSafetyFinding, BashSafetyReport, bash_command_for_status,
+    bash_has_stable_working_directory, bash_is_single_redirected_command, bash_path_syntax,
+    bash_safety_findings, check_workspace_removal, first_bash_command_named,
+    has_literal_bash_write_redirect, parse_bash_commands_for_path_analysis,
+    parse_bash_literal_paths, parse_plain_bash_commands, strip_benign_bash_redirects,
 };
 pub use bash_path_words::{
     BashPathFormError, BashPathScan, BashPathToken, BashPathWord, bash_home_suffix,
