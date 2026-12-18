@@ -137,6 +137,62 @@ fn recall_limit(args: &Value) -> usize {
         .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as u64) as usize
 }
 
+/// Distinct IDs can still represent the same complete note. Compare before
+/// preview clipping, never across subjects or working-memory sessions. Preserve
+/// case, punctuation and internal whitespace (including code and negations).
+fn complete_note_key(row: &Value) -> Option<impl Eq + std::hash::Hash + '_> {
+    if row["truncated"] == true {
+        return None;
+    }
+    let kind = row["memory_type"].as_str()?;
+    Some((
+        &row["user_id"],
+        &row["subject_id"],
+        kind,
+        (kind == "working").then_some(&row["session_id"]),
+        row["content"].as_str()?.trim(),
+    ))
+}
+
+/// Give an explicit ID or complete literal match precedence, then keep one
+/// representative per note ahead of extra copies. Never discard an independent
+/// ID if there is room. Within each group Memoria's relevance order wins.
+fn diversify_recall(rows: &mut Vec<Value>, query: &str, limit: usize) {
+    rows.sort_by_key(|row| {
+        if row["memory_id"] == query {
+            0
+        } else if row["truncated"] != true && row["content"] == query {
+            1
+        } else {
+            2
+        }
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = Vec::new();
+    let mut copies = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if complete_note_key(row).is_some_and(|key| !seen.insert(key)) {
+            copies.push(index);
+        } else {
+            selected.push(index);
+            if selected.len() == limit {
+                break;
+            }
+        }
+    }
+    drop(seen);
+    if copies.is_empty() {
+        rows.truncate(limit);
+        return;
+    }
+    *rows = selected
+        .into_iter()
+        .chain(copies)
+        .take(limit)
+        .map(|index| rows[index].take())
+        .collect();
+}
+
 fn memory_id_segment(id: &str) -> percent_encoding::PercentEncode<'_> {
     use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -152,6 +208,12 @@ fn valid_tool_rows(rows: &[Value]) -> bool {
     rows.iter().all(|row| {
         row.get("memory_id").is_some() && row.get("truncated").is_none_or(Value::is_boolean)
     }) && astra_memoria::validate_memory_rows(rows).is_ok()
+}
+
+/// Only run after the entire page and all requested filters are validated.
+fn retain_unique_ids(rows: &mut Vec<Value>) {
+    let mut ids = std::collections::HashSet::new();
+    rows.retain(|row| ids.insert(row["memory_id"].clone()));
 }
 
 /// Derive previews from the current content only. Backend source and arbitrary
@@ -248,6 +310,7 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
         });
         truncate_preview(row, MEMORY_COMPACT_VIEW_MAX_CHARS);
     }
+    retain_unique_ids(&mut rows);
     let mut index = json!({"items":rows, "has_more":next.is_some()});
     if let Some(id) = next {
         index["next_cursor"] = Value::String(id);
@@ -1154,10 +1217,15 @@ impl MemoriaToolGateway {
         }
         // Explicit recall is repeatable. Deduplicate within this response only.
         let limit = recall_limit(args);
-        let mut response_ids = std::collections::HashSet::new();
-        arr.retain(|item| {
-            response_ids.len() < limit && response_ids.insert(item["memory_id"].clone())
-        });
+        retain_unique_ids(arr);
+        let omitted = arr.len() > limit;
+        if args["scope"] == "session" {
+            // The reconciled tail may contain unrelated unranked working
+            // notes. Never promote them past a ranked hit.
+            arr.truncate(limit);
+        } else {
+            diversify_recall(arr, args["query"].as_str().unwrap_or_default(), limit);
+        }
         let view = args
             .get("view")
             .and_then(Value::as_str)
@@ -1184,9 +1252,12 @@ impl MemoriaToolGateway {
         }
         // Some backends include debug data or duplicate the full notes outside
         // the result collection. Keep the session reconciliation notice intact.
-        if view != "full"
+        if (view != "full" || omitted)
             && let Some(envelope) = parsed.as_object_mut()
         {
+            if omitted {
+                envelope.insert("has_more".into(), Value::Bool(true));
+            }
             envelope.retain(|key, value| match key.as_str() {
                 "memories" | "items" | "results" | "astra_memory_reconciliation" => true,
                 "memory_scope" => args["scope"] == "session",
@@ -1972,7 +2043,15 @@ impl MemoriaToolGateway {
             // so we always hit `/v1/memories/retrieve` (the hybrid path).
             "recall" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-                let top_k = recall_limit(args);
+                let limit = recall_limit(args);
+                // One bounded window gives duplicate hits room to yield to a
+                // distinct match. Strict session reconciliation owns its limit
+                // (including omitted IDs); never widen its request.
+                let top_k = if args["scope"] == "session" {
+                    limit
+                } else {
+                    (2 * limit).min(astra_memoria::MAX_STRICT_RECALL_RESULTS)
+                };
                 let mut pl = json!({"query": query, "top_k": top_k});
                 inject_identity(&mut pl);
                 if let Some(kind) = args.get("memory_type").and_then(Value::as_str) {
@@ -3111,6 +3190,52 @@ mod tests {
             assert!(!notes.iter().any(|note| note.memory_type == "working"));
         }
         assert_eq!(admission.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn opening_index_spends_each_scope_on_distinct_complete_notes() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let git = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let gateway = index_gateway(&server, &Arc::default()).with_git_project(Some(git));
+        for (key, filter, subject, count) in [
+            ("memory_type", "profile", None, 7),
+            ("subject_id", git, Some(git), 4),
+        ] {
+            let rows = (0..count).map(|i| {
+                let topic = if i == 1 { 0 } else { i };
+                let id = if subject.is_some() { 50-i } else { 100-i };
+                json!({"memory_id":format!("{id:032x}"), "user_id":"memoria-owner",
+                    "memory_type":"profile", "subject_id":subject, "content":format!("Rule {topic}")})
+            }).collect::<Vec<_>>();
+            Mock::given(method("GET"))
+                .and(query_param(key, filter))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":rows,"next_cursor":null})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let notes = gateway
+            .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
+            .await
+            .unwrap()
+            .notes;
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| note.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Rule 0", "Rule 2", "Rule 3", "Rule 4", "Rule 5", "Rule 0", "Rule 2", "Rule 3"
+            ]
+        );
+        assert!(notes[4].profile_cursor);
+        assert_eq!(notes[4].memory_id, format!("{:032x}", 95));
+        assert!(notes[0].project.is_none());
+        assert_eq!(notes[5].project.as_deref(), Some("Juniper"));
     }
 
     #[tokio::test]
@@ -5298,6 +5423,115 @@ mod memoria_http_client_tests {
         assert_eq!(arr[0]["content"].as_str(), Some("first result"));
         assert_eq!(arr[1]["memory_id"].as_str(), Some("m-new"));
         assert_eq!(newly, vec!["m-duplicate", "m-new"]);
+    }
+
+    #[tokio::test]
+    async fn recall_diversifies_before_limiting_and_selects_only_visible_ids() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let git = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let other = "git:00000000000000000000000000000000:Juniper";
+        let session = "recall-diversity";
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()))
+            .with_git_project(Some(git));
+        let hit = |id: &str, text: &str, subject: &str| {
+            json!({
+                "memory_id":id, "content":text, "subject_id":subject, "memory_type":"semantic"
+            })
+        };
+        let args = json!({"query":"发布前审计", "project":"Juniper", "session_id":session,
+            "user_id":"diversity-owner", "top_k":3});
+        for subject in [git, git, other] {
+            let page = json!({"items":[
+                hit("a", "rehearse release", git),
+                hit("copy", "rehearse release", git),
+                hit("b", "audit migrations", git),
+                hit("literal", "发布前审计", git),
+                hit("last", "rehearse release", subject)
+            ], "has_more":false});
+            let _read = Mock::given(method("POST"))
+                .and(path("/memory/retrieve"))
+                .and(body_partial_json(json!({"subject_id":git,"top_k":6})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let output = gateway.call("recall", &args).await;
+            let selection = MemoriaToolGateway::latest_recall(session);
+            if subject != git {
+                assert!(memoria_output_is_error(&output));
+                assert!(selection.is_none());
+                assert!(!output.contains("rehearse release"));
+                continue;
+            }
+            let result: Value = serde_json::from_str(&output).unwrap();
+            let ids = result["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["memory_id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["literal", "a", "b"]);
+            assert_eq!(selection.unwrap().memory_ids, ids);
+            assert_eq!(result["has_more"], true);
+        }
+    }
+
+    #[test]
+    fn recall_diversity_preserves_exact_targets_scopes_and_uncertain_prefixes() {
+        let note = |id: &str, subject: &str| {
+            json!({"memory_id":id, "memory_type":"semantic",
+            "subject_id":subject, "content":"same"})
+        };
+        let mut partial = note("partial", "project:A");
+        partial["truncated"] = json!(true);
+        let mut different_kind = note("preference", "project:A");
+        different_kind["memory_type"] = json!("profile");
+        let page = json!([
+            note("old", "project:A"),
+            note("old", "project:A"),
+            note("target", "project:A"),
+            note("other", "project:B"),
+            partial,
+            different_kind
+        ]);
+        let read = |args: Value| {
+            let mut ids = Vec::new();
+            MemoriaToolGateway::decorate_recall_response_with_view(
+                page.clone(),
+                &mut ids,
+                &args,
+                None,
+            );
+            ids
+        };
+        assert_eq!(
+            read(json!({"query":"target"})),
+            ["target", "other", "partial", "preference", "old"]
+        );
+        assert_eq!(read(json!({"query":"Target", "top_k":1})), ["old"]);
+        assert_eq!(
+            read(json!({"query":"target", "scope":"session"})),
+            ["old", "target", "other", "partial", "preference"]
+        );
+    }
+
+    #[test]
+    fn profile_deduplicates_ids_only_after_validating_originals() {
+        let first = json!({"memory_id":"a", "memory_type":"profile", "content":"same"});
+        let second = json!({"memory_id":"b", "memory_type":"profile", "content":"same"});
+        let page = json!({"items":[first, first, second], "next_cursor":null});
+        let result = profile_index(&page.to_string(), None);
+        assert_eq!(result["items"].as_array().unwrap().len(), 2);
+        assert_eq!(result["items"][1]["memory_id"], "b");
+        let mut conflict = page;
+        conflict["items"][1]["content"] = json!("different");
+        assert!(
+            profile_index(&conflict.to_string(), None)
+                .get("error")
+                .is_some()
+        );
     }
 
     #[tokio::test]
