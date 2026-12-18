@@ -391,7 +391,7 @@ async fn standalone_cli_discloses_non_utf8_without_claiming_byte_exact_output() 
 async fn authorized_worktree_cleanup_and_absence_probe_do_not_require_a_directory_snapshot() {
     let fixture = tempfile::tempdir().unwrap();
     let repo = fixture.path().join("repo");
-    let checkout = fixture.path().join("review");
+    let checkout = repo.join(".worktrees/review");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--quiet"]);
     std::fs::write(repo.join(".gitignore"), "cache/\n").unwrap();
@@ -425,11 +425,25 @@ async fn authorized_worktree_cleanup_and_absence_probe_do_not_require_a_director
         .unwrap()
         .set_len(64 * 1024 * 1024)
         .unwrap();
+    let active = executor(&checkout);
     let executor = executor(&repo);
-    // An opaque loop must not force away changed files, even when the
-    // script catches the failure and exits successfully.
     let draft = checkout.join("uncommitted");
     std::fs::write(&draft, "keep me").unwrap();
+    let removal = format!(
+        "git -C '{}' worktree remove --force .worktrees/review",
+        repo.display()
+    );
+    let protected = active
+        .execute_with_metadata("bash", &json!({"command":removal}))
+        .await;
+    assert!(
+        protected.is_error && protected.output.contains("active workspace"),
+        "{protected:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), "keep me");
+
+    // An opaque loop must not force away changed files, even when the
+    // script catches the failure and exits successfully.
     for command in [
         format!(
             r#"for w in '{}'; do git -C "$PWD" worktree remove --force "$w" || true; done"#,
@@ -454,7 +468,7 @@ async fn authorized_worktree_cleanup_and_absence_probe_do_not_require_a_director
         .execute_with_metadata(
             "bash",
             &json!({
-                "command": format!("git worktree remove --force '{}'", checkout.display()),
+                "command": removal,
             }),
         )
         .await;

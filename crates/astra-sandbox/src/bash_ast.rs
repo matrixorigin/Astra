@@ -940,13 +940,21 @@ pub fn first_bash_command_named<'a>(command: &str, names: &[&'a str]) -> Option<
     }
 }
 
-// Retain parsed write operands across shell boundaries. Only the caller
-// knows the workspace root and execution directory for resolving them.
+// Git resolves both paths and unique worktree suffixes, including symlinks.
+// rm removes a final symlink itself. Resolve both only at the execution site.
+pub(crate) enum RemovalTarget {
+    Recursive(std::path::PathBuf),
+    Worktree {
+        directory: Option<std::path::PathBuf>,
+        operand: Option<std::path::PathBuf>,
+        force: bool,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct BashAnalysis {
     pub catastrophic_rm: bool,
-    pub recursive_removals: Vec<String>,
-    pub unresolved_forced_worktree: bool,
+    pub removals: Vec<RemovalTarget>,
     pub git: Vec<super::git_safety::GitSafetyViolation>,
     // Offsets belong to this script only, never merge nested offsets.
     data: Vec<std::ops::Range<usize>>,
@@ -970,8 +978,7 @@ impl BashAnalysis {
             }
         }
         self.catastrophic_rm |= other.catastrophic_rm;
-        self.unresolved_forced_worktree |= other.unresolved_forced_worktree;
-        self.recursive_removals.extend(other.recursive_removals);
+        self.removals.extend(other.removals);
         self.git.extend(other.git);
         self.writes.extend(other.writes);
         self.findings.extend(other.findings);
@@ -1151,27 +1158,46 @@ pub(crate) fn check_parsed_removals(
     root: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<(), String> {
-    if analysis.unresolved_forced_worktree {
-        return Err("Command not run. Forced worktree removal needs a literal checkout path. Check the target and any changes to preserve. Prefer normal removal without force.".into());
-    }
-    let targets = &analysis.recursive_removals;
-    if targets.is_empty() {
+    if analysis.removals.is_empty() {
         return Ok(());
     }
     let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-    let mut stable = None;
-    if targets.iter().any(|target| {
-        let path = std::path::Path::new(target);
-        if path.is_relative()
-            && !*stable.get_or_insert_with(|| bash_has_stable_working_directory(command))
-        {
-            return false;
+    let stable = std::cell::LazyCell::new(|| bash_has_stable_working_directory(command));
+    let active = "Command not run. This target could remove the active workspace. Switch workspaces or use an explicit path to another target.";
+    for removal in &analysis.removals {
+        let path = match removal {
+            RemovalTarget::Recursive(path) => {
+                if path.is_relative() && !*stable {
+                    continue;
+                }
+                let path = cwd.join(path);
+                if path.is_symlink() {
+                    continue;
+                }
+                path
+            }
+            RemovalTarget::Worktree {
+                directory,
+                operand,
+                force,
+            } => {
+                if operand
+                    .as_ref()
+                    .is_some_and(|path| path.is_relative() && root.ends_with(path))
+                {
+                    return Err(active.into());
+                }
+                match (directory, operand) {
+                    (_, Some(path)) if path.is_absolute() => path.clone(),
+                    (Some(dir), Some(path)) if dir.is_absolute() || *stable => cwd.join(dir).join(path),
+                    _ if *force => return Err("Command not run. Forced worktree removal needs a literal checkout path. Use an absolute path or a known Git directory and check any changes to preserve.".into()),
+                    _ => continue,
+                }
+            }
+        };
+        if path.canonicalize().is_ok_and(|dir| root.starts_with(dir)) {
+            return Err(active.into());
         }
-        let path = cwd.join(path);
-        // Removing the link itself leaves its target intact.
-        !path.is_symlink() && path.canonicalize().is_ok_and(|dir| root.starts_with(dir))
-    }) {
-        return Err("Command not run. Recursive removal would delete the active workspace. Target only the intended contents or switch workspaces first.".into());
     }
     Ok(())
 }
@@ -1204,7 +1230,9 @@ fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
             if options && path.starts_with('-') && path != "-" {
                 options = path != "--";
             } else if !path.is_empty() {
-                analysis.recursive_removals.push(path.to_owned());
+                analysis
+                    .removals
+                    .push(RemovalTarget::Recursive(path.into()));
             }
         }
     }

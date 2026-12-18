@@ -62,11 +62,17 @@ Record:
 
 CLI and Server Bash preflight use the same parsed removal targets. Recursive
 removal of the active checkout or an ancestor is refused for resolvable literal
-paths, including in Bypass. A forced Git worktree removal with a dynamic target
-is refused before launch. An expansion that could supply both force and a
-target is treated the same way. Inspect the checkout and its changes first. Prefer
-ordinary Git removal so Git can protect uncommitted work. An authorized cleanup
-of a different, explicitly named checkout still follows the existing Git policy.
+paths, including in Bypass. Git resolves successive `-C` directories in order.
+The check follows them, resolves symlinks for Git targets, and accounts for
+Git accepting a unique trailing part of a checkout path. Use an absolute path
+to distinguish another checkout with the same name. Removing a symlink with
+`rm` removes the link itself.
+
+A forced Git worktree removal needs a known destination before launch.
+An expansion that could supply both force and a target is also refused.
+Inspect the checkout and its changes first. Prefer ordinary Git removal so
+Git can protect uncommitted work. An authorized cleanup of a different,
+explicitly named checkout still follows the existing Git policy.
 
 This is an accidental deletion guard. It cannot infer arbitrary script effects
 or turn natural-language exclusions into filesystem policy. Resolve relative
