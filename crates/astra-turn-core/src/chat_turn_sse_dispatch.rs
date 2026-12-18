@@ -585,7 +585,12 @@ impl ChatTurnSseAccum {
             .filter(|tokens| i64::try_from(*tokens).is_ok());
     }
 
-    /// Reconcile the usage lanes with the terminal evidence of the last physical request.
+    fn clear_prompt_evidence(&mut self) {
+        self.system_prompt_breakdown = None;
+        self.system_prompt_tokens = None;
+    }
+
+    /// Reconcile prompt and usage evidence with the last physical request.
     pub fn apply_terminal_request_context(
         &mut self,
         context: &astra_turn_types::TerminalRequestContext,
@@ -600,6 +605,11 @@ impl ChatTurnSseAccum {
                 .and_then(Value::as_str)
                 == Some(identity.request_id.as_str())
         });
+        // Progress is lossy. A reliable terminal may be the first evidence
+        // of a newer request, even when the token totals are identical.
+        if !same_request {
+            self.clear_prompt_evidence();
+        }
         if measured.is_none()
             || self.measured_request_input_tokens() != measured
             || !(self.usage_is_run_total || same_request)
@@ -2178,21 +2188,24 @@ fn apply_one_event(
             accum.attempt_error_supersession_eligible = false;
         }
         "context_meta" => {
-            // Descendant progress cannot replace the physical root's context budget.
-            if event
-                .get("run_id")
-                .and_then(Value::as_str)
-                .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
+            // Only live root progress can update the prompt. A delayed frame
+            // cannot restore evidence discarded at settlement.
+            if accum.run_terminal.is_some()
+                || event
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
             {
                 return;
             }
-            if let Some(t) = event.get("system_prompt_tokens").and_then(|v| v.as_u64()) {
-                accum.system_prompt_tokens = Some(t as u32);
-            }
-            if let Some(b) = event.get("system_prompt_breakdown") {
-                accum.system_prompt_breakdown = Some(b.clone());
-            }
-            if let Some(trace) = event.get("context_manifest_trace") {
+            // Keep the breakdown, token estimate and identity from one event.
+            accum.system_prompt_tokens = event
+                .get("system_prompt_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|t| u32::try_from(t).ok());
+            accum.system_prompt_breakdown = event.get("system_prompt_breakdown").cloned();
+            let manifest = event.get("context_manifest_trace");
+            if let Some(trace) = manifest {
                 // Progress loss may hide preparation. A changed request ID
                 // also severs the previous physical usage and cache split.
                 let request_id = trace.pointer("/request_identity/request_id");
@@ -2206,8 +2219,8 @@ fn apply_one_event(
                     accum.current_request_usage = None;
                     accum.current_request_input_tokens = None;
                 }
-                accum.context_manifest_trace = Some(trace.clone());
             }
+            accum.context_manifest_trace = manifest.cloned();
             if accum.provider_visible_tools.is_none()
                 && let Some(tools) = event.get("visible_tools").and_then(Value::as_array)
             {
@@ -2482,6 +2495,8 @@ fn apply_one_event(
                             );
                         if let Some(context) = terminal.last_request_context.as_ref() {
                             accum.apply_terminal_request_context(context);
+                        } else {
+                            accum.clear_prompt_evidence();
                         }
                         accum.run_terminal = Some(terminal);
                         edge_pending.clear();
@@ -6767,7 +6782,10 @@ mod context_manifest_trace_sse_tests {
 
     #[test]
     fn context_meta_sse_parses_context_manifest_trace() {
-        let mut accum = ChatTurnSseAccum::default();
+        let mut accum = ChatTurnSseAccum {
+            system_prompt_breakdown: Some(json!({"memory_admission_recorded": true})),
+            ..Default::default()
+        };
         let mut effects = Vec::new();
         let trace = json!({
             "source": "llm_context",
@@ -6783,6 +6801,7 @@ mod context_manifest_trace_sse_tests {
         dispatch_chat_turn_sse_event_block(&block, &mut accum, &mut effects);
 
         assert_eq!(accum.system_prompt_tokens, Some(42));
+        assert!(accum.system_prompt_breakdown.is_none());
         assert_eq!(accum.context_manifest_trace, Some(trace));
     }
 
@@ -6809,6 +6828,51 @@ mod context_manifest_trace_sse_tests {
             &mut Vec::new(),
         );
         assert_eq!(accum.measured_request_input_tokens(), None);
+    }
+
+    #[test]
+    fn terminal_seals_prompt_evidence_for_the_final_request() {
+        let identity = json!({"request_id":"A","request_hash":"hash","round":1,"attempt":0});
+        let window = json!({"used_tokens":100,"limit_tokens":500,"source":"provider_reported"});
+        let prompt =
+            json!({"memory_admission_recorded":true,"repository_memories":[{"memory_id":"first"}]});
+        for (context, keep) in [
+            (json!({"window":window,"request_identity":identity}), true),
+            (
+                json!({"window":window,"request_identity":{"request_id":"B","request_hash":"hash","round":2,"attempt":0}}),
+                false,
+            ),
+            (json!({"window":window}), false),
+            (Value::Null, false),
+        ] {
+            let mut accum = ChatTurnSseAccum {
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            };
+            // A saturated progress lane can drop all metadata for B while
+            // the reliable terminal still identifies the last request.
+            for event in [
+                json!({"type":"context_meta","context_manifest_trace":{"request_identity":identity},
+                    "system_prompt_tokens":42,"system_prompt_breakdown":prompt}),
+                json!({"type":"run_finished","run_id":"run-1","status":"completed","last_request_context":context}),
+                // A late progress frame cannot override the terminal's decision.
+                json!({"type":"context_meta","run_id":"run-1","system_prompt_tokens":99,
+                    "system_prompt_breakdown":{"memory_admission_recorded":true,"repository_memories":[]}}),
+            ] {
+                dispatch_chat_turn_sse_event_block(
+                    &format!("data: {event}\n\n"),
+                    &mut accum,
+                    &mut Vec::new(),
+                );
+            }
+            assert!(accum.run_terminal.is_some());
+            assert_eq!(
+                accum.system_prompt_breakdown.as_ref(),
+                keep.then_some(&prompt),
+                "{context}"
+            );
+            assert_eq!(accum.system_prompt_tokens, keep.then_some(42));
+        }
     }
 
     #[test]

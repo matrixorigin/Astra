@@ -10,14 +10,17 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::context_assembly_trace::MemoryInjection;
 use crate::context_planner::ContextPlan;
 use crate::context_sources::{ContextSources, MemoryEntry};
 use crate::section_types::{
     BYTES_PER_TOKEN_ESTIMATE, BoundSection, PlannedSection, SectionArtifact, SectionKind,
-    estimate_text_tokens,
+    estimate_text_tokens, text_token_units,
 };
 use crate::working_memory::WorkingMemoryState;
 
+const PROFILE_CURSOR_HINT: &str =
+    "\nMore preferences available. Use this ID as the profile cursor if needed.";
 const MEMORY_SECTION_HEADER: &str = "## User Memories\n";
 
 /// Result of the Bind phase.
@@ -30,7 +33,7 @@ pub struct ContextBound {
 
 /// Execute the full Bind phase: resolve all planned sections into concrete content.
 pub fn bind_all(plan: &ContextPlan, sources: &ContextSources<'_>) -> ContextBound {
-    let sections = bind_sections(plan, sources);
+    let (sections, _) = bind_sections(plan, sources);
 
     // Messages come from TurnState
     astra_core::history_work::record_serialized_value(
@@ -56,15 +59,25 @@ pub fn bind_all(plan: &ContextPlan, sources: &ContextSources<'_>) -> ContextBoun
 /// Bind only planned sections without cloning the conversation or tool
 /// working sets. Used by bind-aware planning to measure a candidate before
 /// the final wire view is materialized.
-pub(crate) fn bind_sections(plan: &ContextPlan, sources: &ContextSources<'_>) -> Vec<BoundSection> {
-    plan.sections
+pub(crate) fn bind_sections(
+    plan: &ContextPlan,
+    sources: &ContextSources<'_>,
+) -> (Vec<BoundSection>, Vec<MemoryInjection>) {
+    let mut memories = Vec::new();
+    let sections = plan
+        .sections
         .iter()
-        .map(|planned| bind_section(planned, sources))
-        .collect()
+        .map(|planned| bind_section(planned, sources, &mut memories))
+        .collect();
+    (sections, memories)
 }
 
 /// Bind a single section based on its kind.
-fn bind_section(planned: &PlannedSection, sources: &ContextSources<'_>) -> BoundSection {
+fn bind_section(
+    planned: &PlannedSection,
+    sources: &ContextSources<'_>,
+    memories: &mut Vec<MemoryInjection>,
+) -> BoundSection {
     let start = Instant::now();
     let content = match planned.kind {
         SectionKind::Identity => bind_identity(sources),
@@ -74,7 +87,11 @@ fn bind_section(planned: &PlannedSection, sources: &ContextSources<'_>) -> Bound
         SectionKind::DeferredTools => bind_deferred_tools(sources),
         SectionKind::AvailableSkills => bind_available_skills(sources),
         SectionKind::Skills => bind_skills(sources),
-        SectionKind::Memory => bind_memory(planned, sources),
+        SectionKind::Memory => {
+            let (text, selected) = bind_memory(planned, sources);
+            *memories = selected;
+            text
+        }
         SectionKind::WorkingMemory => bind_working_memory(sources),
         // Conversation history is serialized as provider messages, not as a
         // separate text section.
@@ -160,11 +177,17 @@ fn bind_skills(sources: &ContextSources<'_>) -> String {
 }
 
 /// Bind memory entries that the runtime retrieved before entering core.
-fn bind_memory(planned: &PlannedSection, sources: &ContextSources<'_>) -> String {
-    let header_tokens = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1);
-    let budget = planned.estimated_tokens.saturating_sub(header_tokens);
+fn bind_memory(
+    planned: &PlannedSection,
+    sources: &ContextSources<'_>,
+) -> (String, Vec<MemoryInjection>) {
+    // The estimator rounds down once for the entire rendered section.
+    let budget = (planned.estimated_tokens as usize)
+        .saturating_mul(BYTES_PER_TOKEN_ESTIMATE)
+        .saturating_add(BYTES_PER_TOKEN_ESTIMATE - 1)
+        .saturating_sub(MEMORY_SECTION_HEADER.len());
     if budget == 0 || sources.external.memory_entries.is_empty() {
-        return String::new();
+        return Default::default();
     }
 
     // Sort borrowed entries rather than cloning every memory payload. The
@@ -172,64 +195,172 @@ fn bind_memory(planned: &PlannedSection, sources: &ContextSources<'_>) -> String
     // candidate set here made each long-session bind pay an avoidable
     // history-sized allocation before that budget was applied.
     let mut entries = sources.external.memory_entries.iter().collect::<Vec<_>>();
+    // The final section may be smaller than the retrieval budget. Preserve
+    // the omission notice before ranking records, regardless of their score.
     entries.sort_by(|a, b| {
-        compare_score_desc(a.relevance_score, b.relevance_score)
+        b.is_inventory_notice()
+            .cmp(&a.is_inventory_notice())
+            .then_with(|| compare_score_desc(a.relevance_score, b.relevance_score))
             .then_with(|| b.freshness_turn.cmp(&a.freshness_turn))
             .then_with(|| a.content_hash.cmp(&b.content_hash))
     });
 
-    let mut seen = HashSet::new();
-    let mut selected = Vec::new();
-    let mut used = 0_u32;
+    // Keep the highest-ranked copy of each saved ID. Only anonymous entries
+    // use the text hash: distinct notes can have identical excerpts.
+    let mut saved = HashSet::new();
+    let mut anonymous = HashSet::new();
+    entries.retain(|entry| {
+        !entry.content.trim().is_empty()
+            && match entry.memory_id.as_deref() {
+                Some(id) => saved.insert(id),
+                None => anonymous.insert(entry.content_hash),
+            }
+    });
+
+    let (section, memories, omitted) = render_memory(entries.iter().copied(), budget);
+    if omitted
+        && !entries
+            .first()
+            .is_some_and(|entry| entry.is_inventory_notice())
+    {
+        // Only the final bound knows the cost of markers and separators. If
+        // it causes the first omission, give the notice the same priority
+        // as a retrieval notice and trace only the final selection.
+        let notice = MemoryEntry::inventory_notice();
+        let (section, memories, _) = render_memory(std::iter::once(&notice).chain(entries), budget);
+        return (section, memories);
+    }
+    (section, memories)
+}
+
+fn render_memory<'a>(
+    entries: impl IntoIterator<Item = &'a MemoryEntry>,
+    mut remaining: usize,
+) -> (String, Vec<MemoryInjection>, bool) {
+    let mut section = String::new();
+    let mut memories = Vec::new();
+    let mut omitted = false;
+    let mut notice_only = false;
+    let mut fallback = None;
+    let mut cursor_offset = None;
+    let mut profiles = 0;
     for entry in entries {
-        if used == budget {
-            break;
-        }
-        if entry.content.trim().is_empty() || !seen.insert(entry.content_hash) {
+        profiles += usize::from(entry.memory_type.as_deref() == Some("profile"));
+        let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
+        let first = section.is_empty();
+        let separator = if first { "" } else { "\n\n" };
+        let can_preview = notice_only && working && fallback.is_none();
+        if remaining == 0 {
+            omitted |= working;
             continue;
         }
-        let prompt_content = render_prompt_memory_entry(entry);
-        let estimate = entry
-            .token_estimate
-            .max(estimate_text_tokens(&prompt_content))
-            .max(1);
-        let remaining = budget.saturating_sub(used);
-        if remaining == 0 {
-            break;
+        let marker = match memory_identity(entry) {
+            Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n"),
+            None => String::new(),
+        };
+        let marker_units: usize = marker.chars().map(text_token_units).sum();
+        let available = remaining.saturating_sub(separator.len() + marker_units);
+        let content = entry.content.trim();
+        let (admitted, units) = memory_prefix(content, available);
+        let clipped = admitted.len() < content.len();
+        omitted |= working && clipped;
+        if clipped && !can_preview && (!first || entry.is_inventory_notice()) {
+            continue;
         }
-        if estimate <= remaining {
-            used = used.saturating_add(estimate);
-            selected.push(prompt_content);
-        } else if selected.is_empty() {
-            selected.push(truncate_memory_to_budget(&prompt_content, remaining));
-            break;
+        // A labelled but incomplete record must not look like the full note.
+        // Reserve the ellipsis inside the same budget, outside the source text.
+        let mark_partial = clipped && (can_preview || !marker.is_empty());
+        let admitted = if mark_partial {
+            let mut free = available - units;
+            let mut chars = admitted.chars();
+            while free < text_token_units('…')
+                && let Some(ch) = chars.next_back()
+            {
+                free += text_token_units(ch);
+            }
+            chars.as_str()
+        } else {
+            admitted
+        };
+        if admitted.len() <= entry.preview_range.start {
+            continue;
         }
+        if clipped && can_preview {
+            // Prefer a complete working note if a later one fits.
+            fallback = Some((entry, marker, admitted));
+            continue;
+        }
+        append_memory(&mut section, &mut memories, entry, &marker, admitted);
+        if mark_partial {
+            section.push('…');
+        } else if entry.profile_cursor {
+            cursor_offset = Some(section.len());
+        }
+        notice_only = first && entry.is_inventory_notice();
+        remaining = if clipped {
+            0
+        } else {
+            remaining.saturating_sub(separator.len() + marker_units + units)
+        };
     }
+    if notice_only && let Some((entry, marker, admitted)) = fallback {
+        append_memory(&mut section, &mut memories, entry, &marker, admitted);
+        section.push('…');
+    }
+    // Ranking can place the last profile on the page before an omitted one.
+    // Its exclusive cursor would skip that unseen preference.
+    if let Some(offset) = cursor_offset
+        && memories
+            .iter()
+            .filter(|m| m.memory_type == "profile")
+            .count()
+            == profiles
+        && PROFILE_CURSOR_HINT
+            .chars()
+            .map(text_token_units)
+            .sum::<usize>()
+            <= remaining
+    {
+        section.insert_str(offset, PROFILE_CURSOR_HINT);
+    }
+    (section, memories, omitted)
+}
 
-    if selected.is_empty() {
-        String::new()
+fn append_memory(
+    section: &mut String,
+    memories: &mut Vec<MemoryInjection>,
+    entry: &MemoryEntry,
+    marker: &str,
+    admitted: &str,
+) {
+    section.push_str(if section.is_empty() {
+        MEMORY_SECTION_HEADER
     } else {
-        format!("{MEMORY_SECTION_HEADER}{}", selected.join("\n\n"))
+        "\n\n"
+    });
+    section.push_str(marker);
+    section.push_str(admitted);
+    let preview = &entry.preview_range;
+    if let Some((id, kind)) = memory_identity(entry)
+        && let Some(body) = admitted
+            .get(preview.start..preview.end.min(admitted.len()))
+            .filter(|body| !body.is_empty())
+    {
+        memories.push(MemoryInjection::from_excerpt(
+            id,
+            kind,
+            body,
+            entry.relevance_score,
+        ));
     }
 }
 
-fn render_prompt_memory_entry(entry: &MemoryEntry) -> String {
-    match (
-        entry
-            .memory_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty()),
-        entry
-            .memory_type
-            .as_deref()
-            .filter(|kind| !kind.trim().is_empty()),
-    ) {
-        (Some(memory_id), Some(memory_type)) => format!(
-            "[Memory evidence id={memory_id} type={memory_type}]\n{}",
-            entry.content.trim()
-        ),
-        _ => entry.content.trim().to_string(),
-    }
+fn memory_identity(entry: &MemoryEntry) -> Option<(&str, &str)> {
+    entry
+        .memory_id
+        .as_deref()
+        .zip(entry.memory_type.as_deref())
+        .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty())
 }
 
 fn compare_score_desc(a: f64, b: f64) -> Ordering {
@@ -238,19 +369,16 @@ fn compare_score_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
 
-fn truncate_memory_to_budget(content: &str, budget_tokens: u32) -> String {
-    if budget_tokens == 0 {
-        return String::new();
+fn memory_prefix(content: &str, budget: usize) -> (&str, usize) {
+    let mut used = 0;
+    for (offset, ch) in content.char_indices() {
+        let cost = text_token_units(ch);
+        if cost > budget - used {
+            return (&content[..offset], used);
+        }
+        used += cost;
     }
-    let char_budget = (budget_tokens as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
-    if content.len() <= char_budget {
-        return content.to_string();
-    }
-    let mut end = char_budget.min(content.len());
-    while !content.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    content[..end].to_string()
+    (content, used)
 }
 
 /// Bind first-class working memory: goal, decisions, blockers, next action.
@@ -790,12 +918,123 @@ mod tests {
     }
 
     #[test]
-    fn bind_memory_uses_retrieved_entries() {
+    fn bind_memory_keeps_unattributed_guidance_out_of_saved_excerpts() {
         let fixture = test_sources();
         let sources = fixture.context();
         let planned = planned_memory(1024);
-        let content = bind_memory(&planned, &sources);
+        let (content, trace) = bind_memory(&planned, &sources);
         assert!(content.contains("pipeline-first"));
+        assert!(
+            trace.is_empty(),
+            "unattributed guidance is not a saved note"
+        );
+    }
+
+    #[test]
+    fn bind_memory_never_clips_an_inventory_notice() {
+        let mut fixture = test_sources();
+        fixture.external.memory_entries = vec![
+            MemoryEntry::scored("short", 2.0),
+            MemoryEntry::inventory_notice(),
+        ];
+        let sources = fixture.context();
+        let (small, _) = bind_memory(&planned_memory(8), &sources);
+        assert_eq!(small, "## User Memories\nshort");
+        let (large, _) = bind_memory(&planned_memory(64), &sources);
+        assert_eq!(
+            large,
+            format!(
+                "## User Memories\n{}\n\nshort",
+                MemoryEntry::inventory_notice().content
+            )
+        );
+    }
+
+    #[test]
+    fn final_budget_notifies_only_for_distinct_omitted_working_memories() {
+        let mut fixture = test_sources();
+        let note = MemoryEntry::scored("a".repeat(180), 1.0)
+            .with_source(MemoryEntry::COMPACTION_WORKING)
+            .with_memory_identity("first", "working");
+        fixture.external.memory_entries = vec![note.clone(), note];
+        let budget = planned_memory(64);
+        let (full, notes) = bind_memory(&budget, &fixture.context());
+        assert_eq!(notes.len(), 1);
+        assert!(!full.contains("may be missing"));
+
+        fixture.external.memory_entries.push(
+            MemoryEntry::new("short")
+                .with_source(MemoryEntry::COMPACTION_WORKING)
+                .with_memory_identity("second", "working"),
+        );
+        let (limited, notes) = bind_memory(&budget, &fixture.context());
+        assert!(estimate_text_tokens(&limited) <= 64);
+        assert!(limited.contains("may be missing"));
+        assert!(!limited.contains("id=first"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].memory_id, "second");
+    }
+
+    #[test]
+    fn fallback_skips_guidance_only_prefixes_and_keeps_the_highest_ranked_excerpt() {
+        let mut fixture = test_sources();
+        let working = |id: &str, score, prefix: &str| {
+            let mut note = MemoryEntry::scored(format!("{prefix}{}", id.repeat(300)), score)
+                .with_source(MemoryEntry::COMPACTION_WORKING)
+                .with_memory_identity(id, "working");
+            note.preview_range.start = prefix.len();
+            note
+        };
+        fixture.external.memory_entries = vec![
+            MemoryEntry::inventory_notice(),
+            working("hidden", 3.0, &"guidance".repeat(40)),
+            working("best", 2.0, "Note: "),
+            working("last", 1.0, ""),
+        ];
+        let (text, notes) = bind_memory(&planned_memory(80), &fixture.context());
+        assert_eq!(text.matches("may be missing").count(), 1);
+        assert!(!text.contains("guidance"));
+        assert!(text.contains("Note: best"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].memory_id, "best");
+    }
+
+    #[test]
+    fn a_long_working_note_can_grow_out_of_the_adaptive_budget_floor() {
+        use crate::compaction_types::CompactionTier;
+        use crate::context_budget::TokenBudget;
+
+        let mut fixture = test_sources();
+        let body = "猫".repeat(270);
+        let mut note = MemoryEntry::new(format!("Evidence: {body}"))
+            .with_source(MemoryEntry::COMPACTION_WORKING)
+            .with_memory_identity("first", "working");
+        note.preview_range.start = "Evidence: ".len();
+        fixture.external.memory_entries = vec![note];
+        let kind = SectionKind::Memory;
+        fixture.stats.record_section_usage(&[(kind, 80)].into());
+        for _ in 0..8 {
+            let budget = TokenBudget::allocate(
+                100_000,
+                CompactionTier::Normal,
+                &fixture.stats.section_token_history(),
+            )
+            .budget_for(kind);
+            let (section, notes) = bind_memory(&planned_memory(budget), &fixture.context());
+            let used = estimate_text_tokens(&section);
+            assert!(used <= budget);
+            assert_eq!(notes.len(), 1);
+            let (_, excerpt) = section.split_once("Evidence: ").unwrap();
+            let excerpt = excerpt.strip_suffix('…').unwrap_or(excerpt);
+            assert!(body.starts_with(excerpt));
+            assert_eq!(notes[0].tokens, estimate_text_tokens(excerpt));
+            assert_eq!(section.contains("may be missing"), excerpt != body);
+            if excerpt == body {
+                return;
+            }
+            fixture.stats.record_section_usage(&[(kind, used)].into());
+        }
+        panic!("the notice starved the working note of adaptive budget");
     }
 
     #[test]
@@ -807,7 +1046,8 @@ mod tests {
         ];
         let sources = fixture.context();
 
-        let content = bind_memory(&planned_memory(128), &sources);
+        let (content, trace) = bind_memory(&planned_memory(128), &sources);
+        assert_eq!(trace[0].memory_id, "mem-42");
 
         assert!(content.contains("[Memory evidence id=mem-42 type=profile]"));
         assert!(content.contains("[@pref/active] Prefer the server-side execution path"));
@@ -825,7 +1065,7 @@ mod tests {
         let planned = planned_memory(12);
         let sources = fixture.context();
 
-        let content = bind_memory(&planned, &sources);
+        let (content, _) = bind_memory(&planned, &sources);
 
         assert!(
             content.starts_with("## User Memories\nhigh relevance memory"),
@@ -852,7 +1092,7 @@ mod tests {
         let planned = planned_memory(32);
         let sources = fixture.context();
 
-        let content = bind_memory(&planned, &sources);
+        let (content, _) = bind_memory(&planned, &sources);
 
         assert!(
             content.starts_with("## User Memories\nfinite relevance memory"),
@@ -864,7 +1104,7 @@ mod tests {
     fn bind_memory_zero_budget_is_empty_by_contract() {
         let fixture = test_sources();
         let sources = fixture.context();
-        let content = bind_memory(&planned_memory(0), &sources);
+        let (content, _) = bind_memory(&planned_memory(0), &sources);
         assert!(
             content.is_empty(),
             "planner must allocate non-zero memory budget when has_memory=true"
@@ -874,14 +1114,104 @@ mod tests {
     #[test]
     fn bind_memory_truncates_single_oversized_entry_on_utf8_boundary() {
         let mut fixture = test_sources();
-        fixture.external.memory_entries =
-            vec![MemoryEntry::scored("ééé", 1.0).with_token_estimate(100)];
+        fixture.external.memory_entries = vec![
+            MemoryEntry::scored("éééé", 1.0)
+                .with_memory_identity("m", "profile")
+                .with_token_estimate(100),
+        ];
         let sources = fixture.context();
 
-        let budget = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1) + 1;
-        let content = bind_memory(&planned_memory(budget), &sources);
+        let header = "[Memory evidence id=m type=profile]\n";
+        let budget = estimate_text_tokens(&format!("{MEMORY_SECTION_HEADER}{header}éé…"));
+        let (content, trace) = bind_memory(&planned_memory(budget), &sources);
+        assert_eq!(trace[0].content_preview, "éé");
+        assert_eq!(trace[0].tokens, 2);
 
-        assert_eq!(content, "## User Memories\néé");
+        assert_eq!(content, format!("{MEMORY_SECTION_HEADER}{header}éé…"));
+        fixture.external.memory_entries[0].preview_range = 2..8;
+        let (_, trace) = bind_memory(&planned_memory(budget), &fixture.context());
+        assert_eq!(trace[0].content_preview, "é");
+        fixture.external.memory_entries[0].preview_range = 4..8;
+        fixture
+            .external
+            .memory_entries
+            .push(MemoryEntry::new("usable note"));
+        let (section, trace) = bind_memory(&planned_memory(budget), &fixture.context());
+        assert_eq!(section, format!("{MEMORY_SECTION_HEADER}usable note"));
+        assert!(trace.is_empty());
+    }
+
+    #[test]
+    fn profile_cursor_only_follows_a_complete_page_and_never_displaces_notes() {
+        let mut fixture = test_sources();
+        let body = "Prefer concise answers.";
+        let hint = PROFILE_CURSOR_HINT;
+        // The last record in page order ranks first in the final prompt.
+        let mut last = MemoryEntry::scored(body, 1.0).with_memory_identity("last", "profile");
+        last.profile_cursor = true;
+        // Different saved notes can have the same bounded opening excerpt.
+        let excerpt = MemoryEntry::new(format!("{}…", "a".repeat(96)));
+        let first = excerpt.clone().with_memory_identity("first", "profile");
+        let second = excerpt.with_memory_identity("second", "profile");
+        let older =
+            MemoryEntry::scored("Old preview", -1.0).with_memory_identity("first", "profile");
+        fixture.external.memory_entries = vec![older, first, second, last];
+        let bind = |tokens| bind_memory(&planned_memory(tokens), &fixture.context());
+        let (full, notes) = bind(256);
+        assert!(full.contains(&format!("{body}{hint}")));
+        assert!(!full.contains("Old preview"));
+        assert_eq!(notes[0].content_preview, body);
+        assert_eq!(notes.len(), 3);
+        for id in ["first", "second"] {
+            assert!(notes.iter().any(|note| note.memory_id == id));
+            assert_eq!(full.matches(&format!("id={id} ")).count(), 1);
+        }
+
+        let without_hint = full.replace(hint, "");
+        let (tight, notes) = bind(estimate_text_tokens(&without_hint));
+        assert_eq!(tight, without_hint);
+        assert_eq!(notes.len(), 3);
+
+        let first_only = full.split_once("\n\n").unwrap().0;
+        let (partial, notes) = bind(estimate_text_tokens(first_only));
+        assert_eq!(partial, first_only.trim_end_matches(hint));
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn bind_memory_budgets_the_rendered_section_and_reports_only_admitted_note_text() {
+        let mut fixture = test_sources();
+        let budget = 256;
+        for unit in ["abc", "猫", "é", "a🚀猫"] {
+            let prefix = "Saved preference excerpt: ";
+            let body = unit.repeat(800);
+            let mut entry =
+                MemoryEntry::new(format!("{prefix}{body}")).with_memory_identity("m", "profile");
+            entry.preview_range = prefix.len()..entry.content.len();
+            fixture.external.memory_entries = vec![entry];
+            let (section, notes) = bind_memory(&planned_memory(budget), &fixture.context());
+            let (_, admitted) = section.split_once(prefix).unwrap();
+            let admitted = admitted.strip_suffix('…').expect("visible truncation");
+            assert!(body.starts_with(admitted));
+            assert!(estimate_text_tokens(&section) <= budget, "{unit}");
+            assert_eq!(notes[0].tokens, estimate_text_tokens(admitted));
+            assert_eq!(
+                notes[0].content_preview,
+                crate::context_assembly_trace::preview_snippet(admitted, 100)
+            );
+        }
+    }
+
+    #[test]
+    fn bind_memory_counts_separators_and_skips_oversized_followers() {
+        let mut fixture = test_sources();
+        fixture.external.memory_entries = vec![
+            MemoryEntry::scored("abcdefg", 3.0),
+            MemoryEntry::scored("hijklmn", 2.0),
+            MemoryEntry::scored("xy", 1.0),
+        ];
+        let (section, _) = bind_memory(&planned_memory(7), &fixture.context());
+        assert_eq!(section, "## User Memories\nabcdefg\n\nxy");
     }
 
     #[test]
@@ -893,7 +1223,7 @@ mod tests {
         ];
         let sources = fixture.context();
 
-        let content = bind_memory(&planned_memory(32), &sources);
+        let (content, _) = bind_memory(&planned_memory(32), &sources);
 
         assert_eq!(content, "## User Memories\nusable memory");
     }
@@ -907,7 +1237,7 @@ mod tests {
         let mut fixture = test_sources();
         fixture.external.memory_entries = vec![older, newer];
         let sources = fixture.context();
-        let content = bind_memory(&planned_memory(64), &sources);
+        let (content, _) = bind_memory(&planned_memory(64), &sources);
 
         assert!(
             content.starts_with("## User Memories\nnewer memory"),
@@ -923,7 +1253,7 @@ mod tests {
         };
         fixture.external.memory_entries = vec![beta, alpha];
         let sources = fixture.context();
-        let content = bind_memory(&planned_memory(64), &sources);
+        let (content, _) = bind_memory(&planned_memory(64), &sources);
         assert!(
             content.starts_with(&format!("## User Memories\n{expected_first}")),
             "content_hash tiebreak should be deterministic ascending: {content}"

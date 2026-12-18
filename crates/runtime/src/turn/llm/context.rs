@@ -190,33 +190,6 @@ fn estimate_json_tokens_u64(value: &Value) -> u64 {
     }
 }
 
-pub(crate) fn prompt_memory_injections(
-    entries: &[astra_turn_core::context_sources::MemoryEntry],
-) -> Vec<astra_turn_core::context_assembly_trace::MemoryInjection> {
-    entries
-        .iter()
-        .map(
-            |entry| astra_turn_core::context_assembly_trace::MemoryInjection {
-                memory_id: entry
-                    .memory_id
-                    .clone()
-                    .unwrap_or_else(|| format!("content-{:016x}", entry.content_hash)),
-                memory_type: entry
-                    .memory_type
-                    .clone()
-                    .or_else(|| entry.source.clone())
-                    .unwrap_or_else(|| "unknown".into()),
-                tokens: entry.token_estimate,
-                relevance_score: entry.relevance_score,
-                content_preview: astra_turn_core::context_assembly_trace::preview_snippet(
-                    &entry.content,
-                    100,
-                ),
-            },
-        )
-        .collect()
-}
-
 fn resolve_pipeline_session_current_date(
     pipeline_session: Option<&astra_turn_core::pipeline_session::PipelineSession>,
     user_id: Option<&str>,
@@ -1127,7 +1100,7 @@ pub(crate) fn assemble_context_pipeline(
         .is_some_and(|text| !text.trim().is_empty());
     let mut breakdown = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
         total_tokens: 0,
-        repository_memories: prompt_memory_injections(&external.memory_entries),
+        memory_admission_recorded: true,
         context_signals: astra_turn_core::context_assembly_trace::PromptContextSignals {
             system_prompt_override,
             ..Default::default()
@@ -1137,19 +1110,22 @@ pub(crate) fn assemble_context_pipeline(
 
     let round_within_turn = state.current_round_index;
     let inject_volatile = cache_cap.should_inject_volatile_on_round(round_within_turn);
+    if inject_volatile {
+        breakdown.repository_memories = pipeline_output.memory_injections;
+    }
+    let prompt_memory_count = breakdown.repository_memories.len();
 
-    let (mut system_messages, mut volatile_preamble) = match cache_cap.volatile_placement {
-        VolatilePlacement::MarkerIsolated => {
-            let stable_content: Vec<Value> = pipeline_output
-                .serialized
-                .system_blocks
-                .iter()
-                .filter(|block| block.scope != CacheScope::None)
+    // System blocks are independent sections. Preserve stable bytes and
+    // cache markers while keeping adjacent runtime sections on separate lines.
+    let blocks = &pipeline_output.serialized.system_blocks;
+    let stable = blocks
+        .iter()
+        .filter(|block| block.scope != CacheScope::None);
+    let stable_content = match cache_cap.volatile_placement {
+        VolatilePlacement::MarkerIsolated => Value::Array(
+            stable
                 .map(|block| {
-                    let mut v = json!({
-                        "type": "text",
-                        "text": block.text,
-                    });
+                    let mut v = json!({"type": "text", "text": block.text});
                     if input.cache_cfg.should_annotate()
                         && let Some(ref cc) = block.cache_control
                     {
@@ -1157,53 +1133,37 @@ pub(crate) fn assemble_context_pipeline(
                     }
                     v
                 })
-                .collect();
-            let volatile_text: String = pipeline_output
-                .serialized
-                .system_blocks
-                .iter()
-                .filter(|block| block.scope == CacheScope::None)
-                .map(|block| block.text.as_str())
-                .collect();
-            let system = vec![json!({"role": "system", "content": stable_content})];
-            let preamble = runtime_system_messages_from_text(volatile_text, inject_volatile);
-            (system, preamble)
-        }
-        VolatilePlacement::CurrentUserOnly => {
-            let mut stable_text = String::new();
-            let mut volatile_text = String::new();
-            for block in &pipeline_output.serialized.system_blocks {
-                // Scope separates stable system content from runtime context.
-                // The independent delivery policy decides which runtime classes
-                // are admitted; CurrentUserOnly only selects their wire boundary.
-                // Capability-epoch metadata is already Session-scoped by the planner.
-                if block.scope != CacheScope::None {
-                    stable_text.push_str(&block.text);
-                } else {
-                    volatile_text.push_str(&block.text);
-                }
+                .collect(),
+        ),
+        _ => Value::String(stable.map(|block| block.text.as_str()).collect()),
+    };
+    let mut system_messages = vec![json!({"role": "system", "content": stable_content})];
+    let mut volatile_text = String::new();
+    if inject_volatile {
+        for block in blocks
+            .iter()
+            .filter(|block| block.scope == CacheScope::None && !block.text.is_empty())
+        {
+            if !volatile_text.is_empty()
+                && !volatile_text.ends_with('\n')
+                && !block.text.starts_with('\n')
+            {
+                volatile_text.push('\n');
             }
-            let system = vec![json!({"role": "system", "content": stable_text})];
-            let preamble = volatile_preamble_from_text(volatile_text, inject_volatile);
-            (system, preamble)
+            volatile_text.push_str(&block.text);
         }
-        VolatilePlacement::TailSuffix
-        | VolatilePlacement::TailAfterUser
-        | VolatilePlacement::AppendOnlyUserTail
-        | VolatilePlacement::Free => {
-            let mut stable_text = String::new();
-            let mut volatile_text = String::new();
-            for block in &pipeline_output.serialized.system_blocks {
-                if block.scope == CacheScope::None {
-                    volatile_text.push_str(&block.text);
-                } else {
-                    stable_text.push_str(&block.text);
-                }
-            }
-            let system = vec![json!({"role": "system", "content": stable_text})];
-            let preamble = runtime_system_messages_from_text(volatile_text, inject_volatile);
-            (system, preamble)
-        }
+    }
+    let mut volatile_preamble = if volatile_text.is_empty() {
+        Vec::new()
+    } else if cache_cap.volatile_placement == VolatilePlacement::CurrentUserOnly {
+        vec![json!({
+            "role": "user",
+            "content": crate::turn::wire_assembly::system_reminder_wrapped_text(&volatile_text),
+        })]
+    } else {
+        crate::turn::wire_assembly::runtime_system_context_message(&volatile_text, false)
+            .into_iter()
+            .collect()
     };
     if matches!(
         cache_cap.volatile_placement,
@@ -1280,29 +1240,10 @@ pub(crate) fn assemble_context_pipeline(
             runtime_manifest: runtime_manifest_with_memory_context(
                 state.runtime_manifest.clone(),
                 input.runtime_signals.memory_provider_source,
-                external.memory_entries.len(),
+                prompt_memory_count,
             ),
         },
     })
-}
-
-fn volatile_preamble_from_text(text: String, inject: bool) -> Vec<Value> {
-    if !inject || text.is_empty() {
-        return Vec::new();
-    }
-    vec![json!({
-        "role": "user",
-        "content": crate::turn::wire_assembly::system_reminder_wrapped_text(&text),
-    })]
-}
-
-fn runtime_system_messages_from_text(text: String, inject: bool) -> Vec<Value> {
-    if !inject || text.is_empty() {
-        return Vec::new();
-    }
-    crate::turn::wire_assembly::runtime_system_context_message(&text, false)
-        .into_iter()
-        .collect()
 }
 
 fn record_pipeline_abort(
@@ -2018,21 +1959,6 @@ mod context_cache_contract_tests {
             estimate >= content_floor,
             "json estimate must preserve the shared text-token floor: estimate={estimate}, floor={content_floor}"
         );
-    }
-
-    #[test]
-    fn prompt_memory_trace_preserves_backend_identity_and_type() {
-        let entry = astra_turn_core::context_sources::MemoryEntry::scored(
-            "typed compact recall evidence",
-            0.87,
-        )
-        .with_memory_identity("memory-42", "semantic")
-        .with_source("memoria.prefetch");
-        let trace = prompt_memory_injections(&[entry]);
-        assert_eq!(trace.len(), 1);
-        assert_eq!(trace[0].memory_id, "memory-42");
-        assert_eq!(trace[0].memory_type, "semantic");
-        assert_eq!(trace[0].relevance_score, 0.87);
     }
 
     #[test]
@@ -2858,7 +2784,115 @@ mod context_cache_contract_tests {
     }
 
     #[test]
+    fn compaction_notice_survives_a_tighter_prompt_budget() {
+        use crate::turn::cloud::memoria_compact::build_retrieved_working_memory_entries;
+        use astra_memoria::MemoriaMemory;
+        use astra_turn_core::section_types::SectionKind;
+
+        let working = |id: &str, content: String, score| MemoriaMemory {
+            memory_id: id.into(),
+            memory_type: "working".into(),
+            content,
+            retrieval_score: Some(score),
+            ..Default::default()
+        };
+        let cache = PromptCacheConfig {
+            cache_enabled: true,
+            is_anthropic: false,
+        };
+        let assemble = |memories: &[MemoriaMemory], more| {
+            let entries = build_retrieved_working_memory_entries(memories, 4_000, more);
+            let reserved: usize = entries
+                .iter()
+                .map(|e| crate::prompts::estimate_str_tokens(&e.content))
+                .sum();
+            assert!(reserved <= 4_000);
+            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+            state
+                .pipeline_session
+                .as_mut()
+                .unwrap()
+                .stats
+                .record_section_usage(&[(SectionKind::Memory, 1)].into());
+            let output = assemble_context_pipeline(context_contract_input(
+                &mut state,
+                ToolSurfacePlan::from_visible_tools(&[], &HashSet::new()),
+                RuntimeSignals::new(&Map::new(), None).with_memory_entries(&entries),
+                &cache,
+            ))
+            .unwrap();
+            let text = output
+                .volatile_preamble
+                .iter()
+                .map(message_text)
+                .collect::<String>();
+            (text, output.breakdown.repository_memories)
+        };
+        // Including headers and both markers, every pair costs 225 section tokens.
+        for unit in ["abcd", "猫", "é", "🚲"] {
+            let (text, notes) = assemble(
+                &[
+                    working("working-1", unit.repeat(100), 1.0),
+                    working("working-2", unit.repeat(31), 0.8),
+                ],
+                false,
+            );
+            assert!(text.contains("id=working-1") && text.contains("id=working-2"));
+            assert!(!text.contains("may be missing"));
+            assert_eq!(notes.len(), 2);
+        }
+        for body in [
+            "猫".repeat(2800),
+            "a".repeat(20000),
+            format!("{}猫", "a".repeat(20000)),
+            "🚲".repeat(2000),
+            "a".repeat(1500),
+        ] {
+            let mut note = working("long", body, 1.0);
+            note.updated_at = Some("2020-01-01T00:00:00Z".into());
+            let memories = &[note];
+            let entries = build_retrieved_working_memory_entries(memories, 4000, false);
+            if entries.len() > 1 {
+                let used: usize = entries
+                    .iter()
+                    .map(|e| crate::prompts::estimate_str_tokens(&e.content))
+                    .sum();
+                assert!((3997..=4000).contains(&used), "retrieval used {used}");
+                assert!(entries[0].content.ends_with('…'));
+            }
+            let (text, notes) = assemble(memories, false);
+            assert_eq!(text.matches("working memories may be missing").count(), 1);
+            assert!(text.contains("stale — verify first"));
+            assert_eq!(notes.len(), 1);
+            let body = memories[0].content.chars().take(10).collect::<String>();
+            assert!(notes[0].content_preview.starts_with(&body));
+            assert!(text.split_once(&body).unwrap().1.contains('…'));
+        }
+        // Both records fit retrieval. The final 256-token section fits the
+        // notice and the small record, but not the notice and the large one.
+        for (prefix, more_may_exist) in [("000", true), ("001", true), ("000", false)] {
+            let (text, notes) = assemble(
+                &[
+                    working("working-1", format!("{prefix}{}", "a".repeat(716)), 1.0),
+                    working("short", "Verify the release".into(), 0.8),
+                ],
+                more_may_exist,
+            );
+            assert_eq!(
+                text.matches("working memories may be missing").count(),
+                1,
+                "{prefix}, more={more_may_exist}"
+            );
+            assert!(text.contains("Verify the release"));
+            assert!(!text.contains("working-1"));
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].memory_id, "short");
+        }
+    }
+
+    #[test]
     fn shared_assembly_ranks_recall_and_keeps_memory_volatile() {
+        use astra_turn_core::cache_placement::{CacheCapability, VolatileDeliveryPolicy};
         use astra_turn_core::context_sources::MemoryEntry;
         for provider in ["openai", "anthropic"] {
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -2870,10 +2904,13 @@ mod context_cache_contract_tests {
                 is_anthropic: provider == "anthropic",
             };
             let entries = vec![
-                MemoryEntry::scored("lower value memory", 1.0),
-                MemoryEntry::scored("higher value memory", 2.0),
-                MemoryEntry::scored("working memory may be missing", 1.0)
-                    .with_source("memoria.compaction_inventory_notice"),
+                MemoryEntry::scored("higher value memory", 0.1),
+                MemoryEntry::scored(" ", 0.8),
+                MemoryEntry::scored("lower value memory", 1.0)
+                    .with_memory_identity("lower", "working"),
+                MemoryEntry::scored("higher value memory", 2.0)
+                    .with_memory_identity("higher", "working"),
+                MemoryEntry::inventory_notice(),
             ];
             let mut input = context_contract_input(
                 &mut state,
@@ -2895,24 +2932,46 @@ mod context_cache_contract_tests {
                 .map(message_text)
                 .collect::<Vec<_>>()
                 .join("\n");
+            assert!(
+                volatile.lines().any(|line| line == "## User Memories"),
+                "memory needs a separate heading for {provider}"
+            );
             let high = volatile
                 .find("higher value memory")
                 .expect("high-priority recall visible");
             let low = volatile
                 .find("lower value memory")
                 .expect("low-priority recall visible");
+            let traced = output.breakdown.admitted_memories().unwrap();
+            assert_eq!(traced.len(), 2);
+            assert_eq!(traced[1].memory_id, "lower");
+            assert_eq!(traced[0].content_preview, "higher value memory");
+            assert_eq!(traced[0].relevance_score, 2.0);
+            assert!(traced.iter().all(|m| volatile.contains(&m.content_preview)));
             assert!(high < low);
-            assert!(volatile.contains("working memory may be missing"));
+            assert!(volatile.contains("working memories may be missing"));
             for text in [
                 "higher value memory",
                 "lower value memory",
-                "working memory may be missing",
+                "working memories may be missing",
             ] {
                 assert!(
                     !stable.contains(text),
                     "memory must stay outside stable prefix: {provider}"
                 );
             }
+            let mut input = context_contract_input(
+                &mut state,
+                ToolSurfacePlan::from_visible_tools(&tools, &restricted),
+                RuntimeSignals::new(&edge, None).with_memory_entries(&entries),
+                &cache,
+            );
+            input.provider = provider;
+            let mut capability = CacheCapability::from_explicit_or_provider(None, provider);
+            capability.volatile_delivery = VolatileDeliveryPolicy::RequiredOnly;
+            input.cache_capability = Some(capability);
+            let suppressed = assemble_context_pipeline(input).unwrap();
+            assert_eq!(suppressed.breakdown.admitted_memories().unwrap().len(), 0);
         }
     }
 

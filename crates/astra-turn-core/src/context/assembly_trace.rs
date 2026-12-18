@@ -109,23 +109,36 @@ pub use astra_turn_types::ModelRequestTraceIdentity;
 /// observability surfaces.
 #[must_use]
 pub fn normalize_content_preview(content: &str) -> String {
-    content
-        .replace(['\r', '\n'], " ⏎ ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    preview_snippet(content, usize::MAX)
 }
 
-/// First `max_chars` chars of [`normalize_content_preview`].
+/// First `max_chars` normalized characters, with an ellipsis only if more follow.
 #[must_use]
 pub fn preview_snippet(content: &str, max_chars: usize) -> String {
-    let normalized = normalize_content_preview(content);
-    let trimmed: String = normalized.chars().take(max_chars).collect();
-    if normalized.chars().count() > max_chars {
-        format!("{trimmed}…")
-    } else {
-        trimmed
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    // Delay whitespace until the next visible character so trailing spaces
+    // never consume the budget or trigger an ellipsis.
+    let mut space = false;
+    for ch in content.chars() {
+        let newline = matches!(ch, '\r' | '\n');
+        if !newline && ch.is_whitespace() {
+            space = true;
+            continue;
+        }
+        let separator = (!out.is_empty() && (space || newline)).then_some(' ');
+        let visible = if newline { '⏎' } else { ch };
+        for c in separator.into_iter().chain([visible]) {
+            if remaining == 0 {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            remaining -= 1;
+        }
+        space = newline;
     }
+    out
 }
 
 // ─── System Prompt Breakdown ─────────────────────────────────────────────────
@@ -139,7 +152,13 @@ pub struct SystemPromptBreakdown {
     pub skills_injected: Vec<SkillInjection>,
     /// Environment context (cwd, git info, etc.) tokens.
     pub environment_tokens: u32,
-    /// Repository memories injected.
+    /// Optional opening-read diagnostics. Never includes backend text or note contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_opening_issue: Option<String>,
+    /// Older producers reported retrieval candidates under the same wire key.
+    #[serde(default)]
+    pub memory_admission_recorded: bool,
+    /// Use admitted_memories() for prompt evidence.
     pub repository_memories: Vec<MemoryInjection>,
     /// User preferences/settings tokens.
     pub user_preferences_tokens: u32,
@@ -151,6 +170,14 @@ pub struct SystemPromptBreakdown {
     pub guidance_signals: PromptGuidanceSignals,
     /// Total system prompt tokens.
     pub total_tokens: u32,
+}
+
+impl SystemPromptBreakdown {
+    /// None means admission was not observed. An empty slice means no fresh excerpts were added.
+    pub fn admitted_memories(&self) -> Option<&[MemoryInjection]> {
+        self.memory_admission_recorded
+            .then_some(&self.repository_memories)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +216,7 @@ pub struct SkillInjection {
     pub selection_reason: String,
 }
 
-/// A memory that was injected into the system prompt.
+/// An excerpt added by memory assembly or the organization snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryInjection {
     pub memory_id: String,
@@ -198,6 +225,18 @@ pub struct MemoryInjection {
     pub relevance_score: f64,
     /// First ~100 chars of content for identification.
     pub content_preview: String,
+}
+
+impl MemoryInjection {
+    pub fn from_excerpt(id: &str, kind: &str, text: &str, relevance_score: f64) -> Self {
+        Self {
+            memory_id: id.to_owned(),
+            memory_type: kind.to_owned(),
+            tokens: estimate_text_tokens(text).max(1),
+            relevance_score,
+            content_preview: preview_snippet(text, 100),
+        }
+    }
 }
 
 // ─── History Selection Trace ─────────────────────────────────────────────────
@@ -808,7 +847,12 @@ mod tests {
 
     #[test]
     fn preview_snippet_normalizes_multiline_content() {
-        let preview = preview_snippet("# Session Memory\n## Session Title\nAstra", 80);
-        assert_eq!(preview, "# Session Memory ⏎ ## Session Title ⏎ Astra");
+        let text = "  α\t β\r\n猫  ";
+        assert_eq!(normalize_content_preview(text), "α β ⏎ ⏎ 猫");
+        assert_eq!(preview_snippet(text, 9), "α β ⏎ ⏎ 猫");
+        assert_eq!(preview_snippet(text, 4), "α β …");
+        assert_eq!(preview_snippet(text, 3), "α β…");
+        assert_eq!(preview_snippet(text, 0), "…");
+        assert_eq!(preview_snippet(" \t ", 0), "");
     }
 }

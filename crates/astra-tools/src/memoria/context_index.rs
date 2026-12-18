@@ -1,7 +1,8 @@
 //! Small, owner-bound lists for context assembly. Parallel page reads share
 //! one authorization decision and deadline, never a credential cache.
 use super::{
-    MemoriaToolGateway, MemoryCircuitBreaker, OpeningMemoryHealth, PROFILE_INDEX_LIMIT,
+    MEMORY_COMPACT_VIEW_MAX_CHARS, MEMORY_OVERVIEW_VIEW_MAX_CHARS, MemoriaToolGateway,
+    MemoryCircuitBreaker, OpeningMemoryHealth, PROFILE_INDEX_LIMIT,
     contains_sensitive_memory_content, list_page,
 };
 use astra_memoria::MemoriaToolTransport;
@@ -37,6 +38,13 @@ pub struct ContextNote {
     pub profile_cursor: bool,
 }
 
+/// A failed optional page must not hide usable notes from the other page.
+#[derive(Debug)]
+pub struct OpeningIndex {
+    pub notes: Vec<ContextNote>,
+    pub partial: Option<(&'static str, IndexError)>,
+}
+
 impl MemoryCircuitBreaker {
     fn record_index_failure(&self, stage: &'static str, reason: IndexError) {
         let was_degraded = self.is_degraded();
@@ -54,7 +62,7 @@ impl MemoriaToolGateway {
         &self,
         health: &OpeningMemoryHealth,
         budget: Duration,
-    ) -> Result<Vec<ContextNote>, IndexError> {
+    ) -> Result<OpeningIndex, IndexError> {
         let project = self.git_project.as_deref();
         if self.circuit.is_degraded()
             || (health.profile.cooling_down()
@@ -83,27 +91,28 @@ impl MemoriaToolGateway {
         );
         let scoped = async {
             let subject = project?;
-            reader
-                .page(
-                    &health.project,
-                    "project",
-                    json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
-                )
-                .await
-                .ok()
+            Some(
+                reader
+                    .page(
+                        &health.project,
+                        "project",
+                        json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
+                    )
+                    .await,
+            )
         };
         let (profiles, scoped) = tokio::join!(profiles, scoped);
-        if let Err(reason) = profiles
-            && scoped.is_none()
-        {
-            return Err(reason);
-        }
+        let partial = match (&profiles, &scoped) {
+            (Err(reason), Some(Ok(_))) => Some(("Preferences", *reason)),
+            (Err(reason), _) => return Err(*reason),
+            (_, Some(Err(reason))) => Some(("Project", *reason)),
+            _ => None,
+        };
         let mut notes = Vec::new();
         if let Ok((rows, next)) = profiles {
-            let mut profiles = rows
-                .iter()
+            let mut profiles = distinct_rows(&rows)
                 .filter(|row| row["subject_id"].is_null())
-                .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS));
+                .filter_map(preview);
             notes.extend(profiles.by_ref().take(PROFILE_INDEX_LIMIT));
             // Resume from the last displayed ID, never past an unseen note.
             if let Some(last) = notes.last_mut() {
@@ -111,15 +120,16 @@ impl MemoriaToolGateway {
                     && astra_memoria::valid_list_cursor(&last.memory_id);
             }
         }
-        if let Some((rows, _)) = scoped {
+        if let Some(Ok((rows, _))) = scoped {
             notes.extend(
-                rows.iter()
+                distinct_rows(&rows)
                     .filter(|row| row["memory_type"] != "working")
-                    .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS))
+                    .filter_map(preview)
                     .take(PROJECT_INDEX_LIMIT),
             );
         }
-        Ok(notes)
+        fit_opening_notes(&mut notes);
+        Ok(OpeningIndex { notes, partial })
     }
 
     /// Explicit organization uses the foreground circuit and always reports
@@ -136,10 +146,7 @@ impl MemoriaToolGateway {
         let (rows, _) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| preview(row, super::MEMORY_OVERVIEW_VIEW_MAX_CHARS))
-            .collect())
+        Ok(distinct_rows(&rows).filter_map(preview).collect())
     }
 
     async fn index_reader(&self, budget: Duration) -> Result<IndexReader, IndexError> {
@@ -259,7 +266,39 @@ async fn read_page(
     Ok(page)
 }
 
-fn preview(row: &Value, limit: usize) -> Option<ContextNote> {
+/// Reserve a compact hint for each topic. Spend spare characters only when
+/// they can finish a note, in page order. Long records stay lookup hints.
+fn fit_opening_notes(notes: &mut [ContextNote]) {
+    const COMPACT: usize = MEMORY_COMPACT_VIEW_MAX_CHARS;
+    let reserved: usize = notes
+        .iter()
+        .map(|n| n.content.chars().take(COMPACT).count())
+        .sum();
+    let mut spare = (PROFILE_INDEX_LIMIT + PROJECT_INDEX_LIMIT) * COMPACT - reserved;
+    for note in notes {
+        let Some((cut, _)) = note.content.char_indices().nth(COMPACT) else {
+            continue;
+        };
+        let extra = note.content[cut..].chars().count();
+        if !note.truncated && extra <= spare {
+            spare -= extra;
+        } else {
+            note.content.truncate(cut);
+            note.content.push('…');
+            note.truncated = true;
+        }
+    }
+}
+
+// Validate the entire page first so conflicting copies cannot hide behind
+// a duplicate ID. Preserve page order for both limits and cursor lookahead.
+fn distinct_rows(rows: &[Value]) -> impl Iterator<Item = &Value> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter()
+        .filter_map(move |row| seen.insert(row["memory_id"].as_str()?).then_some(row))
+}
+
+fn preview(row: &Value) -> Option<ContextNote> {
     let id = row["memory_id"].as_str()?;
     let kind = row["memory_type"].as_str()?;
     let project = match &row["subject_id"] {
@@ -280,7 +319,7 @@ fn preview(row: &Value, limit: usize) -> Option<ContextNote> {
     if contains_sensitive_memory_content(&content) {
         return None;
     }
-    let end = content.char_indices().nth(limit);
+    let end = content.char_indices().nth(MEMORY_OVERVIEW_VIEW_MAX_CHARS);
     if let Some((end, _)) = end {
         content.truncate(end);
         content.push('…');
@@ -293,4 +332,47 @@ fn preview(row: &Value, limit: usize) -> Option<ContextNote> {
         project,
         profile_cursor: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_budget_finishes_notes_without_crowding_out_other_topics() {
+        let note = |size, partial| {
+            preview(&json!({
+                "memory_id": "m", "memory_type": "profile",
+                "content": "文".repeat(size), "truncated": partial
+            }))
+            .unwrap()
+        };
+        // Even with space left, keep incomplete records as lookup hints.
+        let mut sparse = [note(280, false), note(281, false), note(120, true)];
+        fit_opening_notes(&mut sparse);
+        assert_eq!(sparse[0].content, "文".repeat(280));
+        assert!(!sparse[0].truncated);
+        for clipped in &sparse[1..] {
+            assert_eq!(clipped.content, format!("{}…", "文".repeat(96)));
+            assert!(clipped.truncated);
+        }
+
+        // A short note frees 84 characters. Skip a note needing 85 and
+        // finish the next one without displacing any other topic.
+        let mut notes = [
+            note(181, false),
+            note(180, false),
+            note(97, false),
+            note(96, false),
+            note(96, false),
+            note(96, false),
+            note(12, false),
+            note(96, false),
+        ];
+        fit_opening_notes(&mut notes);
+        assert_eq!(notes[1].content, "文".repeat(180));
+        assert!(!notes[1].truncated);
+        assert!(notes[0].truncated && notes[2].truncated);
+        assert!(notes[3..].iter().all(|n| !n.truncated));
+    }
 }

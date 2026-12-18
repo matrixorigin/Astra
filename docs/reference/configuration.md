@@ -373,9 +373,10 @@ different derived report for the next capture.
 Server harness snapshot persistence, history/stream routes, the `harness_snapshots` trace category and its setting overlay are removed. The harness kernel keeps the same configured verifiers and limits with its existing bounded in-memory sink; CLI `/inspect` remains local. Configurations naming the retired category are unsupported. Persisted prompt hash-diffs and Context manifests are retired, together with the `prompt_assembly`/`context_assembly` categories and overlays. Configurations naming those categories are unsupported. Live Context traces, actual provider request evidence and explicitly enabled full LLM captures retain their independent controls.
 
 With `memory.enabled` on (the user default), a new interactive chat may include
-up to five saved preference excerpts in its first model request. The read
-uses current account permissions and times out after 250 ms. The model can
-request details or search on demand. Turn off **Use memory in conversations**
+up to five saved preferences and three notes from the current Git project
+in its first model request. Both reads share a 250 ms deadline and use
+current account permissions. Short notes can be included in full. The model
+can request details or search on demand. Turn off **Use memory in conversations**
 in `/config` to skip the initial read, memory tools and compaction reads.
 Explicit `/memory` management stays available. Sessions do not schedule
 automatic extraction or session-end memory maintenance.

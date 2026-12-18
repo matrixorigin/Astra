@@ -7,8 +7,11 @@
 //! When Memoria V2 stabilizes, prefixes migrate to V2 tags (`astra:user`,
 //! `astra:feedback`, etc.) and content reverts to plain text.
 
-/// One short cue for discovery, selection, pinned tools and explicit cleanup.
+/// Discovery, the full selected contract and explicit cleanup.
 pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall as needed. Save explicit lasting preferences and decisions once. Merge by ID. Skip one-offs. Never store secrets.";
+
+/// The ordinary contract can add notes but cannot edit or delete them.
+pub const RESIDENT_MEMORY_DESCRIPTION: &str = "Remember adds only. profile=preferences, semantic=facts, working=session. For update/forget, batch tool_search(names=[\"memory\"]) with independent calls. Never store secrets.";
 
 /// Keep the actual model-facing command in the language the user typed.
 pub const ORGANIZE_MEMORY_COMMAND: &str = "/memory organize";

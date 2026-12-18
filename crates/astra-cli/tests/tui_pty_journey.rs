@@ -4906,6 +4906,68 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use astra_turn_core::context_assembly_trace::{MemoryInjection, SystemPromptBreakdown};
+    use serde_json::json;
+
+    let _journey = pty_journey_lock().lock().await;
+    let routes = axum::Router::new().route("/memory/expand/release-note",
+        axum::routing::get(|| async { axum::Json(json!({"memory_id":"release-note","memory_type":"semantic","content":"Current release decision"})) }));
+    let mock = MockLlmServer::start_with_held_orchestration_and_routes(
+        MockScenario::AgentThenComplete,
+        false,
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory context");
+    astra.wait_for("No prompt record", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("No prompt record", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Check the release notes.");
+    astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
+    let prompt = SystemPromptBreakdown {
+        memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
+        memory_admission_recorded: true,
+        repository_memories: vec![MemoryInjection {
+            memory_id: "release-note".into(),
+            memory_type: "semantic".into(),
+            content_preview: "Ship in pairs".into(),
+            tokens: 14,
+            relevance_score: 0.0,
+        }],
+        ..Default::default()
+    };
+    mock.send_held_stream_event(json!({
+        "type":"context_meta","run_id":"mock-run-agent-root",
+        "context_manifest_trace":{"request_identity":{
+            "request_id":"mock-run-agent-root","request_hash":"mock","round":1,"attempt":0
+        }},
+        "system_prompt_breakdown":prompt
+    }));
+    // Observe a subsequent event before releasing the terminal response.
+    mock.send_held_stream_event(json!({"type":"text_delta","content":" Review received."}));
+    astra.wait_for("Review received", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory context");
+    astra.wait_for("Ship in pairs", UI_TRANSITION_TIMEOUT);
+    assert!(astra.current_screen().contains("timed out"));
+    astra.write(b"\r");
+    astra.wait_for("/memory show -- release-note", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Current release decision", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests().len(), 1);
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
     let _journey = pty_journey_lock().lock().await;
     let mock =
@@ -5087,6 +5149,8 @@ async fn composer_arrows_edit_a_multiline_draft_before_history_recall() {
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Saved history entry");
     astra.wait_for("Received.", UI_TRANSITION_TIMEOUT);
+    // The composer placeholder is also visible while a turn is running.
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
 
     astra.write(b"\x1b[200~alpha ending\nbeta end\x1b[201~");
