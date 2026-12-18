@@ -7721,29 +7721,44 @@ impl AgenticRunLifecycleService {
         }
     }
 
-    /// Only the fresh root admission can request this hint. In particular,
-    /// an inferred turn number cannot establish that a session is new.
-    fn should_load_opening_profile(
+    /// Optional hints are wire-only. A new model cannot rely on the previous
+    /// model's opening snapshot. Use already restored feedback for timing only;
+    /// an inferred turn, a stale checkpoint or recovery is not an opening.
+    fn admit_opening_profile(
         request: &ChatRequestData,
         constraints: &RequestConstraints,
         reserved_turn: Option<u32>,
         has_prior_context: bool,
         work_bound: bool,
-    ) -> bool {
-        reserved_turn == Some(1)
-            && !has_prior_context
-            && !work_bound
-            && !constraints.memory_disabled
-            && request.interactive_client
-            && matches!(
+        state: &AgenticLoopState,
+    ) -> Option<server_loop_host::OpeningProfile> {
+        use server_loop_host::OpeningProfile;
+        if work_bound
+            || constraints.memory_disabled
+            || !request.interactive_client
+            || !matches!(
                 Self::effective_requested_interaction_mode(request),
                 RequestedTurnInteractionMode::Prompt | RequestedTurnInteractionMode::Auto
             )
-            && !request.is_context_compaction()
-            && !is_runtime_reconciliation_request(request)
-            && !astra_turn_core::stop_hooks_yaml::is_plan_subtask_from_chat_context(
-                &request.context,
-            )
+            || request.is_context_compaction()
+            || is_runtime_reconciliation_request(request)
+            || astra_turn_core::stop_hooks_yaml::is_plan_subtask_from_chat_context(&request.context)
+        {
+            return None;
+        }
+        match reserved_turn? {
+            1 if !has_prior_context => Some(OpeningProfile::Fresh),
+            turn if turn > 1 && has_prior_context => {
+                let last = state.pipeline_session.as_ref()?.latest_runtime_feedback()?;
+                (last.progress.session_turn == turn - 1
+                    && state.current_session_id.as_ref()? == &last.identity.session_id
+                    && state.current_run_id.as_ref()? != &last.identity.run_id
+                    && state.self_agent_id == last.identity.agent_id
+                    && !last.identity.model_id.trim().is_empty())
+                .then(|| OpeningProfile::AfterModel(last.identity.model_id.clone()))
+            }
+            _ => None,
+        }
     }
 
     fn effective_requested_interaction_mode(
@@ -17185,13 +17200,18 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            host.opening_memory = Self::should_load_opening_profile(
+            if !prior_context.is_some_and(|prior| {
+                prior.omitted_inputs || !prior.uncommitted_inputs.is_empty()
+            }) && let Some(opening) = Self::admit_opening_profile(
                 &request,
                 &request_constraints,
                 reserved_session_turn,
                 prior_context.is_some(),
                 work_runtime_binding.is_some(),
-            ).then(|| self.opening_memory_health.clone());
+                &state,
+            ) {
+                host.opening_memory = Some((opening, self.opening_memory_health.clone()));
+            }
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {
                     identity.kind() == RunStartIdempotencyKind::ChatAction || identity.is_context_compaction()

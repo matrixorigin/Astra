@@ -236,16 +236,24 @@ cooling down the server skips the grant lookup too. These shared counters
 hold no memory content or credentials. Account-specific denials and rate
 limits do not trip them. Explicit commands remain available.
 
-No retry runs on later model rounds, continuation turns or recovery.
-Headless runs, delegated agents, Work, manual compaction and providers
-that suppress optional context skip this read.
+A model change on an interactive root turn can also open a fresh index.
+The already restored feedback must identify the immediately preceding turn
+of the same session and agent in a different run. Compare its model with the
+final selection for the first request, not the baseline used before routing.
+The feedback provides no memory content or authorization. Each opening uses
+the current grant and project. Ordinary continuations, missing or stale checkpoints,
+recovered inputs and later rounds do not trigger another read. Headless runs,
+delegated agents, Work, manual compaction and providers that suppress optional
+context skip this read. If compaction also retrieves session working notes,
+the binder budgets both sources together for the final request.
 
 Opening notes share a budget of 768 source characters. Each selected note
-gets up to 96 characters first. Spare space can finish notes of up to 280
-characters in page order. Longer records and partial results remain
-excerpts. The context binder budgets labels, IDs, ellipses and note text
-together outside the stable instruction prefix. It marks any further cut
-to a note with an ellipsis.
+gets up to 96 characters first. Spend spare space on the shortest remaining
+tails first to finish as many notes of up to 280 characters as possible.
+Ties favor page order; display order and the profile cursor never change.
+Longer records and partial results remain excerpts. The context binder
+budgets labels, IDs, ellipses and note text together outside the stable
+instruction prefix. It marks any further cut to a note with an ellipsis.
 
 The model can use relevant saved guidance directly. It can expand an
 excerpt by ID or recall a missing topic if that would affect the answer.

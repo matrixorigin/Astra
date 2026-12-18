@@ -14495,6 +14495,7 @@ mod tests {
             uuid::Uuid::nil(),
             "长".repeat(2500)
         ))];
+        let mut first = None;
         for generation in 0..2 {
             for index in 0..14 {
                 state.messages.push(serde_json::json!({"role":"assistant", "content":format!("generation {generation} evidence {index}: {}", "detail ".repeat(500))}));
@@ -14513,15 +14514,153 @@ mod tests {
             let summary = history_summary_text(&state.messages[0]).unwrap();
             assert!(summary.contains("ONLY_PRIOR_FACT"));
             assert!(summary.len() < 6000);
-            assert_eq!(
+            let links =
                 astra_turn_core::cloud::history_summary::context_history_artifact_handles(summary)
-                    .count(),
-                1
+                    .collect::<Vec<_>>();
+            assert_eq!(links.len(), generation + 1);
+            assert_eq!(
+                links.last().copied(),
+                Some(first.get_or_insert_with(|| links[0].to_owned()).as_str())
             );
+            assert!(!summary.contains(&uuid::Uuid::nil().to_string()));
+            assert_eq!(summary.matches("[Context compressed — ").count(), 1);
             assert_eq!(state.messages.last(), before.last());
             let stored: Vec<Value> =
                 serde_json::from_str(&host.history_artifacts[generation].transcript_json).unwrap();
             assert_eq!(stored, before[..stored.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_artifact_spill_keeps_corrections_and_navigable_evidence_after_resume() {
+        use crate::server::context_history_artifact::{
+            expand_history_ref, persist, project_history_refs, resolve_request,
+        };
+        use astra_turn_core::cloud::history_summary::{
+            context_history_artifact_handles, history_summary_text,
+        };
+        use astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
+        use serde_json::json;
+
+        let mut host = MockHost::new(Vec::new());
+        let mut state = make_state();
+        state.max_turn_input_tokens = 4096;
+        let session = state.current_session_id.clone().unwrap();
+        let store = crate::server::explain_analyze_artifact::tests::MemoryStore::default();
+        let mut humans = Vec::new();
+        let mut snapshots = Vec::new();
+        for turn in 0..12 {
+            let request = match turn {
+                0 => "修改旧目标 alpha".to_owned(),
+                10 => "纠正：不要修改 alpha，只检查 beta".to_owned(),
+                11 => "[attention:now] 仅报告 beta，不写入".to_owned(),
+                _ => format!("第 {turn} 轮：继续核对依据"),
+            };
+            let human = json!({"role":"user", "content":request});
+            humans.push(human.clone());
+            let id = format!("read-{turn}");
+            state.messages.extend([
+                human,
+                json!({"role":"assistant", "tool_calls":[{"id":id, "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                json!({"role":"tool", "tool_call_id":id, "content":format!("原始证据-{turn:02}: {}", "evidence ".repeat(2400))}),
+            ]);
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            if turn == 0 {
+                let pending = state.messages.clone();
+                assert!(
+                    spill_old_messages_to_artifact(&mut host, &mut state)
+                        .await
+                        .is_none()
+                );
+                assert_eq!(state.messages, pending);
+                let guidance = json!({"role":"user", "content":"只分析刚才的结果，不要重新运行"});
+                humans.push(guidance.clone());
+                state.messages.push(guidance);
+                let pending = state.messages.clone();
+                assert!(
+                    spill_old_messages_to_artifact(&mut host, &mut state)
+                        .await
+                        .is_none()
+                );
+                assert_eq!(state.messages, pending);
+                assert!(host.history_artifacts.is_empty());
+            }
+            state
+                .messages
+                .push(json!({"role":"assistant", "content":format!("observed {turn}")}));
+            let (freed, _) = spill_old_messages_to_artifact(&mut host, &mut state)
+                .await
+                .unwrap();
+            assert!(freed > 0);
+            state.messages = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(state.messages).unwrap();
+            assert!(
+                state
+                    .messages
+                    .iter()
+                    .filter(|m| astra_turn_types::is_human_user_message(m))
+                    .eq(&humans)
+            );
+            astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
+            let mut summaries = state.messages.iter().filter_map(history_summary_text);
+            let summary = summaries.next().unwrap();
+            assert!(summaries.next().is_none());
+            assert!(summary.len() < 700, "unbounded spill at {turn}: {summary}");
+            assert!(!summary.contains("alpha") && !summary.contains("beta"));
+            assert_eq!(summary.matches("[Spill observations]").count(), 1);
+            let links = context_history_artifact_handles(summary).collect::<Vec<_>>();
+            assert_eq!(links.len(), if turn == 0 { 1 } else { 2 });
+            snapshots.push(links[0].to_owned());
+            assert_eq!(*links.last().unwrap(), snapshots[0]);
+            let id = links[0]
+                .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+                .unwrap();
+            persist(&store, "owner", id, host.history_artifacts.pop().unwrap())
+                .await
+                .unwrap();
+        }
+
+        // Follow the provider's abbreviated shortcut, then walk every intermediate
+        // snapshot using only the prior link actually returned by the reader.
+        let mut view = state.messages.clone();
+        project_history_refs(&mut view, &state.messages);
+        let text = view.iter().find_map(history_summary_text).unwrap();
+        let mut lookup =
+            json!({"artifact":text.split_whitespace().last().unwrap(), "find":"原始证据-00"});
+        assert!(lookup["artifact"].as_str().unwrap().contains("/ref-"));
+        expand_history_ref(&mut lookup, &state.messages);
+        assert_eq!(lookup["artifact"], snapshots[0]);
+        assert!(
+            resolve_request(Some(&store), "owner", &session, &lookup)
+                .await
+                .unwrap()
+                .contains("原始证据-00")
+        );
+        assert!(
+            resolve_request(Some(&store), "owner", "another-session", &lookup)
+                .await
+                .is_err()
+        );
+        let mut link = snapshots.last().unwrap().clone();
+        for turn in (0..snapshots.len()).rev() {
+            assert_eq!(link, snapshots[turn]);
+            let needle = format!("原始证据-{turn:02}");
+            let args = json!({"artifact":link, "find":needle});
+            let hit = resolve_request(Some(&store), "owner", &session, &args)
+                .await
+                .unwrap();
+            assert!(hit.contains(&needle));
+            if turn > 0 {
+                let page =
+                    resolve_request(Some(&store), "owner", &session, &json!({"artifact":link}))
+                        .await
+                        .unwrap();
+                // The reader envelope identifies the current artifact before
+                // the transcript's backward link. Never follow that self-link.
+                link = context_history_artifact_handles(&page)
+                    .find(|handle| *handle != link)
+                    .unwrap()
+                    .to_owned();
+            }
         }
     }
 
@@ -18225,12 +18364,15 @@ pub(super) async fn spill_old_messages_to_artifact(
     host: &mut dyn AgenticLoopHost,
     state: &mut AgenticLoopState,
 ) -> Option<(u64, usize)> {
-    use crate::turn::cloud::compaction::{prepare_conversation_summary, summary_spill_count};
+    use crate::turn::cloud::compaction::{
+        budgeted_summary_tail, prepare_conversation_summary, summary_spill_count,
+    };
     if !host.context_history_artifacts_available(state) {
         return None;
     }
-    let keep =
+    let preferred =
         (state.messages.len() * SPILL_KEEP_NUMERATOR / SPILL_KEEP_DENOMINATOR).max(SPILL_MIN_KEEP);
+    let keep = budgeted_summary_tail(&state.messages, state.max_turn_input_tokens, preferred);
     // The exact artifact reference is prepared and measured below, before I/O.
     let count = summary_spill_count(&state.messages, keep, |_| 0);
     if count == 0 {
@@ -18245,22 +18387,32 @@ pub(super) async fn spill_old_messages_to_artifact(
         host.admitted_context_history(),
         count,
     )?;
-    let handle = &source.handle;
-    let summary = build_spill_summary(&state.messages[..count]);
-    let reference = astra_turn_core::cloud::history_summary::history_summary_message(format!(
-        "[Context compressed — {count} earlier messages]\n\n{summary}\n\nExact transcript: {handle}\nRecover earlier details through the authorized artifact reader in the current tool surface."
-    ));
-    let (candidate, sent_prefix) = prepare_conversation_summary(
-        &state.messages,
-        count,
-        reference,
-        state.pinned_tool_schema_tokens as usize,
-        state.max_turn_input_tokens,
-        crate::prompts::measured_prompt_tokens_from_manifest(
-            state.last_llm_context_manifest_trace.as_ref(),
-        ),
-        state.last_request_message_count,
-    )?;
+    use astra_turn_core::cloud_summary::{EARLIEST_LINK, SPILL_LINK, earliest_summary_source};
+    let prefix = &state.messages[..count];
+    let summary = build_spill_summary(prefix);
+    let reference = format!(
+        "[Context compressed — {count} earlier messages]\n\n{summary}\n{SPILL_LINK}{}",
+        source.handle,
+    );
+    let prepare = |text| {
+        prepare_conversation_summary(
+            &state.messages,
+            count,
+            astra_turn_core::cloud::history_summary::history_summary_message(text),
+            state.pinned_tool_schema_tokens as usize,
+            state.max_turn_input_tokens,
+            crate::prompts::measured_prompt_tokens_from_manifest(
+                state.last_llm_context_manifest_trace.as_ref(),
+            ),
+            state.last_request_message_count,
+        )
+    };
+    // A shortcut must never prevent a useful archive. The linked source
+    // contains the previous summary even when only the latest URI fits.
+    let (candidate, sent_prefix) = earliest_summary_source(prefix)
+        .filter(|handle| *handle != source.handle)
+        .and_then(|handle| prepare(format!("{reference}{EARLIEST_LINK}{handle}")))
+        .or_else(|| prepare(reference))?;
     if let Some((id, history)) = source.snapshot {
         tokio::select! {
             biased;

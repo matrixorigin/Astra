@@ -6348,6 +6348,26 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_admission_reclaims_delivered_output_under_fd_pressure() {
+        // RLIMIT_NOFILE and the open descriptor table are process-wide. Never
+        // starve unrelated shell launches in the parallel libtest process.
+        const CHILD: &str = "ASTRA_TEST_SHELL_FD_PRESSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "edge_tools::background_tasks::tests::shell_admission_reclaims_delivered_output_under_fd_pressure",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(CHILD),
+                "isolated shell admission test failed: {output:?}"
+            );
+            return;
+        }
+        println!("{CHILD}");
         struct RestoreLimit(libc::rlimit);
         impl Drop for RestoreLimit {
             fn drop(&mut self) {

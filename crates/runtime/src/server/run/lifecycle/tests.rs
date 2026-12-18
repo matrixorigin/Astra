@@ -5622,33 +5622,36 @@ fn run_status_as_str_matches_durable_status_constants() {
     assert_eq!(RunStatus::Cancelled.as_str(), STATUS_CANCELLED);
 }
 
+fn prior_turn_feedback() -> astra_turn_core::context_feedback::RuntimeFeedbackFrame {
+    serde_json::from_value(json!({
+        "schema_version": astra_turn_core::context_feedback::RuntimeFeedbackFrame::SCHEMA_VERSION,
+        "identity": {
+            "session_id": "session-1",
+            "run_id": "run-1",
+            "agent_id": "agent-1",
+            "model_id": "deepseek-v4-flash",
+            "topology": "server_only"
+        },
+        "progress": {
+            "session_turn": 1,
+            "agentic_round_index": 0,
+            "llm_rounds_completed": 1,
+            "slice_round_limit": 60,
+            "slice_rounds_remaining": 59
+        },
+        "context": {
+            "token_pressure": 1.2,
+            "compaction_tier": "compact_history"
+        },
+        "policy_feedback": { "state": "not_evaluated" },
+        "was_truncated": false
+    }))
+    .expect("valid runtime feedback fixture")
+}
+
 #[test]
 fn build_run_turn_complete_event_preserves_text_and_feedback_after_retry() {
-    let runtime_feedback: astra_turn_core::context_feedback::RuntimeFeedbackFrame =
-        serde_json::from_value(json!({
-            "schema_version": astra_turn_core::context_feedback::RuntimeFeedbackFrame::SCHEMA_VERSION,
-            "identity": {
-                "session_id": "session-1",
-                "run_id": "run-1",
-                "agent_id": "agent-1",
-                "model_id": "deepseek-v4-flash",
-                "topology": "server_only"
-            },
-            "progress": {
-                "session_turn": 1,
-                "agentic_round_index": 0,
-                "llm_rounds_completed": 1,
-                "slice_round_limit": 60,
-                "slice_rounds_remaining": 59
-            },
-            "context": {
-                "token_pressure": 1.2,
-                "compaction_tier": "compact_history"
-            },
-            "policy_feedback": { "state": "not_evaluated" },
-            "was_truncated": false
-        }))
-        .expect("valid runtime feedback fixture");
+    let runtime_feedback = prior_turn_feedback();
     let event = build_run_turn_complete_event_with_interruption(
         0,
         0,
@@ -10578,16 +10581,19 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
 }
 
 #[test]
-fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
+fn opening_profile_requires_interactive_admission_and_user_consent() {
+    let state = crate::turn::agentic_loop::host::make_test_loop_state();
     let eligible = |request: &ChatRequestData, turn, prior, work| {
         let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
-        AgenticRunLifecycleService::should_load_opening_profile(
+        AgenticRunLifecycleService::admit_opening_profile(
             request,
             &constraints,
             turn,
             prior,
             work,
+            &state,
         )
+        .is_some()
     };
     let mut request = test_request("Hello");
     request.interactive_client = true;
@@ -10638,6 +10644,53 @@ fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
         serde_json::json!({"restricted_tool_names": ["memory"]}),
     )]));
     assert!(!eligible(&request, Some(1), false, false));
+}
+
+#[test]
+fn opening_profile_on_model_switch_needs_adjacent_scoped_feedback() {
+    let mut request = test_request("Continue");
+    request.interactive_client = true;
+    request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
+    let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+    let previous = prior_turn_feedback();
+    state.current_session_id = Some(previous.identity.session_id.clone());
+    state.current_run_id = Some("run-2".into());
+    state.self_agent_id = previous.identity.agent_id.clone();
+    // The baseline can match the previous turn even when routing later changes it.
+    state.policy_model_name = Some(previous.identity.model_id.clone());
+    let admitted = |request: &ChatRequestData, state: &AgenticLoopState, turn, work| {
+        let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
+        AgenticRunLifecycleService::admit_opening_profile(
+            request,
+            &constraints,
+            Some(turn),
+            true,
+            work,
+            state,
+        )
+    };
+    assert!(admitted(&request, &state, 2, false).is_none());
+    let pipeline = state.pipeline_session.as_mut().unwrap();
+    assert!(pipeline.accept_authoritative_runtime_feedback(&previous));
+    let checkpoint = serde_json::to_value(pipeline.snapshot_full_state()).unwrap();
+    state.pipeline_session = Some(astra_turn_core::pipeline_session_serde::restore_or_new(
+        Default::default(),
+        Some(&checkpoint),
+    ));
+    let opening = admitted(&request, &state, 2, false).unwrap();
+    assert!(opening.applies_to("another-model"));
+    assert!(!opening.applies_to(&previous.identity.model_id));
+    assert!(!opening.applies_to(" "));
+    assert!(admitted(&request, &state, 3, false).is_none());
+    assert!(admitted(&request, &state, 2, true).is_none());
+    state.current_session_id = Some("other".into());
+    assert!(admitted(&request, &state, 2, false).is_none());
+    state.current_session_id = Some(previous.identity.session_id);
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    assert!(admitted(&request, &state, 2, false).is_none());
 }
 
 #[test]

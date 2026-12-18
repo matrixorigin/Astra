@@ -2293,9 +2293,7 @@ async fn render_agent_fanout_results(
         "delivery_contract": "Results are bounded for prompt safety. Use results[].next_call, or agent_fanout(action='get_results', group_id=..., slot_index=N, offset=BYTE_OFFSET, max_bytes=BYTES), to read additional slot output. Do not search for or copy physical filesystem paths or runtime-owned tool-result artifacts.",
         "recovery": {
             "result_ref": format!("agent_fanout:{group_id}"),
-            "task_output_id": group_id,
             "get_results_call": format!("agent_fanout(action='get_results', group_id='{group_id}')"),
-            "task_output_call": format!("task_output(task_id='{group_id}')"),
             "active_task_list_empty_does_not_mean_results_missing": true,
             "do_not_rerun_when_user_asks_for_results": true,
         },

@@ -1333,7 +1333,7 @@ impl RuntimeToolExecutor {
         self
     }
 
-    /// Fresh opening only. A miss never becomes evidence that a note is absent.
+    /// Fresh chat or model handoff only. A miss is not evidence of absence.
     pub(super) async fn opening_memory(
         &self,
         health: &astra_tools::memoria::OpeningMemoryHealth,

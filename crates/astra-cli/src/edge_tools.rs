@@ -1264,6 +1264,42 @@ fn format_background_task_output_search(
     )
 }
 
+/// A released or expired wait must not start another read. Only a live
+/// owner can supply status without a snapshot; never invent a delivery
+/// receipt, output revision or byte cursor for an interrupted read.
+fn format_unsampled_task_wait(
+    task_id: &str,
+    shell: Option<&background_tasks::BackgroundTaskHandle>,
+    reason: &str,
+    tool_result_fields: &mut Option<serde_json::Map<String, Value>>,
+) -> String {
+    let fields = tool_result_fields.get_or_insert_default();
+    fields.insert("wait_result".into(), json!(reason));
+    let notice = if reason == "released" {
+        "Observation released without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
+    } else {
+        "Observation deadline reached without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
+    };
+    if let Some(status) = shell.map(|task| task.work_unit_status())
+        && matches!(status, WorkUnitStatus::Running | WorkUnitStatus::Stopping)
+    {
+        fields.insert(
+            "background_task_observation".into(),
+            json!({
+                "task_id": task_id, "task_kind":"shell", "mode":"wait",
+                "status":status.as_str(), "terminal":false
+            }),
+        );
+        return json!({
+            "ok":true, "task_id":task_id, "kind":"shell",
+            "status":status.as_str(), "terminal":false, "wait_result":reason,
+            "notice":notice
+        })
+        .to_string();
+    }
+    json!({"task_id":task_id, "wait_result":reason, "notice":notice}).to_string()
+}
+
 fn format_background_task_wait(
     task_id: &str,
     offset: u64,
@@ -3401,12 +3437,11 @@ impl ToolExecutor {
                 "agent_fanout(action='get_results', group_id='{}')",
                 group.group_id
             );
-            let task_output_call = format!("task_output(task_id='{}')", group.group_id);
             let instruction = format!(
-                "Recover existing results with {get_results_call} or {task_output_call}. Do not rerun solely because background_tasks count is zero."
+                "Recover existing results with {get_results_call}. Do not rerun solely because background_tasks count is zero."
             );
             xml.push_str(&format!(
-                "<agent_fanout id=\"{}\" title=\"{}\" status=\"{}\" terminal=\"{}\" active=\"{}\" completed=\"{}\" failed=\"{}\" uncollected=\"{}\" result_ref=\"{}\" get_results_call=\"{}\" task_output_call=\"{}\" instruction=\"{}\" />",
+                "<agent_fanout id=\"{}\" title=\"{}\" status=\"{}\" terminal=\"{}\" active=\"{}\" completed=\"{}\" failed=\"{}\" uncollected=\"{}\" result_ref=\"{}\" get_results_call=\"{}\" instruction=\"{}\" />",
                 Self::xml_attr(&group.group_id),
                 Self::xml_attr(&group.title),
                 status,
@@ -3417,7 +3452,6 @@ impl ToolExecutor {
                 summary.uncollected,
                 Self::xml_attr(&format!("agent_fanout:{}", group.group_id)),
                 Self::xml_attr(&get_results_call),
-                Self::xml_attr(&task_output_call),
                 Self::xml_attr(&instruction),
             ));
         }
@@ -3522,7 +3556,10 @@ impl ToolExecutor {
             .unwrap_or(3)
             .min(20) as usize;
 
-        if pattern.is_none() {
+        // Match task_input and task_stop: a retained shell handle is authoritative.
+        // A caller-chosen fanout name must not shadow it or force journal replay.
+        let shell = self.background_tasks.get(&task_id);
+        if shell.is_none() && pattern.is_none() {
             if let Some(output) = self
                 .fanout_group_task_output_response(
                     &task_id,
@@ -3544,7 +3581,7 @@ impl ToolExecutor {
             }
         }
 
-        if wake_on_output && self.background_tasks.get(&task_id).is_none() {
+        if wake_on_output && shell.is_none() {
             return match request_background_task_output_snapshot(self, &task_id, 0, 1, false).await
             {
                 Ok(_) => format_background_task_argument_error(
@@ -3557,9 +3594,8 @@ impl ToolExecutor {
         let bg_commands = self;
 
         if requested_offset.is_some()
-            && self
-                .background_tasks
-                .get(&task_id)
+            && shell
+                .as_ref()
                 .is_some_and(|task| !task.status().is_terminal())
         {
             return format_background_task_argument_error(
@@ -3617,6 +3653,16 @@ impl ToolExecutor {
         let mut interrupted = self
             .foreground_wait_control
             .begin_wait_from(foreground_wait_epoch);
+        // A capture read can queue behind other readers or a busy blocking pool.
+        // The wait controls cover that time too, both before and after a wake.
+        let read_shell = async |interrupted: &mut astra_tools::detach::ForegroundWait| {
+            tokio::select! {
+                biased;
+                result = background_task_output_view(self, &task_id, requested_offset, max_bytes) => Ok(result),
+                _ = interrupted.released() => Err("released"),
+                _ = tokio::time::sleep_until(deadline) => Err("timeout"),
+            }
+        };
         let mut initial_snapshot = None;
         let reason = if let Ok(mut task) = self.background_tasks.subscription(&task_id) {
             let mut activity = wake_on_output
@@ -3628,13 +3674,18 @@ impl ToolExecutor {
             // Subscribe before observing: a write racing with this snapshot
             // remains visible to `changed`, without polling or a new task state.
             if wake_on_output {
-                let initial =
-                    match background_task_output_view(self, &task_id, requested_offset, max_bytes)
-                        .await
-                    {
-                        Ok(initial) => initial,
-                        Err(error) => return error,
-                    };
+                let initial = match read_shell(&mut interrupted).await {
+                    Ok(Ok(initial)) => initial,
+                    Ok(Err(error)) => return error,
+                    Err(reason) => {
+                        return format_unsampled_task_wait(
+                            &task_id,
+                            shell.as_ref(),
+                            reason,
+                            tool_result_fields,
+                        );
+                    }
+                };
                 let newer_output = match (after_output_revision, initial.1.output_revision) {
                     (_, _) if initial.1.status.is_terminal() => true,
                     (Some(previous), Some(current)) if previous > current => {
@@ -3708,38 +3759,27 @@ impl ToolExecutor {
         } else {
             return format_background_task_error(&BackgroundTaskError::not_found(&task_id));
         };
-        let observed = if reason == "timeout" {
-            if let Some(initial) = initial_snapshot {
-                Ok(initial)
-            } else {
-                let fields = tool_result_fields.get_or_insert_default();
-                fields.insert("wait_result".into(), json!("timeout"));
-                // The wait budget is exhausted. A live shell handle still
-                // gives us status without reading output or inventing offsets.
-                if let Some(status) = self
-                    .background_tasks
-                    .get(&task_id)
-                    .map(|task| task.work_unit_status())
-                    && matches!(status, WorkUnitStatus::Running | WorkUnitStatus::Stopping)
-                {
-                    fields.insert(
-                        "background_task_observation".into(),
-                        json!({
-                            "task_id": task_id, "task_kind":"shell", "mode":"wait",
-                            "status":status.as_str(), "terminal":false
-                        }),
+        let observed = if reason == "timeout" || (reason == "released" && shell.is_some()) {
+            let Some(initial) = initial_snapshot else {
+                return format_unsampled_task_wait(
+                    &task_id,
+                    shell.as_ref(),
+                    reason,
+                    tool_result_fields,
+                );
+            };
+            Ok(initial)
+        } else if shell.is_some() {
+            match read_shell(&mut interrupted).await {
+                Ok(result) => result,
+                Err(reason) => {
+                    return format_unsampled_task_wait(
+                        &task_id,
+                        shell.as_ref(),
+                        reason,
+                        tool_result_fields,
                     );
-                    return json!({
-                        "ok":true, "task_id":task_id, "kind":"shell",
-                        "status":status.as_str(), "terminal":false, "wait_result":"timeout",
-                        "notice":"Observation deadline reached. The task was not stopped. Wait again or use task_output without block to read available output."
-                    }).to_string();
                 }
-                return json!({
-                    "task_id": task_id,
-                    "wait_result": "timeout",
-                    "notice": "Observation deadline reached without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
-                }).to_string();
             }
         } else {
             background_task_output_view(self, &task_id, requested_offset, max_bytes).await
@@ -3890,9 +3930,7 @@ impl ToolExecutor {
             "slots_truncated": if truncated { Some(total_slots) } else { None },
             "recovery": {
                 "result_ref": format!("agent_fanout:{}", group.group_id),
-                "task_output_id": &group.group_id,
                 "get_results_call": format!("agent_fanout(action='get_results', group_id='{}')", group.group_id),
-                "task_output_call": format!("task_output(task_id='{}')", group.group_id),
                 "active_task_list_empty_does_not_mean_results_missing": true,
                 "do_not_rerun_when_user_asks_for_results": true,
             },
@@ -4026,7 +4064,7 @@ impl ToolExecutor {
             "recovery": {
                 "source": "session_journal",
                 "runtime_binding_required": false,
-                "task_output_call": format!("task_output(task_id='{group_id}')"),
+                "get_results_call": format!("agent_fanout(action='get_results', group_id='{group_id}')"),
                 "do_not_rerun_when_user_asks_for_results": true,
             },
             "hint": "Recovered from the durable session journal; this is a settled historical observation, not a live fanout control handle.",
@@ -8991,6 +9029,12 @@ pub(crate) mod tests {
             )
             .await;
         assert!(recovered.contains("session_journal"), "{recovered}");
+        let group: Value = serde_json::from_str(&recovered).unwrap();
+        assert_eq!(
+            group["recovery"]["get_results_call"],
+            "agent_fanout(action='get_results', group_id='review-fanout')"
+        );
+        assert!(group["recovery"].get("task_output_call").is_none());
         assert!(
             !recovered.contains("multi-agent runtime is not connected"),
             "durable get_results must not be rejected after the parent turn: {recovered}"
@@ -9263,8 +9307,9 @@ pub(crate) mod tests {
             ),
             "{result}"
         );
+        assert!(!result.contains("task_output_call"), "{result}");
         assert!(
-            result.contains("task_output(task_id=&apos;review-fanout&apos;)"),
+            !result.contains("task_output(task_id=&apos;review-fanout&apos;)"),
             "{result}"
         );
         assert!(

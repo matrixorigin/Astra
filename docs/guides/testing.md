@@ -27,6 +27,12 @@ make lint
 make type-check
 ```
 
+`make test-agent-continuity` runs focused offline regressions for memory
+selection and model handoff, prompt assembly with a loopback provider,
+repeated compaction and evidence recovery, and background shell observation
+and cancellation. It uses the normal nextest offline profile and requires no
+live Memoria, database, or model service. Each crate selection must be nonempty.
+
 `test-history-work` enables `ASTRA_HISTORY_WORK_TRACE=1` only for the dedicated
 `compaction_work` test binary. Its ignored measurements are offline tests, not
 live database integration tests; ordinary test processes keep instrumentation

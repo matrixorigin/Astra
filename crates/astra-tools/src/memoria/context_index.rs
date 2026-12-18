@@ -279,20 +279,24 @@ async fn read_page(
     Ok(page)
 }
 
-/// Reserve a compact hint for each topic. Spend spare characters only when
-/// they can finish a note, in page order. Long records stay lookup hints.
+/// Reserve a hint for every topic, then finish as many whole notes as possible.
+/// Order only the allocation, never the notes: pagination follows backend order.
 fn fit_opening_notes(notes: &mut [ContextNote]) {
     const COMPACT: usize = MEMORY_COMPACT_VIEW_MAX_CHARS;
-    let reserved: usize = notes
-        .iter()
-        .map(|n| n.content.chars().take(COMPACT).count())
-        .sum();
-    let mut spare = (PROFILE_INDEX_LIMIT + PROJECT_INDEX_LIMIT) * COMPACT - reserved;
+    let mut spare = (PROFILE_INDEX_LIMIT + PROJECT_INDEX_LIMIT) * COMPACT;
+    let mut tails = Vec::new();
     for note in notes {
-        let Some((cut, _)) = note.content.char_indices().nth(COMPACT) else {
+        let mut chars = note.content.char_indices();
+        let Some((cut, _)) = chars.nth(COMPACT) else {
+            spare -= note.content.chars().count();
             continue;
         };
-        let extra = note.content[cut..].chars().count();
+        spare -= COMPACT;
+        tails.push((1 + chars.count(), cut, note));
+    }
+    // Stable ties favor earlier notes. Partial records cannot be completed.
+    tails.sort_by_key(|(extra, _, _)| *extra);
+    for (extra, cut, note) in tails {
         if !note.truncated && extra <= spare {
             spare -= extra;
         } else {
@@ -410,22 +414,25 @@ mod tests {
             assert!(clipped.truncated);
         }
 
-        // A short note frees 84 characters. Skip a note needing 85 and
-        // finish the next one without displacing any other topic.
+        // 84 spare characters can finish the first record alone, or both
+        // smaller ones. Equal costs favor page order; do not move the cursor.
         let mut notes = [
-            note(181, false),
             note(180, false),
-            note(97, false),
-            note(96, false),
+            note(138, false),
+            note(138, false),
+            note(138, false),
             note(96, false),
             note(96, false),
             note(12, false),
             note(96, false),
         ];
+        notes[3].profile_cursor = true;
         fit_opening_notes(&mut notes);
-        assert_eq!(notes[1].content, "文".repeat(180));
-        assert!(!notes[1].truncated);
-        assert!(notes[0].truncated && notes[2].truncated);
-        assert!(notes[3..].iter().all(|n| !n.truncated));
+        assert_eq!(notes[0].content, format!("{}…", "文".repeat(96)));
+        assert_eq!(notes[1].content, "文".repeat(138));
+        assert_eq!(notes[2].content, "文".repeat(138));
+        assert!(notes[0].truncated && notes[3].truncated);
+        assert!(notes[3].profile_cursor);
+        assert!(notes[4..].iter().all(|n| !n.truncated));
     }
 }

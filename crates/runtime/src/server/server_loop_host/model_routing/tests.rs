@@ -12,6 +12,33 @@ use axum::{Json, http::StatusCode};
 #[tokio::test]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct OpeningGrants(AtomicUsize);
+    #[async_trait::async_trait]
+    impl astra_memoria::MemoriaPort for OpeningGrants {
+        async fn resolve_tool_transport(
+            &self,
+            write: bool,
+        ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
+            assert!(!write);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+
+        async fn retrieve_ext(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+            _: bool,
+        ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError>
+        {
+            panic!("a short chat needs no working memory")
+        }
+    }
+
     for (auxiliary_policy, malformed) in [
         (None, false),
         (Some("boundary_only"), false),
@@ -67,12 +94,15 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
         }
         let baseline = catalog.models.read().unwrap()["strong"].clone();
         let ledger = crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let grants = Arc::new(OpeningGrants::default());
         let mut host = ServerAgenticLoopHostBuilder::new(
             mock_matrixone(),
             mock_encryptor(),
             "router-user".into(),
             "router-session".into(),
         )
+        .with_static_tool_catalog_admissible(true)
+        .with_memoria_client(Some(grants.clone()))
         .with_admitted_model_execution(Some(baseline))
         .with_model_service(Some(catalog.clone()))
         .with_provider_observations(ledger.clone())
@@ -82,6 +112,24 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
             Box::new(planner_client),
         ])
         .build();
+        let root = tempfile::tempdir().unwrap();
+        let executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+            root.path().to_owned(),
+            "router-user".into(),
+            "router-session".into(),
+            None,
+            None,
+        );
+        state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
+        // Both cases enter on strong. A second economy turn must not re-open
+        // memory, even though its baseline and wire alias both differ from it.
+        let previous = if auxiliary_policy == Some("boundary_only") {
+            "economy"
+        } else {
+            "strong"
+        };
+        state.policy_model_name = Some("strong".into());
+        host.opening_memory = Some((OpeningProfile::AfterModel(previous.into()), Arc::default()));
         host.configure_model_routing(policy(), catalog, engine.clone(), true);
         crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
             .await
@@ -133,10 +181,18 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
         crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 1)
             .await
             .unwrap();
+        assert_eq!(grants.0.load(Ordering::Relaxed), 0);
         host.execute_turn(&mut state).await.unwrap();
         let recorded = requests.lock().await.clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].body["model"], expected_model);
+        let selected = if economy { "economy" } else { "strong" };
+        assert_eq!(
+            grants.0.load(Ordering::Relaxed),
+            usize::from(previous != selected),
+            "opening profile: {previous} -> {selected}"
+        );
+        assert!(host.opening_memory.is_none());
         assert_eq!(
             judgment_requests.lock().unwrap().len(),
             expected_judgments,

@@ -48,6 +48,7 @@ help:
 	@echo "Testing:"
 	@echo "  make test               - test-offline + test-online (Rust DB online; optional SDK remote E2E if ASTRA_SDK_ONLINE_E2E=1)"
 	@echo "  make test-offline       - Rust workspace + e2e-hooks + @astra/sdk (30s per case; default 2 nextest threads, override: NEXTEST_OFFLINE_THREADS=<n> / NEXTEST_OFFLINE_PROFILE=<profile>)"
+	@echo "  make test-agent-continuity - Offline memory, compaction/history and background tool journeys"
 	@echo "  make validate-capability-matrix - Verify capability system-test references resolve"
 	@echo "  make test-online        - Rust #[ignore] + Matrix E2E (60s per case via profile=strict-online; see .config/nextest.toml)"
 	@echo "  make test-memoria-databases - Verify Memoria database bootstrap contract"
@@ -1215,6 +1216,20 @@ test-workspace: sweep test-mcp-fixture
 	@RUST_MIN_STACK=$${RUST_MIN_STACK:-16777216} CARGO_INCREMENTAL=0 cargo nextest run $(CARGO_MANIFEST_FLAG) --workspace $(NEXTEST_OFFLINE_FLAGS)
 	@echo "Running workspace doctests (cargo test --doc; not covered by nextest)..."
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) --workspace --doc
+
+# Each lane fails independently on an empty selection. Keep provider hooks
+# local to the runtime suite; all fixtures run offline.
+.PHONY: test-agent-continuity
+test-agent-continuity: export RUST_MIN_STACK ?= 16777216
+test-agent-continuity:
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(opening_) & test(memoria::)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(cloud::summary::tests::)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(opening_profile) | test(auto_entrypoint_reuses_builtin_judge) | test(mock_llm_receives_scoped_opening_memory_once) | test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(task_output_) | test(task_list_bg_surfaces_recoverable_fanout) | test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | test(shell_admission_reclaims_delivered_output)'
 
 .PHONY: test-history-work
 # Copy accounting is process-scoped and deliberately disabled in ordinary tests.
