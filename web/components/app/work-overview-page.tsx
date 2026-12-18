@@ -31,7 +31,7 @@ import {
   X,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useTransition } from "react";
 import {
   abortWorkBranchCreationAction,
   attachWorkBranchAction,
@@ -173,6 +173,7 @@ export function WorkOverviewPage({
   const [retentionError, setRetentionError] = useState<string | null>(null);
   const [archivePage, setArchivePage] = useState(archivedBranches ?? null);
   const [archivePageLoading, setArchivePageLoading] = useState(false);
+  const archiveGeneration = useRef(0);
   const [deletionConfirmation, setDeletionConfirmation] = useState<string | null>(null);
   const [deletionOperation, setDeletionOperation] =
     useState<WorkBranchDeletionOperationV1 | null>(null);
@@ -322,6 +323,15 @@ export function WorkOverviewPage({
   useEffect(() => {
     setArchivePage(archivedBranches ?? null);
   }, [archivedBranches]);
+
+  // Pending and completed deletion can share a Work revision. Invalidate
+  // reads whenever their displayed page is replaced, even at that revision.
+  useLayoutEffect(() => {
+    setArchivePageLoading(false);
+    return () => {
+      archiveGeneration.current += 1;
+    };
+  }, [archivePage]);
 
   const acceptDeletionOperation = useCallback(
     (operation: WorkBranchDeletionOperationV1) => {
@@ -711,6 +721,7 @@ export function WorkOverviewPage({
     const cursor = archivePage?.next_cursor;
     if (!archivePage || !cursor || archivePageLoading) return;
     const basis = archivePage;
+    const generation = archiveGeneration.current;
     setArchivePageLoading(true);
     setRetentionError(null);
     try {
@@ -718,6 +729,7 @@ export function WorkOverviewPage({
         workId: overview.work_id,
         before: cursor,
       });
+      if (generation !== archiveGeneration.current) return;
       if (!result.ok) {
         setRetentionError(
           result.retryable
@@ -734,16 +746,18 @@ export function WorkOverviewPage({
         router.refresh();
         return;
       }
-      setArchivePage({
-        ...result.page,
-        branches: [...basis.branches, ...result.page.branches],
-      });
+      setArchivePage((current) =>
+        current === basis
+          ? { ...result.page, branches: [...basis.branches, ...result.page.branches] }
+          : current,
+      );
     } catch {
+      if (generation !== archiveGeneration.current) return;
       setRetentionError(
         "Archived approaches are temporarily unavailable. You can safely try again.",
       );
     } finally {
-      setArchivePageLoading(false);
+      if (generation === archiveGeneration.current) setArchivePageLoading(false);
     }
   }
 
