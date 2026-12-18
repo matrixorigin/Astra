@@ -426,7 +426,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
   } = state;
 
   const controllerRef = useRef<AbortController | null>(null);
-  const accumulatedThinkingRef = useRef("");
   const toolCallMapRef = useRef(new Map<string, ToolCall>());
   const assistantIdRef = useRef(0);
   const streamGenerationRef = useRef(0);
@@ -454,7 +453,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
   const processEvent = useCallback((event: StreamEvent, generation?: number) => {
     // Guard against stale events from an aborted stream leaking into the
-    // new stream's state (accumulatedThinkingRef, toolCallMapRef, etc.).
+    // new stream's state.
     const expectedGeneration = generation ?? streamGenerationRef.current;
     const isStale = () => streamGenerationRef.current !== expectedGeneration;
 
@@ -633,18 +632,20 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         break;
 
       case "reasoning_delta":
-        accumulatedThinkingRef.current += event.content;
+      case "thinking_delta":
+      case "reasoning_message_content":
+        if (typeof event.content !== "string" || !event.content) break;
         dispatch({
           type: "SET_MESSAGES",
           messages: (prev) => {
             const last = prev[prev.length - 1];
-            if (last?.role === "assistant" && last.thinking) {
+            if (last?.role === "assistant" && last.streaming) {
               return [
                 ...prev.slice(0, -1),
                 {
                   ...last,
                   thinking: {
-                    content: accumulatedThinkingRef.current,
+                    content: (last.thinking?.content ?? "") + event.content,
                     done: false,
                   },
                 },
@@ -656,11 +657,12 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         break;
 
       case "reasoning_done":
+      case "thinking_done":
         dispatch({
           type: "SET_MESSAGES",
           messages: (prev) => {
             const last = prev[prev.length - 1];
-            if (last?.role === "assistant" && last.thinking) {
+            if (last?.role === "assistant" && last.streaming && last.thinking) {
               return [
                 ...prev.slice(0, -1),
                 { ...last, thinking: { ...last.thinking, done: true } },
@@ -977,7 +979,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
       // Create placeholder assistant message
       turnUsageBaseRef.current = { ...usageRef.current };
-      accumulatedThinkingRef.current = "";
       toolCallMapRef.current.clear();
       const assistantMsg: ChatMessage = {
         id: `assistant-${++assistantIdRef.current}`,
@@ -1104,7 +1105,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
     dispatch({ type: "RESET" });
     usageRef.current = { ...emptyUsage };
     turnUsageBaseRef.current = { ...emptyUsage };
-    accumulatedThinkingRef.current = "";
     toolCallMapRef.current.clear();
   }, []);
 

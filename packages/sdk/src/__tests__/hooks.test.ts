@@ -281,6 +281,74 @@ describe("useAstraChat", () => {
     expect(assistantMsg?.content).toBe("Hello World");
   });
 
+  test("streams a thinking block separately from the assistant answer", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "reasoning_delta", content: "Working" },
+      { type: "text_delta", content: "Answer" },
+      { type: "reasoning_delta", content: "…" },
+    ], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.messages[1]).toMatchObject({
+      content: "Answer", thinking: { content: "Working…", done: false },
+    });
+
+    const stream = streamChatMock.mock.calls[0][1];
+    act(() => stream.onEvent({ type: "reasoning_done" }));
+    expect(result.current.messages[1]).toMatchObject({
+      content: "Answer", thinking: { content: "Working…", done: true },
+    });
+  });
+
+  test("accepts thinking aliases and ignores late progress on a finished message", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "thinking_delta", content: "In " },
+      { type: "reasoning_message_content", content: "progress" },
+      { type: "thinking_done" },
+      { type: "run_finished", run_id: "root", owner_generation: 1, status: "completed", index: 1 },
+      { type: "turn_complete", continuation_owner: "server", assistant_text: "Done" },
+      { type: "thinking_delta", content: "late" },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.messages[1]).toMatchObject({
+      content: "Done", streaming: false, thinking: { content: "In progress", done: true },
+    });
+  });
+
+  test("keeps batched progress on its original assistant when the next turn starts", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [{ type: "reasoning_delta", content: "First" }], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    const first = streamChatMock.mock.calls[0][1];
+    mockStreamEvents(streamChatMock, [{ type: "thinking_delta", content: "Second" }], true);
+    act(() => {
+      first.onEvent({ type: "reasoning_delta", content: " step" });
+      result.current.sendMessage("two");
+      first.onEvent({ type: "reasoning_delta", content: " stale" });
+      first.onEvent({ type: "reasoning_done" });
+    });
+    expect(result.current.messages[1].thinking).toEqual({ content: "First step", done: false });
+    expect(result.current.messages[3].thinking).toEqual({ content: "Second", done: false });
+  });
+
+  test("empty progress and replayed completion markers leave thinking absent", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "reasoning_delta", content: "" },
+      { type: "reasoning_done" },
+      { type: "thinking_done" },
+      { type: "text_done", full_text: "Answer" },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.messages[1].thinking).toBeUndefined();
+    expect(result.current.messages[1].content).toBe("Answer");
+  });
+
   test("keeps batched text on the superseded assistant and streams only the replacement", () => {
     const { client, streamChatMock } = createMockClient();
     const closeFirst = mockStreamEvents(streamChatMock, [

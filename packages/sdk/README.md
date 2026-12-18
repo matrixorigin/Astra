@@ -319,6 +319,11 @@ An unavailable report leaves the current counters unchanged. These counters
 are observed subtotals and do not establish full billing coverage. Older
 prompt/completion frames retain their original sum.
 
+When the live stream supplies progress text, `useAstraChat` appends it to the
+current assistant message's optional `thinking.content`. A completion event
+sets `thinking.done` to `true`. A completion marker alone leaves `thinking`
+absent. The assistant's answer stays in `content`.
+
 `useAstraChat` projects task-board snapshots and agent lifecycle events into
 stable `tasks` and `agents` arrays while retaining raw `agentEvents` for custom
 audit or visualization needs. Integration boundaries such as
