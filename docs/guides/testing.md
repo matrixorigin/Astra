@@ -255,9 +255,12 @@ those boundaries require the real database consumer journey below.
 
 `Test: MOI fresh-Astra compatibility` starts real MatrixOne and the real Astra
 HTTP router over a newly created, uniquely named database. The existing required
-`Test: online (core)` check requires this job to succeed; cancellation, failure,
-or skipping it cannot produce a green aggregate. It runs independently of path
-classification and needs no repository secrets or external model service.
+`Test: online (core)` check requires this job to succeed unless a successful
+scope check explicitly excludes it. Client-only and documentation-only PRs
+skip it along with workflow lint and the CI script suite (including offline
+harness tests). Repository metadata validation stays on. Rust, deployment,
+script and CI changes retain these contracts, as do pushes and unknown diffs.
+The MOI job needs no repository secrets or external model service.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
 `normal_chat.rs` module share one baseline: Matrixflow `dev` commit
@@ -564,8 +567,11 @@ The integration lane also runs the real Next/browser-session database test. It
 installs the Node version pinned in `.nvmrc`, builds the local SDK and Web from
 that job's checkout, and installs Playwright's Chromium headless shell. The real
 browser checks recovery from an unreadable session, retry and explicit sign-in.
-Web, SDK and Node-version changes select this lane as
-well as their ordinary static checks; the other online lanes do not install Node.
+Web and SDK changes run this lane on push and on PRs that also select backend
+checks. Client-only PRs run Web typechecking, tests and build, plus SDK checks
+when the SDK changes. The shared SDK error-kind manifest still selects its Rust
+contract test. Node-version changes always select integration. Unselected
+required online checks report a no-op without starting services or Rust builds.
 Before running the integration lane, `make test-online` without a lane, or
 `make test-ignored-integration` on a clean local checkout, run:
 

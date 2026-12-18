@@ -35,6 +35,7 @@ jobs:
       test_services: ${{ steps.scope.outputs.test_services }}
       test_macos: ${{ steps.scope.outputs.test_macos }}
       test_core: ${{ steps.scope.outputs.test_core }}
+      repo_contracts: ${{ steps.scope.outputs.repo_contracts }}
       online_core: ${{ steps.scope.outputs.online_core }}
       online_integration: ${{ steps.scope.outputs.online_integration }}
     steps:
@@ -503,7 +504,7 @@ jobs:
   # The aggregate requires all selected online jobs, including integration.
   test-online-core:
     name: "Test: online (core)"
-    needs: [test-online, moi-compatibility]
+    needs: [scope, test-online, moi-compatibility]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -512,15 +513,16 @@ jobs:
         shell: bash
         env:
           SHARDS_RESULT: ${{ needs.test-online.result }}
+          MOI_EXPECTED: ${{ needs.scope.result == 'success' && needs.scope.outputs.repo_contracts == 'false' && 'skipped' || 'success' }}
           MOI_RESULT: ${{ needs.moi-compatibility.result }}
         run: |
           set -euo pipefail
           test "$SHARDS_RESULT" = success
-          test "$MOI_RESULT" = success
+          test "$MOI_RESULT" = "$MOI_EXPECTED"
 
-  # Always exercise the frozen consumer, independently of path classification.
-  # The existing required online aggregate also requires this job to succeed.
   moi-compatibility:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.repo_contracts != 'false') }}
     name: "Test: MOI fresh-Astra compatibility"
     runs-on: ubuntu-latest
     timeout-minutes: 35

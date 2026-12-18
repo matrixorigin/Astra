@@ -237,13 +237,16 @@ class ParallelGateTests(unittest.TestCase):
 
     def test_online_gate_requires_all_matrix_jobs_to_succeed(self):
         script = workflow_run_script(".github/workflows/test.yml", "Require online shards")
-        for status in ("success", "failure", "cancelled", "skipped", ""):
-            for moi_status in ("success", "failure", "cancelled", "skipped", ""):
-                with self.subTest(status=status, moi_status=moi_status):
-                    result = subprocess.run(["bash", "-c", script], env={
-                        **os.environ, "SHARDS_RESULT": status, "MOI_RESULT": moi_status,
-                    }, capture_output=True, text=True)
-                    self.assertEqual(result.returncode == 0, status == moi_status == "success")
+        statuses = ("success", "failure", "cancelled", "skipped", "")
+        for expected in ("success", "skipped"):
+            for status in statuses:
+                for moi_status in statuses:
+                    with self.subTest(status=status, moi_status=moi_status, expected=expected):
+                        result = subprocess.run(["bash", "-c", script], env={
+                            **os.environ, "SHARDS_RESULT": status, "MOI_RESULT": moi_status,
+                            "MOI_EXPECTED": expected,
+                        }, capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, status == "success" and moi_status == expected)
 
     def test_parallel_jobs_depend_only_on_scope_and_gates_depend_on_shards(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
@@ -277,16 +280,16 @@ class ParallelGateTests(unittest.TestCase):
         self.assertIn("run: make dev-deps-up", online)
         core = workflow.split("\n  test-online-core:\n", 1)[1].split("\n  test-online:", 1)[0]
         self.assertIn('name: "Test: online (core)"', core)
-        self.assertIn("needs: [test-online, moi-compatibility]", core)
+        self.assertIn("needs: [scope, test-online, moi-compatibility]", core)
         self.assertIn("needs.test-online.result", core)
         self.assertIn("needs.moi-compatibility.result", core)
         self.assertIn("if: ${{ !cancelled() }}", core)
 
-    def test_moi_consumer_gate_always_executes_the_frozen_client(self):
+    def test_moi_consumer_gate_requires_explicit_opt_out(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
         job = workflow.split("\n  moi-compatibility:\n", 1)[1].split("\n  test-online:", 1)[0]
-        self.assertNotIn("needs: scope", job)
-        self.assertNotIn("RUN_TESTS", job)
+        self.assertIn("needs: scope", job)
+        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.repo_contracts != 'false'", job)
         self.assertIn("--features moi-compat-tests", job)
         self.assertIn("--test moi_fresh_astra -- --include-ignored --nocapture", job)
         self.assertNotIn("secrets.", job)
