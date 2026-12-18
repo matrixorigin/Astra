@@ -1538,6 +1538,28 @@ function pagedWorkEventResponse(
   };
 }
 
+test.each([
+  { reason: "stalls the cursor", sequences: [] },
+  { reason: "reaches the head", sequences: [3] },
+  { reason: "exceeds the head", sequences: [3, 4] },
+])("listWorkEvents rejects a non-final page that $reason", async ({ sequences }) => {
+  const page = { ...pagedWorkEventResponse(2, 3, 1, sequences), has_more: true };
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, page));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+
+  await expect(client.listWorkEvents("work-1", { afterEventSeq: 2 })).rejects.toThrow(
+    "cursor and event tail disagree",
+  );
+});
+
+test("listWorkEvents accepts an empty final poll at the event head", async () => {
+  const page = pagedWorkEventResponse(3, 3, 1, []);
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, page));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+
+  await expect(client.listWorkEvents("work-1", { afterEventSeq: 3 })).resolves.toEqual(page);
+});
+
 test("overlapping Work polls apply only fresh events and do not regress on late replies", async () => {
   const first = pagedWorkEventResponse(2, 4, 1, [3, 4]);
   const overlap = pagedWorkEventResponse(2, 6, 1, [3, 4, 5]);
