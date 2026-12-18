@@ -445,7 +445,7 @@ pub(super) async fn consume_remote_turn(
                         },
                     ))
                 } else {
-                    astra_turn_core::interruption::interruption_from_error_kind(error.kind)
+                    astra_turn_core::interruption::interruption_from_error(error)
                 };
                 if let Some((kind, action)) = interruption {
                     let mut interruption = InterruptionRecord::new(

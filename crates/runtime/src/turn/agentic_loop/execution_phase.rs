@@ -2374,9 +2374,7 @@ fn record_direct_llm_error_state(
     if state.interruption.is_some() {
         return;
     }
-    if let Some((kind, action)) =
-        astra_turn_core::interruption::interruption_from_error_kind(error.kind)
-    {
+    if let Some((kind, action)) = astra_turn_core::interruption::interruption_from_error(error) {
         let exhausted_safe_recovery = state.provider_adaptation.safe_recovery_attempted
             && matches!(
                 error.kind,
@@ -4975,7 +4973,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
             // limit, context overflow) take priority — only fill when still empty.
             if state.interruption.is_none() {
                 if let Some((kind, action)) =
-                    astra_turn_core::interruption::interruption_from_error_kind(e.kind)
+                    astra_turn_core::interruption::interruption_from_error(&e)
                 {
                     state.interruption = Some(InterruptionRecord::new(
                         kind,
@@ -13878,6 +13876,36 @@ mod tests {
             let result =
                 schedule_safe_provider_recovery(&mut state, &failure(details.clone()), None);
             assert_eq!(result.is_ok(), expected, "{error_kind:?}");
+        }
+    }
+
+    #[test]
+    fn provider_policy_interruption_preserves_verified_reason_without_suggesting_replay() {
+        for (code, verified) in [("cyber_policy", true), ("invalid_request_error", false)] {
+            let mut state = make_state();
+            let error = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderFailure, "untrusted provider message",
+            ).with_details_json(serde_json::json!({
+                "provider_diagnostic":{"code":{"recognized":code},"error_type":"missing","policy":"cybersecurity"}
+            }).to_string());
+            record_direct_llm_error_state(&mut state, &error);
+            let record = state.interruption.unwrap();
+            assert_eq!(
+                matches!(
+                    record.resume_action,
+                    ResumeAction::RequiresIntervention { .. }
+                ),
+                verified
+            );
+            assert_eq!(
+                record.user_message.contains("cybersecurity policy"),
+                verified
+            );
+            assert_eq!(
+                record.user_message.contains("Continue this session"),
+                !verified
+            );
+            assert!(!record.user_message.contains("untrusted"));
         }
     }
 
