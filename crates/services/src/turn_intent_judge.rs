@@ -30,6 +30,8 @@ pub struct TurnIntentJudgeContext {
     /// context exists only to resolve elliptical follow-ups such as "do it
     /// that way"; it is not a second current objective.
     pub prior_user_message: Option<String>,
+    /// The bounded request omits source text needed to establish its full scope.
+    pub prior_user_message_truncated: bool,
     /// The immediately preceding assistant answer, when available.  It is
     /// untrusted conversational context, not evidence that any claimed action
     /// happened.
@@ -469,11 +471,13 @@ pub(crate) fn build_work_admission_prompt(ctx: &TurnIntentJudgeContext) -> Strin
     // feature. A Value/Map round-trip would make this depend on the caller's
     // unified Cargo features and can move the changing ordinal forward again.
     #[derive(Serialize)]
-    struct PreviousExchange {
+    struct PreviousExchange<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
-        assistant: Option<String>,
+        assistant: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        user: Option<String>,
+        user: Option<&'a str>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        user_truncated: bool,
     }
     #[derive(Serialize)]
     struct JudgeContext<'a> {
@@ -483,7 +487,7 @@ pub(crate) fn build_work_admission_prompt(ctx: &TurnIntentJudgeContext) -> Strin
         #[serde(skip_serializing_if = "Option::is_none")]
         latest_user_message: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        immediate_previous_exchange: Option<PreviousExchange>,
+        immediate_previous_exchange: Option<PreviousExchange<'a>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         loaded_workflow_execution_topology: Option<WorkExecutionTopology>,
         turn: u32,
@@ -496,15 +500,10 @@ pub(crate) fn build_work_admission_prompt(ctx: &TurnIntentJudgeContext) -> Strin
         .collect();
     let previous_exchange = (ctx.prior_user_message.is_some()
         || ctx.prior_assistant_message.is_some())
-    .then(|| PreviousExchange {
-        assistant: ctx
-            .prior_assistant_message
-            .as_deref()
-            .map(|s| truncate(s, 2_000)),
-        user: ctx
-            .prior_user_message
-            .as_deref()
-            .map(|s| truncate(s, 2_000)),
+    .then_some(PreviousExchange {
+        assistant: ctx.prior_assistant_message.as_deref(),
+        user: ctx.prior_user_message.as_deref(),
+        user_truncated: ctx.prior_user_message_truncated,
     });
     serde_json::to_string(&JudgeContext {
         has_prior_assistant_turn: ctx.has_prior_assistant_turn,
@@ -1118,6 +1117,7 @@ mod tests {
                 recent_tools: vec!["read_file".into()],
                 has_prior_assistant_turn: true,
                 prior_user_message: Some("inspect both inputs".into()),
+                prior_user_message_truncated: false,
                 prior_assistant_message: Some("both inputs inspected".into()),
                 loaded_workflow_execution_topology: topology,
                 source: None,

@@ -274,7 +274,7 @@ async fn memory_e2e_correction_batches_selection_with_inspection_and_writes_once
             tool("unselected", correction.clone()),
             answer("No change."),
             calls(&[
-                ("select", "tool_search", json!({"query":"select:memory"})),
+                ("select", "tool_search", json!({"names":["memory"]})),
                 (
                     "inspect",
                     "memory",

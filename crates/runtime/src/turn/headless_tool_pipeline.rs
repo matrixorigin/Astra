@@ -3563,68 +3563,117 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
-        let selected = astra_tools::tool_search::tool_search_result(
-            &astra_tools::schemas::all_tool_schemas(),
-            &json!({"query":"select:agent,agent_fanout"}),
-        );
-        assert!(!selected.is_error);
-        assert!(
-            selected.output.len() > astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS
-        );
-        for (metadata, expected_names) in [
-            (selected.metadata.clone(), vec!["agent", "agent_fanout"]),
-            (None, vec![]),
+    async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
+        for (command, masked) in [
+            ("bash -lc 'false; echo done'", true),
+            ("set -e; build; check", false),
+            ("false; echo done", true),
+            (r#"echo "$(cargo test)""#, true),
+            ("result=$(cargo test)", false),
+            ("false || echo done", true),
+            ("false\necho done", true),
+            ("true && echo 'done; ok'", false),
+            ("echo done;\n", false),
         ] {
             let mut harness = PipelineHarness::new();
-            harness.messages.push(json!({
-                "role":"assistant",
-                "tool_calls":[{"id":"call-search","function":{
-                    "name":"tool_search","arguments":"{\"query\":\"select:agent,agent_fanout\"}"
-                }}]
-            }));
+            let args = json!({"command":command});
+            harness.valid_tool_names.insert("bash".into());
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.output = "done".into();
             let mut pipeline = harness.pipeline();
-            pipeline
-                .record_execution(ExecutedExecution {
-                    execution: HeadlessResolvedExecution {
-                        id: "call-search".into(),
-                        name: "tool_search".into(),
-                        args: json!({"query":"select:agent,agent_fanout"}),
-                        result_str: selected.output.clone(),
-                        tool_result_fields: metadata,
-                        authoritative_is_error: Some(false),
-                        pending_runtime_completion: None,
-                        accepted_send: None,
-                        confirmed_invocation: None,
-                        edge_duration_ms: 0,
-                        is_edge_tool: false,
-                        edge_result_missing: false,
-                        edge_terminal_authority: false,
-                        early_exit_ms: 0,
-                    },
-                    idem_key: None,
-                    pre_tool_context: None,
-                    is_err: false,
-                    error_kind: None,
-                    executed_ms: 1,
-                    start_offset_ms: None,
-                    batch_id: None,
-                    parallel: None,
-                })
-                .await;
-            drop(pipeline);
-            let names = astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_messages(&harness.messages)
+            let HeadlessPipelineStage::Continue(validated) = pipeline.validate_slot(0) else {
+                panic!("{command}")
+            };
+            let HeadlessPipelineStage::Continue(permitted) =
+                pipeline.permit_execution(validated).await
+            else {
+                panic!("{command}")
+            };
+            let executed = pipeline.execute_execution(permitted).await;
+            assert!(!executed.is_err, "{command}");
+            pipeline.record_execution(executed).await;
+            let record = pipeline.ctx.tool_call_records.last().unwrap();
+            assert!(record.ok);
+            assert_eq!(record.result_full.as_deref(), Some("done"));
+            let mut wire = pipeline.ctx.messages.last().unwrap().clone();
+            let hints = astra_turn_core::tool::result::advisory::advisories(wire.as_object());
+            assert_eq!(!hints.is_empty(), masked, "{command}: {hints:?}");
+            astra_turn_core::tool::result::advisory::project_advisories(&mut wire);
+            let shown = wire["content"].as_str().unwrap();
+            assert!(shown.starts_with("done"));
+            assert_eq!(shown != "done", masked, "{command}: {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
+        let mut schemas = astra_tools::schemas::all_tool_schemas();
+        schemas.push(json!({"type":"function","function":{
+            "name":"large",
+            "parameters":{"type":"object","properties":{"payload":{"const":"x".repeat(20_000)}}}
+        }}));
+        for names in [vec!["agent", "agent_fanout"], vec!["large"]] {
+            let args = json!({"names": names});
+            let selected = astra_tools::tool_search::tool_search_result(&schemas, &args);
+            assert!(!selected.is_error, "{}", selected.output);
+            assert!(
+                selected.output.len()
+                    > astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS
+            );
+            for (metadata, expected_names) in [(selected.metadata.clone(), names), (None, vec![])] {
+                let mut harness = PipelineHarness::new();
+                harness.messages.push(json!({
+                    "role":"assistant",
+                    "tool_calls":[{"id":"call-search","function":{
+                        "name":"tool_search","arguments":args.to_string()
+                    }}]
+                }));
+                let mut pipeline = harness.pipeline();
+                pipeline
+                    .record_execution(ExecutedExecution {
+                        execution: HeadlessResolvedExecution {
+                            id: "call-search".into(),
+                            name: "tool_search".into(),
+                            args: args.clone(),
+                            result_str: selected.output.clone(),
+                            tool_result_fields: metadata,
+                            authoritative_is_error: Some(false),
+                            pending_runtime_completion: None,
+                            accepted_send: None,
+                            confirmed_invocation: None,
+                            edge_duration_ms: 0,
+                            is_edge_tool: false,
+                            edge_result_missing: false,
+                            edge_terminal_authority: false,
+                            early_exit_ms: 0,
+                        },
+                        idem_key: None,
+                        pre_tool_context: None,
+                        is_err: false,
+                        error_kind: None,
+                        executed_ms: 1,
+                        start_offset_ms: None,
+                        batch_id: None,
+                        parallel: None,
+                    })
+                    .await;
+                drop(pipeline);
+                let names = astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_messages(&harness.messages)
                 .into_iter()
                 .map(|activation| activation.name)
                 .collect::<Vec<_>>();
-            assert_eq!(names, expected_names);
-            let body = harness.messages.last().unwrap()["content"]
-                .as_str()
-                .unwrap();
-            if expected_names.is_empty() {
-                assert!(body.contains("could not be delivered intact"));
-            } else {
-                assert_eq!(body, selected.output);
+                assert_eq!(names, expected_names);
+                let body = harness.messages.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                if expected_names.is_empty() {
+                    assert!(body.contains("could not be delivered intact"));
+                } else {
+                    assert_eq!(body, selected.output);
+                }
             }
         }
     }
@@ -6478,7 +6527,7 @@ mod tests {
             "a name not shown in this turn's deferred manifest must not be treated as activatable: {body}"
         );
         assert!(
-            !body.contains("select:github"),
+            !body.contains(r#"names=["github"]"#),
             "validator must not invent activation guidance without a prompt manifest: {body}"
         );
     }
@@ -6511,7 +6560,7 @@ mod tests {
             "prompt-deferred but unbound tool must report the missing runtime: {body}"
         );
         assert!(
-            body.contains("tool_search") && !body.contains("select:agent_fanout"),
+            body.contains("tool_search") && !body.contains(r#"names=["agent_fanout"]"#),
             "runtime-binding denial must not claim select can make the tool executable: {body}"
         );
         assert!(
@@ -6548,7 +6597,7 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert!(
-            !body.contains("select:agent_fanout"),
+            !body.contains(r#"names=["agent_fanout"]"#),
             "a capability without an owner-scoped runtime must not invite a search retry: {body}"
         );
         assert!(
@@ -6595,7 +6644,7 @@ mod tests {
             "empty deferred set means no deferred manifest was advertised; got: {body}"
         );
         assert!(
-            !body.contains("select:agent_fanout"),
+            !body.contains(r#"names=["agent_fanout"]"#),
             "validator must not invent deferred activation guidance without a manifest; got: {body}"
         );
     }

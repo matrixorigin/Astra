@@ -552,7 +552,7 @@ pub async fn run_execution_handoff_resume_reaches_provider_http() {
             },
             vec![
                 gated_response(json!({"tool_calls":[{"index":0,"id":"handoff-search","type":"function",
-                    "function":{"name":"tool_search","arguments":json!({"query":"select:agent"}).to_string()}}]}),
+                    "function":{"name":"tool_search","arguments":json!({"names":["agent"]}).to_string()}}]}),
                     "tool_calls", 42, 7, gates.0[0].clone()),
                 gated_response(json!({"content":"Restored execution kept the original turn."}),
                     "stop", 52, 11, gates.0[1].clone()),

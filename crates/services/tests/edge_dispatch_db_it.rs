@@ -4692,24 +4692,33 @@ async fn edge_dispatch_read_handoff_releases_a_checkout_for_dispatch_operations(
         )
         .await;
         proxy.gate.continuous.store(true, Ordering::SeqCst);
-        let (observed, _) =
-            proxy_pool_with_slow_connect(&settings, proxy.port, 2, 3, Duration::from_millis(820));
-        let observer = DatabaseEdgeDispatchService::new(observed.clone());
+        let reads = proxy_pool_with_limit(&settings, proxy.port, 2).await;
+        let observer = DatabaseEdgeDispatchService::from_shared(&reads);
+        let observed = reads.get();
         let mut first_read =
             Box::pin(observer.wait_result(&first, Some(Duration::from_millis(3_400))));
         assert!(futures_util::poll!(&mut first_read).is_pending());
         tokio::time::timeout(Duration::from_secs(2), proxy.gate.received.notified())
             .await
             .expect("the first response is stalled");
+        // Advance to the urgent overlap, then keep the observer clock fixed.
+        // Real database I/O must not consume the automatic retirement window.
+        tokio::time::pause();
         let mut second_read = Box::pin(observer.wait_result(&second, Some(Duration::from_secs(3))));
         assert!(futures_util::poll!(&mut second_read).is_pending());
-        tokio::time::timeout(Duration::from_secs(3), proxy.gate.received.notified())
-            .await
-            .expect("the queued query starts despite the first stalled response");
+        tokio::time::advance(Duration::from_millis(2_400)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while proxy.gate.matched.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second read did not start"
+            );
+            tokio::task::yield_now().await;
+        }
         assert_eq!(observed.size(), 2);
         assert_eq!(observed.num_idle(), 0);
 
-        let expected_status = tokio::time::timeout(Duration::from_secs(1), async {
+        let dispatch = tokio::time::timeout(Duration::from_secs(1), async {
             match operation {
                 Operation::Admission => {
                     assert_eq!(
@@ -4759,11 +4768,27 @@ async fn edge_dispatch_read_handoff_releases_a_checkout_for_dispatch_operations(
                     "failed"
                 }
             }
-        })
-        .await
-        .unwrap_or_else(|_| {
+        });
+        // Poll once to enqueue the writer. Without polling it again no
+        // replacement can connect, so losing one checkout proves reclamation.
+        tokio::pin!(dispatch);
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+        let started = std::time::Instant::now();
+        while observed.size() == 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{operation:?} did not reclaim a checkout"
+            );
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+        let expected_status = dispatch.await.unwrap_or_else(|_| {
             panic!("{operation:?} exceeded the one-second checkout and dispatch budget")
         });
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{operation:?} exceeded the one-second dispatch budget"
+        );
         assert_eq!(proxy.gate.matched.load(Ordering::SeqCst), 2);
         let status: String = sqlx::query_scalar(
             "SELECT status FROM edge_pending_dispatch WHERE user_id = ? AND request_id = ?",

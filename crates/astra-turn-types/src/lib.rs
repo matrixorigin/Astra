@@ -9,7 +9,7 @@ pub use context_history_artifact::{
     CONTEXT_HISTORY_ARTIFACT_KIND, CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,
     CONTEXT_HISTORY_MANIFEST_ID_PREFIX, ContextHistoryArtifactV1, MAX_CONTEXT_HISTORY_BYTES,
 };
-pub use skill_catalog_identity::SkillCatalogIdentity;
+pub use skill_catalog_identity::{SkillCatalogIdentity, SkillExecutionOwner};
 
 mod agent_communication;
 pub mod agent_tool_contract;
@@ -171,7 +171,7 @@ pub use provider_contract::{
     ResolvedSemanticCacheBaseline, ResolvedToolDescriptor, ResolvedToolDescriptorDraft,
     ResolvedToolDescriptorRef, ResolvedToolEffect, ResolvedToolIdempotency, ResolvedToolSemantics,
     STABLE_TOOL_ALIAS_METADATA_KEY, STABLE_TOOL_ALIAS_SCHEMA_KEY, StableToolAlias, ToolIdentity,
-    executable_schema, project_native_collaborator_observation,
+    executable_schema, project_native_collaborator_observation, visit_schema_objects,
 };
 pub use question_correlations::{
     MAX_QUESTION_CORRELATIONS, QuestionCorrelation, QuestionCorrelationsSnapshotV1,

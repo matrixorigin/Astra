@@ -1263,6 +1263,19 @@ pub fn validate_tool_arguments_against_schema(
             validate_invocation_fields(args, parameter_schema, parameters, arguments, action, true);
     }
 
+    if tool_name == "tool_search" && crate::tool_search::validated_selection_names(args).is_none() {
+        let guidance = crate::tool_search::selection_guidance(args);
+        if let Some(issue) = issues.first_mut() {
+            issue.guidance = Some(guidance);
+        } else {
+            issues.push(ValidationIssue::new(
+                ValidationCode::ActionFields,
+                &["names".into()],
+                guidance,
+            ));
+        }
+    }
+
     // A bad argument must reach the model as a pre-dispatch rejection, never
     // as an executed operation with an uncertain result. Share the gateway's
     // validation of action-specific fields (including update and forget).
@@ -3015,19 +3028,19 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "function": {
                 "name": "tool_search",
                 "description":
-                    "Select contracts (`select:NAME[,NAME]`). Reuse via invoke_tool. Do not select \
-                     tools already in tools[]; when `agent` is visible, call its resident spawn \
-                     shape directly. Selection does not change tools[] or permission.",
+                    "Load deferred tools or extra arguments by exact listed name. Reuse via invoke_tool. Call visible tools directly for ordinary arguments.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {
-                            "type": "string",
-                            "description":
-                                "Explicit `select:NAME` or `select:NAME1,NAME2` activation."
+                        "names": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": crate::tool_search::MAX_SELECTION_NAMES,
+                            "description": "Listed tool names only. No descriptions or search terms."
                         }
                     },
-                    "required": ["query"],
+                    "required": ["names"],
                     "additionalProperties": false
                 }
             }
@@ -4111,6 +4124,24 @@ mod tests {
             malformed_parse_error: None,
         };
         assert!(error.diagnostic()["issues"][0]["path"].is_null());
+    }
+
+    #[test]
+    fn tool_search_advertises_and_validates_the_same_batch_limit() {
+        let schema = builtin_tool_schema("tool_search").unwrap();
+        let limit = schema["function"]["parameters"]["properties"]["names"]["maxItems"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(limit, crate::tool_search::MAX_SELECTION_NAMES);
+        let names: Vec<_> = (0..=limit).map(|n| format!("tool_{n}")).collect();
+        validate_tool_arguments("tool_search", &json!({"names": names[..limit]})).unwrap();
+        let error = validate_tool_arguments("tool_search", &json!({"names": names})).unwrap_err();
+        assert!(error.issues.iter().any(|issue| {
+            issue
+                .guidance
+                .as_deref()
+                .is_some_and(|text| text.contains(&format!("at most {limit}")))
+        }));
     }
 
     #[test]

@@ -284,13 +284,13 @@ impl RegistrationFailure {
         }
     }
 
-    fn local_state(error: &astra_runtime_env::MaterializationIdError) -> Self {
+    fn local_state(error: astra_runtime_env::MaterializationIdError) -> Self {
         match error.code() {
             Some(code) => Self::Workspace {
                 code,
-                message: error.message().to_owned(),
+                message: error.into(),
             },
-            None => Self::LocalState(ThinClientError::InvalidInput(error.message().to_owned())),
+            None => Self::LocalState(ThinClientError::InvalidInput(error.into())),
         }
     }
 }
@@ -358,7 +358,7 @@ async fn register_edge_once_classified(
             astra_runtime_env::load_or_create_materialization_id_classified(Path::new(
                 worktree_path,
             ))
-            .map_err(|error| RegistrationFailure::local_state(&error))?,
+            .map_err(RegistrationFailure::local_state)?,
         );
     }
     attach_runtime_environment_capabilities(&mut body);

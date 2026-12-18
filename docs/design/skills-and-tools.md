@@ -109,9 +109,26 @@ require integers; compression thresholds accept fractional numbers. The
 shared governor owns supported paths, ranges and drift limits; schemas and executor
 admission must agree with that contract. Numeric strings are rejected.
 
-Resident tools expose a small stable `tools[]` contract. `tool_search` selects
-deferred invocation contracts into canonical conversation evidence; it does not
-inject their schemas into later `tools[]` requests. Invoke selected tools through
+Resident tools expose a small stable `tools[]` contract. Call them directly
+for ordinary arguments. For deferred tools or additional arguments, copy one
+to eight names from the catalog into
+`tool_search`, for example `{"names":["symbols","reflect"]}` when both are
+listed. Invalid lists are rejected before dispatch. MCP names are case
+sensitive. Only an unambiguous provider-declared alias can expand a name.
+
+The result records the selection in `names` and the canonical names in
+`resolved`. Use the contracts in `matches`. Entries in `missing`, including
+those with several candidates in `ambiguous`, grant no activation.
+
+Deliver a complete selection or leave activation unchanged. The serialized
+result fits within 16,000 bytes for a batch or 64 KiB for one requested and
+matched tool. Split a batch that exceeds the budget. If a single definition
+still cannot fit, use an available alternative or explain the limitation.
+Summarization follows JSON Schema subschemas and leaves literal data in
+`const`, `enum` and `default` intact, including keys named `description`.
+
+Selection keeps the contracts in conversation history without adding their
+schemas to later `tools[]` requests. Invoke selected tools through
 the resident `invoke_tool` carrier and reuse the selection across turns while
 its contract and capability remain current. Selection is knowledge, not a
 permission grant: request projection and execution still enforce current provider
@@ -233,7 +250,7 @@ descriptor digest. Thus identical source descriptors have stable names across
 runs, while same-name capabilities remain distinct. Conflicting full receipts
 at a short key are rejected, never overwritten or automatically renamed.
 A Tool selection enters through
-`tool_search(select:...)`; a Skill selection enters through
+`tool_search(names=["..."])`; a Skill selection enters through
 `skill(skill_name=...)`. The display title is not an invocation name. Both paths
 resolve the selection against runtime custody and policy before reading or
 executing the capability. A stable name is not a grant: each run still needs its
@@ -375,23 +392,86 @@ visibility or granting authority; repeating a query may return the same names.
 The prompt index may omit names to fit its budget, and a current search result
 can supply the exact name or alias for activation.
 
-When the admitted directory belongs to the client, search uses that directory
-and requires the client's declared search contract. A Server directory does not
-substitute for a missing client contract. Each durable client skill/search request carries
-its admitted canonical names separately from model arguments. Missing or malformed
-authority is rejected; an empty scope denies public activation. Public activation
-checks both the current catalog selector and the resolved canonical identity,
-including before an already-loaded receipt. Trusted composable steps retain their
-manifest and composition admission checks.
+The registry resolves ordinary names and aliases without regard to ASCII case.
+Canonical names take precedence over aliases. Discovery selects the provider
+and the first execution loads from that provider, including MCP. A failed
+load can be retried. Each discovery pass binds local names to its own file
+index. A refresh publishes that index with the catalog, so cold loads during
+a slow external refresh still use the files selected by the visible catalog.
+Capability Source selection keys retain their own exact matching rules.
 
-CLI admissions keep fork-skill dispatch on the Server-owned execution. The CLI
-retains skill discovery and inline tool callbacks; it does not construct a second
-fork-skill executor or invocation ledger.
+The CLI directory can contain both local skills and Server references. Search
+uses the whole admitted directory and requires the client's search contract.
+Only client-owned entries authorize a client invocation. Each durable request
+carries the appropriate canonical names separately from model arguments.
+Missing or malformed authority is rejected. An empty scope denies public
+activation. The client checks the selector, resolved identity and execution
+owner even for an already-loaded receipt. Trusted composable steps retain
+their manifest and composition admission checks.
+
+A Server reference in `edge_skills` supplies a bounded canonical name for
+routing. It grants no access and supplies no executable content. On first use
+the Server uses the same HOME-first precedence and authenticated database
+lookup as `GET /skills/{name}`. It checks public visibility again when
+loading the definition. This reuses the CLI's
+discovery work without another catalog scan. Explicit bindings and scoped
+policies keep their own resolvers. A hosted fork runs in its Server child,
+and the parent receives only the result. A missing resolver never transfers
+execution to a local callback.
+
+Server-installed skills keep their typed definitions and verification
+directories through execution. Database skills use one decoder for both
+direct selection and CLI discovery. A published HTTP skill requires the
+remote type and endpoint set by the publishing service. Its schemas and
+header declarations remain subject to runtime validation. Publisher metadata
+cannot grant trust, run hooks, invoke hidden steps or access Server files
+for verification. Unsupported executable declarations reject the load.
+
+If a local skill changes public visibility between discovery and first
+load, the stale entry must be refreshed. An internal composable step can
+still be invoked by a trusted pipeline after refresh.
+
+## Skill execution
+
+An omitted or blank `task` uses the current user request on both CLI and
+Server. The client receives this fallback separately from the recorded model
+arguments. An explicit task takes precedence. Reading a resource neither
+receives the fallback nor activates the skill.
+
+For inline instructions, `allowed_tools` describes the intended workflow.
+It cannot load a schema or grant permission. A Server fork can further
+restrict the tools available to its child. Forks require an isolated executor.
+A local callback without one rejects the invocation before running hooks or
+exposing instructions. Astra never moves a local skill to a Server implicitly.
 
 When a fork executor returns an error, the shared invocation reports failure
 without inline activation or a success hook. A child may already have performed
 effects before its result transport or durable settlement fails; the error does
 not authorize repeating the work in the parent context.
+
+Only successful invocations that pass the applicable checks may activate a
+skill. The same rule governs automatic selection and explicit calls. A
+pipeline step consumes one level of depth. The earlier of the inherited
+deadline and the step timeout covers resolution and execution. A failed
+optional step lets later steps run, but the pipeline cannot claim success
+or activate its accumulated changes.
+
+Automatic routing assigns its invocation ID before dispatch. The receipt
+and the isolated child's invocation ledger use that same ID so replay can
+recover the original result. A timeout during admission rejects the step.
+After dispatch, an unconfirmed timeout or cancellation records an unknown
+outcome and carries no Work attribution. A later successful step cannot
+resolve it.
+
+MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
+a ten-second budget. A timed-out pre-invocation hook stops the skill. A
+timed-out follow-up reports a warning and preserves the execution result.
+Shell hooks discard standard output and error. Cancellation terminates the
+child and, on Unix, its process group. Server cancellation also interrupts
+skill lookup, resource reads, remote calls and fork waits. It stops the
+pipeline even at an optional step. The tool journal distinguishes a pending
+call rejected before execution from one cancelled after dispatch with no
+confirmed outcome. Check for partial effects before retrying the latter.
 
 ## Observability
 

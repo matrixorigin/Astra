@@ -611,7 +611,7 @@ pub(crate) fn project_artifact_recovery_guidance(
             "For retained tool-result or context-history artifact handles, use introspect(artifact=HANDLE) only when the preview lacks needed evidence. Offsets advance within that artifact. Follow native pagination for other tools."
         }
         (true, ArtifactRecoveryRoute::Deferred) => {
-            "For retained tool-result or context-history artifact handles, discover select:introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE only when the preview lacks needed evidence. Offsets advance within that artifact. Follow native pagination for other tools."
+            "For retained tool-result or context-history artifact handles, select introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE only when the preview lacks needed evidence. Offsets advance within that artifact. Follow native pagination for other tools."
         }
         (true, ArtifactRecoveryRoute::Unavailable) => {
             "Retained artifact handles have no authorized reader in the current tool surface. Their previews may be incomplete; do not invent a recovery call or read runtime storage paths. Native tool pagination instructions remain authoritative for their own results."
@@ -2397,10 +2397,7 @@ mod tests {
         let mut preamble = Vec::new();
         for (route, expected) in [
             (ArtifactRecoveryRoute::Direct, "introspect(artifact=HANDLE"),
-            (
-                ArtifactRecoveryRoute::Deferred,
-                "discover select:introspect",
-            ),
+            (ArtifactRecoveryRoute::Deferred, "select introspect"),
             (ArtifactRecoveryRoute::Unavailable, "no authorized reader"),
         ] {
             project_artifact_recovery_guidance(&mut preamble, &history, route);
@@ -2417,10 +2414,7 @@ mod tests {
         ];
         for (route, expected) in [
             (ArtifactRecoveryRoute::Direct, "introspect(artifact=HANDLE"),
-            (
-                ArtifactRecoveryRoute::Deferred,
-                "discover select:introspect",
-            ),
+            (ArtifactRecoveryRoute::Deferred, "select introspect"),
             (ArtifactRecoveryRoute::Unavailable, "no authorized reader"),
         ] {
             project_artifact_recovery_guidance(&mut preamble, &[], route);

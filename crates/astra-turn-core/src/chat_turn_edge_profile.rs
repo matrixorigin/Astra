@@ -211,14 +211,14 @@ pub const EDGE_PROFILE_KEY_DEFERRED_TOOLS_CONTEXT_WINDOW: &str = "deferred_tools
 /// `<deferred-tools>` manifest. Pairs with
 /// [`EDGE_PROFILE_KEY_DEFERRED_TOOLS_TEXT`] (which is the rendered XML used
 /// for prompt assembly). The runtime reads the names from here so it can
-/// branch the validator denial copy and let `tool_search(select:NAME)`
+/// branch the validator denial copy and let `tool_search(names=["NAME"])`
 /// resolve deferred names without re-parsing the rendered XML.
 pub const EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES: &str = "deferred_tool_names";
 
 /// Protocol key carrying deferred tool names omitted from the rendered
 /// `<deferred-tools>` block because the manifest hit its model budget. This is
 /// observability metadata only: omitted names are not
-/// activatable through `tool_search(select:NAME)` until they are rendered in a
+/// activatable through `tool_search(names=["NAME"])` until they are rendered in a
 /// later manifest or found by keyword search.
 pub const EDGE_PROFILE_KEY_DEFERRED_TOOL_OMITTED_NAMES: &str = "deferred_tool_omitted_names";
 

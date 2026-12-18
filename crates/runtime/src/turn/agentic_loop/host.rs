@@ -1022,7 +1022,7 @@ pub trait AgenticLoopHost: Send {
     ///
     /// The validator uses this to differentiate "unknown tool" denials
     /// (truly hallucinated names) from "not yet activated" denials
-    /// (deferred but reachable via `tool_search(query="select:NAME")`).
+    /// (deferred but reachable via `tool_search(names=["NAME"])`).
     /// Default: empty — hosts that don't render a deferred manifest get
     /// the legacy "Unknown tool" copy on every miss.
     ///
@@ -1951,7 +1951,10 @@ impl SkillExecutionState {
         let Some(name) = crate::turn::skill_tool::extract_skill_name(call) else {
             return;
         };
-        if !catalog.iter().any(|skill| skill.matches_selector(&name)) {
+        if !catalog
+            .iter()
+            .any(|skill| skill.accepts_client_invocation(&name))
+        {
             return;
         }
         let execution_topology = result
@@ -12636,6 +12639,7 @@ pub(crate) mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "test-skill".into(),
                 aliases: Vec::new(),
             });
@@ -12751,6 +12755,7 @@ pub(crate) mod tests {
                     .skills
                     .client_pipeline_skills
                     .push(astra_turn_types::SkillCatalogIdentity {
+                        owner: astra_turn_types::SkillExecutionOwner::Client,
                         name: "test-skill".into(),
                         aliases: Vec::new(),
                     });
@@ -13100,6 +13105,7 @@ pub(crate) mod tests {
                     .skills
                     .client_pipeline_skills
                     .push(astra_turn_types::SkillCatalogIdentity {
+                        owner: astra_turn_types::SkillExecutionOwner::Client,
                         name: "test-skill".into(),
                         aliases: Vec::new(),
                     });
@@ -15208,6 +15214,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 .skills
                 .client_pipeline_skills
                 .push(astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
                     name: "fixture".into(),
                     aliases: vec![],
                 });

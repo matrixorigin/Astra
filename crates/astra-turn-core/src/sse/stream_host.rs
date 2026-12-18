@@ -182,6 +182,8 @@ pub struct ToolBatchRequest {
     pub work_attribution: Option<astra_services::runs::WorkInvocationAttribution>,
     /// Canonical skill directory admitted for this exact invocation.
     pub admitted_skill_names: Option<Vec<String>>,
+    /// Server-owned objective for a skill with an omitted task argument.
+    pub skill_task: Option<String>,
     pub session_id: String,
     pub run_id: String,
     pub turn_chain_id: String,
@@ -1766,6 +1768,7 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
             ChatTurnEdgePending::ToolRequest {
                 work_attribution,
                 admitted_skill_names,
+                skill_task,
                 session_id,
                 run_id,
                 turn_chain_id,
@@ -1799,6 +1802,7 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
                 let request = ToolBatchRequest {
                     work_attribution,
                     admitted_skill_names,
+                    skill_task,
                     session_id,
                     run_id,
                     turn_chain_id,
@@ -5063,6 +5067,7 @@ mod tests {
         SsePending::Work(ChatTurnEdgePending::ToolRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
             session_id: "s1".to_string(),
             run_id: "r1".to_string(),
             turn_chain_id: "c1".to_string(),

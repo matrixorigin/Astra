@@ -3302,11 +3302,11 @@ fn skill_info_view(
         ("Source", skill.source.to_string()),
         ("Version", skill.version.to_string()),
         (
-            "Runs in",
+            "Execution",
             if skill.is_isolated() {
-                "a subagent"
+                "Requires a Server subagent. Unavailable as a local skill."
             } else {
-                "this conversation"
+                "In this conversation"
             }
             .into(),
         ),

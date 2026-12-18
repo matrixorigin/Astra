@@ -67,7 +67,9 @@ fn tool_search_presentation_is_intact(
     if is_error {
         value["mode"] == "error" && value["status"] == "failed"
     } else {
-        value["mode"] == "select" && value["status"] == "completed"
+        value["mode"] == "select"
+            && value["status"] == "completed"
+            && presented.len() <= astra_tools::tool_search::selection_result_budget(&value)
     }
 }
 
@@ -1107,6 +1109,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             String::new()
         };
+        if !is_err
+            && execution.name == "bash"
+            && execution
+                .args
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+        {
+            runtime_advisories.push("The shell reported success, but individual commands may have failed. Check uncertain results without repeating successful changes.".into());
+        }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
             Ok(()) => truncate_tool_result_for_model(&execution.name, &full_guidance),
@@ -1891,7 +1903,7 @@ mod tests {
     fn tool_search_presentation_requires_the_complete_producer_result() {
         let result = astra_tools::tool_search::tool_search_result(
             &astra_tools::schemas::all_tool_schemas(),
-            &serde_json::json!({"query":"select:agent,agent_fanout"}),
+            &serde_json::json!({"names":["agent", "agent_fanout"]}),
         );
         assert!(!result.is_error);
         assert!(result.output.len() > astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS);

@@ -1189,7 +1189,7 @@ async fn active_model_change_applies_after_the_current_tool_round() {
         json!({"choices":[{"delta":{"reasoning_content":"private to the first model"}}]}),
         json!({"choices":[{"delta":{"content":concat!(
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"tool_search\">",
-            "<｜DSML｜ parameter name=\"query\" string=\"true\">select:glob</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"names\" string=\"false\">[\"glob\"]</｜DSML｜ parameter>",
             "</｜DSML｜ invoke></｜DSML｜ calls>"
         )},"finish_reason":"stop"}]}),
     ]
@@ -1330,7 +1330,7 @@ async fn active_model_change_applies_after_the_current_tool_round() {
         .expect("the original tool call remains available");
     let arguments: Value =
         serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
-    assert_eq!(arguments["query"], "select:glob");
+    assert_eq!(arguments["names"], serde_json::json!(["glob"]));
     let result = messages
         .iter()
         .find(|message| message["role"] == "tool" && message["tool_call_id"] == call["id"])

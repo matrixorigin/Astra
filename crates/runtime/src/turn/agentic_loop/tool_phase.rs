@@ -2793,7 +2793,7 @@ mod tests {
                     "type": "function",
                     "function": {
                         "name": "tool_search",
-                        "arguments": "{\"query\":\"select:web_fetch\"}"
+                        "arguments": "{\"names\":[\"web_fetch\"]}"
                     }
                 }]
             }),
@@ -2803,8 +2803,7 @@ mod tests {
                 "content": json!({
                     "mode": "select",
                     "status": "completed",
-                    "query": "select:web_fetch",
-                    "requested": ["web_fetch"],
+                    "names":["web_fetch"],
                     "resolved": ["web_fetch"],
                     "matches": [{"name": "web_fetch", "schema_digest": digest}],
                     "missing": []
@@ -2840,6 +2839,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });
@@ -2981,6 +2981,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });
@@ -3030,6 +3031,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });
@@ -3076,6 +3078,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });

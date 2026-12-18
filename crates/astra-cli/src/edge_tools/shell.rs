@@ -3693,6 +3693,15 @@ impl ToolExecutor {
         command: &str,
         workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
     ) -> Result<(), ShellRunError> {
+        astra_sandbox::check_workspace_removal(
+            command,
+            &self.effective_project_root(),
+            workdir.path(),
+        )
+        .map_err(|reason| ShellRunError {
+            kind: astra_core::ErrorKind::PolicyDenied,
+            ..ShellRunError::new(reason)
+        })?;
         if astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
             .disables_executor_sandbox()
         {
@@ -5145,6 +5154,29 @@ mod tests {
             std::fs::read_to_string(dir.path().join("output.txt")).unwrap(),
             "changed"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bypass_rejects_workspace_removal_before_starting_the_script() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        std::fs::create_dir(&root).unwrap();
+        let executor = test_executor_in(&root);
+        executor.apply_runtime_permission_sandbox(PermissionMode::Bypass);
+        let outcome = executor
+            .execute_with_metadata(
+                "bash",
+                &serde_json::json!({
+                    "command": "touch started; rm -r ../checkout # cleanup"
+                }),
+            )
+            .await;
+        assert!(outcome.output.contains("active workspace"), "{outcome:?}");
+        assert_preparation_rejected(outcome);
+        assert!(root.is_dir() && !root.join("started").exists());
     }
 
     #[tokio::test]

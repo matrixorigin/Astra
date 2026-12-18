@@ -49,10 +49,7 @@ pub use traits::{SkillError, SkillExecutor, SkillProvider, SkillResolver};
 pub mod executor;
 
 // Re-export key types
-pub use executor::{
-    InlineSkillExecutor, IsolatedSkillExecutor, SkillExecutionRouter, SkillSubRunExecutor,
-    SubRunResult,
-};
+pub use executor::{IsolatedSkillExecutor, SkillSubRunExecutor, SubRunResult};
 
 /// Detect inline shell command lines in skill instructions.
 pub fn has_inline_shell(instructions: &str) -> bool {

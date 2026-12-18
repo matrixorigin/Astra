@@ -193,55 +193,6 @@ impl SkillExecutor for IsolatedSkillExecutor {
     }
 }
 
-/// Routes skill execution to the appropriate executor based on execution context.
-pub struct SkillExecutionRouter {
-    inline: super::inline::InlineSkillExecutor,
-    isolated: Option<Arc<dyn SkillExecutor>>,
-}
-
-impl SkillExecutionRouter {
-    pub fn new(isolated: Option<Arc<dyn SkillExecutor>>) -> Self {
-        Self {
-            inline: super::inline::InlineSkillExecutor,
-            isolated,
-        }
-    }
-
-    /// Create a router with inline-only execution (no isolation support).
-    pub fn inline_only() -> Self {
-        Self::new(None)
-    }
-}
-
-#[async_trait]
-impl SkillExecutor for SkillExecutionRouter {
-    async fn execute(
-        &self,
-        skill: &LoadedSkill,
-        context: &SkillExecutionContext,
-    ) -> Result<SkillExecutionResult, SkillError> {
-        if skill.manifest.is_isolated() {
-            if let Some(ref isolated) = self.isolated {
-                return isolated.execute(skill, context).await;
-            }
-            // Fallback to inline if no isolated executor is available
-            eprintln!(
-                "  ⚠ Skill '{}' requests isolated execution but no executor is available; falling back to inline",
-                skill.manifest.name
-            );
-        }
-
-        self.inline.execute(skill, context).await
-    }
-
-    fn supports(&self, context: &ExecutionContext) -> bool {
-        match context {
-            ExecutionContext::Inline => true,
-            ExecutionContext::Fork => self.isolated.is_some(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,83 +313,6 @@ mod tests {
         assert!(result.output.contains("partial review"));
     }
 
-    #[tokio::test]
-    async fn router_uses_inline_for_inline_skills() {
-        let router = SkillExecutionRouter::inline_only();
-        let skill = LoadedSkill {
-            manifest: SkillManifest {
-                name: "simple".into(),
-                execution_context: ExecutionContext::Inline,
-                ..Default::default()
-            },
-            instructions: "Do the thing.".into(),
-            instruction_tokens: 10,
-            resources: None,
-            skill_dir: None,
-        };
-
-        let context = SkillExecutionContext {
-            task: String::new(),
-            arguments: HashMap::new(),
-            recursion_depth: 0,
-        };
-
-        let result = router.execute(&skill, &context).await.unwrap();
-        assert!(result.output.contains("# Skill: simple"));
-    }
-
-    #[tokio::test]
-    async fn router_uses_isolated_when_available() {
-        let isolated = Arc::new(IsolatedSkillExecutor::new(Arc::new(MockSubRunExecutor)));
-        let router = SkillExecutionRouter::new(Some(isolated));
-        let skill = LoadedSkill {
-            manifest: SkillManifest {
-                name: "deep-review".into(),
-                execution_context: ExecutionContext::Fork,
-                ..Default::default()
-            },
-            instructions: "Review.".into(),
-            instruction_tokens: 5,
-            resources: None,
-            skill_dir: None,
-        };
-
-        let context = SkillExecutionContext {
-            task: "test".into(),
-            arguments: HashMap::new(),
-            recursion_depth: 0,
-        };
-
-        let result = router.execute(&skill, &context).await.unwrap();
-        assert!(result.output.contains("## Skill Result: deep-review"));
-    }
-
-    #[tokio::test]
-    async fn router_falls_back_to_inline_when_no_isolated() {
-        let router = SkillExecutionRouter::inline_only();
-        let skill = LoadedSkill {
-            manifest: SkillManifest {
-                name: "forked".into(),
-                execution_context: ExecutionContext::Fork,
-                ..Default::default()
-            },
-            instructions: "Isolated instructions.".into(),
-            instruction_tokens: 10,
-            resources: None,
-            skill_dir: None,
-        };
-
-        let context = SkillExecutionContext {
-            task: String::new(),
-            arguments: HashMap::new(),
-            recursion_depth: 0,
-        };
-
-        // Falls back to inline
-        let result = router.execute(&skill, &context).await.unwrap();
-        assert!(result.output.contains("# Skill: forked"));
-    }
-
     // ── Additional executor edge case tests ──────────────────────────────
 
     struct FailingSubRunExecutor;
@@ -493,48 +367,6 @@ mod tests {
         let executor = IsolatedSkillExecutor::new(Arc::new(MockSubRunExecutor));
         assert!(executor.supports(&ExecutionContext::Fork));
         assert!(!executor.supports(&ExecutionContext::Inline));
-    }
-
-    #[test]
-    fn router_inline_only_supports_inline_not_fork() {
-        let router = SkillExecutionRouter::inline_only();
-        assert!(router.supports(&ExecutionContext::Inline));
-        assert!(!router.supports(&ExecutionContext::Fork));
-    }
-
-    #[test]
-    fn router_with_isolated_supports_both() {
-        let isolated = Arc::new(IsolatedSkillExecutor::new(Arc::new(MockSubRunExecutor)));
-        let router = SkillExecutionRouter::new(Some(isolated));
-        assert!(router.supports(&ExecutionContext::Inline));
-        assert!(router.supports(&ExecutionContext::Fork));
-    }
-
-    #[tokio::test]
-    async fn router_delegates_fork_to_isolated_executor() {
-        let isolated = Arc::new(IsolatedSkillExecutor::new(Arc::new(MockSubRunExecutor)));
-        let router = SkillExecutionRouter::new(Some(isolated));
-        let skill = LoadedSkill {
-            manifest: SkillManifest {
-                name: "forked".into(),
-                execution_context: ExecutionContext::Fork,
-                ..Default::default()
-            },
-            instructions: "Fork instructions.".into(),
-            instruction_tokens: 10,
-            resources: None,
-            skill_dir: None,
-        };
-
-        let context = SkillExecutionContext {
-            task: "fork task".into(),
-            arguments: HashMap::new(),
-            recursion_depth: 0,
-        };
-
-        let result = router.execute(&skill, &context).await.unwrap();
-        // Should use isolated (## Skill Result) not inline (# Skill)
-        assert!(result.output.contains("## Skill Result: forked"));
     }
 
     // ── Effort/agent_type threading test ─────────────────────────────────

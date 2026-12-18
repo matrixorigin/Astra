@@ -2,7 +2,7 @@
 //!
 //! Deferred tool entries are discovery metadata. A tool becomes executable
 //! only when it is already visible in `tools[]` or its full schema-addressed
-//! contract was selected with `tool_search(query="select:NAME")` and carried
+//! contract was selected with `tool_search(names=["NAME"])` and carried
 //! through the stable `invoke_tool` protocol.
 
 use std::{collections::HashSet, sync::Arc};
@@ -291,7 +291,7 @@ impl DeferredToolInvocationError {
             Self::Malformed => "invoke_tool arguments do not match the carrier contract",
             Self::InvalidArguments(reason) => reason,
             Self::NotActivated => {
-                "invoke_tool target is not selected. If it is listed in <deferred-tools>, select it with tool_search(query=\"select:NAME\"), then call invoke_tool with its selected schema."
+                "invoke_tool target is not selected. If it is listed in <deferred-tools>, select it with tool_search(names=[\"NAME\"]), then call invoke_tool with its selected schema."
             }
             Self::ActivationStale => {
                 "invoke_tool target schema changed or is no longer available; select it again"
@@ -537,7 +537,7 @@ where
 }
 
 /// Extract typed, schema-addressed activation evidence from a
-/// `tool_search(select:...)` result.
+/// `tool_search(names=["..."])` result.
 ///
 /// This fails closed unless every accepted match carries a canonical SHA-256
 /// digest and the producer returns the complete selection envelope. It is the
@@ -556,23 +556,22 @@ pub fn deferred_tool_activations_from_tool_search_output(
     if value.get("status").and_then(Value::as_str) != Some("completed") {
         return Vec::new();
     }
-    let Some(query) = value.get("query").and_then(Value::as_str) else {
+    let Some(requested) = astra_tools::tool_search::selected_tool_names(&value) else {
         return Vec::new();
     };
-    let requested = requested_tool_names_from_select_query(query);
-    if requested.is_empty() {
-        return Vec::new();
-    }
-    let Some(output_requested) = requested_tool_names_from_output(&value) else {
-        return Vec::new();
-    };
-    if !requested_tool_names_match(&requested, &output_requested) {
-        return Vec::new();
-    }
     // `resolved` is part of the producer-owned selection contract. Do not
     // infer it from `requested`: a partial/old/hand-written payload must not
     // silently turn a bare match into execution authority.
-    let Some(activation_candidates) = resolved_tool_names_from_output(&value) else {
+    let Some(mut resolved) = value
+        .get("resolved")
+        .and_then(Value::as_array)
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().filter(|s| !s.is_empty()))
+                .collect::<Option<HashSet<_>>>()
+        })
+    else {
         return Vec::new();
     };
     let Some(matches) = value.get("matches").and_then(Value::as_array) else {
@@ -581,19 +580,17 @@ pub fn deferred_tool_activations_from_tool_search_output(
 
     let mut activations = Vec::new();
     for entry in matches {
-        let Some(name) = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .and_then(astra_core::canonical_names::normalize_name)
-        else {
+        let Some(name) = entry.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if !activation_candidates
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name))
-        {
+        // A stable alias carries the original requested spelling.
+        // The resolved name, by contrast, is the producer's exact identifier.
+        let selected = entry.get("requested").map_or(Some(name), Value::as_str);
+        if !selected.is_some_and(|key| {
+            requested
+                .iter()
+                .any(|candidate| astra_tools::tool_search::selection_names_equal(candidate, key))
+        }) {
             continue;
         }
         let Some(schema_digest) = entry
@@ -604,10 +601,7 @@ pub fn deferred_tool_activations_from_tool_search_output(
         else {
             continue;
         };
-        if !activations
-            .iter()
-            .any(|existing: &DeferredToolActivation| existing.name.eq_ignore_ascii_case(name))
-        {
+        if resolved.remove(name) {
             activations.push(DeferredToolActivation {
                 name: name.to_string(),
                 schema_digest: schema_digest.to_string(),
@@ -726,82 +720,14 @@ pub fn merged_deferred_tool_activations(
     // absent from the persisted snapshot, which keeps replay deterministic
     // for older turns without allowing it to downgrade newer state.
     for candidate in deferred_tool_activations_from_messages(messages) {
-        let already_bound = activations.iter().any(|existing| {
-            existing.name.eq_ignore_ascii_case(&candidate.name) && existing.descriptor.is_some()
-        });
+        let already_bound = activations
+            .iter()
+            .any(|existing| existing.name == candidate.name && existing.descriptor.is_some());
         if !already_bound {
             refresh_deferred_tool_activations(&mut activations, [candidate]);
         }
     }
     activations
-}
-
-fn requested_tool_names_from_select_query(query: &str) -> Vec<String> {
-    let query = query.trim_start();
-    const SELECT_PREFIX: &str = "select:";
-    if !query
-        .get(..SELECT_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SELECT_PREFIX))
-    {
-        return Vec::new();
-    }
-
-    let mut names = Vec::new();
-    for name in query[SELECT_PREFIX.len()..]
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        if !names
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
-        {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
-fn requested_tool_names_from_output(value: &Value) -> Option<Vec<String>> {
-    let mut names = Vec::new();
-    for name in value.get("requested")?.as_array()? {
-        let name = name.as_str()?.trim();
-        if name.is_empty() {
-            return None;
-        }
-        if !names
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
-        {
-            names.push(name.to_string());
-        }
-    }
-    Some(names)
-}
-
-fn resolved_tool_names_from_output(value: &Value) -> Option<Vec<String>> {
-    let mut names = Vec::new();
-    for name in value.get("resolved")?.as_array()? {
-        let name = name.as_str()?.trim();
-        if name.is_empty() {
-            return None;
-        }
-        if !names
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
-        {
-            names.push(name.to_string());
-        }
-    }
-    Some(names)
-}
-
-fn requested_tool_names_match(left: &[String], right: &[String]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.eq_ignore_ascii_case(right))
 }
 
 #[must_use]
@@ -810,7 +736,7 @@ pub fn tool_not_admitted_message(name: &str, deferred_select_allowed: bool) -> S
         format!(
             "Error: Tool '{name}' is not available in this turn yet. It appears \
              in `<deferred-tools>`, so first call `tool_search` with \
-             `query=\"select:{name}\"` to obtain its full schema, then call \
+             `names=[\"{name}\"]` to obtain its full schema, then call \
              `invoke_tool` with name `{name}` and arguments matching that schema."
         )
     } else {
@@ -829,7 +755,7 @@ pub fn deferred_tool_not_activatable_message(name: &str) -> String {
     format!(
         "Error: Tool '{name}' is listed in this turn's `<deferred-tools>`, \
          but it is not activatable in the current runtime surface. Do not \
-         retry `{name}` or `tool_search(query=\"select:{name}\")` in this \
+         retry `{name}` or `tool_search(names=[\"{name}\"])` in this \
          turn; use visible tools or explain that the deferred capability is \
          currently unavailable."
     )
@@ -934,13 +860,33 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_distinct_mcp_names_and_requires_exact_resolved_evidence() {
+        let names = ["mcp__catalog__getOrder", "mcp__catalog__getorder"];
+        let schemas = names.map(|name| json!({"type":"function","function":{"name":name}}));
+        let selected = astra_tools::tool_search::tool_search(&schemas, &json!({"names":names}));
+        let activations = deferred_tool_activations_from_tool_search_output(&selected);
+        assert_eq!(
+            activations
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        let mut conflicting: Value = serde_json::from_str(&selected).unwrap();
+        conflicting["resolved"] = json!([names[1]]);
+        let activations =
+            deferred_tool_activations_from_tool_search_output(&conflicting.to_string());
+        assert_eq!(activations.len(), 1);
+        assert_eq!(activations[0].name, names[1]);
+    }
+
+    #[test]
     fn carrier_activation_requires_schema_addressed_selection_evidence() {
         let digest = format!("sha256:{}", "a".repeat(64));
         let selected = json!({
             "mode": "select",
             "status": "completed",
-            "query": "select:github,web_fetch",
-            "requested": ["github", "web_fetch"],
+            "names":["github", "web_fetch"],
             "resolved": ["github", "web_fetch"],
             "matches": [
                 {"name": "github", "schema_digest": digest},
@@ -967,8 +913,7 @@ mod tests {
         let base = json!({
             "mode": "select",
             "status": "completed",
-            "query": "select:github",
-            "requested": ["github"],
+            "names":["github"],
             "resolved": ["github"],
             "matches": [{"name": "github", "schema_digest": valid_digest}],
             "missing": []
@@ -983,7 +928,7 @@ mod tests {
         assert!(deferred_tool_activations_from_tool_search_output(&failed.to_string()).is_empty());
 
         let mut forged = base.clone();
-        forged["requested"] = json!(["web_fetch"]);
+        forged["names"] = json!(["web_fetch"]);
         assert!(deferred_tool_activations_from_tool_search_output(&forged.to_string()).is_empty());
 
         let mut missing_resolved = base.clone();
@@ -1309,8 +1254,7 @@ mod tests {
             json!({
                 "mode": "select",
                 "status": "completed",
-                "query": "select:web_fetch",
-                "requested": ["web_fetch"],
+                "names":["web_fetch"],
                 "resolved": ["web_fetch"],
                 "matches": [{
                     "name": "web_fetch",
@@ -1341,8 +1285,7 @@ mod tests {
     fn canonical_history_ignores_unpaired_or_non_selection_search_results() {
         let selected = json!({
             "mode": "select",
-            "query": "select:github",
-            "requested": ["github"],
+            "names":["github"],
             "matches": [{"name": "github"}],
             "missing": []
         })
@@ -1369,8 +1312,7 @@ mod tests {
                 "tool_call_id": "missing-call",
                 "content": {
                     "mode": "select",
-                    "query": "select:github",
-                    "requested": ["github"],
+                    "names":["github"],
                     "matches": [{"name": "github"}],
                     "missing": []
                 }
@@ -1416,10 +1358,7 @@ mod tests {
         assert!(msg.contains("<deferred-tools>"), "{msg}");
         assert!(msg.contains("not activatable"), "{msg}");
         assert!(msg.contains("Do not retry"), "{msg}");
-        assert!(
-            msg.contains("tool_search(query=\"select:github\")"),
-            "{msg}"
-        );
+        assert!(msg.contains("tool_search(names=[\"github\"])"), "{msg}");
     }
 
     #[test]
@@ -1480,7 +1419,7 @@ mod tests {
                     "type": "function",
                     "function": {
                         "name": "tool_search",
-                        "arguments": "{\"query\":\"select:web_fetch\"}"
+                        "arguments": "{\"names\":[\"web_fetch\"]}"
                     }
                 }]
             }),
@@ -1489,8 +1428,7 @@ mod tests {
                 "tool_call_id": "search-1",
                 "content": serde_json::json!({
                     "mode": "select",
-                    "query": "select:web_fetch",
-                    "requested": ["web_fetch"],
+                    "names":["web_fetch"],
                     "resolved": ["web_fetch"],
                     "matches": [{
                         "name": "web_fetch",

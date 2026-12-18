@@ -135,7 +135,7 @@ fn execution_limits_survive_resident_and_deferred_projection() {
             .unwrap();
         let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &canonical,
-            &json!({"query":format!("select:{name}")}),
+            &json!({"names":[name]}),
         ))
         .unwrap();
         let native = resident_schemas
@@ -310,7 +310,7 @@ fn models_discovery_is_easy_from_resident_and_selected_model_catalog() {
     .unwrap();
     let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
         &schemas,
-        &json!({"query":"select:model_catalog"}),
+        &json!({"names":["model_catalog"]}),
     ))
     .unwrap();
     let contract = &selected["matches"][0];
@@ -932,6 +932,28 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
             .unwrap_or_else(|| panic!("missing schema {name}"))
     }
 
+    for search in [find(&resident, "tool_search"), find(&full, "tool_search")] {
+        let check = |args: Value| {
+            astra_tools::schemas::validate_tool_arguments_against_schema(
+                "tool_search",
+                &args,
+                search,
+            )
+        };
+        check(json!({"names":["symbols","memory"]})).unwrap();
+        for args in [
+            json!({"query":"find tools"}),
+            json!({"names":["find tools"]}),
+            json!({"names":[]}),
+        ] {
+            assert!(
+                check(args)
+                    .unwrap_err()
+                    .output()
+                    .contains(r#"{"names":["NAME"]}"#)
+            );
+        }
+    }
     let agent = find(&resident, "agent");
     let canonical_agent = find(&full, "agent");
     assert!(
@@ -973,7 +995,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         canonical_agent,
     )
     .expect("child outcome inspection remains callable through the selected full contract");
-    let search = astra_tools::tool_search::tool_search(&full, &json!({"query":"select:agent"}));
+    let search = astra_tools::tool_search::tool_search(&full, &json!({"names":["agent"]}));
     let search: Value = serde_json::from_str(&search).expect("tool search returns JSON");
     assert_eq!(search["status"], "completed", "{search}");
     let guidance = search["matches"][0]["parameters"]["properties"]["tool_outcomes"]["description"]
@@ -1095,7 +1117,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         !selected["description"]
             .as_str()
             .unwrap()
-            .contains("select:memory")
+            .contains("tool_search")
     );
     assert_eq!(
         find(&resident, "memory")["function"]["parameters"]["properties"]["scope"]["description"],
@@ -1107,7 +1129,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         "semantic=facts",
         "working=session",
         "update/forget",
-        "select:memory",
+        r#"tool_search(names=["memory"])"#,
         "Never store secrets",
     ] {
         assert!(description.contains(guidance), "missing {guidance}");

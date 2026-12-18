@@ -25,14 +25,20 @@ impl ToolSafetyGuard {
 
     pub(crate) fn check_request_with_mode(
         perm_manager: Option<&mut crate::cli::permission_manager::PermissionManager>,
-        name: &str,
-        args: &Value,
+        request: &astra_turn_core::sse_stream_host::ToolBatchRequest,
         mode: crate::cli::permission_manager::PermissionMode,
-        read_only_execution: bool,
     ) -> crate::cli::permission_manager::GateOutcome {
         match perm_manager {
-            Some(pm) => pm.check_nonblocking_with_mode(name, args, mode, read_only_execution),
-            None if read_only_execution => Self::check_read_only_request(None, name, args),
+            Some(pm) => pm.check_nonblocking_with_mode(
+                &request.tool,
+                &request.args,
+                mode,
+                request.read_only_execution,
+                Some((&request.session_id, &request.request_id)),
+            ),
+            None if request.read_only_execution => {
+                Self::check_read_only_request(None, &request.tool, &request.args)
+            }
             None => crate::cli::permission_manager::GateOutcome::Allow,
         }
     }

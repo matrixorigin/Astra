@@ -1417,7 +1417,7 @@ pub struct ToolExecutor {
     /// Optional passive LSP sessions (rust-analyzer, typescript-language-server).
     passive_lsp: std::sync::Arc<passive_lsp::PassiveLspManager>,
     /// MCP routing snapshot. Manager and MCP schemas are installed together so
-    /// `tool_search(select:mcp__*)` sees the same discovery snapshot as
+    /// `tool_search for MCP tools` sees the same discovery snapshot as
     /// execution.
     mcp_runtime: std::sync::RwLock<EdgeMcpRuntimeSnapshot>,
     /// File edit journal — records before-state of every file write for undo.
@@ -2211,7 +2211,7 @@ impl ToolExecutor {
     }
 
     /// Install schemas declared by CLI-side providers so
-    /// `tool_search(select:NAME)` can resolve provider-owned dynamic tools. MCP
+    /// `tool_search(names=["NAME"])` can resolve provider-owned dynamic tools. MCP
     /// schemas are rejected here: they require an MCP runtime binding and must
     /// be installed through `install_mcp_bundle`.
     ///
@@ -2270,7 +2270,7 @@ impl ToolExecutor {
     }
 
     /// Install the names that this turn's deferred manifest allows
-    /// `tool_search(select:NAME)` to activate.
+    /// `tool_search(names=["NAME"])` to activate.
     pub fn set_current_activatable_tool_names(&self, names: HashSet<String>) {
         let names = self.runtime_bound_tool_names(names);
         let mut guard =
@@ -2707,13 +2707,13 @@ impl ToolExecutor {
         // call into a mutable name-only activation and reinjected the full
         // schema next round, which both widened authority and changed the
         // provider prefix.  The only transition is now
-        // `tool_search(select:NAME)` followed by the stable `invoke_tool`
+        // `tool_search(names=["NAME"])` followed by the stable `invoke_tool`
         // carrier, whose schema-addressed evidence is resolved by the shared
         // admission path.
         if can_select {
             return Some(EdgeToolRun::classified_error(
                 format!(
-                    "Tool '{name}' is deferred. Call tool_search with query 'select:{name}', then invoke it through invoke_tool."
+                    "Tool '{name}' is deferred. Call tool_search with names=[\"{name}\"], then invoke it through invoke_tool."
                 ),
                 astra_core::ErrorKind::ToolBinding,
             ));
@@ -5645,7 +5645,7 @@ impl ToolExecutor {
                 }
                 // Activation primitive for the deferred tool layer.
                 // Uses the local CLI catalog plus plugin-installed schemas,
-                // so `select:NAME` matches the tools this surface actually
+                // so a named selection matches the tools this surface actually
                 // exposes while still resolving MCP/skill-backed tools.
                 "tool_search" => {
                     let result = self.tool_search(args);
@@ -6794,7 +6794,7 @@ pub(crate) mod tests {
                 .await;
             assert!(result.is_error, "{name}: {result:?}");
             let search = executor
-                .execute("tool_search", &json!({"query":format!("select:{name}")}))
+                .execute("tool_search", &json!({"names":[name]}))
                 .await;
             let parsed: Value = serde_json::from_str(&search).unwrap();
             assert!(
@@ -6951,7 +6951,7 @@ pub(crate) mod tests {
         );
         for (executor, expected) in [(without_owner, false), (with_owner, true)] {
             executor.set_current_tool_surface(&[], HashSet::from(["bash".to_string()]));
-            let result = executor.tool_search(&json!({"query":"select:bash"}));
+            let result = executor.tool_search(&json!({"names":["bash"]}));
             assert!(!result.is_error, "{result:?}");
             let selected: Value = serde_json::from_str(&result.output).unwrap();
             for name in ["stdin", "yield_time_ms"] {
@@ -9595,15 +9595,12 @@ pub(crate) mod tests {
     async fn tool_search_select_memory_resolves_on_cli_path() {
         let executor = test_executor();
         let out = executor
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:memory"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["memory"]}))
             .await;
         let parsed = parse_tool_search_output(&out);
         assert_eq!(parsed["mode"].as_str(), Some("select"));
         assert_eq!(
-            tool_search_string_array(&parsed, "requested"),
+            tool_search_string_array(&parsed, "resolved"),
             vec!["memory".to_string()]
         );
         assert!(tool_search_string_array(&parsed, "missing").is_empty());
@@ -9612,7 +9609,7 @@ pub(crate) mod tests {
         let result = astra_tools::ToolExecutor::execute_with_metadata(
             &executor,
             "tool_search",
-            &serde_json::json!({"query":"select:memory"}),
+            &serde_json::json!({"names":["memory"]}),
         )
         .await;
         assert_eq!(
@@ -9643,10 +9640,7 @@ pub(crate) mod tests {
         );
 
         let search = executor
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:session"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["session"]}))
             .await;
         let parsed = parse_tool_search_output(&search);
         assert_eq!(
@@ -9764,7 +9758,7 @@ pub(crate) mod tests {
         let search = executor
             .execute(
                 "tool_search",
-                &serde_json::json!({"query": "select:agent_fanout"}),
+                &serde_json::json!({"names":["agent_fanout"]}),
             )
             .await;
         let parsed: serde_json::Value = serde_json::from_str(&search).unwrap();
@@ -9801,10 +9795,7 @@ pub(crate) mod tests {
         executor.set_current_activatable_tool_names(HashSet::from(["web_fetch".to_string()]));
 
         let out = executor
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:ask_user"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["ask_user"]}))
             .await;
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(
@@ -9847,7 +9838,7 @@ pub(crate) mod tests {
             .await;
 
         assert!(out.contains("not available in this turn"), "{out}");
-        assert!(!out.contains("select:ask_user"), "{out}");
+        assert!(!out.contains(r#"names=["ask_user"]"#), "{out}");
         assert!(
             !out.contains("requires an interactive TUI prompt sink"),
             "visibility guard must run before the ask_user backend; got: {out}"
@@ -10040,7 +10031,7 @@ pub(crate) mod tests {
         let out = executor
             .execute(
                 "tool_search",
-                &serde_json::json!({"query": "select:mcp__weather"}),
+                &serde_json::json!({"names":["mcp__weather"]}),
             )
             .await;
         let parsed = parse_tool_search_output(&out);
@@ -10076,7 +10067,7 @@ pub(crate) mod tests {
         let out = executor
             .execute(
                 "tool_search",
-                &serde_json::json!({"query": "select:mcp__weather"}),
+                &serde_json::json!({"names":["mcp__weather"]}),
             )
             .await;
         let parsed = parse_tool_search_output(&out);
@@ -10290,10 +10281,7 @@ pub(crate) mod tests {
         // The first select after poison must be stable and clear the poisoned
         // cache, not read inner state from the panicking writer.
         let out = executor
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:custom_calc"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["custom_calc"]}))
             .await;
         let parsed = parse_tool_search_output(&out);
         assert_eq!(tool_search_match_names(&parsed), Vec::<String>::new());
@@ -10304,10 +10292,7 @@ pub(crate) mod tests {
 
         executor.set_cli_local_provider_schemas(vec![schema]);
         let out = executor
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:custom_calc"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["custom_calc"]}))
             .await;
         let parsed = parse_tool_search_output(&out);
         assert_eq!(
@@ -10323,10 +10308,7 @@ pub(crate) mod tests {
         // of this test is to exercise the deferred activation flow.
         let executor = test_executor();
         let out = executor
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:web_fetch"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["web_fetch"]}))
             .await;
         let parsed = parse_tool_search_output(&out);
         assert!(tool_search_string_array(&parsed, "missing").is_empty());

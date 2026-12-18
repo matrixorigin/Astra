@@ -943,11 +943,7 @@ mod tests {
                 .text
                 .contains("Native calls must use current `tools[]`")
         );
-        assert!(
-            tool_section
-                .text
-                .contains("tool_search(query=\"select:NAME\")")
-        );
+        assert!(tool_section.text.contains("tool_search(names=[\"NAME\"])"));
         for direct_grep_phrase in [
             "→ grep",
             "grep for names/usages",
@@ -985,8 +981,8 @@ mod tests {
             first, second,
             "a changed visible surface must rebuild exact cache-epoch guidance bytes"
         );
-        assert!(first.contains("tool_search(query=\"select:NAME\")"));
-        assert!(!second.contains("tool_search(query=\"select:NAME\")"));
+        assert!(first.contains("tool_search(names=[\"NAME\"])"));
+        assert!(!second.contains("tool_search(names=[\"NAME\"])"));
     }
 
     #[test]
@@ -1690,7 +1686,7 @@ mod tests {
             tool_names: vec!["tool_search".into(), "bash".into()],
         };
         let section = p.provide(0).expect("should emit");
-        assert!(section.text.contains("tool_search(query=\"select:NAME\")"));
+        assert!(section.text.contains("tool_search(names=[\"NAME\"])"));
     }
 
     #[test]
