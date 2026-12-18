@@ -32,6 +32,27 @@ export async function readHttpErrorMessage(response: Response): Promise<string> 
   }
 }
 
+/** A custom transport may ignore cancellation before it returns a response. */
+function waitForStreamHeaders(request: Promise<Response>, signal: AbortSignal): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    request.then(response => {
+      signal.removeEventListener('abort', abort);
+      if (signal.aborted) {
+        // Never wait for a late body's cancellation (it may be one side of a tee).
+        void response.body?.cancel().catch(() => {});
+        return;
+      }
+      resolve(response);
+    }, error => {
+      signal.removeEventListener('abort', abort);
+      reject(error);
+    });
+  });
+}
+
 /** A custom transport's body may ignore the fetch signal, even on a failed request. */
 export async function readStreamHttpError<T>(
   response: Response,
@@ -337,15 +358,23 @@ export class SSEClient {
           if (!this.closed && !this.sawStreamCompletion) heartbeatController.abort();
         });
       }
-      response = await (this.options.transport ?? fetch)(this.options.url, {
+      const request = (this.options.transport ?? fetch)(this.options.url, {
         method: this.options.method ?? 'GET',
         headers,
         body: this.options.body,
         signal: fetchSignal.signal,
       });
 
-      if (this.closed || linkedSignal.aborted) return;
-      if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
+      response = await (this.options.transport
+        ? waitForStreamHeaders(request, fetchSignal.signal)
+        : request);
+      // Cancellation can race the handoff from the header wait to the body reader.
+      if (fetchSignal.signal.aborted) {
+        void response.body?.cancel().catch(() => {});
+        if (linkedSignal.aborted) return;
+        throw heartbeatController.signal.reason;
+      }
+      if (this.closed) return;
       this.heartbeatTimer?.progress();
       if (!response.ok) {
         const error = await readStreamHttpError<StreamEvent | string>(
