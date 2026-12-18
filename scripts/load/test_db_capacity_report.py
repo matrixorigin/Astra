@@ -75,6 +75,23 @@ class DbCapacityReportTests(unittest.TestCase):
         self.assertTrue(report["release_safe"])
         self.assertEqual(report["failure_modes"], [])
 
+    def test_empty_probe_is_not_release_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.json"
+            for sample in ({}, probe_summary(total=0, completed=0)):
+                with self.subTest(sample=sample):
+                    path.write_text(json.dumps(sample), encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--probe-summary", str(path),
+                         "--require-release-safe"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["release_safe"])
+                    self.assertIn("no_probe_requests", report["failure_modes"])
+                    self.assertNotEqual(report["verdict"], "release_safe_capacity_sample")
+
     def test_pool_timeouts_and_broad_slowdown_are_db_saturation(self) -> None:
         report = reporter.build_report(
             probe_summary(
