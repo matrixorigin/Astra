@@ -40,6 +40,17 @@ fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String>
     read_settings_from(None)
 }
 
+/// Only the operator's settings may grant startup authority. Never read
+/// project settings, runtime overlays or the relative no-home fallback.
+pub(crate) fn read_danger_opt_in() -> Result<bool, String> {
+    let path = settings_path(None)?;
+    if !path.is_absolute() {
+        return Ok(false);
+    }
+    let settings = read_settings_from(Some(&path))?;
+    Ok(settings.get("permission_mode").and_then(|v| v.as_str()) == Some("danger_full_access"))
+}
+
 /// Read `default_model` from settings.json, if set.
 pub(crate) fn read_config_default_model() -> Result<Option<String>, String> {
     let settings = read_settings()?;
@@ -205,7 +216,7 @@ pub(crate) const KNOWN_SETTINGS: &[(&str, &str)] = &[
     ("theme", "Color theme (auto/dark/light)"),
     (
         "permission_mode",
-        "Default permission mode (auto/plan/accept_edits/prompt/deny)",
+        "Default permission mode (auto/plan/accept_edits/prompt/deny). danger_full_access disables approvals and executor sandboxing",
     ),
 ];
 

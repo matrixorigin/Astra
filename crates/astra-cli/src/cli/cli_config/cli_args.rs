@@ -301,6 +301,32 @@ impl Cli {
         Ok(())
     }
 
+    /// Explicit permission options take precedence over the user setting.
+    /// The danger flag conflicts with an explicit mode (validated separately).
+    pub(crate) fn resolve_danger_opt_in(
+        &self,
+        user_opt_in: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        if self.dangerously_bypass_approvals_and_sandbox {
+            return Ok(true);
+        }
+        if self.yes {
+            return Ok(false);
+        }
+        match self.command.as_ref() {
+            Some(Command::Chat(args)) if args.auto_approve || args.permission_mode.is_some() => {
+                Ok(false)
+            }
+            None | Some(Command::Interactive | Command::Chat(_) | Command::Message(_)) => {
+                user_opt_in()
+            }
+            Some(Command::Serve(args)) if matches!(args.mode, Some(ServeMode::Stdio)) => {
+                user_opt_in()
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Reject contradictory permission choices before any session is started.
     /// Restored session modes are deliberately not inputs to this check.
     pub(crate) fn validate_permission_options(&self) -> Result<(), String> {
@@ -1595,6 +1621,36 @@ mod tests {
 
         let message = Cli::try_parse_from(["astra", "explain", "history", "please"]).unwrap();
         assert!(message.validate_external_message_shorthand().is_ok());
+    }
+
+    #[test]
+    fn danger_user_setting_respects_explicit_cli_choices() {
+        for (argv, expected) in [
+            (vec!["astra"], true),
+            (vec!["astra", "chat"], true),
+            (vec!["astra", "--print", "hello"], true),
+            (vec!["astra", "serve", "stdio"], true),
+            (vec!["astra", "serve"], false),
+            (vec!["astra", "--yes", "serve", "stdio"], false),
+            (vec!["astra", "--yes", "hello"], false),
+            (vec!["astra", "chat", "--auto-approve"], false),
+            (vec!["astra", "chat", "--permission-mode", "deny"], false),
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(
+                cli.resolve_danger_opt_in(|| Ok(true)).unwrap(),
+                expected,
+                "{argv:?}"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "astra",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "serve",
+            "stdio",
+        ])
+        .unwrap();
+        assert!(cli.resolve_danger_opt_in(|| Ok(false)).unwrap());
     }
 
     #[test]

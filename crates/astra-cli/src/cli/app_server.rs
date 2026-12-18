@@ -72,6 +72,7 @@ struct ServerContext {
     default_model: Option<String>,
     system_prompt: Option<String>,
     auto_approve: bool,
+    danger_full_access_opt_in: bool,
 }
 
 impl ServerContext {
@@ -378,6 +379,7 @@ pub(crate) async fn run_stdio_app_server(
     default_model: Option<&str>,
     system_prompt: Option<&str>,
     auto_approve: bool,
+    danger_full_access_opt_in: bool,
 ) -> Result<(), String> {
     if astra_services::session_journal::journal_content_redact_enabled() {
         return Err("app-server requires durable local continuation; journal content redaction is supported for one-shot chat".into());
@@ -392,6 +394,7 @@ pub(crate) async fn run_stdio_app_server(
         default_model: default_model.map(str::to_string),
         system_prompt: system_prompt.map(str::to_string),
         auto_approve,
+        danger_full_access_opt_in,
     };
     let state = Arc::new(Mutex::new(AppState::default()));
     let writer = JsonWriter::default();
@@ -607,7 +610,11 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
-                let permission_mode = match permission_mode_from_params(&params, ctx.auto_approve) {
+                let permission_mode = match permission_mode_from_params(
+                    &params,
+                    ctx.auto_approve,
+                    ctx.danger_full_access_opt_in,
+                ) {
                     Ok(mode) => mode,
                     Err(error) => {
                         write_response_error(&writer, id, &error).await?;
@@ -1197,7 +1204,12 @@ async fn run_turn(
             Err(error) if action_scope.is_some() => (None, Some(error)),
             Err(error) => return Err(error.into()),
         };
-    let mut cli_context = crate::cli::cli_config::cli_context::CliContext::default();
+    // A process opt-in alone must never elevate another turn.
+    let mut cli_context = crate::cli::cli_config::cli_context::CliContext {
+        danger_full_access: ctx.danger_full_access_opt_in
+            && permission_mode == PermissionMode::DangerFullAccess,
+        ..Default::default()
+    };
     cli_context.select_model(params.get("model").and_then(Value::as_str));
     let model = params
         .get("model")
@@ -1323,6 +1335,7 @@ async fn run_turn(
         &PermissionLoadPolicy::HeadlessSafe,
     );
 
+    pm.set_danger_full_access_opt_in(cli_context.danger_full_access);
     let unified_skill_registry = astra_runtime::skills::default_unified_registry();
     let chat_ctx = BasicCliChatContext {
         mcp_manager: None,
@@ -1980,6 +1993,7 @@ fn explain_mode_from_params(params: &Value) -> Result<ExplainMode, String> {
 fn permission_mode_from_params(
     params: &Value,
     auto_approve: bool,
+    danger_full_access_opt_in: bool,
 ) -> Result<PermissionMode, String> {
     if params.get("permission_mode").is_some() {
         return Err(
@@ -1993,6 +2007,12 @@ fn permission_mode_from_params(
     let Some(raw) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return Err("permissionMode must be a non-empty string".to_string());
     };
+    if raw == "danger_full_access" {
+        if !danger_full_access_opt_in || auto_approve {
+            return Err("danger_full_access requires local opt-in through user settings or --dangerously-bypass-approvals-and-sandbox without --yes".into());
+        }
+        return Ok(PermissionMode::DangerFullAccess);
+    }
     let parsed = raw.parse::<PermissionMode>()?;
     Ok(if auto_approve {
         PermissionMode::Auto
@@ -2607,6 +2627,7 @@ mod tests {
             default_model: None,
             system_prompt: None,
             auto_approve: false,
+            danger_full_access_opt_in: false,
         };
         let lines = ["closed", "live"]
             .into_iter()
@@ -2846,7 +2867,7 @@ mod tests {
         unsafe { crate::test_utils::set_var_serial("ASTRA_JOURNAL_CONTENT_REDACT", "1") };
         let server = MockServer::start().await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let error = super::run_stdio_app_server("stdio://", &api, None, None, None, false)
+        let error = super::run_stdio_app_server("stdio://", &api, None, None, None, false, false)
             .await
             .unwrap_err();
         assert!(error.contains("requires durable local continuation"));
@@ -2988,6 +3009,7 @@ mod tests {
                 default_model: None,
                 system_prompt: None,
                 auto_approve: false,
+                danger_full_access_opt_in: false,
             },
             JsonWriter::start(|_| Ok(())),
             TurnRequest {
@@ -3386,6 +3408,7 @@ mod tests {
             default_model: None,
             system_prompt: None,
             auto_approve: false,
+            danger_full_access_opt_in: false,
         };
         let lines = (1..=2).map(|id| {
             Ok(serde_json::json!({"id": id, "method": "thread/start", "params": {}}).to_string())
@@ -3449,6 +3472,7 @@ mod tests {
             default_model: None,
             system_prompt: None,
             auto_approve: false,
+            danger_full_access_opt_in: false,
         };
         let lines = vec![
             Ok(serde_json::json!({
@@ -3640,6 +3664,7 @@ mod tests {
                 default_model: None,
                 system_prompt: None,
                 auto_approve: false,
+                danger_full_access_opt_in: false,
             };
             let prepared = super::prepare_turn_auth(&ctx, &CancellationToken::new(), None).await;
             if transition == "rotation" {
@@ -3723,6 +3748,7 @@ mod tests {
                 default_model: None,
                 system_prompt: None,
                 auto_approve: false,
+                danger_full_access_opt_in: false,
             },
             JsonWriter::default(),
             TurnRequest {
@@ -4338,35 +4364,86 @@ mod tests {
     }
 
     #[test]
+    fn stdio_danger_requires_local_opt_in_and_explicit_turn_mode() {
+        let danger = serde_json::json!({"permissionMode": "danger_full_access"});
+        assert!(permission_mode_from_params(&danger, false, false).is_err());
+        assert!(permission_mode_from_params(&danger, true, false).is_err());
+        assert!(permission_mode_from_params(&danger, true, true).is_err());
+        assert_eq!(
+            permission_mode_from_params(&danger, false, true).unwrap(),
+            PermissionMode::DangerFullAccess
+        );
+        for (request, expected) in [
+            (serde_json::json!({}), PermissionMode::Auto),
+            (
+                serde_json::json!({"permissionMode": "bypass"}),
+                PermissionMode::Bypass,
+            ),
+            (
+                serde_json::json!({"permissionMode": "prompt"}),
+                PermissionMode::Prompt,
+            ),
+            (
+                serde_json::json!({"permissionMode": "deny"}),
+                PermissionMode::Deny,
+            ),
+        ] {
+            assert_eq!(
+                permission_mode_from_params(&request, false, true).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn permission_mode_rejects_invalid_values() {
-        let err =
-            permission_mode_from_params(&serde_json::json!({"permissionMode": "oops"}), false)
-                .unwrap_err();
+        let err = permission_mode_from_params(
+            &serde_json::json!({"permissionMode": "oops"}),
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("invalid permission mode"));
     }
 
     #[test]
     fn permission_mode_accepts_bypass() {
         assert_eq!(
-            permission_mode_from_params(&serde_json::json!({"permissionMode": "bypass"}), false)
-                .unwrap(),
+            permission_mode_from_params(
+                &serde_json::json!({"permissionMode": "bypass"}),
+                false,
+                false
+            )
+            .unwrap(),
             PermissionMode::Bypass
         );
         assert!(
-            permission_mode_from_params(&serde_json::json!({"permission_mode": "skip"}), false)
-                .is_err()
+            permission_mode_from_params(
+                &serde_json::json!({"permission_mode": "skip"}),
+                false,
+                false
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn permission_mode_validates_before_auto_approve_override() {
         assert!(
-            permission_mode_from_params(&serde_json::json!({"permissionMode": "oops"}), true)
-                .is_err()
+            permission_mode_from_params(
+                &serde_json::json!({"permissionMode": "oops"}),
+                true,
+                false
+            )
+            .is_err()
         );
         assert_eq!(
-            permission_mode_from_params(&serde_json::json!({"permissionMode": "prompt"}), true)
-                .unwrap(),
+            permission_mode_from_params(
+                &serde_json::json!({"permissionMode": "prompt"}),
+                true,
+                false
+            )
+            .unwrap(),
             PermissionMode::Auto
         );
     }

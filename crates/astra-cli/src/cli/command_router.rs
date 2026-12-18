@@ -2095,6 +2095,7 @@ async fn execute_cli_command_impl(
                         global_model.as_deref(),
                         system_prompt.as_deref(),
                         auto_approve,
+                        cli_context.danger_full_access,
                     )
                     .await?;
                 }

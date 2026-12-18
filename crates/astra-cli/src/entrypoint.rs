@@ -282,6 +282,14 @@ async fn run_async() -> i32 {
         api = api.with_bearer_provider(binding);
     }
 
+    let danger_full_access =
+        match cli.resolve_danger_opt_in(cli::config_manager::read_danger_opt_in) {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                return 2;
+            }
+        };
     let Cli {
         api_url: _,
         profile,
@@ -291,7 +299,7 @@ async fn run_async() -> i32 {
         continue_last,
         resume,
         yes: auto_approve,
-        dangerously_bypass_approvals_and_sandbox,
+        dangerously_bypass_approvals_and_sandbox: _,
         system_prompt,
         allowed_tools,
         disallowed_tools,
@@ -341,7 +349,7 @@ async fn run_async() -> i32 {
             return 1;
         }
     };
-    cli_context.danger_full_access = dangerously_bypass_approvals_and_sandbox;
+    cli_context.danger_full_access = danger_full_access;
     // Preserve the historical process-wide signal for call sites that still
     // construct SessionState directly instead of going through CliContext.
     if auto_approve {

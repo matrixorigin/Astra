@@ -87,6 +87,21 @@ The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
 
+### Authorize Danger Full Access for a stdio turn
+
+Only enable this for clients trusted to run unrestricted commands as the
+local OS account. Both steps are required.
+
+1. Start the worker with `astra --dangerously-bypass-approvals-and-sandbox serve stdio`
+   or set the [user-level opt-in](#approval-and-sandbox-flags) before starting
+   `astra serve stdio`. Restart existing workers after changing the setting.
+2. Include `"permissionMode": "danger_full_access"` in the parameters of
+   each `turn/start` that needs this access.
+
+Without local authorization, or when the worker uses `--yes`, the request
+fails before turn admission. Omitting `permissionMode` selects `auto` even
+after a Danger turn. Other modes retain their usual restrictions.
+
 ### Send guidance while a turn is running
 
 When `initialize` reports `capabilities.activeRunGuidance: true`, send
@@ -497,12 +512,27 @@ denials. The danger flag cannot be combined with an explicit
 resuming a session. Remove one option so the requested permission mode is
 unambiguous.
 
-A persisted DangerFullAccess mode does not renew this opt-in across processes.
-Resuming without the danger flag restores that session as `Auto`; pass the flag
-again to resume with DangerFullAccess. This restored-session behavior is
-separate from the explicit `--permission-mode` conflict check. Child agents do
-not inherit a parent's DangerFullAccess: each child invocation keeps its own
-permission mode as a ceiling on both approval and sandbox checks.
+To opt in across launches, set the following key in the user settings file
+`~/.astra/settings.json` (or `settings.json` in an absolute
+`ASTRA_LOCAL_STATE_ROOT`). **This grants unrestricted local execution to
+ordinary chat, interactive and print sessions started with that user state.**
+Use a dedicated state root for a gateway that needs separate permissions.
+
+```json
+{"permission_mode": "danger_full_access"}
+```
+
+You can also run `astra config set permission_mode danger_full_access`.
+Remove the key to revoke this grant for future processes. Only the exact
+string above enables Danger. Project files and runtime `--settings` overlays
+cannot grant it. Explicit `--yes`, `chat --auto-approve` or
+`chat --permission-mode` suppress the configured opt-in for that invocation.
+The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) additionally
+requires an explicit request on every turn.
+
+A saved session alone cannot authorize Danger. Resuming a saved Danger session
+without either startup opt-in restores it as `Auto`. Child agents retain their
+own permission ceilings for both approval and sandbox checks.
 
 Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
 In the workbench, press `Alt+S` with the cursor in the composer or enter
