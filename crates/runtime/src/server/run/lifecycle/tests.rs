@@ -10652,7 +10652,8 @@ fn opening_profile_on_model_switch_needs_adjacent_scoped_feedback() {
     request.interactive_client = true;
     request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
     let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-    let previous = prior_turn_feedback();
+    let mut previous = prior_turn_feedback();
+    previous.identity.offering_id = Some("deployment".into());
     state.current_session_id = Some(previous.identity.session_id.clone());
     state.current_run_id = Some("run-2".into());
     state.self_agent_id = previous.identity.agent_id.clone();
@@ -10678,9 +10679,11 @@ fn opening_profile_on_model_switch_needs_adjacent_scoped_feedback() {
         Some(&checkpoint),
     ));
     let opening = admitted(&request, &state, 2, false).unwrap();
-    assert!(opening.applies_to("another-model"));
-    assert!(!opening.applies_to(&previous.identity.model_id));
-    assert!(!opening.applies_to(" "));
+    assert!(opening.applies_to("another-model", None));
+    assert!(!opening.applies_to(&previous.identity.model_id, None));
+    assert!(!opening.applies_to(" ", None));
+    assert!(opening.applies_to(&previous.identity.model_id, Some("personal")));
+    assert!(!opening.applies_to("renamed", Some("deployment")));
     assert!(admitted(&request, &state, 3, false).is_none());
     assert!(admitted(&request, &state, 2, true).is_none());
     state.current_session_id = Some("other".into());

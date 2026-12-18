@@ -1227,9 +1227,11 @@ test-agent-continuity:
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(cloud::summary::tests::)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(opening_profile) | test(auto_entrypoint_reuses_builtin_judge) | test(mock_llm_receives_scoped_opening_memory_once) | test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)'
+		-E 'test(fanout_slot_read_claims_delivery) | test(agent_fanout_get_results_returns_bounded_slot_windows) | test(explicit_fanout_slot_pages_progress) | test(opening_profile) | test(final_wire_large_active_result) | test(cross_turn_result_rejects_reused_group_id) | test(next_turn_reads_session_fanout) | test(pipeline_session_receives_feedback_on_successful_turn) | test(explicit_model_change_) | test(compaction_notice_survives_a_tighter_prompt_budget) | test(auto_entrypoint_reuses_builtin_judge) | test(mock_llm_receives_scoped_opening_memory_once) | test(volatile_output_cap_retry_) | test(context_overflow_archives_completed_history) | test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(task_output_) | test(task_list_bg_surfaces_recoverable_fanout) | test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | test(shell_admission_reclaims_delivered_output)'
+		-E 'test(task_output_) | test(journal_fanout_) | test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | test(shell_admission_reclaims_delivered_output)'
+	@ASTRA_HISTORY_WORK_TRACE=1 $(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \
+		--run-ignored only -E 'test(journal_fanout_incremental_work)'
 
 .PHONY: test-history-work
 # Copy accounting is process-scoped and deliberately disabled in ordinary tests.

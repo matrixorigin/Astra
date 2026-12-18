@@ -26,9 +26,7 @@ pub async fn handle_agent_list_action(args: &Value, ctx: Option<&AgentActionCont
 }
 
 /// Handle `agent_fanout(...)` using the shared runtime contract.
-pub async fn handle_agent_fanout_tool(args: &Value, ctx: Option<&AgentActionContext>) -> String {
-    astra_runtime::orchestration::handle_agent_fanout_tool(args, ctx).await
-}
+pub use astra_runtime::orchestration::agent_tool::handle_agent_fanout_tool_with_recovery;
 
 #[cfg(test)]
 mod tests {

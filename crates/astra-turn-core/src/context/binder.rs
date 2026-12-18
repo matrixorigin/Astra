@@ -240,7 +240,7 @@ fn render_memory<'a>(
     let mut section = String::new();
     let mut memories = Vec::new();
     let mut omitted = false;
-    let mut notice_only = false;
+    let mut has_working = false;
     let mut fallback = None;
     let mut cursor_offset = None;
     let mut profiles = 0;
@@ -249,7 +249,6 @@ fn render_memory<'a>(
         let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
         let first = section.is_empty();
         let separator = if first { "" } else { "\n\n" };
-        let can_preview = notice_only && working && fallback.is_none();
         if remaining == 0 {
             omitted |= working;
             continue;
@@ -264,12 +263,20 @@ fn render_memory<'a>(
         let (admitted, units) = memory_prefix(content, available);
         let clipped = admitted.len() < content.len();
         omitted |= working && clipped;
-        if clipped && !can_preview && (!first || entry.is_inventory_notice()) {
+        if working && clipped {
+            // Prefer a whole working note. Other sources may spend part of
+            // this budget but cannot satisfy the working-note fallback.
+            if !has_working && fallback.is_none() && admitted.len() > entry.preview_range.start {
+                fallback = Some((entry, marker, marker_units));
+            }
+            continue;
+        }
+        if clipped && (!first || entry.is_inventory_notice()) {
             continue;
         }
         // A labelled but incomplete record must not look like the full note.
         // Reserve the ellipsis inside the same budget, outside the source text.
-        let mark_partial = clipped && (can_preview || !marker.is_empty());
+        let mark_partial = clipped && !marker.is_empty();
         let admitted = if mark_partial {
             let mut free = available - units;
             let mut chars = admitted.chars();
@@ -285,27 +292,28 @@ fn render_memory<'a>(
         if admitted.len() <= entry.preview_range.start {
             continue;
         }
-        if clipped && can_preview {
-            // Prefer a complete working note if a later one fits.
-            fallback = Some((entry, marker, admitted));
-            continue;
-        }
+        has_working |= working;
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
         if mark_partial {
             section.push('…');
         } else if entry.profile_cursor {
             cursor_offset = Some(section.len());
         }
-        notice_only = first && entry.is_inventory_notice();
         remaining = if clipped {
             0
         } else {
             remaining.saturating_sub(separator.len() + marker_units + units)
         };
     }
-    if notice_only && let Some((entry, marker, admitted)) = fallback {
-        append_memory(&mut section, &mut memories, entry, &marker, admitted);
-        section.push('…');
+    if !has_working && let Some((entry, marker, marker_units)) = fallback {
+        let separator = if section.is_empty() { 0 } else { "\n\n".len() };
+        let available = remaining.saturating_sub(separator + marker_units + text_token_units('…'));
+        let (prefix, used) = memory_prefix(entry.content.trim(), available);
+        if prefix.len() > entry.preview_range.start {
+            append_memory(&mut section, &mut memories, entry, &marker, prefix);
+            section.push('…');
+            remaining = available - used;
+        }
     }
     // Ranking can place the last profile on the page before an omitted one.
     // Its exclusive cursor would skip that unseen preference.

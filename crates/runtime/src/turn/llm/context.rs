@@ -2800,8 +2800,8 @@ mod context_cache_contract_tests {
             cache_enabled: true,
             is_anthropic: false,
         };
-        let assemble = |memories: &[MemoriaMemory], more| {
-            let entries = build_retrieved_working_memory_entries(memories, 4_000, more);
+        use astra_turn_core::context_sources::MemoryEntry;
+        let bind = |entries: Vec<MemoryEntry>| {
             let reserved: usize = entries
                 .iter()
                 .map(|e| crate::prompts::estimate_str_tokens(&e.content))
@@ -2828,6 +2828,34 @@ mod context_cache_contract_tests {
                 .collect::<String>();
             (text, output.breakdown.repository_memories)
         };
+        let assemble = |memories: &[MemoriaMemory], more| {
+            bind(build_retrieved_working_memory_entries(
+                memories, 4_000, more,
+            ))
+        };
+        // A complete profile is not a substitute for current work. Exercise
+        // both ranking orders and both retrieval- and binding-time omissions.
+        for (score, more) in [(1.0, false), (-1.0, true)] {
+            let mut entries = build_retrieved_working_memory_entries(
+                &[working("active", "检查日志".repeat(300), score)],
+                4_000,
+                more,
+            );
+            let mut profile = MemoryEntry::new("Saved preference: concise")
+                .with_memory_identity("style", "profile")
+                .with_source("memoria.profile");
+            profile.profile_cursor = true;
+            entries.push(profile);
+            let (text, notes) = bind(entries);
+            assert_eq!(text.matches("working memories may be missing").count(), 1);
+            assert!(text.contains("Saved preference: concise"));
+            assert!(text.contains("检查日志") && text.ends_with('…'), "{text}");
+            assert_eq!(notes.len(), 2);
+            assert!(
+                notes.iter().any(|note| note.memory_id == "active"
+                    && note.content_preview.starts_with("检查日志"))
+            );
+        }
         // Including headers and both markers, every pair costs 225 section tokens.
         for unit in ["abcd", "猫", "é", "🚲"] {
             let (text, notes) = assemble(

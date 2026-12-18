@@ -3096,9 +3096,53 @@ async fn task_output_prefers_the_retained_shell_over_a_matching_fanout_name() {
 }
 
 #[test]
+fn task_output_hot_live_readers_reuse_one_revision_without_blocking_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_root, executor) = fixture();
+        let id = launch(&executor, "printf 'ready\\n'; cat", true, 15.0).await;
+        wait_for_live_bytes(&executor, &id, 6).await;
+        let initial = call(&executor, "task_output", json!({"task_id":id})).await;
+        assert!(output_chunk(&initial).contains("ready"), "{initial:?}");
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.recv_timeout(Duration::from_secs(8));
+        });
+        ready.await.unwrap();
+        let reads = futures_util::future::join_all((0..256).map(|_| {
+            call(&executor, "task_output", json!({"task_id":id, "max_bytes":128}))
+        }));
+        for result in tokio::time::timeout(Duration::from_secs(3), reads).await.expect("hot reads queued for a worker") {
+            assert_eq!(output_chunk(&result), "ready\n");
+            assert_eq!(result.tool_result_fields.as_ref().unwrap()["background_task_observation"]["output_revision"], 6);
+        }
+        resume.send(()).unwrap();
+        worker.await.unwrap();
+        let sent = call(&executor, "task_input", json!({"task_id":id,"input":"next\n"})).await;
+        assert!(!sent.is_error, "{sent:?}");
+        wait_for_live_bytes(&executor, &id, 11).await;
+        let newer = call(&executor, "task_output", json!({"task_id":id})).await;
+        assert!(output_chunk(&newer).contains("next"), "{newer:?}");
+        call(&executor, "task_input", json!({"task_id":id,"close_stdin":true})).await;
+        assert!(!terminal(&executor, &id).await.is_error);
+    });
+}
+
+#[test]
 fn task_output_blocked_capture_keeps_wait_controls_and_terminal_result() {
-    // Occupy only this test's blocking pool, not the global reader semaphores.
-    // The process can still run and publish its watch events normally.
+    // Keep a second shell and its blocking pool independent. It must remain
+    // observable even before this runtime's abandoned reads can dequeue.
+    let other_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -3114,6 +3158,24 @@ fn task_output_blocked_capture_keeps_wait_controls_and_terminal_result() {
         )
         .await;
         wait_for_live_bytes(&executor, &id, 6).await;
+        let (_other_root, other) = fixture();
+        let other_id = other_runtime
+            .spawn({
+                let other = other.clone();
+                async move { launch(&other, "printf 'other\\n'; cat", true, 15.0).await }
+            })
+            .await
+            .unwrap();
+        wait_for_live_bytes(&other, &other_id, 6).await;
+        let follow_args = json!({
+            "task_id":other_id,"block":true,"wake_on_output":true,
+            "after_output_revision":6,"timeout_ms":5000
+        });
+        // Queue the initial snapshot ahead of the blocker. The next read,
+        // after new output wakes this wait, will have to queue behind it.
+        let follow = call(&other, "task_output", follow_args.clone());
+        tokio::pin!(follow);
+        assert!(futures_util::poll!(follow.as_mut()).is_pending());
         let (resume, blocked) = std::sync::mpsc::channel::<()>();
         let (started, ready) = tokio::sync::oneshot::channel();
         let worker = tokio::task::spawn_blocking(move || {
@@ -3121,6 +3183,44 @@ fn task_output_blocked_capture_keeps_wait_controls_and_terminal_result() {
             let _ = blocked.recv_timeout(Duration::from_secs(8));
         });
         ready.await.unwrap();
+        assert!(futures_util::poll!(follow.as_mut()).is_pending());
+        let input = call(
+            &other,
+            "task_input",
+            json!({"task_id":other_id,"input":"progress\n"}),
+        )
+        .await;
+        assert!(!input.is_error, "{input:?}");
+        wait_for_live_bytes(&other, &other_id, 15).await;
+        assert!(futures_util::poll!(follow.as_mut()).is_pending());
+        assert!(other.foreground_wait_control.release());
+        let released = tokio::time::timeout(Duration::from_secs(1), follow)
+            .await
+            .expect("release must also interrupt the read after an output wake");
+        assert_eq!(
+            released.tool_result_fields.as_ref().unwrap()["wait_result"],
+            "released"
+        );
+        assert!(output_chunk(&released).is_empty());
+
+        let epoch = executor.foreground_wait_control.epoch();
+        executor.foreground_wait_control.release_dispatched();
+        let pre_released = executor
+            .execute_with_invocation_metadata_cancelable(
+                "task_output",
+                &json!({"task_id":id,"block":true,"wake_on_output":true}),
+                ToolInvocationMetadata {
+                    foreground_wait_epoch: Some(epoch),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        assert_eq!(
+            pre_released.tool_result_fields.as_ref().unwrap()["wait_result"],
+            "released"
+        );
+        assert!(output_chunk(&pre_released).is_empty());
         for (wake, expected) in [
             (true, "cancelled"),
             (true, "timeout"),
@@ -3170,8 +3270,28 @@ fn task_output_blocked_capture_keeps_wait_controls_and_terminal_result() {
             );
             assert!(astra_core::work_unit::WorkUnitObservation::from_fields(fields).is_none());
         }
+        let observed = other_runtime.spawn({
+            let other = other.clone();
+            async move { call(&other, "task_output", follow_args).await }
+        });
+        let observed = tokio::time::timeout(Duration::from_secs(2), observed)
+            .await
+            .expect("abandoned reads must not starve another shell's live output")
+            .unwrap();
+        assert_eq!(
+            observed.tool_result_fields.as_ref().unwrap()["wait_result"],
+            "output"
+        );
+        assert!(output_chunk(&observed).contains("progress"), "{observed:?}");
         resume.send(()).unwrap();
         worker.await.unwrap();
+        call(
+            &other,
+            "task_input",
+            json!({"task_id":other_id,"close_stdin":true}),
+        )
+        .await;
+        assert!(!terminal(&other, &other_id).await.is_error);
         let input = call(
             &executor,
             "task_input",

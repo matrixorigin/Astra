@@ -7755,7 +7755,10 @@ impl AgenticRunLifecycleService {
                     && state.current_run_id.as_ref()? != &last.identity.run_id
                     && state.self_agent_id == last.identity.agent_id
                     && !last.identity.model_id.trim().is_empty())
-                .then(|| OpeningProfile::AfterModel(last.identity.model_id.clone()))
+                .then(|| OpeningProfile::AfterModel {
+                    name: last.identity.model_id.clone(),
+                    offering_id: last.identity.offering_id.clone(),
+                })
             }
             _ => None,
         }

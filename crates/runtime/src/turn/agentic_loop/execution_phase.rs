@@ -4536,6 +4536,11 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     run_id: run_id.to_string(),
                     agent_id: state.self_agent_id.clone(),
                     model_id: model_id.to_string(),
+                    offering_id: state
+                        .hooks
+                        .admitted_model_execution
+                        .as_ref()
+                        .map(|execution| execution.offering_id.clone()),
                     topology: host.runtime_feedback_topology(),
                     request: state
                         .last_llm_context_manifest_trace
@@ -14347,6 +14352,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn artifact_spill_distinguishes_new_objectives_from_guidance_and_continuations() {
+        use astra_turn_types::{ObjectiveRelation, UserTurnSemantics};
+        use serde_json::json;
+
+        for (opening, relation, archive, fail_write) in [
+            (true, Some(ObjectiveRelation::Replace), true, false),
+            (true, None, true, false),
+            (true, None, false, true),
+            (true, Some(ObjectiveRelation::Continue), false, false),
+            (true, Some(ObjectiveRelation::Correct), false, false),
+            (true, Some(ObjectiveRelation::Refine), false, false),
+            (false, Some(ObjectiveRelation::Replace), false, false),
+            (false, None, false, false),
+        ] {
+            let mut host = MockHost::new(Vec::new());
+            host.history_artifact_error = fail_write;
+            let mut state = make_state();
+            state.max_turn_input_tokens = 4_096;
+            let mut first = json!({"role":"user", "content":"Inspect the files"});
+            astra_turn_types::mark_run_user_input(&mut first, "first", true);
+            state.messages = vec![
+                first,
+                json!({"role":"assistant", "tool_calls":[{"id":"read", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                json!({"role":"tool", "tool_call_id":"read", "content":"UNOBSERVED_RESULT ".repeat(2000)}),
+            ];
+            let run = if opening { "second" } else { "first" };
+            state.current_run_id = Some(run.into());
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            let mut input = json!({"role":"user", "content":"Review the deployment"});
+            astra_turn_types::mark_run_user_input(&mut input, run, opening);
+            if let Some(relation) = relation {
+                astra_turn_types::mark_user_turn_semantics(
+                    &mut input,
+                    UserTurnSemantics::new(relation, None),
+                );
+            }
+            state.messages.push(input.clone());
+            let before = state.messages.clone();
+            let result = spill_old_messages_to_artifact(&mut host, &mut state).await;
+            assert_eq!(
+                result.is_some(),
+                archive,
+                "{opening} {relation:?} {fail_write}"
+            );
+            if archive {
+                assert_eq!(state.messages.last(), Some(&input));
+                assert!(!state.messages.iter().any(|m| m["tool_call_id"] == "read"));
+                assert!(
+                    host.history_artifacts[0]
+                        .transcript_json
+                        .contains("UNOBSERVED_RESULT")
+                );
+            } else {
+                assert_eq!(state.messages, before);
+                assert!(host.history_artifacts.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_overflow_archives_completed_history_without_consuming_volatile_retry() {
+        use serde_json::json;
+
+        for kind in [
+            VolatileKind::OutputCapContinuation,
+            VolatileKind::CanonicalWorkEstablishmentRetry,
+        ] {
+            let mut host = MockHost::new(Vec::new());
+            host.terminal_provider_error = Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ContextWindow,
+                "retry exceeded the provider input window",
+            ));
+            let mut state = make_state();
+            state.max_turn_input_tokens = 4_096;
+            let partial = json!({"role":"assistant", "content":"partial answer ".repeat(800)});
+            state.messages = vec![
+                json!({"role":"user", "content":"Inspect and report"}),
+                json!({"role":"assistant", "tool_calls":[{"id":"read", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                json!({"role":"tool", "tool_call_id":"read", "content":"old evidence ".repeat(1800)}),
+                partial.clone(),
+            ];
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            state.push_volatile_payload_for_active_attempt(kind, json!("retry this answer"));
+            let control = execute_turn_and_ingest_phase(
+                &mut host,
+                &mut state,
+                0,
+                TurnIterationPrep {
+                    quiet: true,
+                    turn_start_time: Instant::now(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(control, TurnExecutionControl::ContinueLoop));
+            assert_eq!(host.history_artifacts.len(), 1);
+            assert!(!state.messages.iter().any(|m| m["tool_call_id"] == "read"));
+            assert_eq!(state.messages.last(), Some(&partial));
+            let restored = state.lease_volatile_pending().unwrap();
+            assert!(restored.iter().any(|entry| entry.kind == kind));
+            state.commit_volatile_attempt_lease();
+            assert!(
+                spill_old_messages_to_artifact(&mut host, &mut state)
+                    .await
+                    .is_some()
+            );
+            assert!(!state.messages.contains(&partial));
+        }
+    }
+
+    #[tokio::test]
     async fn single_human_artifact_spill_preserves_public_evidence_and_rewrite_authority() {
         for admitted in [false, true] {
             let mut host = MockHost::new(Vec::new());
@@ -18254,6 +18370,16 @@ mod tests {
         state.current_run_id = Some("run-1".to_string());
         state.session_turn = 6;
         state.policy_model_name = Some("test-model".to_string());
+        state.hooks.admitted_model_execution =
+            Some(astra_services::AdmittedModelExecution::from_endpoint(
+                "offer-feedback".into(),
+                "test-model".into(),
+                "openai".into(),
+                "http://provider.test/v1/chat/completions".into(),
+                String::new(),
+                None,
+                128_000,
+            ));
         state.turn_event_buffer = Some(TurnEventBuffer::begin_turn(
             state.current_session_id.as_deref(),
             state.session_turn,
@@ -18272,6 +18398,9 @@ mod tests {
         let sess = state.pipeline_session.as_ref().unwrap();
         assert_eq!(sess.turns_completed(), 1);
         assert_eq!(sess.stats.turns_executed, 1);
+        let identity = &sess.latest_runtime_feedback().unwrap().identity;
+        assert_eq!(identity.model_id, "test-model");
+        assert_eq!(identity.offering_id.as_deref(), Some("offer-feedback"));
 
         let mut buffer = state
             .turn_event_buffer
@@ -18365,16 +18494,28 @@ pub(super) async fn spill_old_messages_to_artifact(
     state: &mut AgenticLoopState,
 ) -> Option<(u64, usize)> {
     use crate::turn::cloud::compaction::{
-        budgeted_summary_tail, prepare_conversation_summary, summary_spill_count,
+        SummaryCoverage, budgeted_summary_tail, prepare_archive_summary,
+        summary_spill_count_with_coverage,
     };
     if !host.context_history_artifacts_available(state) {
         return None;
     }
     let preferred =
         (state.messages.len() * SPILL_KEEP_NUMERATOR / SPILL_KEEP_DENOMINATOR).max(SPILL_MIN_KEEP);
-    let keep = budgeted_summary_tail(&state.messages, state.max_turn_input_tokens, preferred);
+    let keep = budgeted_summary_tail(
+        &state.messages,
+        state.max_turn_input_tokens,
+        preferred,
+        &state.volatile_pending,
+        SummaryCoverage::ExactArchive,
+    );
     // The exact artifact reference is prepared and measured below, before I/O.
-    let count = summary_spill_count(&state.messages, keep, |_| 0);
+    let count = summary_spill_count_with_coverage(
+        &state.messages,
+        keep,
+        SummaryCoverage::ExactArchive,
+        |_| 0,
+    );
     if count == 0 {
         return None;
     }
@@ -18395,16 +18536,10 @@ pub(super) async fn spill_old_messages_to_artifact(
         source.handle,
     );
     let prepare = |text| {
-        prepare_conversation_summary(
-            &state.messages,
+        prepare_archive_summary(
+            state,
             count,
             astra_turn_core::cloud::history_summary::history_summary_message(text),
-            state.pinned_tool_schema_tokens as usize,
-            state.max_turn_input_tokens,
-            crate::prompts::measured_prompt_tokens_from_manifest(
-                state.last_llm_context_manifest_trace.as_ref(),
-            ),
-            state.last_request_message_count,
         )
     };
     // A shortcut must never prevent a useful archive. The linked source

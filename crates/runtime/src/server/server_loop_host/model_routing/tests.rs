@@ -129,7 +129,14 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
             "strong"
         };
         state.policy_model_name = Some("strong".into());
-        host.opening_memory = Some((OpeningProfile::AfterModel(previous.into()), Arc::default()));
+        host.opening_memory = Some((
+            OpeningProfile::AfterModel {
+                // Exercise an alias collision and a rename in the same wire test.
+                name: "economy".into(),
+                offering_id: Some(previous.into()),
+            },
+            Arc::default(),
+        ));
         host.configure_model_routing(policy(), catalog, engine.clone(), true);
         crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
             .await
@@ -678,6 +685,95 @@ async fn auto_choice_is_durable_idempotent_and_restored_after_policy_change() {
         - super::super::RESOLVED_TURN_LLM_CONFIG_CACHE_TTL
         - std::time::Duration::from_secs(1);
     assert!(restored.revalidate_catalog_execution().await.is_err());
+}
+
+#[tokio::test]
+async fn explicit_model_change_rebudgets_completed_tool_batches_in_both_directions() {
+    use astra_turn_types::{ModelSelection, ReasoningRequirement, RunModelRequest};
+    let (catalog, engine, mut host, mut state) = fixture().await;
+    state.run_control = Some(Arc::new(engine.clone()));
+    crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
+        .await
+        .unwrap();
+    let run = state.current_run_id.clone().unwrap();
+    for (round, offering, window, spill) in [(1, "strong", 8192, 3), (2, "economy", 131072, 0)] {
+        {
+            let mut models = catalog.models.write().unwrap();
+            let model = models.get_mut(offering).unwrap();
+            model.context_window = Some(window);
+            model.max_completion_tokens = Some(1024);
+        }
+        engine
+            .request_run_model(
+                "router-user",
+                &run,
+                &RunModelRequest {
+                    expected_session_id: "router-session".into(),
+                    request_id: format!("switch-{round}"),
+                    model: ModelSelection {
+                        offering_id: offering.into(),
+                    },
+                    reasoning: ReasoningRequirement::ModelDefault,
+                },
+            )
+            .await
+            .unwrap();
+        crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, round)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .hooks
+                .admitted_model_execution
+                .as_ref()
+                .unwrap()
+                .offering_id,
+            offering
+        );
+        assert_eq!(
+            state.max_turn_input_tokens,
+            astra_core::RuntimeLimits::global()
+                .effective_max_turn_input_tokens_with_context_window(Some(offering), Some(window))
+        );
+        // Same observed batch on both sides of the switch. The smaller model
+        // needs the whole pair archived, the larger one can keep it intact.
+        state.messages.extend([
+            json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call-1","content":"data".repeat(10000)}),
+            json!({"role":"assistant","content":"reviewed"}),
+        ]);
+        assert_eq!(super::super::pre_turn_summary_spill_count(&state), spill);
+        state.messages.truncate(1);
+    }
+    // A catalog refresh can change the window without a new user selection.
+    catalog
+        .models
+        .write()
+        .unwrap()
+        .get_mut("economy")
+        .unwrap()
+        .context_window = Some(16_384);
+    host.admitted_model_execution.as_mut().unwrap().admitted_at = Instant::now()
+        - super::super::RESOLVED_TURN_LLM_CONFIG_CACHE_TTL
+        - std::time::Duration::from_secs(1);
+    host.resolve_llm_config_for_state(&state).await.unwrap();
+    crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .hooks
+            .admitted_model_execution
+            .as_ref()
+            .unwrap()
+            .context_window,
+        Some(16_384)
+    );
+    assert_eq!(
+        state.max_turn_input_tokens,
+        astra_core::RuntimeLimits::global()
+            .effective_max_turn_input_tokens_with_context_window(Some("economy"), Some(16_384))
+    );
 }
 
 #[tokio::test]

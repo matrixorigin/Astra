@@ -5396,12 +5396,26 @@ impl DynamicAgentSpawner {
         current_parent: &Arc<FanoutParentAdmission>,
         group_id: &str,
     ) -> Option<(Arc<FanoutParentAdmission>, AgentFanoutGroupProjection)> {
+        self.resolve_session_fanout_result(current_parent, group_id)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Only a genuine miss authorizes another source of historical results.
+    /// Ambiguous IDs and invalid ownership must fail closed, not look absent.
+    pub async fn resolve_session_fanout_result(
+        &self,
+        current_parent: &Arc<FanoutParentAdmission>,
+        group_id: &str,
+    ) -> Result<Option<(Arc<FanoutParentAdmission>, AgentFanoutGroupProjection)>, &'static str>
+    {
         if !astra_core::sync_poison::recover_mutex_lock(&self.fanout_parents)
             .get(current_parent.parent_run_id())
             .and_then(std::sync::Weak::upgrade)
             .is_some_and(|owner| Arc::ptr_eq(&owner, current_parent))
         {
-            return None;
+            return Err("Invalid fanout parent binding");
         }
         if let Some(group) = astra_core::sync_poison::recover_mutex_lock(&current_parent.state)
             .retired_group
@@ -5409,19 +5423,21 @@ impl DynamicAgentSpawner {
             .filter(|group| group.group_id == group_id)
             .cloned()
         {
-            return Some((Arc::clone(current_parent), group));
+            return Ok(Some((Arc::clone(current_parent), group)));
         }
         let groups = self.fanout_groups.read().await;
         let live = groups.get(group_id).cloned();
         let mut found = if let Some(group) = live {
+            let parent_id = group.parent_run_id.clone().ok_or("Missing fanout parent")?;
             let owner = self
                 .fanout_group_owners
                 .read()
                 .await
-                .get(&(group.parent_run_id.clone()?, group_id.to_string()))
-                .map(|owner| Arc::clone(&owner._admission))?;
+                .get(&(parent_id, group_id.to_string()))
+                .map(|owner| Arc::clone(&owner._admission))
+                .ok_or("Missing fanout owner")?;
             if Arc::ptr_eq(&owner, current_parent) {
-                return Some((owner, group));
+                return Ok(Some((owner, group)));
             }
             Some((owner, group))
         } else {
@@ -5446,12 +5462,12 @@ impl DynamicAgentSpawner {
                     continue;
                 }
                 if found.is_some() {
-                    return None;
+                    return Err("Ambiguous fanout group_id across parent runs");
                 }
                 found = Some((owner, group));
             }
         }
-        found
+        Ok(found)
     }
 
     /// Snapshot every currently active fanout as producer-owned work truth.
@@ -14526,9 +14542,9 @@ pub(crate) mod tests {
         let third_parent = spawner.fanout_parent("third-parent");
         assert!(
             spawner
-                .fanout_group_for_session_result(&third_parent, "review")
+                .resolve_session_fanout_result(&third_parent, "review")
                 .await
-                .is_none(),
+                .is_err(),
             "a bare reused ID must not select the unrelated live owner"
         );
         for (parent, expected) in [(&old_parent, "old-parent"), (&new_parent, "new-parent")] {

@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 mod memory_organization;
 mod model_routing;
+mod tool_result_projection;
 
 use crate::orchestration::{AgentProgressEvent, CancellationOrigin, ProgressEventType};
 use crate::server::run::lifecycle::run_state::TOOL_TERMINAL_LIVE_EMITTED_FIELD;
@@ -1197,13 +1198,20 @@ fn runtime_control_tool_call_admission(
     }
 }
 
-fn pre_turn_summary_spill_count(messages: &[Value], input_budget: u64) -> usize {
+fn pre_turn_summary_spill_count(state: &AgenticLoopState) -> usize {
     use crate::turn::cloud::compaction::{
         budgeted_summary_tail, conversation_summary_message, summary_spill_count,
     };
     use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
 
-    let keep_recent = budgeted_summary_tail(messages, input_budget, (messages.len() / 4).max(4));
+    let messages = &state.messages;
+    let keep_recent = budgeted_summary_tail(
+        messages,
+        state.max_turn_input_tokens,
+        (messages.len() / 4).max(4),
+        &state.volatile_pending,
+        crate::turn::cloud::compaction::SummaryCoverage::Semantic,
+    );
     summary_spill_count(messages, keep_recent, |count| {
         crate::prompts::estimate_message_batch_tokens(&[conversation_summary_message(
             count,
@@ -3575,14 +3583,23 @@ impl ExplainAnalyzeNode {
 /// Admission establishes the prior identity, not the model Auto will select.
 pub(super) enum OpeningProfile {
     Fresh,
-    AfterModel(String),
+    AfterModel {
+        name: String,
+        offering_id: Option<String>,
+    },
 }
 
 impl OpeningProfile {
-    pub(super) fn applies_to(&self, selected: &str) -> bool {
+    pub(super) fn applies_to(&self, selected: &str, offering: Option<&str>) -> bool {
         match self {
             Self::Fresh => true,
-            Self::AfterModel(previous) => !selected.trim().is_empty() && selected != previous,
+            Self::AfterModel { name, offering_id } => {
+                !selected.trim().is_empty()
+                    && match (offering_id.as_deref(), offering) {
+                        (Some(prior), Some(current)) => prior != current,
+                        _ => selected != name,
+                    }
+            }
         }
     }
 }
@@ -17784,9 +17801,14 @@ impl ServerAgenticLoopHost {
         let Some(executor) = state.runtime_tool_executor.as_deref() else {
             return false;
         };
-        if executor.context_history_artifact_store().is_none() {
-            return false;
-        }
+        executor.context_history_artifact_store().is_some()
+            && self.artifact_reader_admitted(self.artifact_recovery_route(tools, state, config))
+    }
+
+    fn artifact_reader_admitted(
+        &self,
+        route: crate::turn::wire_assembly::ArtifactRecoveryRoute,
+    ) -> bool {
         let admission = self.admission_for_current_binding(
             "introspect",
             &astra_runtime_env::ToolRegistry::builtins(),
@@ -17796,8 +17818,7 @@ impl ServerAgenticLoopHost {
                 admission.selected_route(),
                 ToolExecutionRouteKind::ServerControlPlane
             )
-            && self.artifact_recovery_route(tools, state, config)
-                != crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable
+            && route != crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable
     }
 
     async fn write_context_history(
@@ -18374,7 +18395,9 @@ impl ServerAgenticLoopHost {
             summary_client,
             tier,
         };
-        let mut result = ctx.compact(messages, fixed_tokens).await;
+        let mut result = ctx
+            .compact(messages, fixed_tokens, &state.volatile_pending)
+            .await;
         if let Some(client) = accounted_client {
             client.settle(state);
         }
@@ -18497,14 +18520,13 @@ impl ServerAgenticLoopHost {
             usize,
             Option<crate::turn::cloud::compaction::CompactBoundary>,
         )> = None;
-        for pass in 0..3 {
+        let artifact_recovery_route = self.artifact_recovery_route(final_tools, state, llm_cfg);
+        let mut projected_results = false;
+        // Initial wire, at most two mechanical passes, then one exact-result projection.
+        for pass in 0..4 {
             let candidate = crate::turn::llm::context::assemble_wire_messages_with_drained(
                 &mut crate::turn::llm::context::LlmWireAssemblyInput {
-                    artifact_recovery_route: self.artifact_recovery_route(
-                        final_tools,
-                        state,
-                        llm_cfg,
-                    ),
+                    artifact_recovery_route,
                     system_messages: system_messages.clone(),
                     volatile_preamble: volatile_preamble.clone(),
                     compacted_messages: history.clone(),
@@ -18552,8 +18574,8 @@ impl ServerAgenticLoopHost {
                 selected_output_tokens = requested_output_tokens.min(available_output_tokens);
                 break;
             }
-            if pass < 2
-                && let Some(boundary) = crate::turn::wire_assembly::compact_history_for_wire_budget(
+            let boundary = if pass < 2 && !projected_results {
+                crate::turn::wire_assembly::compact_history_for_wire_budget(
                     &mut history,
                     candidate_status,
                     if matches!(
@@ -18569,13 +18591,36 @@ impl ServerAgenticLoopHost {
                     },
                     None,
                 )
+            } else {
+                None
+            };
+            if boundary.is_some()
+                || (!projected_results
+                    && self.project_large_tool_results(
+                        &mut history,
+                        state,
+                        artifact_recovery_route,
+                        candidate_status.model_limit,
+                    ))
             {
                 let fallback_output = requested_output_tokens.min(available_output_tokens);
                 if fallback_output > 0
-                    && fallback.as_ref().is_none_or(|(_, output, _)| fallback_output > *output)
+                    && fallback
+                        .as_ref()
+                        .is_none_or(|(_, output, _)| fallback_output > *output)
                 {
-                    fallback = Some((candidate, fallback_output, final_wire_compaction_boundary.clone()));
+                    fallback = Some((
+                        candidate,
+                        fallback_output,
+                        final_wire_compaction_boundary.clone(),
+                    ));
                 }
+                let Some(boundary) = boundary else {
+                    // Request-only result substitution is not a history rewrite.
+                    // Reassemble the recovery guidance without a continuation note.
+                    projected_results = true;
+                    continue;
+                };
                 // The emergency recomposition is a real compaction boundary,
                 // not just a byte trim. Rebuild the history-dependent runtime
                 // contract and continuation note before measuring the second
@@ -19402,6 +19447,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         {
             self.prepare_auto_model_selection(state).await?;
         }
+        self.sync_revalidated_window(state);
         Ok(())
     }
     fn parent_model_reasoning_snapshot(
@@ -20812,6 +20858,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
+        self.sync_revalidated_window(state);
         // ── 1b. Honor cooldown for the admitted Offering ──
         let cooldown = rate_limit_cooldown();
         match cooldown.with(&llm_cfg.model_name, |c| c.check_request()) {
@@ -20965,7 +21012,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
         let opening_profile = if let Some((opening, health)) = self.opening_memory.take()
-            && opening.applies_to(&llm_cfg.model_name)
+            && opening.applies_to(
+                &llm_cfg.model_name,
+                self.admitted_model_execution.as_ref().map(|execution| execution.offering_id.as_str()),
+            )
             && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
@@ -23341,8 +23391,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .ok_or("Context rewrite authority is unavailable.")?;
         // Compaction is required to continue the current turn, not optional
         // auxiliary inference. Its client still uses normal admission.
-        let spill_count =
-            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
+        let spill_count = pre_turn_summary_spill_count(state);
         if spill_count == 0 {
             tracing::debug!(
                 target: "astra::pre_turn_compaction",
@@ -24682,8 +24731,14 @@ mod tests {
         for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6, 6].into_iter().enumerate() {
             if index != 1 {
                 let opening = match index {
-                    0 if under_pressure => OpeningProfile::AfterModel("previous-model".into()),
-                    8 => OpeningProfile::AfterModel("ordinary-model".into()),
+                    0 if under_pressure => OpeningProfile::AfterModel {
+                        name: "previous-model".into(),
+                        offering_id: None,
+                    },
+                    8 => OpeningProfile::AfterModel {
+                        name: "ordinary-model".into(),
+                        offering_id: None,
+                    },
                     _ => OpeningProfile::Fresh,
                 };
                 host.opening_memory = Some((opening, Arc::clone(&health)));
@@ -26629,6 +26684,149 @@ mod tests {
             "the rebuilt candidate must carry one bounded skill recovery attachment"
         );
         assert!(message_text(skill_attachments[0]).contains("review instructions"));
+    }
+
+    #[test]
+    fn final_wire_large_active_result_requires_exact_recovery_under_window_pressure() {
+        use astra_turn_core::tool::result::advisory;
+        use astra_turn_core::tool_result_storage as storage;
+
+        for (window, reader, conflict) in [
+            (128_000, true, false),
+            (4_096, false, false),
+            (4_096, true, true),
+            (4_096, true, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
+            let user = "u-active";
+            let session = "s-active";
+            let mut host = test_host_builder(user, session).build();
+            let mut state = create_durable_execution_test_state(session);
+            state.owner_user_id = Some(user.into());
+            state.runtime_tool_executor = Some(Arc::new(
+                crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                    temp.path().to_path_buf(),
+                    user.into(),
+                    session.into(),
+                    None,
+                    None,
+                ),
+            ));
+            let owner = astra_services::OwnerScope::user(user).unwrap();
+            let dir = astra_services::local_session_artifact_store()
+                .session_dir_for_owner(&owner, session)
+                .unwrap();
+            let run = state.current_run_id.as_deref().unwrap();
+            let original = format!(
+                "{}UNIQUE_MIDDLE{}",
+                "evidence ".repeat(2200),
+                "行".repeat(5000)
+            );
+            let mut result = json!({"role":"tool", "tool_call_id":"call", "content":original});
+            storage::mark_tool_result_run_id(&mut result, Some(run)).unwrap();
+            let fact = r#"Tool outcome: {"execution":"failed","error_kind":"tool_timeout"}"#;
+            advisory::set_advisories(result.as_object_mut().unwrap(), &[fact.to_owned()]);
+            if conflict {
+                storage::persist_tool_result_for_compaction(
+                    &dir,
+                    run,
+                    "call",
+                    "read_file",
+                    "different evidence",
+                )
+                .unwrap();
+            }
+            state.messages = vec![
+                json!({"role":"user", "content":"Inspect and report"}),
+                json!({"role":"assistant", "tool_calls":[{"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                result.clone(),
+            ];
+            if !reader {
+                state.restricted_tools.insert("introspect".into());
+            }
+            let tools = [
+                json!({"type":"function", "function":{"name":"introspect", "parameters":{"type":"object"}}}),
+            ];
+            let mut cfg = summary_test_config(String::new());
+            cfg.context_window = Some(window);
+            cfg.max_completion_tokens = Some(256);
+            let assembled = host.assemble_llm_messages_with_final_budget(
+                vec![json!({"role":"system", "content":"stable"})],
+                Vec::new(),
+                state.messages.clone(),
+                &mut state,
+                &cfg,
+                &PromptCacheConfig::default(),
+                &tools,
+                256,
+            );
+            assert_eq!(state.messages[2], result);
+            if !reader || conflict {
+                assert_eq!(
+                    assembled.unwrap_err().kind,
+                    astra_core::ErrorKind::ContextWindow
+                );
+                if !reader {
+                    assert!(!storage::tool_results_dir(&dir).exists());
+                }
+                continue;
+            }
+            let (wire, output, boundary, _) = assembled.unwrap();
+            assert_eq!(output, 256);
+            assert!(boundary.is_none());
+            astra_turn_types::validate_canonical_tool_pairing(&wire).unwrap();
+            let projected = wire.iter().find(|m| m["tool_call_id"] == "call").unwrap();
+            if window == 128_000 {
+                assert_eq!(projected["content"], original);
+                assert!(!storage::tool_results_dir(&dir).exists());
+                continue;
+            }
+            let descriptor = storage::tool_result_artifact_descriptor(projected).unwrap();
+            assert_eq!(
+                storage::read_verified_persisted_result(&dir, &descriptor, descriptor.byte_len)
+                    .unwrap(),
+                original
+            );
+            let handle = storage::parse_tool_result_artifact_projection(
+                projected["content"].as_str().unwrap(),
+            )
+            .unwrap();
+            let page = storage::resolve_session_tool_result_artifact_request(
+                &dir,
+                &json!({"artifact":handle,"find":"UNIQUE_MIDDLE"}),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(page.contains("UNIQUE_MIDDLE"));
+            let (_, provider) = split_canonical_and_provider_budget_messages(
+                wire,
+                None,
+                &cfg.provider,
+                cfg.cache_capability,
+                cfg.inference_protocol,
+            );
+            let body = provider
+                .iter()
+                .find(|m| m["tool_call_id"] == "call")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(body.contains(fact));
+            assert!(!body.contains("UNIQUE_MIDDLE"));
+            assert!(
+                !crate::turn::wire_assembly::wire_budget_status_with_metadata(
+                    &provider,
+                    &tools,
+                    &cfg.model_name,
+                    cfg.context_window,
+                    cfg.max_completion_tokens,
+                    output,
+                    cfg.responses_budget_scope()
+                )
+                .hard_limit_exceeded()
+            );
+        }
     }
 
     #[test]
@@ -41228,7 +41426,9 @@ mod tests {
                     summary_client: Some(&summary),
                     tier: pipeline.tier,
                 };
-                let result = ctx.compact(&pipeline.messages, fixed_tokens).await;
+                let result = ctx
+                    .compact(&pipeline.messages, fixed_tokens, &state.volatile_pending)
+                    .await;
                 assert!(result.history_summary.is_some());
                 // The old call chain used this result only for the provider
                 // wire. Match the new-path fixture's pipeline, budgets and tail.
@@ -41723,7 +41923,7 @@ mod tests {
                     &astra_turn_types::canonical_conversation_root(&before),
                     generation,
                 );
-                let spill = pre_turn_summary_spill_count(&before, state.max_turn_input_tokens);
+                let spill = pre_turn_summary_spill_count(&state);
                 assert!(spill > 0);
                 let suffix = before[spill..].to_vec();
                 host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
@@ -41905,8 +42105,7 @@ mod tests {
         )
         .1;
 
-        let spill_count =
-            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
+        let spill_count = pre_turn_summary_spill_count(&state);
         let event = test_host_builder("owner", "session")
             .build()
             .apply_pre_turn_summary(
@@ -41986,7 +42185,7 @@ mod tests {
             0,
         );
         let old_prefix = state.last_request_message_count.unwrap();
-        let spill = pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
+        let spill = pre_turn_summary_spill_count(&state);
         assert!(spill > 0 && spill < old_prefix);
         test_host_builder("owner", "session")
             .build()
@@ -42025,6 +42224,97 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn volatile_output_cap_retry_survives_pre_turn_and_request_summaries() {
+        use crate::turn::agentic_loop::host::{AgenticLoopHost, VolatileKind};
+        use crate::turn::wire_assembly::RuntimeAuthorityKind;
+
+        for request_local in [false, true] {
+            let config = compaction_reuse_config(false);
+            let mut host = test_host_builder("summary-owner", "summary-session")
+                .with_admitted_model_execution(Some(test_gateway_execution(
+                    "http://127.0.0.1:1/unused",
+                    Some(1_000),
+                )))
+                .build();
+            host.remember_resolved_llm_config(&config);
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
+                requests: requests.clone(),
+            }));
+            let mut state = create_test_state();
+            state.max_turn_input_tokens = 8_192;
+            state.current_run_id = Some("run".into());
+            state.messages = vec![json!({"role":"user", "content":"Report findings"})];
+            let evidence = "old evidence ".repeat(if request_local { 16_000 } else { 2_000 });
+            append_compaction_tool_pair(&mut state.messages, "read", &evidence);
+            // Active tool calls require the same origin proof as live inference.
+            let mut call = state.messages[1].clone();
+            host.attest_current_model_message(&state, &mut call);
+            state.messages[1] = call;
+            let initial = state.messages.clone();
+            state.initialize_canonical_rewrite_proof(
+                &initial,
+                &astra_turn_types::canonical_conversation_root(&initial),
+                0,
+            );
+            ServerAgenticLoopHost::project_provider_retry(
+                &mut state,
+                initial,
+                Some(json!({"role":"assistant", "content":"PARTIAL_REPLY ".repeat(1600)})),
+                output_cap_continuation_prompt(),
+                RuntimeAuthorityKind::OutputCapContinuation,
+                VolatileKind::OutputCapContinuation,
+                config.cache_capability.unwrap(),
+            )
+            .unwrap();
+            state.restore_volatile_attempt_lease();
+            if request_local {
+                // More guidance than the request compactor's preferred message tail.
+                for index in 0..15 {
+                    let mut guidance =
+                        json!({"role":"user", "content":format!("Constraint {index}")});
+                    astra_turn_types::mark_run_user_input(&mut guidance, "run", false);
+                    state.push_prompt_history_message(guidance);
+                }
+            }
+            let before = state.messages.clone();
+            if request_local {
+                let (result, _) = host
+                    .compact_messages_via_memoria(
+                        &mut state,
+                        &before,
+                        &[],
+                        0,
+                        CompactionTier::AggressivePrune,
+                        &config,
+                    )
+                    .await;
+                assert!(result.messages.ends_with(&before[3..]));
+            } else {
+                host.maybe_pre_turn_compact(&mut state, 0.95, CompactionKind::PreTurnSummary)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !serde_json::to_string(&*requests.lock().unwrap())
+                        .unwrap()
+                        .contains("PARTIAL_REPLY")
+                );
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert!(!state.messages.iter().any(|m| m["tool_call_id"] == "read"));
+            assert!(state.messages.ends_with(&before[3..]));
+            assert!(
+                state
+                    .lease_volatile_pending()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.kind == VolatileKind::OutputCapContinuation)
+            );
+        }
+    }
+
     #[test]
     fn summary_tail_budgets_parallel_outputs_as_one_batch() {
         let mut messages = vec![
@@ -42037,15 +42327,46 @@ mod tests {
                 json!({"role":"tool","tool_call_id":id,"content":"large output ".repeat(1200)}),
             );
         }
-        assert_eq!(pre_turn_summary_spill_count(&messages, 32_768), 2);
-        messages.push(json!({"role":"user","content":"Use those results; do not rerun"}));
-        assert_eq!(pre_turn_summary_spill_count(&messages, 32_768), 2);
-        messages.pop();
-        messages.push(json!({"role":"assistant","content":"done"}));
-        messages.push(json!({"role":"user","content":"continue"}));
-        assert_eq!(pre_turn_summary_spill_count(&messages, 0), 2);
-        assert_eq!(pre_turn_summary_spill_count(&messages, 32_768), 6);
-        assert_eq!(pre_turn_summary_spill_count(&messages, 200_000), 2);
+        let mut state = create_test_state();
+        state.messages = messages;
+        state.max_turn_input_tokens = 32_768;
+        assert_eq!(pre_turn_summary_spill_count(&state), 2);
+        let input = json!({"role":"user","content":"Use those results; do not rerun"});
+        // Legacy histories have no proof this is a new Run.
+        state.messages.push(input.clone());
+        assert_eq!(pre_turn_summary_spill_count(&state), 2);
+        state.messages.pop();
+        use astra_turn_types::{ObjectiveRelation, UserTurnSemantics};
+        for (opening, relation, expected) in [
+            (false, Some(ObjectiveRelation::Replace), 2),
+            (true, None, 2),
+            (true, Some(ObjectiveRelation::Continue), 2),
+            (true, Some(ObjectiveRelation::Correct), 2),
+            (true, Some(ObjectiveRelation::Replace), 6),
+        ] {
+            let mut next = input.clone();
+            let run = if opening { "next" } else { "current" };
+            astra_turn_types::mark_run_user_input(&mut next, run, opening);
+            if let Some(relation) = relation {
+                astra_turn_types::mark_user_turn_semantics(
+                    &mut next,
+                    UserTurnSemantics::new(relation, None),
+                );
+            }
+            state.messages.push(next);
+            assert_eq!(pre_turn_summary_spill_count(&state), expected);
+            state.messages.pop();
+        }
+        state
+            .messages
+            .push(json!({"role":"assistant","content":"done"}));
+        state
+            .messages
+            .push(json!({"role":"user","content":"continue"}));
+        for (budget, expected) in [(0, 2), (32_768, 6), (200_000, 2)] {
+            state.max_turn_input_tokens = budget;
+            assert_eq!(pre_turn_summary_spill_count(&state), expected);
+        }
     }
 
     #[tokio::test]
@@ -42074,8 +42395,7 @@ mod tests {
             0,
         );
 
-        let spill_count =
-            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
+        let spill_count = pre_turn_summary_spill_count(&state);
         let event = test_host_builder("owner", "session")
             .build()
             .apply_pre_turn_summary(
@@ -42117,8 +42437,7 @@ mod tests {
             &astra_turn_types::canonical_conversation_root(&before),
             0,
         );
-        let spill_count =
-            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
+        let spill_count = pre_turn_summary_spill_count(&state);
         assert!(spill_count > 0);
 
         assert!(
@@ -56985,7 +57304,7 @@ mod tests {
                 json!({"role": "assistant", "content": format!("previous result {i} ").repeat(12)}),
             );
         }
-        assert!(pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens) > 0);
+        assert!(pre_turn_summary_spill_count(&state) > 0);
         state.initialize_canonical_rewrite_proof(
             &state.messages.clone(),
             &astra_turn_types::canonical_conversation_root(&state.messages),

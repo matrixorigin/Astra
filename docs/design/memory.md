@@ -238,14 +238,17 @@ limits do not trip them. Explicit commands remain available.
 
 A model change on an interactive root turn can also open a fresh index.
 The already restored feedback must identify the immediately preceding turn
-of the same session and agent in a different run. Compare its model with the
-final selection for the first request, not the baseline used before routing.
+of the same session and agent in a different run. Compare the admitted offering
+IDs after routing the first request, not the baseline or a wire alias. If no
+catalog identity is available, compare the model names instead.
 The feedback provides no memory content or authorization. Each opening uses
 the current grant and project. Ordinary continuations, missing or stale checkpoints,
 recovered inputs and later rounds do not trigger another read. Headless runs,
 delegated agents, Work, manual compaction and providers that suppress optional
 context skip this read. If compaction also retrieves session working notes,
-the binder budgets both sources together for the final request.
+the binder budgets both sources together for the final request. If no complete
+working note fits, it uses the remaining space for a marked working excerpt
+when there is room for actual note text, not just its label.
 
 Opening notes share a budget of 768 source characters. Each selected note
 gets up to 96 characters first. Spend spare space on the shortest remaining

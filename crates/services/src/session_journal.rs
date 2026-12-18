@@ -13,6 +13,7 @@
 //! background tasks running on different Tokio worker threads.
 
 pub mod append;
+pub mod projection;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

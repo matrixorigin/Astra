@@ -1,4 +1,5 @@
 use crate::prompts::{CompactConfig, CompactionTier};
+use crate::turn::agentic_loop::host::{VolatileInjection, VolatileKind};
 use astra_turn_core::compression_types::{
     CompressionResult, DUPLICATE_OUTPUT_CALL_ID_FIELD, TokenBudget, artifact_result_matches_body,
     calls_have_same_identity, duplicate_output_notice, duplicate_output_reference,
@@ -34,7 +35,47 @@ pub(crate) fn prepare_conversation_summary(
     system_prompt_tokens: Option<usize>,
     sent_prefix: Option<usize>,
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
-    let keep = summary_keep_mask(messages, spill_count)?;
+    let keep = summary_keep_mask(messages, spill_count, SummaryCoverage::Semantic)?;
+    prepare_retained_summary(
+        messages,
+        keep,
+        summary,
+        schema_tokens,
+        max_tokens,
+        system_prompt_tokens,
+        sent_prefix,
+    )
+}
+
+/// The caller must persist the exact source before installing this candidate.
+pub(crate) fn prepare_archive_summary(
+    state: &crate::turn::agentic_loop::host::AgenticLoopState,
+    spill_count: usize,
+    summary: Value,
+) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
+    let keep = summary_keep_mask(&state.messages, spill_count, SummaryCoverage::ExactArchive)?;
+    prepare_retained_summary(
+        &state.messages,
+        keep,
+        summary,
+        state.pinned_tool_schema_tokens as usize,
+        state.max_turn_input_tokens,
+        crate::prompts::measured_prompt_tokens_from_manifest(
+            state.last_llm_context_manifest_trace.as_ref(),
+        ),
+        state.last_request_message_count,
+    )
+}
+
+fn prepare_retained_summary(
+    messages: &[Value],
+    keep: Vec<bool>,
+    summary: Value,
+    schema_tokens: usize,
+    max_tokens: u64,
+    system_prompt_tokens: Option<usize>,
+    sent_prefix: Option<usize>,
+) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
     let first_removed = keep.iter().position(|keep| !keep)?;
     let mut compacted = Vec::with_capacity(messages.len());
     let mut mapped_prefix = sent_prefix.map(|_| 0usize);
@@ -81,7 +122,11 @@ pub(crate) fn prepare_conversation_summary(
 /// preflight.  The mask is derived from semantic messages, but the eventual
 /// rewrite still retains the original wire messages so provider continuation
 /// metadata is never copied into the summary input or reconstructed by guess.
-fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>> {
+fn summary_keep_mask(
+    messages: &[Value],
+    spill_count: usize,
+    coverage: SummaryCoverage,
+) -> Option<Vec<bool>> {
     if spill_count == 0 || spill_count > messages.len() {
         return None;
     }
@@ -116,12 +161,20 @@ fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>
                 || authority.protected[index]
         })
         .collect();
-    if let Some(index) = unobserved_tool_result(semantic) {
+    if let Some(index) = unobserved_tool_result(semantic, coverage) {
         keep[index] = true;
     }
     close_retained_dependencies(semantic, &mut keep);
     (authority_retention(semantic, Some(&keep), None, true)?.active == authority.active)
         .then_some(keep)
+}
+
+/// Only the exact archive path requires a readable source before installing
+/// the rewrite. A semantic summary can succeed even when archiving fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryCoverage {
+    Semantic,
+    ExactArchive,
 }
 
 /// A message-count preference must not pin an oversized completed tool batch.
@@ -130,6 +183,8 @@ pub(crate) fn budgeted_summary_tail(
     messages: &[Value],
     input_budget: u64,
     preferred: usize,
+    pending: &[VolatileInjection],
+    coverage: SummaryCoverage,
 ) -> usize {
     // Zero means the model did not declare an input limit.
     let mut remaining = if input_budget == 0 {
@@ -151,12 +206,43 @@ pub(crate) fn budgeted_summary_tail(
             }
         }
     }
-    // Keep unobserved results out of the summary input. Pair adjustment
-    // expands this boundary to the start of the whole batch.
-    if let Some(index) = unobserved_tool_result(messages) {
-        keep_recent = keep_recent.max(messages.len() - index);
+    keep_recent.max(required_summary_tail(messages, pending, coverage))
+}
+
+/// Volatile retry controls are leased separately from history. A failed
+/// dispatch restores the lease, so even a reply larger than the entire tail
+/// budget must remain available verbatim on the next request. Count from the
+/// end of the actual projection, including any intervening guidance.
+pub(crate) fn required_summary_tail(
+    messages: &[Value],
+    pending: &[VolatileInjection],
+    coverage: SummaryCoverage,
+) -> usize {
+    let needs_reply = pending.iter().any(|entry| match entry.kind {
+        VolatileKind::CanonicalWorkEstablishmentRetry => true,
+        VolatileKind::OutputCapContinuation => !match &entry.payload {
+            Value::String(encoded) => is_textless_output_cap(encoded),
+            facts => textless_output_cap_facts(facts),
+        },
+        _ => false,
+    });
+    if needs_reply {
+        let reply = messages.iter().rposition(|message| {
+            message["role"] == "assistant" && !astra_turn_types::is_runtime_owned_message(message)
+        });
+        // A malformed retry without a replay target cannot authorize a rewrite.
+        return messages.len() - reply.unwrap_or(0);
     }
-    keep_recent
+    // Pair adjustment expands this boundary to the start of the whole batch.
+    unobserved_tool_result(messages, coverage).map_or(0, |index| messages.len() - index)
+}
+
+fn textless_output_cap_facts(facts: &Value) -> bool {
+    facts["schema"] == "output_cap_continuation.v1" && facts["has_partial_response"] == false
+}
+
+fn is_textless_output_cap(payload: &str) -> bool {
+    serde_json::from_str::<Value>(payload).is_ok_and(|facts| textless_output_cap_facts(&facts))
 }
 
 /// Skip work unless new evidence can move and the removable messages alone
@@ -166,9 +252,23 @@ pub(crate) fn summary_spill_count(
     preferred_keep: usize,
     minimum_cost: impl FnOnce(usize) -> usize,
 ) -> usize {
+    summary_spill_count_with_coverage(
+        messages,
+        preferred_keep,
+        SummaryCoverage::Semantic,
+        minimum_cost,
+    )
+}
+
+pub(crate) fn summary_spill_count_with_coverage(
+    messages: &[Value],
+    preferred_keep: usize,
+    coverage: SummaryCoverage,
+    minimum_cost: impl FnOnce(usize) -> usize,
+) -> usize {
     let requested = messages.len().saturating_sub(preferred_keep);
     let count = adjust_spill_boundary_for_tool_pairs(messages, requested);
-    let Some(keep) = summary_keep_mask(messages, count) else {
+    let Some(keep) = summary_keep_mask(messages, count, coverage) else {
         return 0;
     };
     let minimum = minimum_cost(count);
@@ -600,12 +700,30 @@ fn close_retained_dependencies(messages: &[Value], keep: &mut [bool]) {
 
 /// Keep an unobserved tool batch paired until the next model response.
 /// Individual result bodies remain eligible for normal bounded compaction.
-pub(crate) fn unobserved_tool_result(messages: &[Value]) -> Option<usize> {
-    // User guidance can arrive between a tool batch and the next inference.
-    // Neither that input nor runtime scaffolding acknowledges the results.
+fn unobserved_tool_result(messages: &[Value], coverage: SummaryCoverage) -> Option<usize> {
+    use astra_turn_types::ObjectiveRelation;
+
     for (index, message) in messages.iter().enumerate().rev() {
         if message["role"] == "assistant" && !astra_turn_types::is_runtime_owned_message(message) {
             break;
+        }
+        // Only the admitted opening can start a different Run; even a
+        // replacement instruction delivered as guidance is not an observation.
+        // A correction can still depend on the interrupted batch. When the
+        // asynchronous judge has not resolved the opening, require an exact
+        // recovery link before moving that evidence out of live history.
+        if astra_turn_types::run_user_input_provenance(message).is_some_and(|input| input.opening) {
+            let relation = match astra_turn_types::user_turn_semantics(message) {
+                Ok(Some(semantics)) => semantics.objective_relation,
+                Ok(None) => ObjectiveRelation::Unknown,
+                Err(_) => continue,
+            };
+            if relation == ObjectiveRelation::Replace
+                || (relation == ObjectiveRelation::Unknown
+                    && coverage == SummaryCoverage::ExactArchive)
+            {
+                break;
+            }
         }
         if message["role"] == "tool_result" || astra_turn_types::tool_result_count(message) > 0 {
             return Some(index);
@@ -687,12 +805,7 @@ fn authority_retention(
                 plan.protected[index] = true;
                 // Only a typed textless cap can have no preceding assistant.
                 // Older continuation frames still require their entire pair.
-                if kind == "output_cap_continuation"
-                    && serde_json::from_str::<Value>(&frame.payload).is_ok_and(|facts| {
-                        facts["schema"] == "output_cap_continuation.v1"
-                            && facts["has_partial_response"] == false
-                    })
-                {
+                if kind == "output_cap_continuation" && is_textless_output_cap(&frame.payload) {
                     continue;
                 }
                 if matches!(

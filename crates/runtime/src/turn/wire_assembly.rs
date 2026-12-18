@@ -1393,7 +1393,12 @@ pub(crate) struct MemoriaContext<'a> {
 }
 
 impl MemoriaContext<'_> {
-    pub async fn compact(&self, messages: &[Value], fixed_tokens: usize) -> CompactResult {
+    pub async fn compact(
+        &self,
+        messages: &[Value],
+        fixed_tokens: usize,
+        pending: &[crate::turn::agentic_loop::host::VolatileInjection],
+    ) -> CompactResult {
         let budget = crate::prompts::budget_for_model_with_metadata(
             Some(self.model_name),
             self.context_window,
@@ -1406,7 +1411,16 @@ impl MemoriaContext<'_> {
                 .saturating_sub(fixed_tokens)
                 .saturating_sub(crate::prompts::MODEL_FRAMING_TOKENS),
             tier: self.tier,
-            keep_recent_turns: budget.keep_recent_turns,
+            // Memoria expresses its retained tail in pairs of messages. Round
+            // up so an odd-sized retry/guidance suffix stays complete.
+            keep_recent_turns: budget.keep_recent_turns.max(
+                crate::turn::cloud::compaction::required_summary_tail(
+                    messages,
+                    pending,
+                    crate::turn::cloud::compaction::SummaryCoverage::Semantic,
+                )
+                .div_ceil(2),
+            ),
             fixed_tokens,
         };
         compact_with_memoria(
@@ -4182,13 +4196,13 @@ mod tests {
         assert_eq!(sealed.opaque_reasoning_bytes, 100_000);
         assert_eq!(sealed.estimated_input_tokens, plain.estimated_input_tokens);
         let result = ctx
-            .compact(&history, compaction_fixed_tokens(&fixed, &[], &[]))
+            .compact(&history, compaction_fixed_tokens(&fixed, &[], &[]), &[])
             .await;
         assert!(result.boundary.is_none());
         assert_eq!(result.messages, history);
         let large = [json!({"role":"system","content":"x".repeat(40_000)})];
         let result = ctx
-            .compact(&history, compaction_fixed_tokens(&large, &[], &[]))
+            .compact(&history, compaction_fixed_tokens(&large, &[], &[]), &[])
             .await;
         assert!(result.boundary.is_some());
         assert!(!result.messages.contains(&history[1]));

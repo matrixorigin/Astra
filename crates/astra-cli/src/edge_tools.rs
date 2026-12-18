@@ -82,6 +82,8 @@ use astra_tools::truncate_output;
 pub(crate) mod background_tasks;
 #[path = "edge_tools/fs.rs"]
 mod fs_tools;
+#[path = "edge_tools/journal_fanout.rs"]
+mod journal_fanout;
 pub(crate) use fs_tools::resolve_native_tool_path;
 #[path = "edge_tools/lsp_stdio_session.rs"]
 mod lsp_stdio_session;
@@ -854,7 +856,7 @@ pub struct BgTaskOutputSnapshot {
 #[derive(Debug, Clone)]
 struct FanoutTaskOutputProjection {
     group_id: String,
-    revision: u64,
+    live_revision: Option<u64>,
     snapshot: BgTaskOutputSnapshot,
 }
 
@@ -1406,6 +1408,7 @@ pub(crate) struct PermissionSandboxBasis {
 
 pub struct ToolExecutor {
     pub(crate) background_tasks: background_tasks::BackgroundTaskRegistry,
+    journal_results: journal_fanout::ResultCache,
     // A task may outlive a turn only when a session owner holds this registry.
     background_tasks_shared: bool,
     pub project_root: PathBuf,
@@ -1628,6 +1631,13 @@ impl ToolExecutor {
         if !self.shell_task_controls_available() {
             astra_tools::schemas::hide_shell_task_controls(&mut schemas);
         }
+        // Discovery and deferred invocation use this catalog directly.
+        if self.spawn_context.is_none() {
+            schemas.retain_mut(|schema| {
+                astra_turn_core::tool::schema::tool_schema_name(schema) != Some("agent_fanout")
+                    || (self.journal_results_bound() && Self::project_journal_results(schema))
+            });
+        }
         schemas
     }
 
@@ -1688,6 +1698,7 @@ impl ToolExecutor {
         };
         Self {
             background_tasks: self.background_tasks.clone(),
+            journal_results: self.journal_results.clone(),
             background_tasks_shared: self.background_tasks_shared,
             project_root: self.project_root.clone(),
             cloud_base: self.cloud_base.clone(),
@@ -1803,6 +1814,7 @@ impl ToolExecutor {
                     .join("bg_tasks")
                     .join(uuid::Uuid::new_v4().to_string()),
             ),
+            journal_results: Default::default(),
             background_tasks_shared: false,
             project_root: root.clone(),
             cloud_base: None,
@@ -2443,16 +2455,71 @@ impl ToolExecutor {
         })
     }
 
-    pub(crate) fn runtime_bound_tool_schemas(&self, schemas: Vec<Value>) -> Vec<Value> {
+    fn journal_results_bound(&self) -> bool {
+        self.spawn_context.is_none()
+            && !self.read_only_execution
+            && self
+                .active_session_id()
+                .is_some_and(|id| !id.trim().is_empty())
+            && self
+                .runtime_environment_tool_denial("agent_fanout", &json!({"action":"get_results"}))
+                .is_none()
+    }
+
+    // Intersect with the provided surface. A caller that withheld get_results
+    // must not acquire it merely by installing a fanout schema.
+    fn project_journal_results(schema: &mut Value) -> bool {
+        let Some(params) = schema
+            .pointer_mut("/function/parameters")
+            .and_then(Value::as_object_mut)
+        else {
+            return false;
+        };
+        let Some(properties) = params.get_mut("properties").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        if !properties.contains_key("group_id")
+            || !properties
+                .get("action")
+                .and_then(|action| action["enum"].as_array())
+                .is_some_and(|actions| actions.iter().any(|action| action == "get_results"))
+        {
+            return false;
+        }
+        properties.retain(|field, _| {
+            matches!(
+                field.as_str(),
+                "action" | "group_id" | "slot_index" | "offset" | "max_bytes"
+            )
+        });
+        properties.get_mut("action").unwrap()["enum"] = json!(["get_results"]);
+        params.insert("required".into(), json!(["action", "group_id"]));
+        astra_tools::schemas::project_action_fields(params);
+        astra_tools::schemas::project_action_discovery_summary(params, &["get_results".into()]);
+        if let Some(table) = params
+            .get_mut("x-astra-per-action-discovery-summaries")
+            .and_then(Value::as_object_mut)
+        {
+            table.retain(|action, _| action == "get_results");
+        }
+        schema["function"]["description"] = json!(
+            "Read historical fanout results for this session. Follow next_call for more output."
+        );
+        true
+    }
+
+    pub(crate) fn runtime_bound_tool_schemas(&self, mut schemas: Vec<Value>) -> Vec<Value> {
+        schemas.retain_mut(|schema| {
+            let Some(name) = astra_turn_core::tool::schema::tool_schema_name(schema) else {
+                return false;
+            };
+            self.tool_has_public_schema_runtime_binding(name)
+                && runtime_env_builtin_registry().permits_work_execution_role(name, false)
+                && (name != "agent_fanout"
+                    || self.spawn_context.is_some()
+                    || Self::project_journal_results(schema))
+        });
         schemas
-            .into_iter()
-            .filter(|schema| {
-                astra_turn_core::tool::schema::tool_schema_name(schema).is_some_and(|name| {
-                    self.tool_has_public_schema_runtime_binding(name)
-                        && runtime_env_builtin_registry().permits_work_execution_role(name, false)
-                })
-            })
-            .collect()
     }
 
     fn runtime_available_tool_schemas(&self) -> Vec<Value> {
@@ -2489,7 +2556,8 @@ impl ToolExecutor {
             if !registry.permits_work_execution_role(name, false) {
                 return false;
             }
-            return self.tool_has_runtime_binding(name);
+            return self.tool_has_runtime_binding(name)
+                || (name == "agent_fanout" && self.journal_results_bound());
         }
 
         self.cli_local_provider_schema_has_name(name) && self.tool_has_runtime_binding(name)
@@ -2667,15 +2735,13 @@ impl ToolExecutor {
         if self.tool_has_runtime_binding_for_call(name, args) {
             return None;
         }
-        // Terminal fanout evidence is durable session data, not a live
-        // spawner mutation. Admit this one read action only when the requested
-        // group is actually recoverable from the current session journal.
+        // A resumed session can read historical evidence without a spawner.
+        // Validate and resolve once at dispatch; a miss still returns the
+        // canonical binding error and cannot authorize any mutation.
         if name == "agent_fanout"
             && args.get("action").and_then(Value::as_str) == Some("get_results")
-            && let Some(group_id) = args.get("group_id").and_then(Value::as_str)
-            && self
-                .journal_fanout_task_output_snapshot(group_id, 0, 1)
-                .is_some()
+            && self.journal_results_bound()
+            && self.runtime_environment_tool_denial(name, args).is_none()
         {
             return None;
         }
@@ -2693,15 +2759,6 @@ impl ToolExecutor {
     }
 
     fn tool_admission_denial(&self, name: &str, args: &Value) -> Option<EdgeToolRun> {
-        if name == "agent_fanout"
-            && args.get("action").and_then(Value::as_str) == Some("get_results")
-            && let Some(group_id) = args.get("group_id").and_then(Value::as_str)
-            && self
-                .journal_fanout_task_output_snapshot(group_id, 0, 1)
-                .is_some()
-        {
-            return None;
-        }
         // ── Phase 1: Structural binding (no locks) ───────────────────────
         //
         // First principles: "does this tool have an executor attached?" is
@@ -3658,9 +3715,9 @@ impl ToolExecutor {
         let read_shell = async |interrupted: &mut astra_tools::detach::ForegroundWait| {
             tokio::select! {
                 biased;
-                result = background_task_output_view(self, &task_id, requested_offset, max_bytes) => Ok(result),
                 _ = interrupted.released() => Err("released"),
                 _ = tokio::time::sleep_until(deadline) => Err("timeout"),
+                result = background_task_output_view(self, &task_id, requested_offset, max_bytes) => Ok(result),
             }
         };
         let mut initial_snapshot = None;
@@ -3809,29 +3866,36 @@ impl ToolExecutor {
         match self
             .fanout_group_task_output_snapshot(task_id, offset, max_bytes)
             .await
-            .or_else(|| self.journal_fanout_task_output_snapshot(task_id, offset, max_bytes))
         {
             Some(projection) => {
-                let observation_mode = match read_mode {
-                    BgTaskOutputReadMode::Current => WorkUnitObservationMode::Current,
-                    BgTaskOutputReadMode::Historical => WorkUnitObservationMode::Historical,
+                // Journal evidence has no producer revision or live wake contract.
+                let read_mode = if projection.live_revision.is_some() {
+                    read_mode
+                } else {
+                    BgTaskOutputReadMode::Historical
                 };
-                let observation = WorkUnitObservation::new(
-                    &projection.group_id,
-                    "agent_fanout",
-                    projection.snapshot.status,
-                    projection.revision,
-                    observation_mode,
-                )
-                .expect("fanout task projections have canonical identities and revisions")
-                .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
                 let mut fields = background_task_output_result_fields(
                     &projection.group_id,
                     &projection.snapshot,
                     read_mode,
                     false,
                 );
-                observation.insert_into(&mut fields);
+                if let Some(revision) = projection.live_revision {
+                    let observation_mode = match read_mode {
+                        BgTaskOutputReadMode::Current => WorkUnitObservationMode::Current,
+                        BgTaskOutputReadMode::Historical => WorkUnitObservationMode::Historical,
+                    };
+                    let observation = WorkUnitObservation::new(
+                        &projection.group_id,
+                        "agent_fanout",
+                        projection.snapshot.status,
+                        revision,
+                        observation_mode,
+                    )
+                    .expect("fanout task projections have canonical identities and revisions")
+                    .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
+                    observation.insert_into(&mut fields);
+                }
                 fields.insert(
                     "requested_task_output_id".to_string(),
                     Value::String(task_id.to_string()),
@@ -3866,19 +3930,42 @@ impl ToolExecutor {
         offset: u64,
         max_bytes: usize,
     ) -> Option<FanoutTaskOutputProjection> {
-        let ctx = self.spawn_context.as_ref()?;
-        let group = ctx
-            .spawner
-            .list_fanout_groups()
-            .await
-            .into_iter()
-            .find(|group| {
-                group.group_id == task_id
-                    || group.slots.iter().any(|slot| {
-                        slot.agent_id.as_deref() == Some(task_id)
-                            || slot.run_id.as_deref() == Some(task_id)
-                    })
-            })?;
+        let group = if let Some(ctx) = &self.spawn_context {
+            // A rejected identity is not permission to search the journal.
+            match ctx
+                .spawner
+                .resolve_session_fanout_result(&ctx.fanout_admission, task_id)
+                .await
+                .ok()?
+            {
+                Some((_, group)) => Some(group),
+                None => {
+                    let mut aliases =
+                        ctx.spawner
+                            .list_fanout_groups()
+                            .await
+                            .into_iter()
+                            .filter(|group| {
+                                group.slots.iter().any(|slot| {
+                                    slot.agent_id.as_deref() == Some(task_id)
+                                        || slot.run_id.as_deref() == Some(task_id)
+                                })
+                            });
+                    let group = aliases.next();
+                    if aliases.next().is_some() {
+                        return None;
+                    }
+                    group
+                }
+            }
+        } else {
+            None
+        };
+        let Some(group) = group else {
+            return self
+                .journal_fanout_task_output_snapshot(task_id, offset, max_bytes)
+                .await;
+        };
         let summary = group.summary();
         let status = group.work_unit_status();
         // Estimate ~150 bytes per slot JSON entry. Cap serialized slots to avoid
@@ -3950,7 +4037,7 @@ impl ToolExecutor {
         let revision = group.revision;
         Some(FanoutTaskOutputProjection {
             group_id,
-            revision,
+            live_revision: Some(revision),
             snapshot: BgTaskOutputSnapshot {
                 kind: "agent fanout".to_string(),
                 title: Some(group.title),
@@ -3960,135 +4047,6 @@ impl ToolExecutor {
                 total_lines: total_lines as u64,
                 status,
                 output_ref: format!("agent_fanout:{}", group.group_id),
-                output_revision: None,
-                output_complete: None,
-            },
-        })
-    }
-
-    /// Recover a settled fanout after a new root turn no longer has the old
-    /// in-memory spawner binding. The journal is the durable producer record:
-    /// it contains immutable slot identity, terminal state, and any child
-    /// transcript evidence. This path is read-only and deliberately never
-    /// recreates a group or claims a live control handle.
-    fn journal_fanout_task_output_snapshot(
-        &self,
-        task_id: &str,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Option<FanoutTaskOutputProjection> {
-        let session_id = self.active_session_id()?.trim().to_string();
-        let events = astra_services::session_journal::read_journal(&session_id).ok()?;
-        let mut recovered = Vec::new();
-        let mut group_id = None;
-        let mut target_count = 0usize;
-        for event in &events {
-            if event.event_type != astra_services::session_journal::JournalEventType::AgentSpawned {
-                continue;
-            }
-            let Some(metadata) = event.metadata.as_ref() else {
-                continue;
-            };
-            let Some(fanout_slot) = metadata.get("fanout_slot") else {
-                continue;
-            };
-            let Ok(slot) = serde_json::from_value::<
-                astra_turn_core::orchestration_fanout_group::AgentFanoutSlotIdentity,
-            >(fanout_slot.clone()) else {
-                continue;
-            };
-            let Some(agent_id) = metadata.get("agent_id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(run_id) = metadata.get("run_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if slot.group_id != task_id && agent_id != task_id && run_id != task_id {
-                continue;
-            }
-            group_id = Some(slot.group_id.clone());
-            target_count = target_count.max(slot.target_count);
-            let terminal = events.iter().rev().find_map(|candidate| {
-                (candidate.event_type
-                    == astra_services::session_journal::JournalEventType::AgentTerminated)
-                    .then_some(candidate.metadata.as_ref())
-                    .flatten()
-                    .filter(|meta| meta.get("run_id").and_then(Value::as_str) == Some(run_id))
-            });
-            let result = events.iter().rev().find_map(|candidate| {
-                let item = candidate.transcript_item.as_ref()?;
-                (item.run_id == run_id
-                    && item.message.get("role").and_then(Value::as_str) == Some("assistant"))
-                .then(|| item.message.get("content").and_then(Value::as_str))
-                .flatten()
-                .filter(|content| !content.trim().is_empty())
-            });
-            recovered.push(json!({
-                "slot_index": slot.slot_index,
-                "id": slot.slot_id,
-                "agent_id": agent_id,
-                "run_id": run_id,
-                "status": terminal.and_then(|meta| meta.get("status")).and_then(Value::as_str).unwrap_or("unknown_after_resume"),
-                "terminal_reason": terminal.and_then(|meta| meta.get("finish_reason")).and_then(Value::as_str),
-                "metrics_completeness": terminal.and_then(|meta| meta.get("metrics_completeness")).and_then(Value::as_str).unwrap_or("recorded"),
-                "result": result,
-            }));
-        }
-        let group_id = group_id?;
-        recovered.sort_by_key(|slot| {
-            slot.get("slot_index")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::MAX)
-        });
-        let all_terminal = recovered.iter().all(|slot| {
-            matches!(
-                slot.get("status").and_then(Value::as_str),
-                Some("completed" | "failed" | "cancelled" | "interrupted")
-            )
-        });
-        let all_completed = recovered
-            .iter()
-            .all(|slot| slot.get("status").and_then(Value::as_str) == Some("completed"));
-        let status = if all_terminal && all_completed {
-            WorkUnitStatus::Completed
-        } else {
-            WorkUnitStatus::CompletedWithIssues
-        };
-        let mut output = json!({
-            "type": "agent_fanout_group",
-            "group_id": group_id,
-            "title": group_id,
-            "status": status.as_str(),
-            "target_count": target_count,
-            "recovered_slots": recovered,
-            "recovery": {
-                "source": "session_journal",
-                "runtime_binding_required": false,
-                "get_results_call": format!("agent_fanout(action='get_results', group_id='{group_id}')"),
-                "do_not_rerun_when_user_asks_for_results": true,
-            },
-            "hint": "Recovered from the durable session journal; this is a settled historical observation, not a live fanout control handle.",
-        });
-        astra_text_utils::credential_redaction::redact_credentials_in_json(&mut output);
-        let output = output.to_string();
-        let (chunk, end, total_bytes, total_lines) =
-            astra_text_utils::credential_redaction::redacted_output_window(
-                &output,
-                offset as usize,
-                max_bytes,
-            );
-        Some(FanoutTaskOutputProjection {
-            group_id: group_id.clone(),
-            revision: 1,
-            snapshot: BgTaskOutputSnapshot {
-                kind: "agent fanout".into(),
-                title: Some(group_id.clone()),
-                output: chunk,
-                end_offset: end as u64,
-                total_bytes: total_bytes as u64,
-                total_lines: total_lines as u64,
-                status,
-                output_ref: format!("agent_fanout:{group_id}"),
                 output_revision: None,
                 output_complete: None,
             },
@@ -5417,6 +5375,14 @@ impl ToolExecutor {
         if matches!(name, "agent" | "agent_fanout")
             && let Ok(parsed) = serde_json::from_str::<Value>(&output)
         {
+            if name == "agent_fanout"
+                && (parsed["error_kind"] == astra_core::ErrorKind::ToolBinding.as_str()
+                    || parsed["error_kind"] == astra_core::ErrorKind::Cancelled.as_str())
+            {
+                tool_result_fields
+                    .get_or_insert_with(Default::default)
+                    .insert("error_kind".into(), parsed["error_kind"].clone());
+            }
             astra_tools::execution_outcome::insert_producer_execution_fact(
                 Some(&parsed),
                 tool_result_fields.get_or_insert_with(Default::default),
@@ -6019,17 +5985,21 @@ impl ToolExecutor {
                         *source_is_error = Some(true);
                         return astra_turn_core::orchestration::agent_result_wire::render_agent_tool_admission_error("inherited model requirements cannot be bound to a CLI child delegation");
                     }
-                    if self.spawn_context.is_none()
-                        && args.get("action").and_then(Value::as_str) == Some("get_results")
-                        && let Some(group_id) = args.get("group_id").and_then(Value::as_str)
-                        && let Some(projection) =
-                            self.journal_fanout_task_output_snapshot(group_id, 0, 65_536)
-                    {
-                        projection.snapshot.output
-                    } else {
-                        let context = self.spawn_context_for_admission();
-                        agent_spawning::handle_agent_fanout_tool(args, context.as_ref()).await
-                    }
+                    let context = self.spawn_context_for_admission();
+                    agent_spawning::handle_agent_fanout_tool_with_recovery(
+                        args,
+                        context.as_ref(),
+                        &|group_id, options| Box::pin(async move {
+                            let read = self.journal_result_page(group_id, options);
+                            let Some(cancel) = cancel_token else { return read.await; };
+                            tokio::select! {
+                                result = read => result,
+                                _ = cancel.cancelled() => Some(astra_turn_core::orchestration::agent_result_wire::render_agent_tool_error_with_kind(
+                                    None, "Journal observation cancelled; child execution was not stopped", Some(astra_core::ErrorKind::Cancelled))),
+                            }
+                        }),
+                    )
+                    .await
                 }
                 // ── Consolidated session tool ──────────────────────────────
                 "session" => {
@@ -6902,6 +6872,7 @@ pub(crate) mod tests {
                 run_id: "run-1".into(),
                 agent_id: "agent-1".into(),
                 model_id: "deepseek-v4-flash".into(),
+                offering_id: None,
                 topology: astra_services::ModelRequestTopology::ServerOnly,
                 request: None,
             },
@@ -11477,6 +11448,7 @@ pub(crate) mod tests {
     mod cross_file_caller_tests;
     mod env_tests;
     mod executor_core_tests;
+    mod journal_fanout_tests;
     mod task_execution_tests;
 
     mod lsp_tests;

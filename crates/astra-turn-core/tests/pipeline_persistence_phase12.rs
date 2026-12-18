@@ -18,6 +18,7 @@ fn runtime_feedback(turn: u32) -> RuntimeFeedbackFrame {
             run_id: "run-1".into(),
             agent_id: "agent-1".into(),
             model_id: "claude-sonnet-4-6".into(),
+            offering_id: Some("offering-1".into()),
             topology: astra_services::ModelRequestTopology::ServerOnly,
             request: None,
         },
@@ -64,6 +65,10 @@ fn pipeline_feedback_event_captures_cache_metrics() {
     // Read share is measured against the complete prompt-token workload:
     // fresh prompt + cache read + cache creation = 1000 + 800 + 200.
     let persisted = event.runtime_feedback.unwrap();
+    assert_eq!(
+        persisted.identity.offering_id.as_deref(),
+        Some("offering-1")
+    );
     assert!((persisted.cache_hit_ratio().unwrap() - 0.4).abs() < 1e-9);
     assert_eq!(persisted.request_usage.unwrap().completion, 500);
 }
