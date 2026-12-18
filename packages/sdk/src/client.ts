@@ -311,6 +311,28 @@ type RunInputResponseWire = {
 
 type ChatResponseWire = RuntimeChatResponse;
 
+// The runtime projects write-only receipts and can return a provisional
+// memory_id even for accepted writes. Match its remember completion rules.
+function completedMemoryId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const receipt = value as Record<string, unknown>;
+  const { memory_id, id, status, success, skipped, error, is_active } = receipt;
+  if (
+    (status !== undefined && status !== "completed" && status !== "created" &&
+      status !== "ok" && status !== "success") ||
+    (success !== undefined && success !== true) ||
+    (skipped !== undefined && skipped !== false) ||
+    (is_active !== undefined && is_active !== true) ||
+    error != null ||
+    (memory_id !== undefined && id !== undefined && memory_id !== id)
+  ) return;
+
+  const key = memory_id === undefined ? id : memory_id;
+  if (typeof key !== "string" || !key || key === "." || key === ".." ||
+      key !== key.trim() || /\p{Cc}/u.test(key)) return;
+  return key;
+}
+
 function normalizeSession(w: SessionWire): SessionInfo {
   return {
     sessionId: w.session_id,
@@ -2283,7 +2305,25 @@ export class AstraClient {
   // ─── Memory ─────────────────────────────────────────────────────────
 
   async memoryStore(entry: MemoryEntry): Promise<{ id: string }> {
-    return this.post<{ id: string }>(PATH_MEMORY_STORE, entry);
+    const response = await this.request(PATH_MEMORY_STORE, {
+      method: "POST",
+      body: JSON.stringify(entry),
+    });
+    const receipt: unknown = await response.json().catch(() => null);
+    const id = response.status === 200 || response.status === 201
+      ? completedMemoryId(receipt)
+      : undefined;
+    if (!id) {
+      throw new AstraApiError(
+        response.status,
+        "Memory store completion is unconfirmed. Check the write before retrying.",
+        PATH_MEMORY_STORE,
+        "memory_store_unconfirmed",
+        undefined,
+        false,
+      );
+    }
+    return { id };
   }
 
   async memorySearch(query: string, topK = 10): Promise<MemorySearchResult[]> {
