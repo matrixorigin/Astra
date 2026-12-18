@@ -14640,6 +14640,7 @@ impl ServerAgenticLoopHost {
                 action_context.as_ref().map_err(|reason| *reason),
                 resolved_deferred_activations,
                 &state.skills.client_pipeline_skills,
+                &state.user_intent,
                 state.runtime_tool_executor.as_deref(),
                 executor_permission_mode,
             )
@@ -15397,6 +15398,7 @@ impl ServerAgenticLoopHost {
             Ok(action_context),
             &HashMap::new(),
             &[],
+            "",
             None,
             astra_turn_types::PermissionMode::Auto,
         )
@@ -15411,6 +15413,7 @@ impl ServerAgenticLoopHost {
         action_context: Result<&EdgeActionAdmissionContext, &str>,
         resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
         client_pipeline_skills: &[astra_turn_types::SkillCatalogIdentity],
+        current_task: &str,
         runtime_tool_executor: Option<&crate::server::runtime_tool_executor::RuntimeToolExecutor>,
         executor_permission_mode: astra_turn_types::PermissionMode,
     ) -> AdmittedToolCallOutcome {
@@ -16251,6 +16254,20 @@ impl ServerAgenticLoopHost {
                                     .collect::<Vec<_>>()
                             ),
                         );
+                    }
+                    // Carry the same default as Server execution, outside the
+                    // model arguments and only for invocations that need it.
+                    if tool_name == "skill"
+                        && !current_task.trim().is_empty()
+                        && event.get("args").is_some_and(|args| {
+                            args.get("resource_path").is_none()
+                                && args
+                                    .get("task")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|task| task.trim().is_empty())
+                        })
+                    {
+                        event.insert("skill_task".to_string(), json!(current_task));
                     }
                     if matches!(tool_name.as_str(), "bash" | "task_output") {
                         event.insert(
@@ -27438,6 +27455,7 @@ mod tests {
                 Ok(&context),
                 &HashMap::new(),
                 &[],
+                "",
                 None,
                 astra_turn_types::PermissionMode::Auto,
             )
@@ -33490,6 +33508,7 @@ mod tests {
                     state.deferred_tool_activations[0].clone(),
                 )]),
                 &[],
+                "",
                 None,
                 astra_turn_types::PermissionMode::Auto,
             )
@@ -52649,6 +52668,7 @@ mod tests {
         host.prefer_client_tool_delivery();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state
             .skills
             .client_pipeline_skills
@@ -52718,6 +52738,8 @@ mod tests {
             host.emitted_events.iter().any(|event| {
                 event.get("type").and_then(Value::as_str) == Some("tool_request")
                     && event.get("request_id").and_then(Value::as_str) == Some("call-skill")
+                    && event["skill_task"] == state.user_intent
+                    && event["args"].get("task").is_none()
             }),
             "a client-declared local skill must be delivered over the existing typed result lane"
         );
@@ -52762,6 +52784,7 @@ mod tests {
         host.executor_binding.status = ExecutorStatus::Offline;
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ListedSkillResolver));
         let tool_calls = vec![json!({
             "id": "call-skill",
@@ -52792,6 +52815,7 @@ mod tests {
         host.prefer_client_tool_delivery();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ListedSkillResolver));
         state
             .skills
@@ -52863,6 +52887,7 @@ mod tests {
             .build();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ServerSkillResolver));
         state
             .skills
@@ -52985,6 +53010,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         // Delegation restricts to bash + read_file, then the active skill narrows
         // that set further to bash only.
         state.skills.request_constraints.allowed_tools = Some(
@@ -53034,6 +53060,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible = host.visible_turn_tools(&mut state);
         let visible_names = schema_names(&visible);
 
@@ -53054,6 +53081,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible = host.visible_turn_tools(&mut state);
         let visible_names = schema_names(&visible);
 
@@ -53325,6 +53353,7 @@ mod tests {
                 .with_execution_binding_snapshot(edge_runtime_snapshot_with_platform(platform))
                 .build();
             let mut state = create_test_state();
+            state.user_intent = "review the current task".into();
             let visible_names = schema_names(&host.visible_turn_tools(&mut state));
             assert_eq!(
                 visible_names.contains("powershell"),
@@ -53343,6 +53372,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible_tools = host.visible_turn_tools(&mut state);
         let final_tools = astra_turn_core::tool_schema_prune::prune_tool_schemas(
             &visible_tools,

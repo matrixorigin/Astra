@@ -111,7 +111,7 @@ admission must agree with that contract. Numeric strings are rejected.
 
 Resident tools expose a small stable `tools[]` contract. Call them directly
 for ordinary arguments. For deferred tools or additional arguments, copy one
-or more names from the catalog into
+to eight names from the catalog into
 `tool_search`, for example `{"names":["symbols","reflect"]}` when both are
 listed. Invalid lists are rejected before dispatch. MCP names are case
 sensitive. Only an unambiguous provider-declared alias can expand a name.
@@ -119,6 +119,13 @@ sensitive. Only an unambiguous provider-declared alias can expand a name.
 The result records the selection in `names` and the canonical names in
 `resolved`. Use the contracts in `matches`. Entries in `missing`, including
 those with several candidates in `ambiguous`, grant no activation.
+
+Deliver a complete selection or leave activation unchanged. The serialized
+result fits within 16,000 bytes for a batch or 64 KiB for one requested and
+matched tool. Split a batch that exceeds the budget. If a single definition
+still cannot fit, use an available alternative or explain the limitation.
+Summarization follows JSON Schema subschemas and leaves literal data in
+`const`, `enum` and `default` intact, including keys named `description`.
 
 Selection keeps the contracts in conversation history without adding their
 schemas to later `tools[]` requests. Invoke selected tools through
@@ -385,6 +392,12 @@ visibility or granting authority; repeating a query may return the same names.
 The prompt index may omit names to fit its budget, and a current search result
 can supply the exact name or alias for activation.
 
+The registry resolves ordinary names and aliases without regard to ASCII case.
+Canonical names take precedence over aliases. Discovery selects the provider
+and the first execution loads from that provider, including MCP. A failed
+load can be retried. Refresh replaces the catalog and its cached instructions.
+Capability Source selection keys retain their own exact matching rules.
+
 When the admitted directory belongs to the client, search uses that directory
 and requires the client's declared search contract. A Server directory does not
 substitute for a missing client contract. Each durable client skill/search request carries
@@ -394,14 +407,36 @@ checks both the current catalog selector and the resolved canonical identity,
 including before an already-loaded receipt. Trusted composable steps retain their
 manifest and composition admission checks.
 
-CLI admissions keep fork-skill dispatch on the Server-owned execution. The CLI
-retains skill discovery and inline tool callbacks; it does not construct a second
-fork-skill executor or invocation ledger.
+## Skill execution
+
+An omitted or blank `task` uses the current user request on both CLI and
+Server. The client receives this fallback separately from the recorded model
+arguments. An explicit task takes precedence. Reading a resource neither
+receives the fallback nor activates the skill.
+
+For inline instructions, `allowed_tools` describes the intended workflow.
+It cannot load a schema or grant permission. A Server fork can further
+restrict the tools available to its child. Forks require an isolated executor.
+A local callback without one rejects the invocation before running hooks or
+exposing instructions. Astra never moves a local skill to a Server implicitly.
 
 When a fork executor returns an error, the shared invocation reports failure
 without inline activation or a success hook. A child may already have performed
 effects before its result transport or durable settlement fails; the error does
 not authorize repeating the work in the parent context.
+
+Only successful invocations that pass the applicable checks may activate a
+skill. The same rule governs automatic selection and explicit calls. A
+pipeline step consumes one level of depth. The earlier of the inherited
+deadline and the step timeout covers resolution and execution. A failed
+optional step lets later steps run, but the pipeline cannot claim success
+or activate its accumulated changes.
+
+MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
+a ten-second budget. A timed-out pre-invocation hook stops the skill. A
+timed-out follow-up reports a warning and preserves the execution result.
+Shell hooks discard standard output and error. Cancellation terminates the
+child and, on Unix, its process group.
 
 ## Observability
 

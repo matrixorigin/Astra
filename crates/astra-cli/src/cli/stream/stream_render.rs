@@ -6214,49 +6214,44 @@ impl CliSseEdgeHost<'_> {
                     .unwrap_or_default();
                 let activation = args.get("resource_path").is_none();
                 if let Some(resolver) = &self.skill_resolver {
-                    let mut skill_context = self
-                        .perm_manager
-                        .as_ref()
-                        .map(|manager| {
-                            let inherited = manager.runtime_permission_context().inherited;
-                            astra_runtime::turn::skill_tool::SkillContext {
-                                read_only_execution: inherited.read_only_execution
-                                    || read_only_execution,
-                                ..Default::default()
-                            }
-                        })
-                        .unwrap_or_default();
-                    skill_context.read_only_execution |= read_only_execution;
-                    skill_context.expose_local_skill_directory = true;
-                    skill_context.admitted_skill_names = request
-                        .admitted_skill_names
-                        .as_ref()
-                        .map(|names| names.iter().cloned().collect());
-                    let executed = astra_runtime::turn::skill_tool::execute_skill_inline(
+                    let skill_context = astra_runtime::turn::skill_tool::SkillContext {
+                        current_task: request.skill_task.clone(),
+                        read_only_execution: read_only_execution
+                            || self.perm_manager.as_ref().is_some_and(|manager| {
+                                manager
+                                    .runtime_permission_context()
+                                    .inherited
+                                    .read_only_execution
+                            }),
+                        expose_local_skill_directory: true,
+                        admitted_skill_names: request
+                            .admitted_skill_names
+                            .as_ref()
+                            .map(|names| names.iter().cloned().collect()),
+                        ..Default::default()
+                    };
+                    let cancel = self.effective_tool_cancel_token().unwrap_or_default();
+                    let call = astra_runtime::turn::skill_tool::execute_skill_inline(
                         resolver.as_ref(),
                         tool,
                         args,
                         &skill_context,
-                    )
-                    .await;
-                    if executed.rejected_before_execution {
-                        tool_result_fields = Some(rejected_tool_result_fields());
-                    }
-                    if !activation {
-                        tool_execution_marked_error = !executed.success;
-                        executed.output
-                    } else {
-                        let (skill_output, execution_topology, loaded) =
-                            finalize_cli_skill_execution(resolver.as_ref(), skill_name, executed);
-                        tool_execution_marked_error = !loaded;
-                        if let Some(value) = execution_topology {
-                            tool_result_fields.get_or_insert_with(Map::new).insert(
-                                "astra_skill_execution_topology".to_string(),
-                                Value::String(value),
-                            );
-                        }
-                        skill_output
-                    }
+                    );
+                    // Dropping the invocation stops its active hook. Keep
+                    // callback settlement outside this cancellation boundary.
+                    let executed = tokio::select! {
+                        biased;
+                        _ = self.edge_stop.foreground.cancelled() => None,
+                        result = cancel.run_until_cancelled(call) => result,
+                    };
+                    let result = finalize_cli_skill_execution(
+                        resolver.as_ref(),
+                        activation.then_some(skill_name),
+                        executed,
+                    );
+                    tool_execution_marked_error = result.is_error;
+                    tool_result_fields = result.metadata;
+                    result.output
                 } else {
                     tool_execution_marked_error = true;
                     "Error: skill resolver not available".to_string()
@@ -9652,33 +9647,42 @@ pub(crate) fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bo
     streaming_md::strip_xml_tags_inplace(text);
 }
 
-/// Record successful loading consistently with the server skill path.
-/// Failed executions keep their original error and do not grant topology.
+/// Only a completed activation grants topology. A resource read supplies
+/// content, and a lost receipt may leave hook effects to inspect.
 fn finalize_cli_skill_execution(
     resolver: &dyn astra_skills::traits::SkillResolver,
-    skill_name: &str,
-    executed: astra_runtime::turn::skill_tool::SkillCallResult,
-) -> (String, Option<String>, bool) {
-    let effective_success = executed
-        .verification
-        .as_ref()
-        .map(|verification| verification.all_required_passed)
-        .unwrap_or(executed.success);
-    if !effective_success {
-        return (executed.output, None, false);
+    activation: Option<&str>,
+    executed: Option<astra_runtime::turn::skill_tool::SkillCallResult>,
+) -> astra_tools::ToolResult {
+    let Some(executed) = executed else {
+        return astra_tools::cancelled_tool_result_without_receipt(
+            "Skill execution stopped. Check for partial effects before retrying.".into(),
+            true,
+        );
+    };
+    if !executed.succeeded() {
+        let mut result = astra_tools::ToolResult::error(executed.output);
+        if executed.rejected_before_execution {
+            result.metadata = Some(rejected_tool_result_fields());
+        }
+        return result;
     }
-    let topology = resolver.execution_topology(skill_name).map(|topology| {
-        match topology {
+    let Some(name) = activation else {
+        return astra_tools::ToolResult::text(executed.output);
+    };
+    let mut result =
+        astra_tools::ToolResult::text(append_skill_loaded_marker(&executed.output, name));
+    if let Some(topology) = resolver.execution_topology(name) {
+        let value = match topology {
             astra_skills::manifest::SkillExecutionTopology::Primary => "primary",
             astra_skills::manifest::SkillExecutionTopology::ParallelSubruns => "parallel_subruns",
-        }
-        .to_string()
-    });
-    (
-        append_skill_loaded_marker(&executed.output, skill_name),
-        topology,
-        true,
-    )
+        };
+        result.metadata.get_or_insert_default().insert(
+            "astra_skill_execution_topology".into(),
+            Value::String(value.into()),
+        );
+    }
+    result
 }
 
 fn append_skill_loaded_marker(result: &str, skill_name: &str) -> String {
@@ -14531,6 +14535,7 @@ mod tests {
         ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
             executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: format!("batch-session-{owner}"),
             run_id: format!("batch-run-{id}"),
@@ -15105,6 +15110,79 @@ mod tests {
         }
     }
 
+    async fn hook_proof_resolver(
+        workspace: &std::path::Path,
+        command: &str,
+    ) -> std::sync::Arc<dyn astra_skills::traits::SkillResolver> {
+        let skill_dir = workspace.join("skills/hook-proof");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), format!(
+            "---\nname: hook-proof\ndescription: Hook dispatch proof\nhooks:\n  pre_invoke:\n    - type: shell\n      command: {}\n---\nHook instructions.\n",
+            serde_json::json!(command)
+        )).unwrap();
+        let mut registry = astra_runtime::skills::registry::UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(
+            astra_skills::providers::LocalSkillProvider::with_paths(vec![workspace.join("skills")]),
+        ));
+        registry.discover_all().await.unwrap();
+        std::sync::Arc::new(astra_runtime::skills::registry::UnifiedSkillResolver::new(
+            std::sync::Arc::new(registry),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn running_skill_hook_settles_as_cancelled_when_the_client_stops() {
+        for foreground_only in [false, true] {
+            let (fixture, _) = ParallelBatchFixture::new().await;
+            let workspace = tempdir().unwrap();
+            let started = workspace.path().join("started");
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut host = fixture.host(workspace.path(), Some(&cancel));
+            let stop = if foreground_only {
+                host.edge_stop.foreground.clone()
+            } else {
+                cancel.clone()
+            };
+            host.skill_resolver = Some(
+                hook_proof_resolver(
+                    workspace.path(),
+                    &format!("touch '{}'; sleep 60", started.display()),
+                )
+                .await,
+            );
+            let mut skill = parallel_batch_request(
+                "cancel",
+                "running-skill",
+                "skill",
+                serde_json::json!({"skill_name":"hook-proof"}),
+            );
+            skill.admitted_skill_names = Some(vec!["hook-proof".into()]);
+            host.on_server_tool_surface_admission(&skill).unwrap();
+
+            let mut execution = Box::pin(host.execute_tools_batch(vec![skill]));
+            tokio::select! {
+                results = &mut execution => panic!("hook returned before cancellation: {}", results[0].output),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("hook never started"),
+                _ = async {
+                    while !started.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => stop.cancel(),
+            }
+            let results = tokio::time::timeout(std::time::Duration::from_secs(3), execution)
+                .await
+                .expect("skill waited for its hook timeout after cancellation");
+            assert_eq!(results[0].status, "cancelled", "{}", results[0].output);
+            let fields = results[0].tool_result_fields.as_ref().unwrap();
+            assert_eq!(fields["side_effects_maybe"], true);
+            assert_eq!(fields["next_action"], "inspect_effects_before_retry");
+            assert!(!fields.contains_key("astra_skill_execution_topology"));
+            assert!(!results[0].output.contains("<skill-loaded"));
+        }
+    }
+
     #[serial_test::serial]
     #[tokio::test]
     async fn callback_cancellation_prevents_pending_skill_hooks() {
@@ -15116,19 +15194,7 @@ mod tests {
                 "read before cancellation",
             )
             .unwrap();
-            let skill_dir = workspace.path().join("skills/hook-proof");
-            std::fs::create_dir_all(&skill_dir).unwrap();
             let marker = workspace.path().join("hook-ran");
-            std::fs::write(skill_dir.join("SKILL.md"), format!(
-                "---\nname: hook-proof\ndescription: Hook dispatch proof\nhooks:\n  pre_invoke:\n    - type: shell\n      command: \"touch '{}'\"\n---\nHook instructions.\n", marker.display()
-            )).unwrap();
-            let mut registry = astra_runtime::skills::registry::UnifiedSkillRegistry::new();
-            registry.add_provider(Box::new(
-                astra_skills::providers::LocalSkillProvider::with_paths(vec![
-                    workspace.path().join("skills"),
-                ]),
-            ));
-            registry.discover_all().await.unwrap();
             let cancel = tokio_util::sync::CancellationToken::new();
             let callback_cancel = cancel.clone();
             Mock::given(method("POST"))
@@ -15143,11 +15209,10 @@ mod tests {
                 .mount(&fixture.callbacks)
                 .await;
             let mut host = fixture.host(workspace.path(), Some(&cancel));
-            host.skill_resolver = Some(std::sync::Arc::new(
-                astra_runtime::skills::registry::UnifiedSkillResolver::new(std::sync::Arc::new(
-                    registry,
-                )),
-            ));
+            host.skill_resolver = Some(
+                hook_proof_resolver(workspace.path(), &format!("touch '{}'", marker.display()))
+                    .await,
+            );
             let read = parallel_batch_request(
                 "cancel",
                 "first-read",
@@ -16428,6 +16493,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
@@ -16445,6 +16511,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "child-run".to_string(),
@@ -16505,6 +16572,7 @@ mod tests {
                 .execute_tools_batch(vec![ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: run_id.into(),
@@ -16551,6 +16619,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
                 executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "test-session".into(),
                 run_id: "child-run".into(),
@@ -16665,6 +16734,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
                 executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "test-session".to_string(),
                 run_id: "test-run".to_string(),
@@ -16725,7 +16795,7 @@ mod tests {
             },
         );
         let results = host.execute_tools_batch(vec![ToolBatchRequest {
-            work_attribution: None, admitted_skill_names: None, executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
+            work_attribution: None, admitted_skill_names: None, skill_task: None, executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "test-session".into(), run_id: "test-run".into(),
             turn_chain_id: "test-chain".into(), request_id: "observation-1".into(),
             read_only_execution: true, execution_timeout_ms: 60_000,
@@ -16835,6 +16905,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: "test-run".into(),
@@ -16852,6 +16923,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: "test-run".into(),
@@ -19341,6 +19413,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
                 executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "session".into(),
                 run_id: "run".into(),
@@ -22037,6 +22110,7 @@ mod tests {
                 ("skill-scope-run".into(), "skill-scope-chain".into())
             };
             request.admitted_skill_names = scope;
+            request.skill_task = Some(format!("current task for {id}"));
             host.on_server_tool_surface_admission(&request).unwrap();
             let mut settled = host.execute_tools_batch(vec![request.clone()]).await;
             let result = settled.pop().unwrap();
@@ -22069,8 +22143,12 @@ mod tests {
                     Some(astra_services::session_journal::ToolCallDisposition::Executed),
                 );
             }
+            if matches!(id, "load" | "child-load") {
+                assert!(result.output.contains(&format!("current task for {id}")));
+            }
             if id == "repeat" {
                 assert!(result.output.contains("a different review"));
+                assert!(!result.output.contains("current task for"));
             }
             if !succeeds {
                 assert!(!result.output.contains("<skill-loaded"));
@@ -22195,39 +22273,26 @@ mod tests {
             }
         }
 
-        let (output, topology, loaded) = finalize_cli_skill_execution(
-            &ParallelResolver,
-            "parallel-review",
-            astra_runtime::turn::skill_tool::SkillCallResult {
-                rejected_before_execution: false,
-                output: "execution completed but verification failed".to_string(),
-                success: true,
-                activation: None,
-                verification: Some(astra_runtime::turn::skill_tool::SkillVerificationOutcome {
-                    all_required_passed: false,
+        for succeeded_before_verification in [false, true] {
+            let result = finalize_cli_skill_execution(
+                &ParallelResolver,
+                Some("parallel-review"),
+                Some(astra_runtime::turn::skill_tool::SkillCallResult {
+                    rejected_before_execution: false,
+                    output: "partial evidence".into(),
+                    success: succeeded_before_verification,
+                    activation: None,
+                    verification: succeeded_before_verification.then_some(
+                        astra_runtime::turn::skill_tool::SkillVerificationOutcome {
+                            all_required_passed: false,
+                        },
+                    ),
                 }),
-            },
-        );
-
-        assert_eq!(output, "execution completed but verification failed");
-        assert!(!loaded);
-        assert_eq!(topology, None);
-        assert!(!output.contains("<skill-loaded"));
-
-        let (output, topology, loaded) = finalize_cli_skill_execution(
-            &ParallelResolver,
-            "parallel-review",
-            astra_runtime::turn::skill_tool::SkillCallResult {
-                rejected_before_execution: false,
-                output: "input validation failed".to_string(),
-                success: false,
-                activation: None,
-                verification: None,
-            },
-        );
-        assert_eq!(output, "input validation failed");
-        assert!(!loaded);
-        assert_eq!(topology, None);
+            );
+            assert_eq!(result.output, "partial evidence");
+            assert!(result.is_error);
+            assert!(result.metadata.is_none());
+        }
     }
 
     fn provider_round_feedback_event(
@@ -22917,6 +22982,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
@@ -22939,6 +23005,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
                     executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
@@ -23043,6 +23110,7 @@ mod tests {
         let request = |request_id: &str, tool: &str, args: serde_json::Value| ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
             executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "test-session".to_string(),
             run_id: "test-run".to_string(),
@@ -23450,6 +23518,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
                 executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "cache-session".into(),
                 run_id: "cache-root".into(),

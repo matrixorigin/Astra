@@ -4158,8 +4158,7 @@ fn apply_capability_source_skill_policy(
     apply_normalized_skill_allowlist(resolver, request_constraints)
 }
 
-/// Build a server-side skill executor that supports both Inline and Fork
-/// execution contexts via [`SkillExecutionRouter`].
+/// Only isolated skills need a Server-owned executor.
 fn build_server_skill_executor(
     run_engine: &RunEngine,
     completion_checks: astra_turn_types::StopHookObligations,
@@ -4207,7 +4206,7 @@ fn build_server_skill_executor(
     >,
 ) -> Option<Arc<dyn crate::skills::traits::SkillExecutor>> {
     use crate::server::server_skill_subrun::ServerSkillSubRunExecutor;
-    use astra_skills::executor::isolated::{IsolatedSkillExecutor, SkillExecutionRouter};
+    use astra_skills::executor::IsolatedSkillExecutor;
 
     let mut subrun_executor = ServerSkillSubRunExecutor::new(
         matrixone.clone(),
@@ -4274,10 +4273,9 @@ fn build_server_skill_executor(
         subrun_executor = subrun_executor.with_harness_sink(Some(sink.clone()));
     }
 
-    let isolated = Arc::new(IsolatedSkillExecutor::new(Arc::new(subrun_executor)));
-
-    let router = SkillExecutionRouter::new(Some(isolated));
-    Some(Arc::new(router))
+    Some(Arc::new(IsolatedSkillExecutor::new(Arc::new(
+        subrun_executor,
+    ))))
 }
 
 fn build_runtime_turn_diagnostics_event(

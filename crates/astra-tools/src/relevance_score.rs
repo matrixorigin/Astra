@@ -9,6 +9,9 @@
 pub trait Scoreable {
     fn score_name(&self) -> &str;
     fn score_description(&self) -> &str;
+    fn score_aliases(&self) -> &[String] {
+        &[]
+    }
     fn score_extra(&self) -> Option<&str> {
         None
     }
@@ -37,7 +40,12 @@ pub fn relevance_score(item: &dyn Scoreable, query_terms: &[&str]) -> usize {
     let mut score = 0usize;
 
     for term in query_terms {
-        if name_lower == *term {
+        if name_lower == *term
+            || item
+                .score_aliases()
+                .iter()
+                .any(|alias| alias.trim().eq_ignore_ascii_case(term))
+        {
             score += 20;
         } else if name_lower.contains(term) {
             score += 10;

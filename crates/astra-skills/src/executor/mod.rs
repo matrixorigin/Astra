@@ -1,9 +1,5 @@
-//! Skill execution modules.
+//! Isolated skills execute through the Server's sub-run provider.
+//! The shared turn implementation renders inline instructions.
 
-pub mod inline;
 pub mod isolated;
-
-pub use inline::InlineSkillExecutor;
-pub use isolated::{
-    IsolatedSkillExecutor, SkillExecutionRouter, SkillSubRunExecutor, SubRunResult,
-};
+pub use isolated::{IsolatedSkillExecutor, SkillSubRunExecutor, SubRunResult};

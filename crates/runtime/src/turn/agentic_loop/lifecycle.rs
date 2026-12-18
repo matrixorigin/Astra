@@ -915,12 +915,7 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
         &skill_ctx,
     )
     .await;
-    let verified = result
-        .verification
-        .as_ref()
-        .map(|outcome| outcome.all_required_passed)
-        .unwrap_or(true);
-    if !result.success || !verified {
+    if !result.succeeded() {
         state
             .skills
             .execution
