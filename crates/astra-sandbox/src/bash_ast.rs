@@ -2749,7 +2749,12 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
                 _ => {}
             }
         }
-        if let LauncherResolution::Dispatch(index) = resolve_transparent_launcher(&words, 0) {
+        let launcher = resolve_transparent_launcher(&words, 0);
+        if matches!(launcher, LauncherResolution::Ambiguous) {
+            // A dynamic command name can resolve to a directory-changing builtin.
+            ctx.directory_changed = true;
+        }
+        if let LauncherResolution::Dispatch(index) = launcher {
             if words[..index]
                 .iter()
                 .filter_map(CommandWord::literal)
@@ -2766,7 +2771,7 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
                 .map(command_basename);
             if matches!(
                 executable.as_deref(),
-                None | Some("cd" | "pushd" | "popd" | "eval" | "." | "source")
+                Some("cd" | "pushd" | "popd" | "eval" | "." | "source")
             ) {
                 ctx.directory_changed = true;
             }
@@ -2795,6 +2800,7 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
             }
         }
     } else if node.has_error() {
+        ctx.directory_changed = true;
         ctx.push(CommandRisk::RemoteCodeExecution);
     }
 }

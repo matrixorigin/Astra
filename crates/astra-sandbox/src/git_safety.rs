@@ -637,6 +637,8 @@ EOF
             "echo \"$(pwd)\"; git -C .. worktree remove other/../active".into(),
             "cd .. && rm -rf active".into(),
             "cd \"$dir\" && rm -rf active".into(),
+            "\"$move\" .. && rm -r active".into(),
+            "find . -execdir rm -r active \\;".into(),
             "env -C .. rm -rf active".into(),
             format!(
                 "git -C '{}' worktree remove -f .worktrees/active",
