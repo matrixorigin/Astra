@@ -366,6 +366,24 @@ describe("AstraClient — Runs", () => {
     expect(result.fallbackPolicy).toBe("disabled");
   });
 
+  test.each([null, false, "0", -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "getRunStatus rejects an invalid event count (%j)",
+    async events_count => {
+      globalThis.fetch = mockFetch(200, { run_id: "r1", status: "completed", events_count });
+      await expect(createClient().getRunStatus("r1")).rejects.toThrow("Invalid Run event watermark");
+    },
+  );
+
+  test("listRuns rejects malformed event counts after a valid empty run", async () => {
+    const empty = { run_id: "r1", session_id: "s1", status: "completed", events_count: 0 };
+    globalThis.fetch = mockFetch(200, { runs: [empty], limit: 10 });
+    expect((await createClient().listRuns()).runs[0].eventsCount).toBe(0);
+    globalThis.fetch = mockFetch(200, {
+      runs: [empty, { ...empty, run_id: "r2", events_count: [] }], limit: 10,
+    });
+    await expect(createClient().listRuns()).rejects.toThrow("Invalid Run event watermark");
+  });
+
   test("getRunStatus normalizes blocked execution-boundary state", async () => {
     globalThis.fetch = mockFetch(200, {
       run_id: "r-blocked",

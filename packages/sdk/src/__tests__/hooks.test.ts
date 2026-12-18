@@ -1292,6 +1292,32 @@ describe("useAstraRun", () => {
     expect(result.current.status).toBe("running");
   });
 
+  test("a null terminal watermark cannot stop polling before the final replay", async () => {
+    const run = { run_id: "run-1", session_id: "s1", status: "completed" };
+    const event = { type: "text_delta", index: 0, content: "final answer" };
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected extra poll"))
+      .mockResolvedValueOnce(Response.json({ ...run, events_count: null }))
+      .mockResolvedValueOnce(Response.json({ ...run, events_count: 1 }))
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify(event)}\n\nid: 1\ndata: [DONE]\n\n`));
+    const client = new AstraClient({ baseUrl: "https://example.test" });
+    const { result, unmount } = renderHook(() => useAstraRun({ client, runId: "run-1" }));
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(result.current.status).toBeNull();
+      expect(result.current.error).toMatchObject({ message: "Invalid Run event watermark" });
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(String(fetch.mock.calls[2][0])).toContain("last_index=0");
+      expect(result.current.events).toEqual([event]);
+      expect(result.current.status).toBe("completed");
+      expect(result.current.error).toBeNull();
+    } finally {
+      unmount();
+      fetch.mockRestore();
+    }
+  });
+
   test("uses durable indexes and stops automatically after the final replay", async () => {
     const { client, getRunStatusMock, getRunEventReplayMock } = createMockClient();
     getRunStatusMock

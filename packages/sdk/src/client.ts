@@ -318,6 +318,10 @@ function normalizeSession(w: SessionWire): SessionInfo {
 }
 
 function normalizeRunStatus(w: RunStatusWire): RunStatus {
+  // Coercing null or false to zero can end polling before the final replay.
+  if (!Number.isSafeInteger(w.events_count) || w.events_count < 0) {
+    throw new Error("Invalid Run event watermark");
+  }
   return {
     artifactPublication: w.artifact_publication,
     explainRequested: w.explain_requested === true,
@@ -327,7 +331,7 @@ function normalizeRunStatus(w: RunStatusWire): RunStatus {
     rootRunId: w.root_run_id ?? w.run_id,
     depth: Number.isSafeInteger(w.depth) && Number(w.depth) >= 0 ? Number(w.depth) : 0,
     status: w.status as RunStatus["status"],
-    eventsCount: Number(w.events_count),
+    eventsCount: w.events_count,
     waitingFor: w.waiting_for ?? undefined,
     workspace: w.workspace,
     executor: w.executor,
