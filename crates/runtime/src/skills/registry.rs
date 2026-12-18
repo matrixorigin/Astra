@@ -15,10 +15,10 @@ use super::traits::{ResolvedSkill, SkillError, SkillProvider, SkillToolInfo};
 
 // ── Cached skill entry ───────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
 struct CachedSkill {
     manifest: SkillManifest,
-    loaded: Option<LoadedSkill>,
+    provider: Arc<dyn SkillProvider>,
+    loaded: tokio::sync::OnceCell<LoadedSkill>,
 }
 
 /// One provider that could not participate in a discovery pass.
@@ -62,8 +62,8 @@ fn default_metadata_budget() -> u32 {
 
 /// Aggregates skills from multiple providers with priority-ordered resolution.
 pub struct UnifiedSkillRegistry {
-    providers: Vec<Box<dyn SkillProvider>>,
-    cache: RwLock<HashMap<String, CachedSkill>>,
+    providers: Vec<Arc<dyn SkillProvider>>,
+    cache: RwLock<HashMap<String, Arc<CachedSkill>>>,
     conditional_skills: RwLock<Vec<SkillManifest>>,
     conditional_tracker: RwLock<ConditionalSkillTracker>,
     /// Token budget for metadata.
@@ -76,7 +76,7 @@ impl UnifiedSkillRegistry {
     pub fn new() -> Self {
         let mcp = Arc::new(McpSkillProvider::new());
         Self {
-            providers: Vec::new(),
+            providers: vec![mcp.clone()],
             cache: RwLock::new(HashMap::new()),
             conditional_skills: RwLock::new(Vec::new()),
             conditional_tracker: RwLock::new(ConditionalSkillTracker::new()),
@@ -92,7 +92,7 @@ impl UnifiedSkillRegistry {
 
     /// Add a skill provider.
     pub fn add_provider(&mut self, provider: Box<dyn SkillProvider>) {
-        self.providers.push(provider);
+        self.providers.push(provider.into());
     }
 
     /// Priority order for source kinds (lower = higher priority).
@@ -139,7 +139,7 @@ impl UnifiedSkillRegistry {
         &self,
         include_external: bool,
     ) -> Result<SkillDiscoveryReport, SkillError> {
-        let mut all_manifests: Vec<SkillManifest> = Vec::new();
+        let mut all_manifests = Vec::new();
         let mut failures = Vec::new();
 
         for provider in &self.providers {
@@ -150,7 +150,9 @@ impl UnifiedSkillRegistry {
                 continue;
             }
             match provider.discover().await {
-                Ok(manifests) => all_manifests.extend(manifests),
+                Ok(manifests) => {
+                    all_manifests.extend(manifests.into_iter().map(|manifest| (manifest, provider)))
+                }
                 Err(error) => failures.push(SkillDiscoveryFailure {
                     source,
                     message: error.to_string(),
@@ -158,19 +160,8 @@ impl UnifiedSkillRegistry {
             }
         }
 
-        // Include MCP skills from the shared provider.
-        if include_external {
-            match self.mcp_provider.discover().await {
-                Ok(manifests) => all_manifests.extend(manifests),
-                Err(error) => failures.push(SkillDiscoveryFailure {
-                    source: SkillSourceKind::Mcp,
-                    message: error.to_string(),
-                }),
-            }
-        }
-
         // Stable source priority determines collision resolution and budget order.
-        all_manifests.sort_by_key(|m| Self::source_priority(&m.source));
+        all_manifests.sort_by_key(|(manifest, _)| Self::source_priority(&manifest.source));
 
         let mut cache = self
             .cache
@@ -193,58 +184,35 @@ impl UnifiedSkillRegistry {
 
         let mut registered = Vec::new();
         let mut total_tokens: u32 = 0;
-        // Track alias→owner for collision detection.
-        let mut alias_owners: HashMap<String, String> = HashMap::new();
-
-        for manifest in all_manifests {
-            let mut manifest = manifest;
+        // Resolve canonical names before aliases, including names from later
+        // providers. An alias must never shadow another advertised identity.
+        let mut names = HashSet::new();
+        let mut selected = Vec::new();
+        for (manifest, provider) in all_manifests {
             let tokens = manifest.metadata_tokens();
-            if total_tokens + tokens > self.metadata_budget {
-                eprintln!(
-                    "  ⚠ Metadata budget exceeded, skipping skill '{}'",
-                    manifest.name
-                );
+            if tokens > self.metadata_budget - total_tokens {
                 continue;
             }
-
-            // First occurrence wins (higher priority sources sorted first)
-            if cache.contains_key(&manifest.name) {
-                continue;
+            if names.insert(manifest.name.to_ascii_lowercase()) {
+                total_tokens += tokens;
+                selected.push((manifest, provider));
             }
-
-            // Check for alias collisions with other skills' names or aliases.
-            // Remove conflicting aliases so they can't be resolved.
-            let mut clean_aliases = Vec::new();
-            for alias in &manifest.aliases {
-                if cache.contains_key(alias) {
-                    eprintln!(
-                        "  ⚠ Skill '{}': alias '{}' conflicts with existing skill name — ignored",
-                        manifest.name, alias
-                    );
-                } else if let Some(owner) = alias_owners.get(alias) {
-                    eprintln!(
-                        "  ⚠ Skill '{}': alias '{}' conflicts with skill '{}' — ignored",
-                        manifest.name, alias, owner
-                    );
-                } else {
-                    alias_owners.insert(alias.clone(), manifest.name.clone());
-                    clean_aliases.push(alias.clone());
-                }
-            }
-            manifest.aliases = clean_aliases;
-
+        }
+        for (mut manifest, provider) in selected {
+            manifest.aliases.retain(|alias| {
+                !alias.trim().is_empty() && names.insert(alias.trim().to_ascii_lowercase())
+            });
             if manifest.is_conditional() {
                 conditional.push(manifest.clone());
             }
-
             registered.push(manifest.name.clone());
-            total_tokens += tokens;
             cache.insert(
-                manifest.name.clone(),
-                CachedSkill {
+                manifest.name.to_ascii_lowercase(),
+                Arc::new(CachedSkill {
                     manifest,
-                    loaded: None,
-                },
+                    provider: provider.clone(),
+                    loaded: tokio::sync::OnceCell::new(),
+                }),
             );
         }
 
@@ -254,71 +222,55 @@ impl UnifiedSkillRegistry {
         })
     }
 
-    /// Load a skill's full content by name.
+    fn lookup(&self, name: &str) -> Option<Arc<CachedSkill>> {
+        let name = name.trim();
+        let cache = self.cache.read().ok()?;
+        cache
+            .get(&name.to_ascii_lowercase())
+            .or_else(|| {
+                cache.values().find(|entry| {
+                    entry
+                        .manifest
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.trim().eq_ignore_ascii_case(name))
+                })
+            })
+            .cloned()
+    }
+
+    /// Resolve through the same provider that won discovery. A failed load is
+    /// retryable. Rediscovery replaces the entry, so an in-flight load cannot
+    /// repopulate a removed skill or overwrite a new provider's instructions.
     pub async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
-        // Check if already loaded in cache
-        {
-            let cache = self
-                .cache
-                .read()
-                .map_err(|e| SkillError::Internal(format!("cache lock poisoned: {e}")))?;
-            if let Some(entry) = cache.get(name) {
-                if let Some(ref loaded) = entry.loaded {
-                    return Ok(loaded.clone());
+        let entry = self
+            .lookup(name)
+            .ok_or_else(|| SkillError::NotFound(format!("unknown skill: {name}")))?;
+        let loaded = entry
+            .loaded
+            .get_or_try_init(|| async {
+                let mut skill = entry.provider.load(&entry.manifest.name).await?;
+                if skill.manifest.name != entry.manifest.name
+                    || skill.manifest.source != entry.manifest.source
+                {
+                    return Err(SkillError::LoadFailed(format!(
+                        "Skill '{}' changed since discovery. Refresh the catalog.",
+                        entry.manifest.name
+                    )));
                 }
-            }
-        }
-
-        // Try each provider, then the shared MCP provider.
-        let all_sources: Vec<&dyn SkillProvider> = self
-            .providers
-            .iter()
-            .map(|p| p.as_ref())
-            .chain(std::iter::once(
-                self.mcp_provider.as_ref() as &dyn SkillProvider
-            ))
-            .collect();
-
-        for provider in all_sources {
-            match provider.load(name).await {
-                Ok(loaded) => {
-                    let mut cache = self
-                        .cache
-                        .write()
-                        .map_err(|e| SkillError::Internal(format!("cache lock poisoned: {e}")))?;
-                    cache.insert(
-                        name.to_string(),
-                        CachedSkill {
-                            manifest: loaded.manifest.clone(),
-                            loaded: Some(loaded.clone()),
-                        },
-                    );
-                    return Ok(loaded);
-                }
-                Err(SkillError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-
-        Err(SkillError::NotFound(format!("unknown skill: {name}")))
+                skill.manifest.aliases.clone_from(&entry.manifest.aliases);
+                Ok(skill)
+            })
+            .await?;
+        Ok(loaded.clone())
     }
 
-    /// Get the manifest for a skill (metadata only, no instructions).
     pub fn get_manifest(&self, name: &str) -> Option<SkillManifest> {
-        self.cache
-            .read()
-            .ok()?
-            .get(name)
-            .map(|e| e.manifest.clone())
+        Some(self.lookup(name)?.manifest.clone())
     }
 
-    /// Get the fully loaded skill (manifest + instructions + resources).
     pub fn get_loaded_skill(&self, name: &str) -> Option<LoadedSkill> {
-        self.cache
-            .read()
-            .ok()?
-            .get(name)
-            .and_then(|e| e.loaded.clone())
+        self.lookup(name)?.loaded.get().cloned()
     }
 
     /// List all available skill manifests.
@@ -333,7 +285,7 @@ impl UnifiedSkillRegistry {
     pub fn skill_names(&self) -> Vec<String> {
         self.cache
             .read()
-            .map(|c| c.keys().cloned().collect())
+            .map(|c| c.values().map(|e| e.manifest.name.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -373,22 +325,17 @@ impl UnifiedSkillRegistry {
 
     /// Check if a conditional skill has been activated.
     pub fn is_skill_activated(&self, name: &str) -> bool {
-        // Unconditional skills are always "activated"
-        let cache = match self.cache.read() {
-            Ok(c) => c,
-            Err(_) => return false,
+        let Some(entry) = self.lookup(name) else {
+            return false;
         };
-        if let Some(entry) = cache.get(name) {
-            if !entry.manifest.is_conditional() {
-                return true;
-            }
+        if !entry.manifest.is_conditional() {
+            return true;
         }
-
         let tracker = match self.conditional_tracker.read() {
             Ok(t) => t,
             Err(_) => return false,
         };
-        tracker.is_activated(name)
+        tracker.is_activated(&entry.manifest.name)
     }
 
     // ── MCP skill lifecycle ──────────────────────────────────────────────
@@ -480,70 +427,33 @@ impl UnifiedSkillResolver {
     }
 }
 
+#[async_trait::async_trait]
 impl super::traits::SkillResolver for UnifiedSkillResolver {
     fn resolve(&self, name: &str) -> Result<ResolvedSkill, SkillError> {
-        let registry = self.registry.clone();
-        let name = name.to_string();
-
-        // Try cache first (synchronous — no runtime needed)
-        let mut canonical_name = name.clone();
-        if let Ok(cache) = registry.cache.read() {
-            // Direct name match
-            if let Some(entry) = cache.get(&name) {
-                if let Some(ref loaded) = entry.loaded {
-                    return Ok(Self::loaded_to_resolved(loaded));
-                }
-            }
-            // Alias match — check all cached entries
-            for entry in cache.values() {
-                if entry.manifest.aliases.iter().any(|a| a == &name) {
-                    if let Some(ref loaded) = entry.loaded {
-                        return Ok(Self::loaded_to_resolved(loaded));
-                    }
-                    // Found the canonical name for this alias — use it for provider load
-                    canonical_name = entry.manifest.name.clone();
-                }
-            }
+        if let Some(loaded) = self.registry.get_loaded_skill(name) {
+            return Ok(Self::loaded_to_resolved(&loaded));
         }
 
-        // Cache miss — load from providers using canonical name (not alias).
-        let handle = tokio::runtime::Handle::current();
-        let do_load = || {
-            handle.block_on(async {
-                for provider in &registry.providers {
-                    match provider.load(&canonical_name).await {
-                        Ok(loaded) => {
-                            if let Ok(mut cache) = registry.cache.write() {
-                                cache.insert(
-                                    canonical_name.clone(),
-                                    CachedSkill {
-                                        manifest: loaded.manifest.clone(),
-                                        loaded: Some(loaded.clone()),
-                                    },
-                                );
-                            }
-                            return Ok(loaded);
-                        }
-                        Err(SkillError::NotFound(_)) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(SkillError::NotFound(format!(
-                    "unknown skill: {canonical_name}"
-                )))
-            })
-        };
-        let result = match handle.runtime_flavor() {
-            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(do_load),
+        // Synchronous callers share the same lazy load as model execution.
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| SkillError::Internal("skill loading requires an async runtime".into()))?;
+        let load = || handle.block_on(self.resolve_for_execution(name));
+        match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(load),
             _ => std::thread::scope(|scope| {
                 scope
-                    .spawn(do_load)
+                    .spawn(load)
                     .join()
                     .map_err(|_| SkillError::Internal("provider load thread panicked".into()))?
             }),
-        };
+        }
+    }
 
-        result.map(|loaded| Self::loaded_to_resolved(&loaded))
+    async fn resolve_for_execution(&self, name: &str) -> Result<ResolvedSkill, SkillError> {
+        self.registry
+            .load(name)
+            .await
+            .map(|skill| Self::loaded_to_resolved(&skill))
     }
 
     fn available_skills(&self) -> Vec<SkillToolInfo> {
@@ -582,33 +492,14 @@ impl super::traits::SkillResolver for UnifiedSkillResolver {
     }
 
     fn execution_catalog_contains(&self, name: &str) -> bool {
-        let lookup = name.trim();
-        !lookup.is_empty()
-            && self.registry.all_manifests().into_iter().any(|manifest| {
-                let active =
-                    !manifest.is_conditional() || self.registry.is_skill_activated(&manifest.name);
-                active
-                    && (manifest.name.trim().eq_ignore_ascii_case(lookup)
-                        || manifest
-                            .aliases
-                            .iter()
-                            .any(|alias| alias.trim().eq_ignore_ascii_case(lookup)))
-            })
+        self.registry.is_skill_activated(name)
     }
 
     fn execution_topology(
         &self,
         name: &str,
     ) -> Option<astra_skills::manifest::SkillExecutionTopology> {
-        let lookup = name.trim().to_ascii_lowercase();
-        let manifest = self.registry.all_manifests().into_iter().find(|manifest| {
-            manifest.name.trim().eq_ignore_ascii_case(&lookup)
-                || manifest
-                    .aliases
-                    .iter()
-                    .any(|alias| alias.trim().eq_ignore_ascii_case(&lookup))
-        })?;
-        manifest.execution_topology()
+        self.registry.lookup(name)?.manifest.execution_topology()
     }
 }
 
@@ -814,9 +705,7 @@ mod tests {
                 "Lazy instructions.".into(),
             )],
         }));
-        // Discover (populates manifest cache) but do NOT call load().
-        // This means the loaded field is None — the resolver must call
-        // provider.load() via block_in_place + block_on.
+        // A synchronous caller can also be the first to request this skill.
         registry.discover_all().await.unwrap();
 
         let resolver = UnifiedSkillResolver::new(Arc::new(registry));
@@ -824,61 +713,54 @@ mod tests {
         assert_eq!(resolved.instructions, "Lazy instructions.");
     }
 
-    /// Provider whose load() uses a genuine async yield point.
-    /// Before the fix, now_or_never() would return None and skip this provider.
-    struct AsyncYieldProvider {
-        skills: Vec<(SkillManifest, String)>,
-    }
-
-    #[async_trait]
-    impl SkillProvider for AsyncYieldProvider {
-        fn source_kind(&self) -> SkillSourceKind {
-            SkillSourceKind::Database
-        }
-        async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError> {
-            Ok(self.skills.iter().map(|(m, _)| m.clone()).collect())
-        }
-        async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
-            // Genuine async yield — this would cause now_or_never() to return None
-            tokio::task::yield_now().await;
-            self.skills
-                .iter()
-                .find(|(m, _)| m.name == name)
-                .map(|(m, instr)| LoadedSkill {
-                    manifest: m.clone(),
-                    instructions: instr.clone(),
-                    instruction_tokens: estimate_text_tokens(instr),
-                    resources: None,
-                    skill_dir: None,
-                })
-                .ok_or_else(|| SkillError::NotFound(format!("not found: {name}")))
-        }
-        async fn refresh(&self) -> Result<(), SkillError> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
-    async fn resolver_handles_async_provider_load() {
+    async fn concurrent_aliases_share_a_cold_load_and_failures_remain_retryable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Provider(StubProvider, Arc<AtomicUsize>);
+        #[async_trait]
+        impl SkillProvider for Provider {
+            fn source_kind(&self) -> SkillSourceKind {
+                SkillSourceKind::Database
+            }
+            async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError> {
+                self.0.discover().await
+            }
+            async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
+                let count = self.1.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+                if count == 0 {
+                    return Err(SkillError::LoadFailed("temporarily unavailable".into()));
+                }
+                self.0.load(name).await
+            }
+            async fn refresh(&self) -> Result<(), SkillError> {
+                Ok(())
+            }
+        }
         let mut registry = UnifiedSkillRegistry::new();
-        registry.add_provider(Box::new(AsyncYieldProvider {
-            skills: vec![(
-                SkillManifest {
-                    name: "async-skill".into(),
-                    description: "Loaded via async yield".into(),
-                    source: SkillSourceKind::Database,
-                    ..Default::default()
-                },
-                "Async instructions.".into(),
-            )],
-        }));
+        let mut skill = mk_skill("async-skill", &[], SkillSourceKind::Database);
+        skill.aliases = vec!["remote".into()];
+        let loads = Arc::new(AtomicUsize::new(0));
+        registry.add_provider(Box::new(Provider(
+            StubProvider {
+                skills: vec![(skill, "Async instructions.".into())],
+            },
+            loads.clone(),
+        )));
         registry.discover_all().await.unwrap();
 
         let resolver = UnifiedSkillResolver::new(Arc::new(registry));
-        // Before fix: this would fail with NotFound because now_or_never()
-        // returned None when the future yielded.
-        let resolved = resolver.resolve("async-skill").unwrap();
-        assert_eq!(resolved.instructions, "Async instructions.");
+        assert!(matches!(
+            resolver.resolve_for_execution("remote").await,
+            Err(SkillError::LoadFailed(_))
+        ));
+        let (direct, alias) = tokio::join!(
+            resolver.resolve_for_execution("async-skill"),
+            resolver.resolve_for_execution("REMOTE"),
+        );
+        assert_eq!(direct.unwrap().instructions, "Async instructions.");
+        assert_eq!(alias.unwrap().name, "async-skill");
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
     }
 
     // ── Error path and edge case tests ───────────────────────────────────
@@ -1100,12 +982,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_propagates_non_not_found_errors() {
+    async fn undiscovered_names_never_fall_through_to_a_different_provider() {
         let mut registry = UnifiedSkillRegistry::new();
         registry.add_provider(Box::new(FailingProvider));
-
-        let err = registry.load("anything").await.unwrap_err();
-        assert!(matches!(err, SkillError::Internal(_)));
+        registry.discover_all().await.unwrap();
+        assert!(matches!(
+            registry.load("anything").await,
+            Err(SkillError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -1276,6 +1160,9 @@ mod tests {
         // Bundled (priority 1) beats Plugin (priority 4)
         let manifest = registry.get_manifest("dupe").unwrap();
         assert_eq!(manifest.description, "Bundled");
+        let resolver = UnifiedSkillResolver::new(Arc::new(registry));
+        let executed = resolver.resolve_for_execution("DUPE").await.unwrap();
+        assert_eq!(executed.instructions, "bundled");
     }
 
     #[tokio::test]
@@ -1302,15 +1189,16 @@ mod tests {
             let mut cache = registry.cache.write().unwrap();
             cache.insert(
                 "stale-skill".into(),
-                CachedSkill {
+                Arc::new(CachedSkill {
+                    provider: registry.providers[0].clone(),
                     manifest: SkillManifest {
                         name: "stale-skill".into(),
                         description: "Stale".into(),
                         source: SkillSourceKind::Local,
                         ..Default::default()
                     },
-                    loaded: None,
-                },
+                    loaded: tokio::sync::OnceCell::new(),
+                }),
             );
         }
         assert_eq!(registry.len(), 2);
@@ -1353,11 +1241,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_mcp_skill_adds_to_cache() {
-        let registry = UnifiedSkillRegistry::new();
+    async fn discovered_mcp_skill_resolves_on_first_execution_and_by_alias() {
+        let registry = Arc::new(UnifiedSkillRegistry::new());
 
         let skill_md = r#"---
 name: mcp-test
+aliases: [inspect-delta]
 description: "MCP test skill"
 ---
 MCP test instructions.
@@ -1370,6 +1259,10 @@ MCP test instructions.
         assert_eq!(name, "mcp-test");
         assert!(registry.get_manifest("mcp-test").is_some());
 
+        let resolver = UnifiedSkillResolver::new(registry.clone());
+        let first = resolver.resolve_for_execution("mcp-test").await.unwrap();
+        assert_eq!(first.source, SkillSourceKind::Mcp);
+        assert_eq!(resolver.resolve("INSPECT-DELTA").unwrap().name, first.name);
         let loaded = registry.load("mcp-test").await.unwrap();
         assert!(loaded.instructions.contains("MCP test instructions"));
         assert_eq!(loaded.manifest.source, SkillSourceKind::Mcp);
@@ -1549,62 +1442,23 @@ Shared MCP.
     }
 
     #[tokio::test]
-    async fn discover_all_warns_on_alias_collision_with_skill_name() {
+    async fn canonical_names_win_before_aliases_and_collisions_have_one_owner() {
+        let mut alpha = mk_skill("alpha", &[], SkillSourceKind::Bundled);
+        alpha.aliases = vec!["BETA".into(), "shared".into()];
+        let mut beta = mk_skill("beta", &[], SkillSourceKind::Bundled);
+        beta.aliases = vec![" SHARED ".into()];
         let mut registry = UnifiedSkillRegistry::new();
         registry.add_provider(Box::new(StubProvider {
-            skills: vec![
-                (
-                    SkillManifest {
-                        name: "skill-a".into(),
-                        description: "First skill".into(),
-                        ..Default::default()
-                    },
-                    "A instructions.".into(),
-                ),
-                (
-                    SkillManifest {
-                        name: "skill-b".into(),
-                        description: "Second skill".into(),
-                        aliases: vec!["skill-a".into()], // collides with skill-a's name
-                        ..Default::default()
-                    },
-                    "B instructions.".into(),
-                ),
-            ],
+            skills: vec![(alpha, "A".into()), (beta, "B".into())],
         }));
-        // Should succeed without panic — collision is warned, not fatal
-        let names = registry.discover_all().await.unwrap();
-        assert_eq!(names.len(), 2);
-    }
+        registry.discover_all().await.unwrap();
 
-    #[tokio::test]
-    async fn discover_all_warns_on_alias_vs_alias_collision() {
-        let mut registry = UnifiedSkillRegistry::new();
-        registry.add_provider(Box::new(StubProvider {
-            skills: vec![
-                (
-                    SkillManifest {
-                        name: "alpha".into(),
-                        description: "Alpha".into(),
-                        aliases: vec!["shared-alias".into()],
-                        ..Default::default()
-                    },
-                    "Alpha.".into(),
-                ),
-                (
-                    SkillManifest {
-                        name: "beta".into(),
-                        description: "Beta".into(),
-                        aliases: vec!["shared-alias".into()], // same alias as alpha
-                        ..Default::default()
-                    },
-                    "Beta.".into(),
-                ),
-            ],
-        }));
-        let names = registry.discover_all().await.unwrap();
-        assert_eq!(names.len(), 2);
-        // First-registered alias wins — alpha owns "shared-alias"
+        assert_eq!(registry.get_manifest("alpha").unwrap().aliases, ["shared"]);
+        assert!(registry.get_manifest("beta").unwrap().aliases.is_empty());
+        assert_eq!(registry.load("BETA").await.unwrap().instructions, "B");
+        let selected = registry.load(" Shared ").await.unwrap();
+        assert_eq!(selected.instructions, "A");
+        assert_eq!(selected.manifest.aliases, ["shared"]);
     }
 
     // Stable discovery ordering.
