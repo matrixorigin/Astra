@@ -715,10 +715,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
             event.type === "tool_transport_completed"
               ? (valueToToolString(event.result) ?? existing?.result)
               : (event.error ?? existing?.result),
-          status:
-            event.type === "tool_transport_failed" || event.success === false
-              ? "error"
-              : "done",
+          status: toolTerminalStatus(event),
           startedAt: existing?.startedAt ?? Date.now(),
           finishedAt: Date.now(),
           ...executionFieldsFromEvent(event),
