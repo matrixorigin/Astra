@@ -10,10 +10,11 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode, type ReactNode } from "react";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
 import { emitChatLifecycleChange, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
+import { listModels } from "@/lib/api/models";
 import { ChatView } from "@/components/app/chat-view";
 import { ToastProvider } from "@/components/ui/toast";
 import { WEB_CHAT_NOT_FOUND, WebApiError } from "@/lib/api/errors";
-import type { ChatDetail, ComposerOptions } from "@/lib/api/types";
+import type { ChatDetail, ComposerOptions, WorkspaceSelection } from "@/lib/api/types";
 import {
   getEdgeStatus,
   getChat,
@@ -31,6 +32,7 @@ import {
 } from "@/lib/api/chats";
 
 let composerSubmissionError: unknown;
+let useActualComposer = false;
 const pushMock = vi.fn();
 const replaceMock = vi.fn();
 const refreshMock = vi.fn();
@@ -90,9 +92,11 @@ vi.mock("next/link", () => ({
   ),
 }));
 
-vi.mock("lucide-react", () => {
+vi.mock("lucide-react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("lucide-react")>();
   const Icon = () => null;
   return {
+    ...actual,
     __esModule: true,
     Activity: Icon,
     AlertTriangle: Icon,
@@ -134,9 +138,37 @@ vi.mock("@/components/app/message-bubble", () => ({
   ),
 }));
 
-vi.mock("@/components/ui/icon-button", () => ({
-  IconButton: () => null,
+vi.mock("@/components/ui/icon-button", async (importOriginal) => {
+  const { IconButton } = await importOriginal<typeof import("@/components/ui/icon-button")>();
+  return { IconButton: (props: React.ComponentProps<typeof IconButton>) =>
+    useActualComposer ? <IconButton {...props} /> : null };
+});
+
+vi.mock("@/components/app/composer-plus-menu", () => ({
+  ComposerPlusMenu: () => null,
+  ComposerEnvironmentChip: ({ onWorkspaceSelectionChange, workspaceSelection }: {
+    onWorkspaceSelectionChange?: (value: WorkspaceSelection) => void;
+    workspaceSelection?: WorkspaceSelection | null;
+  }) => <>
+    <span data-testid="displayed-workspace">
+      {workspaceSelection?.kind === "edge_workspace" ? workspaceSelection.displayName : "Server sandbox"}
+    </span>
+    <button type="button" onClick={() => onWorkspaceSelectionChange?.({ kind: "server_sandbox" })}>
+      Test workspace
+    </button>
+    {["A", "B"].map(name => (
+      <button key={name} type="button" onClick={() => onWorkspaceSelectionChange?.({
+        kind: "edge_workspace", edgeAgentId: `edge-${name}`, displayName: `Edge ${name}`, cwd: `/fixture/${name}`,
+      })}>Select Edge {name}</button>
+    ))}
+  </>,
 }));
+
+vi.mock("@/hooks/use-skill-catalog", () => ({
+  useSkillCatalog: () => ({ items: [], loading: false, error: null, loadedAll: true, loadAll: vi.fn() }),
+}));
+
+vi.mock("@/lib/api/models", () => ({ listModels: vi.fn() }));
 
 vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
   useChatLifecycleActions: () => ({
@@ -145,8 +177,9 @@ vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
   }),
 }));
 
-vi.mock("@/components/app/composer", () => ({
-  Composer: ({
+vi.mock("@/components/app/composer", async (importOriginal) => {
+  const { Composer } = await importOriginal<typeof import("@/components/app/composer")>();
+  const MockComposer = ({
     disabled,
     initialModel,
     onModelChange,
@@ -191,11 +224,14 @@ vi.mock("@/components/app/composer", () => ({
         </button>
       ) : null}
     </>
-  ),
-}));
+  );
+  return { Composer: (props: React.ComponentProps<typeof Composer>) =>
+    useActualComposer ? <Composer {...props} /> : <MockComposer {...props} /> };
+});
 
 vi.mock("@/lib/api/chats", () => ({
   getEdgeStatus: vi.fn(),
+  getRuntimeCapabilities: vi.fn(async () => ({ tools: [] })),
   getChat: vi.fn(),
   getChatInsights: vi.fn(),
   getChatWorkSurface: vi.fn(),
@@ -298,6 +334,7 @@ function mockAnimationFrameQueue() {
 describe("ChatView deferred-input unhappy paths", () => {
   beforeEach(() => {
     composerUsesInitialModel = false;
+    useActualComposer = false;
     composerPayload = {
       text: "queue this follow-up",
       options: {
@@ -411,6 +448,179 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect.objectContaining({ options: expect.objectContaining({ model: "sonnet-4.6-adaptive" }) }),
       expect.any(Object),
     ));
+  });
+
+  function deferredModelSave() {
+    let resolve!: (detail: ChatDetail) => void;
+    let reject!: (reason: Error) => void;
+    const promise = new Promise<ChatDetail>((done, fail) => { resolve = done; reject = fail; });
+    return { promise, resolve, reject };
+  }
+
+  function renderRealModelChat(model: string | null, workspaceSelection?: WorkspaceSelection, strict = false) {
+    useActualComposer = true;
+    vi.mocked(listModels).mockResolvedValue({
+      items: ["A", "B", "C"].map((name) => ({
+        id: `model-${name.toLowerCase()}`, name: `Model ${name}`, subtitle: "Test catalog",
+        tier: "included" as const, accessLabel: "Server", executionPlacement: "server" as const,
+      })),
+      accesses: [], defaultOfferingId: "model-a", catalogRevision: "sha256:catalog",
+      observedAt: "2026-07-20T00:00:00Z", source: "astra",
+    });
+    mockStreamChatMessage.mockResolvedValue("streamed answer");
+    const initial = makeDetail(null);
+    const view = <ChatView initial={{ ...initial, chat: { ...initial.chat, model }, workspaceSelection,
+      workspaceSelectionExplicit: Boolean(workspaceSelection) }} />;
+    return render(strict ? <StrictMode>{view}</StrictMode> : view);
+  }
+
+  async function selectRealModel(from: string, to: string) {
+    fireEvent.click(await screen.findByRole("button", { name: `Model ${from}` }));
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(`Model ${to}`) }));
+    const trigger = screen.getByRole("button", { name: `Model ${to}` });
+    if (trigger.getAttribute("aria-expanded") === "true") fireEvent.click(trigger);
+  }
+
+  async function expectRealModelSend(name: string, workspace?: Record<string, unknown>) {
+    const displayed = screen.getByRole("button", { name: /^Model [ABC]$/ });
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "check selected model";
+    fireEvent.input(editor);
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(mockStreamChatMessage).toHaveBeenCalledWith(
+      "chat-123",
+      expect.objectContaining({
+        options: expect.objectContaining({ model: `model-${name.toLowerCase()}` }),
+        ...(workspace ? { workspace: expect.objectContaining(workspace) } : {}),
+      }),
+      expect.any(Object),
+    ));
+    expect(displayed).toHaveTextContent(`Model ${name}`);
+  }
+
+  it("restores the catalog default in the real Composer without saving it again after both saves fail", async () => {
+    const automatic = deferredModelSave();
+    const manual = deferredModelSave();
+    mockUpdateChatModel.mockReturnValueOnce(automatic.promise).mockReturnValueOnce(manual.promise);
+    renderRealModelChat(null);
+    await waitFor(() => expect(mockUpdateChatModel).toHaveBeenCalledWith("chat-123", "model-a"));
+    await selectRealModel("A", "B");
+    await act(async () => {
+      automatic.reject(new Error("default save failed"));
+      manual.reject(new Error("choice save failed"));
+    });
+    await expectRealModelSend("A");
+    expect(mockUpdateChatModel).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("keeps workspace and model updates independent (newest model succeeds: %s)", async newestSucceeds => {
+    const workspace = deferredModelSave();
+    const modelB = deferredModelSave();
+    const modelC = deferredModelSave();
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(workspace.promise);
+    mockUpdateChatModel.mockReturnValueOnce(modelB.promise).mockReturnValueOnce(modelC.promise);
+    renderRealModelChat("model-a");
+    fireEvent.click(screen.getByRole("button", { name: "Test workspace" }));
+    await selectRealModel("A", "B");
+    await selectRealModel("B", "C");
+    const prior = makeDetail(null);
+    const savedWorkspace = { kind: "server_sandbox" as const };
+    const oldResponse = { ...prior, chat: { ...prior.chat, model: "model-a" }, workspaceSelection: savedWorkspace, workspaceSelectionExplicit: true };
+    await act(async () => {
+      if (newestSucceeds) modelC.resolve(prior);
+      else modelB.resolve(prior);
+    });
+    await act(async () => workspace.resolve(oldResponse));
+    await act(async () => {
+      if (newestSucceeds) modelB.reject(new Error("obsolete save failed"));
+      else modelC.reject(new Error("latest save failed"));
+    });
+    await expectRealModelSend(newestSucceeds ? "C" : "B", { kind: "server_sandbox" });
+  });
+
+  it.each(["both fail", "older succeeds first", "older succeeds last"] as const)(
+    "restores only a confirmed workspace after overlapping saves (%s)",
+    async (order) => {
+      const saveA = deferredModelSave();
+      const saveB = deferredModelSave();
+      const sandbox = { kind: "server_sandbox" } as const;
+      const edgeA = { kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A (confirmed)", cwd: "/canonical/A" } as const;
+      const stored = "astra.web.workspaceSelection.chat-123";
+      mockUpdateChatWorkspaceSelection.mockReturnValueOnce(saveA.promise).mockReturnValueOnce(saveB.promise);
+      renderRealModelChat("model-a", sandbox);
+      fireEvent.click(screen.getByRole("button", { name: "Select Edge A" }));
+      fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+      expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+      const acknowledged = { ...makeDetail(null), workspaceSelection: edgeA, workspaceSelectionExplicit: true };
+      if (order !== "older succeeds last") {
+        await act(async () => {
+          if (order === "both fail") saveA.reject(new Error("A failed"));
+          else saveA.resolve(acknowledged);
+        });
+        expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+        expect(JSON.parse(window.localStorage.getItem(stored) ?? "null"))
+          .toEqual(order === "both fail" ? sandbox : edgeA);
+      }
+      await act(async () => saveB.reject(new Error("B failed")));
+      if (order === "older succeeds last") {
+        await act(async () => saveA.resolve(acknowledged));
+      }
+      const expected = order === "both fail" ? sandbox : edgeA;
+      const label = order === "both fail" ? "Server sandbox" : "Edge A (confirmed)";
+      await expectRealModelSend("A", expected);
+      expect(screen.getByTestId("displayed-workspace")).toHaveTextContent(label);
+      expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(expected);
+    },
+  );
+
+  it("keeps a refreshed workspace as the next-turn fallback when its pending replacement fails", async () => {
+    const saveB = deferredModelSave();
+    const sandbox = { kind: "server_sandbox" } as const;
+    const initial = makeDetail(null);
+    const refreshed = {
+      ...initial, chat: { ...initial.chat, model: "model-a" },
+      workspaceSelection: sandbox, workspaceSelectionExplicit: true,
+    };
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(saveB.promise);
+    renderRealModelChat("model-a", {
+      kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: initial.chat.id, chat: refreshed }));
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+    await act(async () => saveB.reject(new Error("B failed")));
+
+    await expectRealModelSend("A", sandbox);
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Server sandbox");
+    expect(JSON.parse(window.localStorage.getItem("astra.web.workspaceSelection.chat-123") ?? "null")).toEqual(sandbox);
+  });
+
+  it.each([false, true])("ignores an unmounted workspace save after remount (old save succeeds: %s)", async oldSucceeds => {
+    const oldSave = deferredModelSave();
+    const sandbox = { kind: "server_sandbox" } as const;
+    const initial = makeDetail(null);
+    const edgeB = { kind: "edge_workspace", edgeAgentId: "edge-B", displayName: "Edge B", cwd: "/fixture/B" } as const;
+    const stored = "astra.web.workspaceSelection.chat-123";
+    mockUpdateChatWorkspaceSelection
+      .mockReturnValueOnce(oldSave.promise)
+      .mockResolvedValueOnce({ ...initial, workspaceSelection: sandbox, workspaceSelectionExplicit: true });
+    const previousView = renderRealModelChat("model-a", {
+      kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A",
+    }, true);
+    fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+    previousView.unmount();
+
+    renderRealModelChat("model-a", undefined, true);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Test workspace" })));
+    expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(sandbox);
+    await act(async () => {
+      if (oldSucceeds) oldSave.resolve({ ...initial, workspaceSelection: edgeB, workspaceSelectionExplicit: true });
+      else oldSave.reject(new Error("old B save failed"));
+    });
+    expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(sandbox);
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Server sandbox");
+    await expectRealModelSend("A", sandbox);
   });
 
   it("does not start a fresh stream when queueing fails for a non-conflict error", async () => {

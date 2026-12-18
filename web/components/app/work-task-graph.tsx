@@ -187,12 +187,7 @@ export function WorkTaskGraph({
         setExpanded(new Set());
         setError(null);
       } else {
-        const refreshed = new Map(
-          next.items.entries.map((item) => [`${item.item_id}:${item.revision}`, item]),
-        );
-        setItems((current) =>
-          current.map((item) => refreshed.get(`${item.item_id}:${item.revision}`) ?? item),
-        );
+        setItems((current) => refreshLoadedItems(current, next.items.entries));
       }
       liveFailureCount.current = 0;
       setLiveError(false);
@@ -276,7 +271,9 @@ export function WorkTaskGraph({
         setError("The plan changed while this page was open. Refresh to see the new revision.");
         return;
       }
-      const mergedItems = appendUniqueItems(items, page.items.entries);
+      // An in-flight refresh can settle a delivery without changing the graph revision.
+      const loaded = currentHead === head ? items : refreshLoadedItems(items, currentHead.items.entries);
+      const mergedItems = appendUniqueItems(loaded, page.items.entries);
       const mergedDependencies = appendUniqueDependencies(
         dependencies,
         page.dependencies.entries,
@@ -668,6 +665,14 @@ function sameGraph(initial: WorkTaskGraphPageV2, page: WorkTaskGraphPageV2): boo
     page.items.total === initial.items.total &&
     page.dependencies.total === initial.dependencies.total
   );
+}
+
+function refreshLoadedItems(
+  current: WorkTaskGraphItemV2[],
+  head: WorkTaskGraphItemV2[],
+): WorkTaskGraphItemV2[] {
+  const refreshed = new Map(head.map((item) => [`${item.item_id}:${item.revision}`, item]));
+  return current.map((item) => refreshed.get(`${item.item_id}:${item.revision}`) ?? item);
 }
 
 function appendUniqueItems(

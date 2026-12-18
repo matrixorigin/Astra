@@ -311,6 +311,14 @@ function Chat() {
 }
 ```
 
+`useAstraChat` accumulates observed usage across turns. For runtime accounting
+frames, `promptTokens` counts fresh input and `totalTokens` includes fresh input,
+cache reads, cache creation and output. A reported run total replaces that
+turn's increments. Partial reports contribute only their reported counts.
+An unavailable report leaves the current counters unchanged. These counters
+are observed subtotals and do not establish full billing coverage. Older
+prompt/completion frames retain their original sum.
+
 `useAstraChat` projects task-board snapshots and agent lifecycle events into
 stable `tasks` and `agents` arrays while retaining raw `agentEvents` for custom
 audit or visualization needs. Integration boundaries such as
@@ -369,6 +377,12 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 | `memoryStore` / `memorySearch` / … | `/memory/*` |
 | `listSkills` | `GET /skills` (maps `skills[]` to `SkillInfo[]`) |
 | §5.5 | `postToolResult`, `postApprovalRespond`, `registerEdge`, `postEdgeHeartbeat` |
+
+`memoryStore(entry)` resolves to `{ id }` for a completed write. It accepts
+the runtime's `memory_id` and the legacy `id`. A pending response (including
+HTTP 202) or an invalid success receipt raises `AstraApiError` with code
+`memory_store_unconfirmed` and `retryable: false`. Check the stored state
+before retrying, since the write may already have taken effect.
 
 ### `AstraWebSocket`
 

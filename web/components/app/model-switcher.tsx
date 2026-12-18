@@ -83,12 +83,14 @@ function emptyCatalogLabel(catalog: ModelCatalogResponse) {
 export function ModelSwitcher({
   value,
   onChange,
+  onDefaultChange,
   onModelAvailabilityChange,
   thinking,
   onThinkingChange,
 }: {
   value: string;
   onChange: (value: string) => void;
+  onDefaultChange?: (value: string) => void;
   onModelAvailabilityChange?: (available: boolean) => void;
   thinking: boolean;
   onThinkingChange: (value: boolean) => void;
@@ -129,8 +131,8 @@ export function ModelSwitcher({
     if (!defaultModel || !shouldSelectDefault || value === defaultModel.id) {
       return;
     }
-    onChange(defaultModel.id);
-  }, [defaultModel, onChange, shouldSelectDefault, value]);
+    (onDefaultChange ?? onChange)(defaultModel.id);
+  }, [defaultModel, onChange, onDefaultChange, shouldSelectDefault, value]);
 
   useEffect(() => {
     onModelAvailabilityChange?.(

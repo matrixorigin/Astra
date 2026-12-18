@@ -189,7 +189,13 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay, startSseIdleTimeout } from "./sse-client";
+import {
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
+  SSEClient,
+  readSseReplay,
+  readStreamHttpError,
+  startSseIdleTimeout,
+} from "./sse-client";
 import {
   decodeAstraError,
   headersInitToRecord,
@@ -304,6 +310,28 @@ type RunInputResponseWire = {
 };
 
 type ChatResponseWire = RuntimeChatResponse;
+
+// The runtime projects write-only receipts and can return a provisional
+// memory_id even for accepted writes. Match its remember completion rules.
+function completedMemoryId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const receipt = value as Record<string, unknown>;
+  const { memory_id, id, status, success, skipped, error, is_active } = receipt;
+  if (
+    (status !== undefined && status !== "completed" && status !== "created" &&
+      status !== "ok" && status !== "success") ||
+    (success !== undefined && success !== true) ||
+    (skipped !== undefined && skipped !== false) ||
+    (is_active !== undefined && is_active !== true) ||
+    error != null ||
+    (memory_id !== undefined && id !== undefined && memory_id !== id)
+  ) return;
+
+  const key = memory_id === undefined ? id : memory_id;
+  if (typeof key !== "string" || !key || key === "." || key === ".." ||
+      key !== key.trim() || /\p{Cc}/u.test(key)) return;
+  return key;
+}
 
 function normalizeSession(w: SessionWire): SessionInfo {
   return {
@@ -810,16 +838,22 @@ export class AstraClient {
     return res;
   }
 
-  private async request(path: string, init?: RequestInit, options?: { auth?: "optional" | "none" }): Promise<Response> {
+  private async request(
+    path: string,
+    init?: RequestInit,
+    options?: { auth?: "optional" | "none"; stream?: boolean },
+  ): Promise<Response> {
     const method = (init?.method ?? "GET").toUpperCase();
     const json = init?.body != null && ["POST", "PUT", "PATCH", "DELETE"].includes(method);
     const res = await this.fetchResponse(path, {
       ...init,
       headers: headersInitToRecord(json ? { "Content-Type": "application/json" } : {}, init?.headers),
-    }, { ...options, retryUnauthorized: true });
+    }, { auth: options?.auth, retryUnauthorized: true });
 
     if (!res.ok) {
-      const error = await readAstraError(res);
+      const signal = options?.stream ? init?.signal ?? undefined : undefined;
+      const error = await readStreamHttpError(res, signal, readAstraError);
+      signal?.throwIfAborted();
       throw new AstraApiError(
         res.status,
         error.detail,
@@ -1553,9 +1587,10 @@ export class AstraClient {
     workId: string,
     options: { afterEventSeq?: number; limit?: number } = {},
   ): Promise<WorkEventPageV1> {
+    const { afterEventSeq } = options;
     if (
-      options.afterEventSeq !== undefined &&
-      (!Number.isSafeInteger(options.afterEventSeq) || options.afterEventSeq < 1)
+      afterEventSeq !== undefined &&
+      (!Number.isSafeInteger(afterEventSeq) || afterEventSeq < 1)
     ) {
       throw new TypeError("afterEventSeq must be a positive safe integer");
     }
@@ -1567,7 +1602,7 @@ export class AstraClient {
     }
     const raw = await this.fetch<unknown>(
       `${workEventsPath(workId)}${buildQueryString({
-        after_event_seq: options.afterEventSeq,
+        after_event_seq: afterEventSeq,
         limit: options.limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
@@ -1575,6 +1610,9 @@ export class AstraClient {
     const page = decodeWorkEventPageV1(raw);
     if (page.work_id !== workId) {
       throw new TypeError("Work event page belongs to a different Work");
+    }
+    if (page.requested_after_event_seq !== (afterEventSeq ?? null)) {
+      throw new TypeError("Work event page cursor does not match the request");
     }
     return page;
   }
@@ -2187,15 +2225,16 @@ export class AstraClient {
     if (mode === "reconcile-pause") query.set("reconcile_pause", "true");
     const path = `${chatRunStreamPath(runId)}?${query}`;
     const idle = new AbortController();
+    const replaySignal = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
     const timer = startSseIdleTimeout(60_000,
       () => idle.abort(new Error("Run replay made no progress for 60 seconds")));
     try {
       const response = await this.request(path, {
         headers: { Accept: "text/event-stream" },
-        signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
-      });
+        signal: replaySignal,
+      }, { stream: true });
       if (!response.body) throw new Error("SSE response has no body");
-      return await readSseReplay(response.body, timer.progress);
+      return await readSseReplay(response.body, timer.progress, replaySignal);
     } finally {
       timer.dispose();
     }
@@ -2266,7 +2305,28 @@ export class AstraClient {
   // ─── Memory ─────────────────────────────────────────────────────────
 
   async memoryStore(entry: MemoryEntry): Promise<{ id: string }> {
-    return this.post<{ id: string }>(PATH_MEMORY_STORE, entry);
+    const response = await this.request(PATH_MEMORY_STORE, {
+      method: "POST",
+      body: JSON.stringify(entry),
+    });
+    let id: string | undefined;
+    if (response.status === 200 || response.status === 201) {
+      id = completedMemoryId(await response.json().catch(() => null));
+    } else {
+      // A 202 cannot confirm persistence, even if the body supplies an ID.
+      void response.body?.cancel().catch(() => undefined);
+    }
+    if (!id) {
+      throw new AstraApiError(
+        response.status,
+        "Memory store completion is unconfirmed. Check the write before retrying.",
+        PATH_MEMORY_STORE,
+        "memory_store_unconfirmed",
+        undefined,
+        false,
+      );
+    }
+    return { id };
   }
 
   async memorySearch(query: string, topK = 10): Promise<MemorySearchResult[]> {

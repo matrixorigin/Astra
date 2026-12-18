@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      ci_contracts: ${{ steps.scope.outputs.ci_contracts }}
       rust: ${{ steps.scope.outputs.rust }}
       sdk: ${{ steps.scope.outputs.sdk }}
       web: ${{ steps.scope.outputs.web }}
@@ -89,6 +90,8 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      RUN_CI_CONTRACTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.ci_contracts != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -96,16 +99,25 @@ jobs:
       - name: Validate repository metadata and documentation
         run: python3 scripts/ci/validate_repository.py
       - name: Set up Go for actionlint
+        if: env.RUN_CI_CONTRACTS == 'true'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.25.14'
           cache: false
       - name: Validate GitHub Actions workflows
+        if: env.RUN_CI_CONTRACTS == 'true'
         env:
           GOTOOLCHAIN: local
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Test CI contracts
-        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+        run: |
+          if [[ "$RUN_CI_CONTRACTS" == "true" ]]; then
+            python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          else
+            # Name required suites explicitly so a missing module fails the check.
+            PYTHONPATH=scripts/ci python3 -m unittest \
+              test_capability_reference test_pr_capability_assessment test_prepare_release_version
+          fi
       - name: Validate Terminal-Bench harness contracts
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.harness == 'true' }}
         run: |

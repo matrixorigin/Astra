@@ -1,7 +1,7 @@
 'use client';
 
 import { MessageSquare } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageHeader } from '@/components/ui/page-header';
@@ -13,54 +13,50 @@ import { relativeTime } from '@/lib/utils/time';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 
+type ChatPageCursor = { cursor: string; request: number };
+
 export function ChatsList({ projectId = null }: { projectId?: string | null }) {
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
   const [items, setItems] = useState<ChatSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [nextPage, setNextPage] = useState<ChatPageCursor | null>(null);
+  const [loading, setLoading] = useState<'first' | 'more' | null>('first');
   const [error, setError] = useState<string | null>(null);
+  const latestRequest = useRef(0);
 
-  const reload = useCallback(() => {
-    let cancelled = false;
-    setLoading(true);
+  const loadPage = useCallback(async (page?: ChatPageCursor) => {
+    // An older Load more button can still be clickable until React commits a reload.
+    if (page && page.request !== latestRequest.current) return;
+    const request = ++latestRequest.current;
+    setLoading(page ? 'more' : 'first');
     setError(null);
-    listChats({ projectId, q: debounced, limit: 50 })
-      .then((result) => {
-        if (!cancelled) {
-          setItems(result.items);
-          setNextCursor(result.nextCursor);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load chats');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
+    if (!page) {
+      setItems([]);
+      setNextPage(null);
+    }
+    try {
+      const result = await listChats({ projectId, q: debounced, cursor: page?.cursor, limit: 50 });
+      if (request !== latestRequest.current) return;
+      setItems((current) => page ? [...current, ...result.items] : result.items);
+      setNextPage(result.nextCursor ? { cursor: result.nextCursor, request } : null);
+    } catch (err) {
+      if (request !== latestRequest.current) return;
+      if (page) setNextPage({ cursor: page.cursor, request });
+      setError(err instanceof Error ? err.message : 'Failed to load chats');
+    } finally {
+      if (request === latestRequest.current) setLoading(null);
+    }
   }, [debounced, projectId]);
 
-  useEffect(() => reload(), [reload]);
-
-  useEffect(() => subscribeChatLifecycleChange(() => {
-    void reload();
-  }), [reload]);
-
-  async function loadMore() {
-    if (!nextCursor) {
-      return;
-    }
-    const result = await listChats({ projectId, q: debounced, cursor: nextCursor, limit: 50 });
-    setItems((current) => [...current, ...result.items]);
-    setNextCursor(result.nextCursor);
-  }
+  useEffect(() => {
+    const reload = () => void loadPage();
+    reload();
+    const unsubscribe = subscribeChatLifecycleChange(reload);
+    return () => {
+      latestRequest.current += 1;
+      unsubscribe();
+    };
+  }, [loadPage]);
 
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
@@ -88,7 +84,7 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
       ) : null}
 
       <div className="mt-6 space-y-2">
-        {loading
+        {loading === 'first'
           ? Array.from({ length: 10 }).map((_, index) => (
               <div key={index} className="h-16 rounded-card border border-border bg-surface" />
             ))
@@ -105,7 +101,7 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
             ))}
       </div>
 
-      {!loading && items.length === 0 ? (
+      {!loading && !error && items.length === 0 ? (
         <div className="mt-8">
           <EmptyState
             icon={query ? MessageSquare : MessageSquare}
@@ -116,9 +112,9 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
         </div>
       ) : null}
 
-      {nextCursor ? (
+      {nextPage ? (
         <div className="mt-6 flex justify-center">
-          <Button variant="ghost" onClick={loadMore}>
+          <Button variant="ghost" disabled={loading !== null} onClick={() => void loadPage(nextPage)}>
             Load more
           </Button>
         </div>

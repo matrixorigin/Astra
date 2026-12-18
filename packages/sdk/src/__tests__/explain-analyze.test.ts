@@ -9,6 +9,7 @@ import {
   reduceExplainAnalyzeEvents,
   renderExplainAnalyzeHtml,
 } from "../explain-analyze";
+import { renderExplainAnalyzeText } from "../explain-analyze-text";
 import type { ExplainAnalyzeEventV1 } from "../types";
 
 const identity = {
@@ -61,6 +62,36 @@ function finished(
 }
 
 describe("Explain Analyze graph reducer", () => {
+  it.each([false, true])("withholds conflicting attempt tokens in exports (reused event ID: %s)", (reuseId) => {
+    const attempt = finished("attempt", "provider_attempt", 0, 10, {
+      round_index: 0, attempt_index: 0,
+      usage: { basis: "provider_exact", fresh_input_tokens: 81 },
+    });
+    const replay = {
+      ...attempt,
+      event_id: reuseId ? attempt.event_id : "other:finish",
+      usage: { ...attempt.usage!, fresh_input_tokens: 92 },
+    };
+    const known = finished("known", "provider_attempt", 10, 20, {
+      round_index: 0, attempt_index: 1,
+      usage: { basis: "provider_exact", fresh_input_tokens: 5 },
+    });
+
+    for (const facts of [[attempt, replay, known], [replay, attempt, known]]) {
+      const text = renderExplainAnalyzeText(facts);
+      expect(text).toContain("unknown (conflicting facts)");
+      expect(text).not.toMatch(/fresh input: (81|92) tokens/);
+      expect(text).toContain("fresh input: 5 tokens");
+      const html = renderExplainAnalyzeHtml(facts);
+      expect(html).not.toMatch(/(?:in |Fresh input: )(81|92)\b/);
+      expect(html).toContain("Provider tokens · in 5");
+      expect(html).toContain("1/2 requests reported");
+      const graph = reduceExplainAnalyzeEvents(facts);
+      expect(graph.conflictedNodeIds).toEqual(["attempt"]);
+      expect(graph.nodes.find(node => node.nodeId === "attempt")?.usage).toBeUndefined();
+    }
+  });
+
   it("keeps bounded delegation-catalog evidence through admission replay and renderers", () => {
     const detail = {
       kind: "delegation_catalog_resolution" as const,

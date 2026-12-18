@@ -819,7 +819,7 @@ function upsertAgent(
           existing?.description,
         status:
           terminalStatus ??
-          liveAgentStatus(event, liveKind, existing?.status) ??
+          liveAgentStatus(event, liveKind, existing) ??
           stringField(event, "status") ??
           existing?.status ??
           "running",
@@ -907,10 +907,19 @@ const AGENT_EVENT_LIMIT = 32;
 function liveAgentStatus(
   event: Record<string, unknown>,
   liveKind: string | undefined,
-  existingStatus: string | undefined,
+  existing: AgentSurfaceItem | undefined,
 ) {
   if (!liveKind) return undefined;
-  if (liveKind === "tool_started") return "tool_executing";
+  const existingStatus = existing?.status;
+  if (liveKind === "tool_started") {
+    const runId = stringField(event, "run_id");
+    // A late event may add evidence, but must not re-open the same child run.
+    if (existing && !isActiveAgentSurfaceItem(existing) &&
+        (!runId || !existing.runId || runId === existing.runId)) {
+      return existing.status;
+    }
+    return "tool_executing";
+  }
   if (liveKind === "agent_terminated") {
     return stringField(event, "termination") ?? stringField(event, "status");
   }
