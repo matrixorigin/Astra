@@ -2260,15 +2260,21 @@ mod tests {
     #[test]
     fn deferred_budget_includes_instructions_and_skips_an_oversized_name() {
         let long = "a".repeat(100);
-        let block = build_deferred_tool_names_prompt_block_with_budget(
-            [long.as_str(), "symbols"],
-            Some(1_200),
-        )
-        .unwrap();
-        assert_eq!(block.names, ["symbols"]);
-        assert_eq!(block.omitted_names, [long]);
-        assert!(block.section.text.len() <= 100);
-        assert!(block.section.text.contains("invoke_tool"));
+        let names = [long.as_str(), "symbols", "web_fetch"];
+        let render =
+            |tokens| build_deferred_tool_names_prompt_block_with_budget(names, Some(tokens));
+        // 1/12 of the context window in bytes, including both tags and the call instructions.
+        assert!(render(900).is_none());
+        let one = render(1_104).unwrap();
+        assert_eq!(one.names, ["symbols"]);
+        assert_eq!(one.omitted_names, [long.as_str(), "web_fetch"]);
+        assert!(one.section.text.len() <= 92);
+        assert!(one.section.text.contains("invoke_tool"));
+        assert!(!one.section.text.contains("web_fetch"));
+        let all = render(3_072).unwrap();
+        assert_eq!(all.names, names);
+        assert!(all.omitted_names.is_empty());
+        assert!(all.section.text.len() <= 256);
     }
 
     #[test]

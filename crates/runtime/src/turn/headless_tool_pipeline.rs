@@ -3610,69 +3610,96 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
-        let mut schemas = astra_tools::schemas::all_tool_schemas();
-        schemas.push(json!({"type":"function","function":{
-            "name":"large",
-            "parameters":{"type":"object","properties":{"payload":{"const":"x".repeat(20_000)}}}
-        }}));
-        for names in [vec!["agent", "agent_fanout"], vec!["large"]] {
+        // Size the serialized result (including the envelope, digest and
+        // guidance), not the source schema. Literal data survives compaction.
+        for (names, limit) in [
+            (vec!["large"], 65_536),
+            (vec!["large", "other"], 16_000),
+            (vec!["large", "missing"], 16_000),
+        ] {
             let args = json!({"names": names});
-            let selected = astra_tools::tool_search::tool_search_result(&schemas, &args);
-            assert!(!selected.is_error, "{}", selected.output);
-            assert!(
-                selected.output.len()
-                    > astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS
-            );
-            for (metadata, expected_names) in [(selected.metadata.clone(), names), (None, vec![])] {
-                let mut harness = PipelineHarness::new();
-                harness.messages.push(json!({
-                    "role":"assistant",
-                    "tool_calls":[{"id":"call-search","function":{
-                        "name":"tool_search","arguments":args.to_string()
-                    }}]
-                }));
-                let mut pipeline = harness.pipeline();
-                pipeline
-                    .record_execution(ExecutedExecution {
-                        execution: HeadlessResolvedExecution {
-                            id: "call-search".into(),
-                            name: "tool_search".into(),
-                            args: args.clone(),
-                            result_str: selected.output.clone(),
-                            tool_result_fields: metadata,
-                            authoritative_is_error: Some(false),
-                            pending_runtime_completion: None,
-                            accepted_send: None,
-                            confirmed_invocation: None,
-                            edge_duration_ms: 0,
-                            is_edge_tool: false,
-                            edge_result_missing: false,
-                            edge_terminal_authority: false,
-                            early_exit_ms: 0,
-                        },
-                        idem_key: None,
-                        pre_tool_context: None,
-                        is_err: false,
-                        error_kind: None,
-                        executed_ms: 1,
-                        start_offset_ms: None,
-                        batch_id: None,
-                        parallel: None,
-                    })
-                    .await;
-                drop(pipeline);
-                let names = astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_messages(&harness.messages)
+            let select = |bytes| {
+                let schemas = [
+                    json!({"type":"function","function":{"name":"large",
+                        "parameters":{"type":"object","properties":{"payload":{"const":"x".repeat(bytes)}}}}}),
+                    json!({"type":"function","function":{"name":"other","parameters":{"type":"object"}}}),
+                ];
+                astra_tools::tool_search::tool_search_result(&schemas, &args)
+            };
+            let overhead = select(0).output.len();
+            for size in [limit - 1, limit, limit + 1] {
+                let selected = select(size - overhead);
+                assert_eq!(selected.is_error, size > limit);
+                if selected.is_error {
+                    assert!(selected.output.contains(if names.len() == 1 {
+                        "unavailable"
+                    } else {
+                        "smaller groups"
+                    }));
+                } else {
+                    assert_eq!(selected.output.len(), size);
+                }
+                for intact in [true, false] {
+                    let metadata = if intact {
+                        selected.metadata.clone()
+                    } else {
+                        None
+                    };
+                    let mut harness = PipelineHarness::new();
+                    harness.messages.push(json!({
+                        "role":"assistant",
+                        "tool_calls":[{"id":"call-search","function":{
+                            "name":"tool_search","arguments":args.to_string()
+                        }}]
+                    }));
+                    let mut pipeline = harness.pipeline();
+                    pipeline
+                        .record_execution(ExecutedExecution {
+                            execution: HeadlessResolvedExecution {
+                                id: "call-search".into(),
+                                name: "tool_search".into(),
+                                args: args.clone(),
+                                result_str: selected.output.clone(),
+                                tool_result_fields: metadata,
+                                authoritative_is_error: Some(selected.is_error),
+                                pending_runtime_completion: None,
+                                accepted_send: None,
+                                confirmed_invocation: None,
+                                edge_duration_ms: 0,
+                                is_edge_tool: false,
+                                edge_result_missing: false,
+                                edge_terminal_authority: false,
+                                early_exit_ms: 0,
+                            },
+                            idem_key: None,
+                            pre_tool_context: None,
+                            is_err: selected.is_error,
+                            error_kind: None,
+                            executed_ms: 1,
+                            start_offset_ms: None,
+                            batch_id: None,
+                            parallel: None,
+                        })
+                        .await;
+                    drop(pipeline);
+                    let activated = astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_messages(&harness.messages)
                 .into_iter()
                 .map(|activation| activation.name)
                 .collect::<Vec<_>>();
-                assert_eq!(names, expected_names);
-                let body = harness.messages.last().unwrap()["content"]
-                    .as_str()
-                    .unwrap();
-                if expected_names.is_empty() {
-                    assert!(body.contains("could not be delivered intact"));
-                } else {
-                    assert_eq!(body, selected.output);
+                    let expected: Vec<_> = names
+                        .iter()
+                        .copied()
+                        .filter(|n| *n != "missing" && intact && !selected.is_error)
+                        .collect();
+                    assert_eq!(activated, expected);
+                    let body = harness.messages.last().unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    if !intact && !selected.is_error {
+                        assert!(body.contains("could not be delivered intact"));
+                    } else if !selected.is_error {
+                        assert_eq!(body, selected.output);
+                    }
                 }
             }
         }

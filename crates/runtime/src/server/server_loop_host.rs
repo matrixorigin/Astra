@@ -33316,7 +33316,14 @@ mod tests {
                 "description": "Get a forecast from the CLI-owned provider.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"city": {"type": "string"}},
+                    "properties": {
+                        "city": {"type": "string"},
+                        "options": {"type":"object","oneOf":[
+                            {"properties":{"mode":{"const":"daily"},"days":{"type":"integer"}},"required":["mode","days"]},
+                            {"properties":{"mode":{"const":"hourly"},"hours":{"type":"integer"}},"required":["mode","hours"]}
+                        ]},
+                        "station": {"enum": (0..600).map(|i| format!("station-{i:05}")).collect::<Vec<_>>()}
+                    },
                     "required": ["city"]
                 }
             }
@@ -33440,6 +33447,11 @@ mod tests {
             selection_output["matches"][0]["name"].as_str(),
             Some(tool_name)
         );
+        assert!(selection.output.len() > 8_000);
+        assert_eq!(
+            selection_output["matches"][0]["parameters"],
+            schema["function"]["parameters"]
+        );
         let after_selection_wire = host.visible_turn_tools(&mut state);
         assert_eq!(
             serde_json::to_vec(&after_selection_wire).expect("selected wire surface"),
@@ -33472,84 +33484,84 @@ mod tests {
         let (_dir, mut host, executor, mut state, wire_bytes, carrier) =
             selected_weather_deferred_contract_fixture().await;
         let tool_name = "mcp__weather__forecast";
-        let admitted = host.resolve_deferred_tool_admission(
-            &state,
-            crate::turn::agentic::tool_interception::admit_tool_calls(
-                std::slice::from_ref(&carrier),
-                Some("tool_calls"),
-            ),
-        );
-        assert_eq!(admitted.rejected.len(), 0, "carrier must be admitted");
-        assert_eq!(admitted.admitted.len(), 1);
-        assert_eq!(
-            astra_turn_core::tool::args::shape::tool_call_name(
-                admitted.admitted[0].logical_target_call()
-            ),
-            Some(tool_name)
-        );
-
-        // A typed deferred call-id proof authorizes only this already-selected
-        // provider contract; it must not skip full argument validation. The
-        // rejection happens before approval or ledger registration, so an
-        // invalid dynamic call cannot acquire execution custody.
+        // Only the typed selection survives compaction. The carrier resolves
+        // the current offer. Edge delivery validates the full arguments before
+        // approval or ledger registration.
+        state.messages.clear();
         let sink = install_in_memory_interaction_sink(&mut host);
-        let invalid_call = json!({
-            "id": "invalid-weather",
-            "type": "function",
-            "function": {
-                "name": tool_name,
-                "arguments": r#"{"city":42}"#
-            }
-        });
         let invalid_context =
             test_edge_action_context("u-edge-contract", "run-invalid-weather").await;
-        let invalid_outcome = host
-            .deliver_canonical_edge_tools(
-                "run-invalid-weather",
-                "chain-invalid-weather",
-                std::slice::from_ref(&invalid_call),
-                Ok(&invalid_context),
-                &HashMap::from([(
-                    "invalid-weather".to_string(),
-                    state.deferred_tool_activations[0].clone(),
-                )]),
-                &[],
-                "",
-                None,
-                astra_turn_types::PermissionMode::Auto,
-            )
-            .await;
-        assert_eq!(invalid_outcome.results.len(), 1);
-        assert_eq!(invalid_outcome.results[0].status, "rejected");
-        assert_eq!(
-            invalid_outcome.results[0]
-                .tool_result_fields
-                .as_ref()
-                .and_then(|fields| fields.get("error_kind"))
-                .and_then(Value::as_str),
-            Some("tool_invalid_args")
-        );
+        let valid = json!({"city":"Shanghai","options":{"mode":"daily","days":2}});
         assert!(
-            sink.committed
-                .lock()
-                .expect("interaction events")
-                .is_empty(),
-            "invalid dynamic arguments must not enter approval or tool-request delivery"
+            host.edge_provider_argument_validation_error(tool_name, &valid)
+                .is_none()
         );
-        let invalid_key = astra_turn_core::edge_ledger::tool_callback_key(
-            &astra_services::multi_agent::EdgeDispatchIdentity::new(
-                "u-edge-contract",
-                "s-edge-contract",
-                "run-invalid-weather",
-                "chain-invalid-weather",
-                "invalid-weather",
-            ),
-        );
-        assert!(!astra_turn_core::edge_ledger::ledger_entry_is_expected(
-            &host.edge_callback_ledger,
-            &invalid_key,
-            "edge-1",
-        ));
+        for arguments in [
+            json!({"city":42}),
+            json!({"city":"Shanghai","options":{"mode":"daily","hours":2}}),
+            json!({"city":"Shanghai","options":{"mode":"hourly","hours":"2"}}),
+            json!({"options":{"mode":"hourly","hours":2}}),
+        ] {
+            let mut call = carrier.clone();
+            call["id"] = json!("invalid-weather");
+            call["function"]["arguments"] =
+                json!(json!({"name":tool_name,"arguments":arguments}).to_string());
+            let admitted = host.resolve_deferred_tool_admission(
+                &state,
+                crate::turn::agentic::tool_interception::admit_tool_calls(
+                    &[call],
+                    Some("tool_calls"),
+                ),
+            );
+            let invalid_call = admitted.admitted[0].logical_target_call().clone();
+            let invalid_outcome = host
+                .deliver_canonical_edge_tools(
+                    "run-invalid-weather",
+                    "chain-invalid-weather",
+                    std::slice::from_ref(&invalid_call),
+                    Ok(&invalid_context),
+                    &HashMap::from([(
+                        "invalid-weather".to_string(),
+                        state.deferred_tool_activations[0].clone(),
+                    )]),
+                    &[],
+                    "",
+                    None,
+                    astra_turn_types::PermissionMode::Auto,
+                )
+                .await;
+            assert_eq!(invalid_outcome.results.len(), 1);
+            assert_eq!(invalid_outcome.results[0].status, "rejected");
+            assert_eq!(
+                invalid_outcome.results[0]
+                    .tool_result_fields
+                    .as_ref()
+                    .and_then(|fields| fields.get("error_kind"))
+                    .and_then(Value::as_str),
+                Some("tool_invalid_args")
+            );
+            assert!(
+                sink.committed
+                    .lock()
+                    .expect("interaction events")
+                    .is_empty(),
+                "invalid dynamic arguments must not enter approval or tool-request delivery"
+            );
+            let invalid_key = astra_turn_core::edge_ledger::tool_callback_key(
+                &astra_services::multi_agent::EdgeDispatchIdentity::new(
+                    "u-edge-contract",
+                    "s-edge-contract",
+                    "run-invalid-weather",
+                    "chain-invalid-weather",
+                    "invalid-weather",
+                ),
+            );
+            assert!(!astra_turn_core::edge_ledger::ledger_entry_is_expected(
+                &host.edge_callback_ledger,
+                &invalid_key,
+                "edge-1",
+            ));
+        }
 
         // A provider change after request projection must reject before ledger
         // admission, even if its contract is unchanged.
@@ -33596,7 +33608,7 @@ mod tests {
             "edge-2"
         );
 
-        let request = executor.tool_execution_request(tool_name, &json!({"city": "Shanghai"}));
+        let request = executor.tool_execution_request(tool_name, &valid);
         let selected_offer = request
             .selected_offer
             .expect("selected offer must survive deferred activation");
