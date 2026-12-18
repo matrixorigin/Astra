@@ -23,7 +23,7 @@ pub enum PermissionMode {
     /// Explicitly skip approval prompts and disable executor sandbox restrictions.
     ///
     /// Output redaction, audit, tool availability, and model-side safety rules
-    /// still apply. This mode is opt-in through the dangerous CLI flag.
+    /// still apply. This mode requires explicit local opt-in at CLI startup.
     DangerFullAccess,
     /// Read-only investigation/planning mode: allow read tools, deny mutations.
     Plan,

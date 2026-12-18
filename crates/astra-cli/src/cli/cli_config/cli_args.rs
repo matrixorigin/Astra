@@ -17,6 +17,7 @@
 //!
 //! See repository `README.md` for `RUST_LOG` / `ASTRA_LOG_FORMAT`.
 
+use crate::cli::permission_manager::PermissionMode;
 use astra_core::DEFAULT_API_PORT;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -299,6 +300,46 @@ impl Cli {
             ));
         }
         Ok(())
+    }
+
+    /// Explicit permission options take precedence over the user setting.
+    /// The danger flag conflicts with an explicit mode (validated separately).
+    pub(crate) fn resolve_launch_permission_mode(
+        &self,
+        user_mode: impl FnOnce() -> Result<Option<PermissionMode>, String>,
+    ) -> Result<Option<PermissionMode>, String> {
+        // Print is text-only and never grants executor authority.
+        if self.print {
+            return Ok(None);
+        }
+        if self.dangerously_bypass_approvals_and_sandbox {
+            return Ok(Some(PermissionMode::DangerFullAccess));
+        }
+        if let Some(Command::Chat(args)) = &self.command {
+            if let Some(mode) = &args.permission_mode {
+                return mode.parse().map(Some);
+            }
+            if args.auto_approve {
+                return Ok(Some(PermissionMode::Auto));
+            }
+        }
+        if self.yes {
+            // Preserve the surface-specific semantics of --yes.
+            return Ok(None);
+        }
+        match self.command.as_ref() {
+            None
+            | Some(
+                Command::Interactive
+                | Command::Chat(_)
+                | Command::Message(_)
+                | Command::Permissions(_),
+            ) => user_mode(),
+            Some(Command::Serve(args)) if matches!(args.mode, Some(ServeMode::Stdio)) => {
+                user_mode()
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Reject contradictory permission choices before any session is started.
@@ -1595,6 +1636,46 @@ mod tests {
 
         let message = Cli::try_parse_from(["astra", "explain", "history", "please"]).unwrap();
         assert!(message.validate_external_message_shorthand().is_ok());
+    }
+
+    #[test]
+    fn user_permission_mode_respects_explicit_cli_choices() {
+        use super::PermissionMode::{Auto, DangerFullAccess, Deny};
+        for (argv, expected) in [
+            (vec!["astra"], Some(DangerFullAccess)),
+            (vec!["astra", "permissions"], Some(DangerFullAccess)),
+            (vec!["astra", "chat"], Some(DangerFullAccess)),
+            (vec!["astra", "--print", "hello"], None),
+            (vec!["astra", "serve", "stdio"], Some(DangerFullAccess)),
+            (vec!["astra", "serve"], None),
+            (vec!["astra", "--yes", "serve", "stdio"], None),
+            (vec!["astra", "--yes", "hello"], None),
+            (vec!["astra", "chat", "--auto-approve"], Some(Auto)),
+            (
+                vec!["astra", "chat", "--permission-mode", "deny"],
+                Some(Deny),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(
+                cli.resolve_launch_permission_mode(|| Ok(Some(DangerFullAccess)))
+                    .unwrap(),
+                expected,
+                "{argv:?}"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "astra",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "serve",
+            "stdio",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.resolve_launch_permission_mode(|| Ok(Some(Deny)))
+                .unwrap(),
+            Some(DangerFullAccess)
+        );
     }
 
     #[test]

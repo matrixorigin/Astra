@@ -1227,7 +1227,7 @@ fn trim_sandbox_reason_for_ui(raw: &str) -> String {
 
 pub(crate) struct PermissionManager {
     mode: PermissionMode,
-    /// Process-lifetime authority granted only by the dangerous CLI flag.
+    /// Local authority from the CLI flag or user settings, scoped to this execution.
     /// This is separate from the currently selected or persisted mode.
     danger_full_access_opt_in: bool,
     /// Atomic mirror of `mode` for read-only consumers that hold no
