@@ -457,7 +457,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     return { promise, resolve, reject };
   }
 
-  function renderRealModelChat(model: string | null, workspaceSelection?: WorkspaceSelection) {
+  function renderRealModelChat(model: string | null, workspaceSelection?: WorkspaceSelection, strict = false) {
     useActualComposer = true;
     vi.mocked(listModels).mockResolvedValue({
       items: ["A", "B", "C"].map((name) => ({
@@ -469,8 +469,9 @@ describe("ChatView deferred-input unhappy paths", () => {
     });
     mockStreamChatMessage.mockResolvedValue("streamed answer");
     const initial = makeDetail(null);
-    render(<ChatView initial={{ ...initial, chat: { ...initial.chat, model }, workspaceSelection,
-      workspaceSelectionExplicit: Boolean(workspaceSelection) }} />);
+    const view = <ChatView initial={{ ...initial, chat: { ...initial.chat, model }, workspaceSelection,
+      workspaceSelectionExplicit: Boolean(workspaceSelection) }} />;
+    return render(strict ? <StrictMode>{view}</StrictMode> : view);
   }
 
   async function selectRealModel(from: string, to: string) {
@@ -571,6 +572,56 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(expected);
     },
   );
+
+  it("keeps a refreshed workspace as the next-turn fallback when its pending replacement fails", async () => {
+    const saveB = deferredModelSave();
+    const sandbox = { kind: "server_sandbox" } as const;
+    const initial = makeDetail(null);
+    const refreshed = {
+      ...initial, chat: { ...initial.chat, model: "model-a" },
+      workspaceSelection: sandbox, workspaceSelectionExplicit: true,
+    };
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(saveB.promise);
+    renderRealModelChat("model-a", {
+      kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: initial.chat.id, chat: refreshed }));
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+    await act(async () => saveB.reject(new Error("B failed")));
+
+    await expectRealModelSend("A", sandbox);
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Server sandbox");
+    expect(JSON.parse(window.localStorage.getItem("astra.web.workspaceSelection.chat-123") ?? "null")).toEqual(sandbox);
+  });
+
+  it.each([false, true])("ignores an unmounted workspace save after remount (old save succeeds: %s)", async oldSucceeds => {
+    const oldSave = deferredModelSave();
+    const sandbox = { kind: "server_sandbox" } as const;
+    const initial = makeDetail(null);
+    const edgeB = { kind: "edge_workspace", edgeAgentId: "edge-B", displayName: "Edge B", cwd: "/fixture/B" } as const;
+    const stored = "astra.web.workspaceSelection.chat-123";
+    mockUpdateChatWorkspaceSelection
+      .mockReturnValueOnce(oldSave.promise)
+      .mockResolvedValueOnce({ ...initial, workspaceSelection: sandbox, workspaceSelectionExplicit: true });
+    const previousView = renderRealModelChat("model-a", {
+      kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A",
+    }, true);
+    fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+    previousView.unmount();
+
+    renderRealModelChat("model-a", undefined, true);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Test workspace" })));
+    expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(sandbox);
+    await act(async () => {
+      if (oldSucceeds) oldSave.resolve({ ...initial, workspaceSelection: edgeB, workspaceSelectionExplicit: true });
+      else oldSave.reject(new Error("old B save failed"));
+    });
+    expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(sandbox);
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Server sandbox");
+    await expectRealModelSend("A", sandbox);
+  });
 
   it("does not start a fresh stream when queueing fails for a non-conflict error", async () => {
     const user = userEvent.setup();
