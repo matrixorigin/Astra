@@ -251,8 +251,9 @@ fn load_or_create_identity_file(
                     uuid::Uuid::new_v4()
                 ));
                 let value = expected.map_or_else(&create_value, |(value, _)| value.to_owned());
+                // Only clean up a temporary path that this attempt created.
+                let mut file = create_identity_temporary_file(&temporary, description)?;
                 let publish = (|| -> Result<bool, String> {
-                    let mut file = create_identity_temporary_file(&temporary, description)?;
                     file.write_all(value.as_bytes()).map_err(|error| {
                         format!(
                             "failed to write {description} temporary file '{}': {error}",
@@ -279,6 +280,7 @@ fn load_or_create_identity_file(
                         )),
                     }
                 })();
+                drop(file);
                 let _ = fs::remove_file(&temporary);
                 match publish {
                     Ok(true) => return Ok(value),

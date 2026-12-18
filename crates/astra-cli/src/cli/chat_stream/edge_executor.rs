@@ -1,23 +1,20 @@
-use std::sync::OnceLock;
+use once_cell::sync::OnceCell;
 
 /// Executor identity for the live CLI boundary (§5.5 `edge_executor_id`).
 ///
 /// The materialization remains part of the binding, while the process suffix
 /// prevents two TUI processes in one checkout from replacing each other's Edge
 /// socket. `ASTRA_EDGE_EXECUTOR_ID` remains the explicit stable label override.
-static EDGE_EXECUTOR_INSTANCE_ID: OnceLock<
-    Result<String, astra_runtime_env::MaterializationIdError>,
-> = OnceLock::new();
+/// Cache only a successful registration identity. A failed local setup can
+/// be repaired while the same CLI or app server is still running.
+static EDGE_EXECUTOR_INSTANCE_ID: OnceCell<String> = OnceCell::new();
 
 pub(crate) fn edge_executor_instance_id() -> &'static str {
-    match EDGE_EXECUTOR_INSTANCE_ID.get_or_init(resolve_edge_executor_instance_id) {
-        Ok(id) => id.as_str(),
-        Err(_) => "",
-    }
+    try_edge_executor_instance_id_typed().unwrap_or_default()
 }
 
 pub(crate) fn try_edge_executor_instance_id() -> Result<&'static str, String> {
-    try_edge_executor_instance_id_typed().map_err(|error| error.message().to_owned())
+    try_edge_executor_instance_id_typed().map_err(String::from)
 }
 
 /// Turn-admission form of [`try_edge_executor_instance_id`]. A producer-owned
@@ -26,15 +23,14 @@ pub(crate) fn try_edge_executor_instance_id() -> Result<&'static str, String> {
 /// workspace problem, not an authentication failure).
 pub(crate) fn try_edge_executor_instance_id_classified()
 -> Result<&'static str, astra_core::ClassifiedError> {
-    try_edge_executor_instance_id_typed().map_err(classify_materialization_error)
+    try_edge_executor_instance_id_typed().map_err(|error| classify_materialization_error(&error))
 }
 
 pub(crate) fn try_edge_executor_instance_id_typed()
--> Result<&'static str, &'static astra_runtime_env::MaterializationIdError> {
-    match EDGE_EXECUTOR_INSTANCE_ID.get_or_init(resolve_edge_executor_instance_id) {
-        Ok(id) => Ok(id.as_str()),
-        Err(error) => Err(error),
-    }
+-> Result<&'static str, astra_runtime_env::MaterializationIdError> {
+    EDGE_EXECUTOR_INSTANCE_ID
+        .get_or_try_init(resolve_edge_executor_instance_id)
+        .map(String::as_str)
 }
 
 fn classify_materialization_error(
@@ -93,6 +89,39 @@ fn materialization_executor_id(materialization_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn executor_identity_recovers_after_local_state_repair() {
+        use crate::test_utils::{ProcessEnvGuard, run_home_fixture};
+        const HOME: &str = "ASTRA_TEST_EXECUTOR_ID_HOME";
+        let Some(home) = std::env::var_os(HOME).map(std::path::PathBuf::from) else {
+            // Isolate both the process-wide cache and the canonical device root.
+            let home = tempfile::tempdir().unwrap();
+            run_home_fixture(
+                "cli::chat_stream::edge_executor::tests::executor_identity_recovers_after_local_state_repair",
+                HOME,
+                home.path(),
+                home.path(),
+            );
+            return;
+        };
+        let _id = ProcessEnvGuard::remove("ASTRA_EDGE_EXECUTOR_ID");
+        let _cache = ProcessEnvGuard::remove("ASTRA_LOCAL_STATE_ROOT");
+        let root = home.join(".astra");
+        assert_eq!(root, astra_core::local_state::default_local_state_root());
+        std::fs::create_dir(&root).unwrap();
+        let blocked = root.join("edge-materializations");
+        std::fs::write(&blocked, "not a directory").unwrap();
+        assert!(super::try_edge_executor_instance_id().is_err());
+        std::fs::remove_file(&blocked).unwrap();
+
+        let id = super::try_edge_executor_instance_id().unwrap();
+        assert!(!id.is_empty());
+        std::fs::rename(&blocked, root.join("saved")).unwrap();
+        assert_eq!(super::edge_executor_instance_id(), id);
+        assert!(!blocked.exists(), "a successful identity must stay cached");
+    }
+
     #[test]
     fn checkout_binding_mismatch_is_a_typed_workspace_error_not_auth() {
         let message = "workspace checkout binding '/state/x.checkout' does not match its canonical identity. \
