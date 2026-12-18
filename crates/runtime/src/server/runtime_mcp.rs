@@ -3745,7 +3745,7 @@ mod tests {
         let schemas = mcp_resolved_provider_snapshot_to_schemas_checked(&resolved).unwrap();
         let result: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &schemas,
-            &json!({"query": "select:moi_qq_mail"}),
+            &json!({"names":["moi_qq_mail"]}),
         ))
         .unwrap();
 
@@ -3788,7 +3788,7 @@ mod tests {
         let schemas = mcp_resolved_provider_snapshot_to_schemas_checked(&resolved).unwrap();
         let result: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &schemas,
-            &json!({"query": "select:moi_qq_mail"}),
+            &json!({"names":["moi_qq_mail"]}),
         ))
         .unwrap();
 

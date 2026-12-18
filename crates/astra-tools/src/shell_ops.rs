@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use astra_sandbox::CommandRisk;
-#[cfg(any(test, not(unix)))]
+#[cfg(test)]
 use astra_sandbox::analyze_command_risks_in_workspace_from;
 
 use crate::exit_semantics::{
@@ -606,12 +606,16 @@ fn validate_bash_launch(
     workspace_write_admitted: bool,
     danger_full_access: bool,
 ) -> Result<(), ToolResult> {
-    #[cfg(unix)]
-    let risks = astra_sandbox::analyze_command_risks_with_resolver(command, &|path| {
-        workdir.inspection().target_is_inside(path)
-    });
-    #[cfg(not(unix))]
-    let risks = analyze_command_risks_in_workspace_from(command, workdir.path(), workdir.path());
+    let risks = astra_sandbox::analyze_prepared_command(
+        command,
+        workspace_root,
+        workdir.path(),
+        #[cfg(unix)]
+        Some(&|path| workdir.inspection().target_is_inside(path)),
+        #[cfg(not(unix))]
+        None,
+    )
+    .map_err(|reason| bash_path_policy_rejection(reason).with_execution_not_started())?;
     if !danger_full_access {
         let directory = workdir
             .verified_path()
@@ -9937,6 +9941,33 @@ mod workdir_tests {
                 .to_string(),
             "omitting workdir on the next call must restart at workspace root"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recursive_cleanup_cannot_remove_the_active_workspace() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("work");
+        let nested = root.join("scratch");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ctx = crate::ToolContext::test(&root);
+        for command in [
+            format!("touch started; r''m -rf -- '{}'", root.display()),
+            "touch started; rm -r ../work # cleanup".into(),
+            "touch started; cd .. && rm -r work".into(),
+        ] {
+            let result = execute_bash(&ctx, &serde_json::json!({"command":command})).await;
+            assert!(
+                result.is_error && result.output.contains("active workspace"),
+                "{result:?}"
+            );
+            assert!(!root.join("started").exists());
+            assert!(nested.is_dir());
+        }
+        assert!(astra_sandbox::check_workspace_removal("rm -r ..", &root, &nested).is_err());
+        assert!(astra_sandbox::check_workspace_removal("echo 'rm -rf ..'", &root, &nested).is_ok());
+        let result = execute_bash(&ctx, &serde_json::json!({"command":"rm -r scratch"})).await;
+        assert!(!result.is_error && !nested.exists(), "{result:?}");
     }
 
     #[cfg(unix)]

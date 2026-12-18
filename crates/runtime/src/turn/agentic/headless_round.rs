@@ -1436,6 +1436,7 @@ mod tests {
                 .skills
                 .client_pipeline_skills
                 .push(astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
                     name: "fixture".into(),
                     aliases: Vec::new(),
                 });

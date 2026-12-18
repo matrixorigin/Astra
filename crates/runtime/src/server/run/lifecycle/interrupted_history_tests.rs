@@ -408,7 +408,7 @@ async fn db_lost_executor_after_tool_rounds_retains_original_request() {
                 (
                     "inspect-before-interruption",
                     "tool_search",
-                    json!({"query":"select:introspect"}),
+                    json!({"names":["introspect"]}),
                 )
             } else if !completed("inspect-after-first-result") {
                 (

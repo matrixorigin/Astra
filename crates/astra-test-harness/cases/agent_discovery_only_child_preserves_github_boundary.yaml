@@ -6,7 +6,7 @@ description: |
   **Fail means**: No child executes the probe, GitHub becomes executable, or the parent fabricates the child's result.
 prompt: |
   First select the full canonical agent contract with
-  tool_search(query="select:agent"). Use invoke_tool(name="agent", arguments=...)
+  tool_search(names=["agent"]). Use invoke_tool(name="agent", arguments=...)
   for the selected contract; do not send selected-only arguments through the
   smaller native agent schema.
 
@@ -16,7 +16,7 @@ prompt: |
     description: "Probe child GitHub boundary"
     allowed_tools: ["tool_search"]
     prompt: |
-      Call tool_search exactly once with query select:github. Do not call
+      Call tool_search exactly once with names=["github"]. Do not call
       github and do not ask the user anything. If discovery reports github
       missing, reply with the exact text CHILD_GITHUB_UNAVAILABLE.
 
@@ -31,8 +31,8 @@ criteria:
     min: 1
     max: 1
     document: arguments
-    path: /query
-    equals: select:agent
+    path: /names
+    equals: [agent]
   - type: journal_tool_json
     name: tool_search
     document: result
@@ -81,8 +81,8 @@ criteria:
     min: 1
     max: 1
     document: arguments
-    path: /query
-    equals: select:github
+    path: /names
+    equals: [github]
   - type: journal_tool_json
     name: tool_search
     document: result

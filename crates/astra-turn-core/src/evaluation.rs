@@ -32,9 +32,25 @@ fn record_is_observed_shell_exit(record: &ToolCallRecord) -> bool {
             .as_ref()
             .is_some_and(astra_core::ToolFailureEvidence::is_observed_command_exit)
         && crate::tool::categories::registry().is_shell(&record.name)
-        && record
-            .authoritative_args_full()
-            .is_some_and(|args| normalize_validation_attempt_prefix(&record.name, args).is_none())
+        && record.authoritative_args_full().is_some_and(|raw| {
+            normalize_validation_attempt_prefix(&record.name, raw).is_none()
+                && serde_json::from_str::<Value>(raw).is_ok_and(|args| {
+                    crate::tool::categories::registry()
+                        .is_read_only_for_recovery(&record.name, Some(&args))
+                        || args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_literal_comparison)
+                })
+        })
+}
+
+// A literal comparison can report differences. This evidence exception does
+// not grant execution permissions or apply to commands with other effects.
+fn is_literal_comparison(command: &str) -> bool {
+    is_strict_local_validation_segment(command)
+        && astra_sandbox::parse_plain_bash_commands(command)
+            .is_some_and(|commands| commands.len() == 1)
 }
 
 /// Whether a retained failed record represents a completion-critical outcome.
@@ -87,7 +103,7 @@ fn result_class_is_outcome_failure(class: &str) -> bool {
 }
 
 fn result_class_resolves_outcome_failure(class: &str) -> bool {
-    matches!(class, "success" | "domain_negative")
+    matches!(class, "success" | "empty_result" | "domain_negative")
 }
 
 /// Whether a non-zero process result is explicitly a domain outcome rather
@@ -276,7 +292,7 @@ fn reduce_tool_outcome_facts(
         // A successful unclassified execution resolves an earlier fallback
         // failure for the same governed operation. Typed classes below still
         // provide the more precise resolution path when available.
-        if record.ok {
+        if record.ok && record.effective_result_class.is_none() {
             if let Some(key) = record.operation_identity {
                 unresolved_by_key.remove(&EvaluationOutcomeKey::Stable(key));
             }
@@ -427,16 +443,28 @@ fn effective_tool_result_class(record: &ToolCallRecord) -> Option<String> {
         }
         return structured_tool_result_class(record).map(str::to_string);
     }
-    if let Some(class) = record
+    let class = record
         .result_class
         .as_deref()
         .map(str::trim)
         .filter(|class| !class.is_empty())
+        .or_else(|| structured_tool_result_class(record));
+    // A successful tail cannot settle a prior failure, including when the
+    // provider sent an exit status without classifying the result.
+    if record.name == "bash"
+        && record.ok
+        && matches!(class, None | Some("success"))
+        && record
+            .authoritative_args_full()
+            .is_some_and(|args| shell_status_may_mask_failure(&bash_command_text(args)))
     {
-        return Some(class.to_string());
+        return Some(
+            astra_tools::exit_semantics::CommandResultClass::Inconclusive
+                .as_str()
+                .into(),
+        );
     }
-
-    structured_tool_result_class(record).map(str::to_string)
+    class.map(str::to_owned)
 }
 
 fn structured_tool_result_class(record: &ToolCallRecord) -> Option<&'static str> {
@@ -1288,8 +1316,21 @@ pub fn split_shell_control_segments_with_ops(command: &str) -> Option<Vec<(&str,
             // a following newline. It does not itself change command status.
             _ => ShellControlOp::Neutral,
         };
-        segments.push((&command[start..index], op));
+        let text = &command[start..index];
         start = index + width;
+        // A list operator still needs its right-hand command. Blank lines
+        // and comments here continue the list. After a complete command the
+        // same newline ends it, even when a trailing comment consumed its text.
+        if text.trim().is_empty()
+            && matches!(
+                segments.last(),
+                Some((_, ShellControlOp::And | ShellControlOp::Or))
+            )
+            && matches!(bytes[index], b'\n' | b'\r' | b'#')
+        {
+            continue;
+        }
+        segments.push((text, op));
     }
     segments.push((&command[start..], ShellControlOp::Neutral));
     Some(segments)
@@ -2463,6 +2504,118 @@ pub fn bash_command_has_post_mutation_validation(command: &str) -> bool {
     validation_after_barrier
 }
 
+/// A successful shell status can hide an earlier failure. Keep this
+/// distinction out of the raw output and never infer a failure from syntax.
+pub fn shell_status_may_mask_failure(command: &str) -> bool {
+    shell_status_may_mask_failure_at(command, 0)
+}
+
+fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
+    // Only a standalone assignment propagates its single substitution's
+    // status. The outer command normally reports its own exit instead.
+    if command.contains('`')
+        || command.contains("$(")
+        || command.contains("<(")
+        || command.contains(">(")
+    {
+        use astra_sandbox::CommandRisk;
+        if command.len() > MAX_SHELL_LEX_BYTES {
+            return true;
+        }
+        let risks = astra_sandbox::bash_safety_findings(command).risks;
+        if risks.contains(&CommandRisk::ProcessSubstitution) {
+            return true;
+        }
+        if risks.contains(&CommandRisk::CommandSubstitution) {
+            let bodies = command_substitution_bodies(command);
+            let Some([body]) = bodies.as_deref() else {
+                return true;
+            };
+            if command.contains('`')
+                || depth >= 8
+                || !matches!(shell_outer_words(command).as_deref(), Some([word]) if shell_assignment(word))
+                || shell_status_may_mask_failure_at(body, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    // A bare wait can exit zero even when a background job failed.
+    const CONTROL: [char; 4] = [';', '\n', '|', '&'];
+    if !command.contains(CONTROL) {
+        return false;
+    }
+    if command.contains("<<")
+        && command.len() <= MAX_SHELL_LEX_BYTES
+        && astra_sandbox::bash_is_single_redirected_command(command)
+    {
+        return false;
+    }
+    let Some(segments) = split_shell_control_segments_with_ops(command) else {
+        return true;
+    };
+    // Only a straight-line sequence can rely on errexit. In particular,
+    // "false && check; echo done" can still exit zero with set -e.
+    let mut commands = segments.into_iter();
+    let strict = commands.as_slice().first().is_some_and(|(text, op)| {
+        *op == ShellControlOp::Sequence
+            && matches!(
+                text.trim(),
+                "set -e" | "set -eu" | "set -ue" | "set -euo pipefail" | "set -o errexit"
+            )
+    });
+    if strict {
+        commands.next();
+    }
+    let mut later_command = false;
+    let mut followed_by_sequence = false;
+    for (text, op) in commands.rev() {
+        if later_command {
+            match op {
+                ShellControlOp::Or => return true,
+                ShellControlOp::Sequence if !strict => return true,
+                ShellControlOp::Sequence => followed_by_sequence = true,
+                ShellControlOp::And if followed_by_sequence => return true,
+                _ => {}
+            }
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        later_command = true;
+        let Some(parts) = split_top_level_pipeline_segments(text) else {
+            return true;
+        };
+        // The executor's pipefail setting does not extend to a child shell.
+        if depth > 0 && parts.len() > 1 {
+            return true;
+        }
+        for part in parts {
+            if strict {
+                let Some(words) = split_static_shell_words(part) else {
+                    return true;
+                };
+                if matches!(
+                    words
+                        .iter()
+                        .find(|word| !shell_assignment(word))
+                        .map(String::as_str),
+                    Some("set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!")
+                ) {
+                    return true;
+                }
+            }
+            if part.contains(CONTROL)
+                && let Some(script) = astra_sandbox::literal_shell_script(part)
+                && (depth >= 8 || shell_status_may_mask_failure_at(&script, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+    !shell_command_preserves_pipeline_status(command)
+}
+
 /// Bash executors enable pipefail for real pipelines. Commands that can
 /// override that setting cannot use the final stage's success as evidence.
 /// This is an evidence check only, never shell execution authorization.
@@ -3250,6 +3403,8 @@ mod tests {
             result_class: Some("execution_error".into()),
             ..Default::default()
         };
+        let mutation = command("rm -r old-work", ErrorKind::Unknown);
+        let compound = command("mv src dst && touch done", ErrorKind::Unknown);
         let grep = command("grep missing /dev/null", ErrorKind::Unknown);
         let diff = command("diff -u before after", ErrorKind::Unknown);
         let timeout = command("diff -u before after", ErrorKind::ToolTimeout);
@@ -3257,6 +3412,8 @@ mod tests {
         let executor_failure = command("diff -u before after", ErrorKind::ToolUnavailable);
 
         for (record, expected_observation) in [
+            (&mutation, false),
+            (&compound, false),
             (&grep, true),
             (&diff, true),
             (&timeout, false),
@@ -3266,12 +3423,87 @@ mod tests {
             let records = std::slice::from_ref(record);
             assert_eq!(
                 count_unresolved_tool_outcome_failures(records),
-                usize::from(!expected_observation)
+                usize::from(!expected_observation),
+                "{:?}",
+                record.args_full
             );
             assert!(!tool_outcome_is_positive_success(record));
             assert!(!record.ok);
         }
         assert_eq!(count_unresolved_tool_outcome_failures(&[timeout, diff]), 1);
+    }
+
+    #[test]
+    fn successful_tail_cannot_resolve_an_earlier_failed_operation() {
+        for (command, masked) in [
+            ("set -e; cargo test; cargo fmt --check", false),
+            ("set -euo pipefail; build; check", false),
+            ("false # ignore\ntrue", true),
+            ("set -e; set +e; false; true", true),
+            ("set -e; CI=1 DEBUG=x set +e; false; echo done", true),
+            ("set -e; CI=1 check; report", false),
+            ("set -e; false && build; true", true),
+            ("set -e; build && check", false),
+            ("false & wait", true),
+            ("cargo test &", true),
+            ("bash -c 'false & wait'", true),
+            ("cat <<'END' &\nhello\nEND", true),
+            ("echo '&'", false),
+            ("cargo test 2>&1", false),
+            ("cargo test && cargo fmt --check", false),
+            ("cargo fmt --check &&\n  cargo test", false),
+            ("build && # comment\n\n check", false),
+            ("build # comment\n check", true),
+            ("build ||\n check", true),
+            ("build &&\n check\n report", true),
+            (r#"echo "$(cargo test)""#, true),
+            ("printf '%s' `false`", true),
+            (r#"bash -c 'echo "$(false)"'"#, true),
+            (r#"log=$(false) echo complete"#, true),
+            ("x=$(false) y=$(true)", true),
+            ("x=`false`$(true)", true),
+            ("x=$(false; true)", true),
+            ("x=$(false);true", true),
+            ("x=$(cargo test)", false),
+            ("cat <(false)", true),
+            ("echo ok # $(false)", false),
+            (r#"echo '$(false)'"#, false),
+            ("echo $((1 + 2))", false),
+            ("bash -c 'false; true'", true),
+            ("env sh -lc 'false || true'", true),
+            ("sh -c 'false | true'", true),
+            (r#"bash -c 'false; true' _ "$arg""#, true),
+            ("sh <<'SH'\nfalse; true\nSH", true),
+            ("bash -c 'set -e; build; check'", false),
+            ("echo 'false; true'", false),
+            ("mv old new; echo done", true),
+            ("mv old new || echo done", true),
+            ("mv old new && echo done", false),
+            ("cat <<'END'\nfirst; second\nEND", false),
+            ("cat <<'END'\nfirst; second\nEND\necho done", true),
+        ] {
+            let mut ok = journal_ok_call("bash");
+            ok.args_full = Some(serde_json::json!({"command":command}).to_string());
+            ok.exit_semantics = Some("success".into());
+            ok.result_class = Some("success".into());
+            let mut failed = ok.clone();
+            failed.ok = false;
+            failed.exit_semantics = Some("execution_error".into());
+            failed.result_class = Some("execution_error".into());
+            assert_eq!(tool_outcome_is_positive_success(&ok), !masked, "{command}");
+            assert_eq!(
+                count_unresolved_tool_outcome_failures(std::slice::from_ref(&ok)),
+                0
+            );
+            for class in [Some("success".to_string()), None] {
+                ok.result_class = class;
+                assert_eq!(
+                    count_unresolved_tool_outcome_failures(&[failed.clone(), ok.clone()]),
+                    usize::from(masked),
+                    "{command}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4109,6 +4341,25 @@ mod tests {
                 "{class} must not become successful because its envelope arrived"
             );
         }
+    }
+
+    #[test]
+    fn empty_search_resolves_only_an_identical_retry_without_verifying_a_check() {
+        let args = r#"{"pattern":"needle","path":"src"}"#;
+        let mut unknown = record_with_args("grep", 0, args);
+        unknown.ok = false;
+        unknown.error_kind = Some(astra_core::ErrorKind::ToolOutcomeUnknown);
+        let mut empty = record_with_args("grep", 1, args);
+        empty.result_class = Some("empty_result".into());
+        empty.exit_semantics = Some("empty_result".into());
+        assert!(!tool_outcome_is_positive_success(&empty));
+        let mut other = empty.clone();
+        other.args_full = Some(r#"{"pattern":"another","path":"src"}"#.into());
+        let mut records = vec![unknown, other];
+        assert_eq!(count_unresolved_tool_outcome_failures(&records), 1);
+        records.push(empty);
+        assert_eq!(count_unresolved_tool_outcome_failures(&records), 0);
+        assert!(active_terminal_execution_failure_operation_keys(&records).is_empty());
     }
 
     #[test]

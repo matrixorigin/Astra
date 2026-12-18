@@ -3639,6 +3639,59 @@ fn disable_tips_in_settings(astra: &mut PtyAstra, home: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_tool_failure_appears_once_in_the_live_and_settled_transcript() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use serde_json::json;
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_orchestration(MockScenario::AgentThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.resize(48, 100);
+    astra.paste_and_submit("Inspect the available tools.");
+    astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
+
+    for (id, tool, args) in [
+        ("select", "tool_search", json!({"names":["unknown"]})),
+        ("list", "list_dir", json!({"path":"."})),
+    ] {
+        mock.send_held_stream_event(json!({
+            "type": "tool_call_start", "call_id": id, "tool": tool,
+            "arguments":args.to_string(), "transport":"server_local", "run_id":"mock-run-agent-root"
+        }));
+    }
+    let failure = json!({
+        "type":"tool_call_end","call_id":"select","tool":"tool_search","status":"failed",
+        "transport":"server_local","run_id":"mock-run-agent-root","duration_ms":71,
+        "result":"No matching tool available"
+    });
+    mock.send_held_stream_event(failure.clone());
+    astra.wait_for("Failed Load tools", UI_TRANSITION_TIMEOUT);
+    mock.send_held_stream_event(failure);
+    mock.send_held_stream_event(json!({
+        "type":"tool_call_end","call_id":"list","tool":"list_dir","status":"ok",
+        "transport":"server_local","run_id":"mock-run-agent-root","duration_ms":90,"result":"src"
+    }));
+    mock.send_held_stream_event(json!({
+        "type":"text_delta", "content":"Batch settled.", "model_item_id":"model-after-tools"
+    }));
+    astra.wait_for("Batch settled.", UI_TRANSITION_TIMEOUT);
+    let live = astra.current_screen();
+    assert_eq!(live.matches("Failed Load tools").count(), 1, "{live}");
+    astra.resize(52, 112);
+    mock.release_held_response();
+    astra.wait_for(" total", UI_TRANSITION_TIMEOUT);
+    let screen = astra.current_screen();
+    assert_eq!(screen.matches("Failed Load tools").count(), 1, "{screen}");
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_reasoning_keeps_the_streamed_sentence_together_in_a_real_pty() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
 
@@ -4001,14 +4054,18 @@ async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
 
     astra.write(b"\x03"); // Ctrl+C stops this unadmitted turn.
     astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
-    astra.wait_for_screen("restored follow-up", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.lines().any(|line| line.contains("› follow-up"))
-    });
+    // The transcript can already contain "› follow-up" while the input
+    // restoration is queued. Wait for the bordered composer itself.
+    astra.wait_for("│› follow-up", UI_TRANSITION_TIMEOUT);
     assert!(mock.cancellation_requests().is_empty());
     astra.write(b"\r");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.received_requests().len() < 3 {
-        assert!(Instant::now() < deadline, "follow-up was not resent");
+        assert!(
+            Instant::now() < deadline,
+            "follow-up was not resent\n{}",
+            astra.screen_diagnostic()
+        );
         astra.receive(Duration::from_millis(25));
         tokio::task::yield_now().await;
     }

@@ -24,9 +24,10 @@ pub use astra_skills::manifest::TrustTier;
 
 pub use bash_ast::{
     BashLiteralPaths, BashSafetyFinding, BashSafetyReport, bash_has_stable_working_directory,
-    bash_path_syntax, bash_safety_findings, first_bash_command_named,
-    has_literal_bash_write_redirect, parse_bash_commands_for_path_analysis,
-    parse_bash_literal_paths, parse_plain_bash_commands, strip_benign_bash_redirects,
+    bash_is_single_redirected_command, bash_path_syntax, bash_safety_findings,
+    check_workspace_removal, first_bash_command_named, has_literal_bash_write_redirect,
+    literal_shell_script, parse_bash_commands_for_path_analysis, parse_bash_literal_paths,
+    parse_plain_bash_commands, strip_benign_bash_redirects,
 };
 pub use bash_path_words::{
     BashPathFormError, BashPathScan, BashPathToken, BashPathWord, bash_home_suffix,
@@ -36,7 +37,7 @@ pub use bash_path_words::{
 pub use command::{
     BashCommandPathOperands, CommandRisk, SandboxCommandError, analyze_command_risks,
     analyze_command_risks_and_findings, analyze_command_risks_in_workspace,
-    analyze_command_risks_in_workspace_from, analyze_command_risks_with_resolver,
+    analyze_command_risks_in_workspace_from, analyze_prepared_command,
     bash_command_backup_write_paths, bash_command_path_operands, filter_environment,
     is_rm_catastrophic_rm_path, sandbox_command, wrap_command_with_limits,
 };

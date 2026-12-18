@@ -490,7 +490,7 @@ mod invocation_identity_tests {
         let request = state.tool_execution_request_for_invocation(
             &identity,
             "tool_search",
-            &json!({"query": "select:agent_fanout"}),
+            &json!({"names":["agent_fanout"]}),
         );
         let boundary = ToolRouteBoundary::new(request, ToolExecutionRouteKind::ServerRuntime);
         let mut result = astra_tools::ToolResult::text("ok".into());

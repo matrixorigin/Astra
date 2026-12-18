@@ -141,22 +141,31 @@ pub async fn get_server_visible_skill(
     skill_id: String,
     version: Option<String>,
 ) -> Result<SkillRecord, (StatusCode, Json<ErrorResponse>)> {
-    if version.is_none() {
-        match LocalSkillProvider::home_global().load(&skill_id).await {
-            Ok(loaded) => return Ok(skill_record_from_loaded_skill(loaded)),
-            Err(astra_skills::traits::SkillError::NotFound(_)) => {}
-            Err(source) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse::new(format!(
-                        "failed to load api-server local skill '{skill_id}': {source}"
-                    ))),
-                ));
-            }
-        }
+    if version.is_none()
+        && let Some(loaded) = load_server_home_skill(&skill_id).await.map_err(|source| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::new(format!(
+                    "failed to load api-server local skill '{skill_id}': {source}"
+                ))),
+            )
+        })?
+    {
+        return Ok(skill_record_from_loaded_skill(loaded));
     }
-
     skill_service.get_skill(user_id, skill_id, version).await
+}
+
+/// Execution must retain the typed manifest and its verification root.
+/// Only the HTTP read surface projects this into a public skill record.
+pub(crate) async fn load_server_home_skill(
+    name: &str,
+) -> Result<Option<astra_skills::manifest::LoadedSkill>, astra_skills::traits::SkillError> {
+    match LocalSkillProvider::home_global().load(name).await {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(astra_skills::traits::SkillError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn skill_source_label(source: &SkillSourceKind) -> &'static str {

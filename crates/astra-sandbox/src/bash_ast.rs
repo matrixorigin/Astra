@@ -10,6 +10,45 @@ pub fn parse_bash(command: &str) -> Option<Tree> {
     parser.parse(command, None)
 }
 
+fn single_command_words(command: &str) -> Option<(Vec<CommandWord>, bool)> {
+    let tree = parse_bash(command)?;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    // Backgrounding is an anonymous token, including after a heredoc header.
+    let mut statements = root
+        .children(&mut cursor)
+        .filter(|n| n.kind() == "&" || (n.is_named() && n.kind() != "comment"));
+    let node = statements.next()?;
+    if root.has_error() || statements.next().is_some() {
+        return None;
+    }
+    let redirected = node.kind() == "redirected_statement";
+    let body = if redirected {
+        node.child_by_field_name("body")?
+    } else {
+        node
+    };
+    Some((command_words(body, command)?, redirected))
+}
+
+/// Resolve the script executed by a single shell command, including
+/// launchers, redirects and dynamic positional arguments after a literal -c.
+pub fn literal_shell_script(command: &str) -> Option<String> {
+    let (words, _) = single_command_words(command)?;
+    match nested_shell_script(&words) {
+        NestedShellScript::Script(script) => Some(script.to_owned()),
+        _ => None,
+    }
+}
+
+/// A redirected command owns its input. Newlines and operators in that
+/// input do not sequence additional commands in the enclosing shell.
+pub fn bash_is_single_redirected_command(command: &str) -> bool {
+    single_command_words(command).is_some_and(|(words, redirected)| {
+        redirected && matches!(nested_shell_script(&words), NestedShellScript::None)
+    })
+}
+
 /// Parse a bounded bash script into literal argv commands.
 ///
 /// This is an authorization primitive, not a best-effort shell lexer. It only
@@ -901,11 +940,22 @@ pub fn first_bash_command_named<'a>(command: &str, names: &[&'a str]) -> Option<
     }
 }
 
-// Retain parsed write operands across shell boundaries. Only the caller
-// knows the workspace root and execution directory for resolving them.
+// Git resolves both paths and unique worktree suffixes, including symlinks.
+// rm removes a final symlink itself. Resolve both only at the execution site.
+pub(crate) enum RemovalTarget {
+    Recursive(std::path::PathBuf),
+    UnresolvedRelative,
+    Worktree {
+        directory: Option<std::path::PathBuf>,
+        operand: Option<std::path::PathBuf>,
+        force: bool,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct BashAnalysis {
     pub catastrophic_rm: bool,
+    pub removals: Vec<RemovalTarget>,
     pub git: Vec<super::git_safety::GitSafetyViolation>,
     // Offsets belong to this script only, never merge nested offsets.
     data: Vec<std::ops::Range<usize>>,
@@ -922,6 +972,25 @@ impl BashAnalysis {
             && self.findings.is_empty()
     }
 
+    // Only the relative targets of this invocation lose their base. An
+    // absolute target (including an absolute Git -C) remains checkable.
+    fn unbind_relative_removals(&mut self) {
+        for target in &mut self.removals {
+            let relative = match target {
+                RemovalTarget::Recursive(path) => path.is_relative(),
+                RemovalTarget::Worktree {
+                    directory: Some(dir),
+                    operand: Some(path),
+                    ..
+                } => dir.is_relative() && path.is_relative(),
+                _ => false,
+            };
+            if relative {
+                *target = RemovalTarget::UnresolvedRelative;
+            }
+        }
+    }
+
     fn extend(&mut self, other: Self) {
         for risk in other.risks {
             if !self.risks.contains(&risk) {
@@ -929,6 +998,7 @@ impl BashAnalysis {
             }
         }
         self.catastrophic_rm |= other.catastrophic_rm;
+        self.removals.extend(other.removals);
         self.git.extend(other.git);
         self.writes.extend(other.writes);
         self.findings.extend(other.findings);
@@ -1092,6 +1162,64 @@ const DESTRUCTIVE_COMMANDS: &[&str] = &[
     "telinit",
 ];
 
+/// Accidental deletion guard for literal recursive targets. This does not
+/// authorize a command or attempt to predict the effects of arbitrary scripts.
+pub fn check_workspace_removal(
+    command: &str,
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(), String> {
+    check_parsed_removals(&analyze_shell(command), root, cwd)
+}
+
+pub(crate) fn check_parsed_removals(
+    analysis: &BashAnalysis,
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(), String> {
+    if analysis.removals.is_empty() {
+        return Ok(());
+    }
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let active = "Command not run. This target could remove the active workspace. Switch workspaces or use an explicit path to another target.";
+    let ambiguous = "Command not run. The working directory for this removal is unclear. Set workdir for a separate command or use an absolute target outside the active workspace.";
+    for removal in &analysis.removals {
+        let path = match removal {
+            RemovalTarget::UnresolvedRelative => return Err(ambiguous.into()),
+            RemovalTarget::Recursive(path) => {
+                let path = cwd.join(path);
+                if path.is_symlink() {
+                    continue;
+                }
+                path
+            }
+            RemovalTarget::Worktree {
+                directory,
+                operand,
+                force,
+            } => {
+                if operand
+                    .as_ref()
+                    .is_some_and(|path| path.is_relative() && root.ends_with(path))
+                {
+                    return Err(active.into());
+                }
+                match (directory, operand) {
+                    (_, Some(path)) if path.is_absolute() => path.clone(),
+                    (Some(dir), Some(path)) => cwd.join(dir).join(path),
+                    (None, Some(_)) => return Err(ambiguous.into()),
+                    _ if *force => return Err("Command not run. Forced worktree removal needs a literal checkout path. Use an absolute path or a known Git directory and check any changes to preserve.".into()),
+                    _ => continue,
+                }
+            }
+        };
+        if path.canonicalize().is_ok_and(|dir| root.starts_with(dir)) {
+            return Err(active.into());
+        }
+    }
+    Ok(())
+}
+
 fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
     let mut no_preserve_root = false;
     let (mut recursive, mut force) = (false, false);
@@ -1112,6 +1240,19 @@ fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
         analysis
             .findings
             .push(BashSafetyFinding::RemoveSystemDirectory);
+    }
+    if recursive {
+        let mut options = true;
+        for word in args {
+            let Some(path) = word.literal() else { continue };
+            if options && path.starts_with('-') && path != "-" {
+                options = path != "--";
+            } else if !path.is_empty() {
+                analysis
+                    .removals
+                    .push(RemovalTarget::Recursive(path.into()));
+            }
+        }
     }
     if recursive && force {
         analysis
@@ -1349,14 +1490,40 @@ fn resolve_destructive_command(
         LauncherResolution::NoDispatch => return DestructiveCommandResolution::Safe,
         LauncherResolution::Ambiguous => return DestructiveCommandResolution::Ambiguous,
     };
-    let Some(executable) = words.get(index).and_then(CommandWord::literal) else {
+    let mut resolved = resolve_destructive_dispatch(&words[index..], shell_depth);
+    if let DestructiveCommandResolution::ChildRisks(child) = &mut resolved
+        && !child.removals.is_empty()
+        && words[..index]
+            .iter()
+            .filter_map(CommandWord::literal)
+            .any(|word| {
+                matches!(
+                    word.rsplit('/').next(),
+                    Some("chroot" | "pkexec" | "unshare")
+                ) || word.starts_with("--chdir")
+                    || word.starts_with("--chroot")
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word.contains(['C', 'D', 'R']))
+            })
+    {
+        child.unbind_relative_removals();
+    }
+    resolved
+}
+
+fn resolve_destructive_dispatch(
+    words: &[CommandWord],
+    shell_depth: usize,
+) -> DestructiveCommandResolution {
+    let Some(executable) = words.first().and_then(CommandWord::literal) else {
         return DestructiveCommandResolution::Ambiguous;
     };
     let executable = command_basename(executable);
-    let args = &words[index + 1..];
+    let args = &words[1..];
     let mut analysis = BashAnalysis::default();
     match executable.as_str() {
-        "git" => super::git_safety::inspect_git_argv(args, &mut analysis.git),
+        "git" => super::git_safety::inspect_git_argv(args, &mut analysis),
         "rm" | "rm.exe" => analyze_removal(args, &mut analysis),
         "dd" if args.iter().any(|arg| {
             arg.risk_text()
@@ -1433,9 +1600,9 @@ fn resolve_destructive_command(
     }
 
     match executable.as_str() {
-        "busybox" | "toybox" => resolve_multicall_applet(&words[index + 1..], shell_depth),
-        "xargs" => resolve_xargs_command(&words[index + 1..], shell_depth),
-        "find" => resolve_find_commands(&words[index + 1..], shell_depth),
+        "busybox" | "toybox" => resolve_multicall_applet(args, shell_depth),
+        "xargs" => resolve_xargs_command(args, shell_depth),
+        "find" => resolve_find_commands(args, shell_depth),
         _ => DestructiveCommandResolution::Safe,
     }
 }
@@ -2227,7 +2394,12 @@ fn resolve_find_commands(
         match resolve_replaced_command(&words[command_start..command_end], "{}", true, shell_depth)
         {
             DestructiveCommandResolution::Safe => {}
-            DestructiveCommandResolution::ChildRisks(risks) => child_risks.extend(risks),
+            DestructiveCommandResolution::ChildRisks(mut risks) => {
+                if matches!(argument, "-execdir" | "-okdir") {
+                    risks.unbind_relative_removals();
+                }
+                child_risks.extend(risks);
+            }
             DestructiveCommandResolution::Destructive(name) => child_risks
                 .risks
                 .push(CommandRisk::DestructiveCommand(name)),
@@ -2288,6 +2460,7 @@ fn is_assignment(raw: &str) -> bool {
 struct RiskCtx<'a> {
     src: &'a str,
     shell_depth: usize,
+    directory_changed: bool,
     analysis: BashAnalysis,
 }
 
@@ -2296,6 +2469,7 @@ impl<'a> RiskCtx<'a> {
         Self {
             src,
             shell_depth,
+            directory_changed: false,
             analysis: BashAnalysis::default(),
         }
     }
@@ -2309,9 +2483,17 @@ impl<'a> RiskCtx<'a> {
     fn text(&self, n: Node<'_>) -> &'a str {
         n.utf8_text(self.src.as_bytes()).unwrap_or("")
     }
+
+    fn record_invocation(&mut self, mut child: BashAnalysis) {
+        if self.directory_changed {
+            child.unbind_relative_removals();
+        }
+        self.analysis.extend(child);
+    }
 }
 
 fn visit_node(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
+    let initial_directory_changed = ctx.directory_changed;
     // Bash grammar reports zsh word splitting as a syntax error at the dollar.
     if node.is_error() && ctx.src[node.start_byte()..].starts_with("$=") {
         ctx.push(CommandRisk::ZshDangerous("$=cmd word-splitting".into()));
@@ -2409,6 +2591,13 @@ fn visit_node(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         visit_node(child, ctx);
+    }
+    // A nested process cannot change its parent's working directory.
+    if matches!(
+        node.kind(),
+        "subshell" | "command_substitution" | "old_command_substitution" | "process_substitution"
+    ) {
+        ctx.directory_changed = initial_directory_changed;
     }
 }
 
@@ -2525,8 +2714,7 @@ fn analyze_shell_input(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
             .and_then(|word| parse_plain_word(word, ctx.src))
     };
     if let Some(script) = script {
-        ctx.analysis
-            .extend(analyze_bash_risks_ast_inner(&script, ctx.shell_depth + 1));
+        ctx.record_invocation(analyze_bash_risks_ast_inner(&script, ctx.shell_depth + 1));
     } else {
         ctx.push(CommandRisk::RemoteCodeExecution);
     }
@@ -2561,7 +2749,12 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
                 _ => {}
             }
         }
-        if let LauncherResolution::Dispatch(index) = resolve_transparent_launcher(&words, 0) {
+        let launcher = resolve_transparent_launcher(&words, 0);
+        if matches!(launcher, LauncherResolution::Ambiguous) {
+            // A dynamic command name can resolve to a directory-changing builtin.
+            ctx.directory_changed = true;
+        }
+        if let LauncherResolution::Dispatch(index) = launcher {
             if words[..index]
                 .iter()
                 .filter_map(CommandWord::literal)
@@ -2576,6 +2769,12 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
                 .get(index)
                 .and_then(CommandWord::literal)
                 .map(command_basename);
+            if matches!(
+                executable.as_deref(),
+                Some("cd" | "pushd" | "popd" | "eval" | "." | "source")
+            ) {
+                ctx.directory_changed = true;
+            }
             if index < words.len()
                 && (words[..=index]
                     .iter()
@@ -2597,10 +2796,11 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
             }
             DestructiveCommandResolution::Safe => {}
             DestructiveCommandResolution::ChildRisks(risks) => {
-                ctx.analysis.extend(risks);
+                ctx.record_invocation(risks);
             }
         }
     } else if node.has_error() {
+        ctx.directory_changed = true;
         ctx.push(CommandRisk::RemoteCodeExecution);
     }
 }

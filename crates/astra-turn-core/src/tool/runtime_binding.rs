@@ -43,7 +43,7 @@ pub fn runtime_binding_denial_message(name: &str, action: Option<&str>) -> Strin
     if is_mcp_namespaced_tool_name(name) {
         return format!(
             "Tool `{name}` is not available in this turn because no connected MCP server \
-             currently provides it. Calling `tool_search(query=\"select:{name}\")` cannot \
+             currently provides it. Calling `tool_search(names=[\"{name}\"])` cannot \
              attach an MCP server. Use currently visible tools, or ask the user to connect \
              or enable the MCP server if this capability is required."
         );
@@ -67,7 +67,7 @@ pub fn runtime_binding_denial_message(name: &str, action: Option<&str>) -> Strin
 
     format!(
         "Tool `{name}` is not available in this turn because its required runtime \
-         capability is not connected. Calling `tool_search(query=\"select:{name}\")` \
+         capability is not connected. Calling `tool_search(names=[\"{name}\"])` \
          cannot make it executable until that runtime is available. Use currently \
          visible tools or report the missing runtime capability."
     )
@@ -83,7 +83,7 @@ mod tests {
 
         assert!(message.contains("no connected MCP server"), "{message}");
         assert!(
-            message.contains("tool_search(query=\"select:mcp__weather\")"),
+            message.contains("tool_search(names=[\"mcp__weather\"])"),
             "{message}"
         );
         assert!(
@@ -156,7 +156,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("tool_search(query=\"select:future_runtime_tool\")"),
+            message.contains("tool_search(names=[\"future_runtime_tool\"])"),
             "{message}"
         );
         assert!(

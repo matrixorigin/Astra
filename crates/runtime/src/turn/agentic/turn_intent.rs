@@ -4,16 +4,12 @@ use serde_json::Value;
 pub(crate) const MESSAGE_PREVIEW_MAX_CHARS: usize = 2_000;
 
 pub(crate) fn message_preview(value: &str) -> (String, bool) {
-    let mut chars = value.chars();
-    let mut bounded = chars
-        .by_ref()
-        .take(MESSAGE_PREVIEW_MAX_CHARS)
-        .collect::<String>();
-    let truncated = chars.next().is_some();
-    if truncated {
-        bounded.push_str("...");
-    }
-    (bounded, truncated)
+    let preview = astra_turn_core::cloud::compact_prompt::truncate_preserving_edges(
+        value,
+        MESSAGE_PREVIEW_MAX_CHARS,
+    );
+    let truncated = preview != value;
+    (preview, truncated)
 }
 
 #[derive(Default)]
@@ -82,11 +78,23 @@ pub(crate) fn build_turn_intent_judge_context(
     // Missing ownership is not permission to inspect later assistant rounds.
     let history_end = owner.as_ref().map_or(0, |(index, _)| *index);
     let previous = previous_exchange(&messages[..history_end]);
-    let prior_user_message = previous.user.map(|text| message_preview(text.trim()).0);
+    // Keep both sides of the reference. A short reply leaves more of the
+    // existing exchange budget for the request, without displacing the reply.
     let prior_assistant_message = previous
         .assistant
         .as_ref()
         .map(|(_, text)| message_preview(text.trim()).0);
+    let reply_chars = prior_assistant_message
+        .as_deref()
+        .map_or(0, |s| s.chars().count());
+    let user = previous.user.as_deref().map(str::trim);
+    let prior_user_message = user.map(|text| {
+        astra_turn_core::cloud::compact_prompt::truncate_preserving_edges(
+            text,
+            2 * MESSAGE_PREVIEW_MAX_CHARS - reply_chars,
+        )
+    });
+    let prior_user_message_truncated = user != prior_user_message.as_deref();
     let feedback_response = previous.assistant.and_then(|(index, text)| {
         let prefix = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(
             messages[..=index].to_vec(),
@@ -112,6 +120,7 @@ pub(crate) fn build_turn_intent_judge_context(
         recent_tools: recent_tools.to_vec(),
         has_prior_assistant_turn: prior_assistant_message.is_some(),
         prior_user_message,
+        prior_user_message_truncated,
         prior_assistant_message,
         loaded_workflow_execution_topology,
     }
@@ -288,6 +297,39 @@ mod tests {
                 context.source.unwrap().feedback_response.is_some(),
                 answered
             );
+        }
+    }
+
+    #[test]
+    fn judge_preserves_referenced_options_and_marks_incomplete_prior_requests() {
+        let request = format!("{}只读{}", "甲".repeat(1499), "乙".repeat(2499));
+        for reply in ["", "1. Review files 2. Review tests"] {
+            let mut messages = vec![serde_json::json!({"role":"user","content":request})];
+            if !reply.is_empty() {
+                messages.push(serde_json::json!({"role":"assistant","content":reply}));
+            }
+            messages.push(serde_json::json!({"role":"user","content":"继续"}));
+            let context = build_turn_intent_judge_context(
+                &messages,
+                "继续",
+                "继续",
+                2,
+                &[],
+                &Default::default(),
+            );
+            let judgment = astra_services::work_admission_classification_request(&context);
+            let exchange = &judgment.state["context"]["immediate_previous_exchange"];
+            let user = exchange["user"].as_str().unwrap();
+            assert!(user.contains("只读"));
+            assert_eq!(user.chars().count() + reply.chars().count(), 4_000);
+            if reply.is_empty() {
+                assert_eq!(user, request);
+                assert!(exchange.get("user_truncated").is_none());
+            } else {
+                assert_eq!(exchange["user_truncated"], true);
+                assert_eq!(exchange["assistant"], reply);
+                assert!(context.source.unwrap().feedback_response.is_some());
+            }
         }
     }
 

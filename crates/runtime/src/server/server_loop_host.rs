@@ -8803,13 +8803,14 @@ impl ServerAgenticLoopHost {
                     || (name == crate::turn::skill_tool::SKILL_TOOL_NAME
                         && resolver.has_dynamic_catalog())
             });
+            let discovery = name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME;
             let client_catalog_ready = self.runtime_declared_tool_names.contains(name)
                 && self.has_client_tool_delivery_lane()
                 && !self.client_executor_is_disconnected()
-                && !state.skills.client_pipeline_skills.is_empty();
-            if name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME
-                && !state.skills.client_pipeline_skills.is_empty()
-            {
+                && state.skills.client_pipeline_skills.iter().any(|skill| {
+                    discovery || skill.owner == astra_turn_types::SkillExecutionOwner::Client
+                });
+            if discovery && !state.skills.client_pipeline_skills.is_empty() {
                 // Discovery uses the selected client directory. A server
                 // catalog must not mask a missing client search contract.
                 return Some(client_catalog_ready);
@@ -14640,6 +14641,7 @@ impl ServerAgenticLoopHost {
                 action_context.as_ref().map_err(|reason| *reason),
                 resolved_deferred_activations,
                 &state.skills.client_pipeline_skills,
+                &state.user_intent,
                 state.runtime_tool_executor.as_deref(),
                 executor_permission_mode,
             )
@@ -14691,7 +14693,7 @@ impl ServerAgenticLoopHost {
                 .skills
                 .client_pipeline_skills
                 .iter()
-                .any(|skill| skill.matches_selector(&target))
+                .any(|skill| skill.accepts_client_invocation(&target))
         })
     }
 
@@ -15397,6 +15399,7 @@ impl ServerAgenticLoopHost {
             Ok(action_context),
             &HashMap::new(),
             &[],
+            "",
             None,
             astra_turn_types::PermissionMode::Auto,
         )
@@ -15411,6 +15414,7 @@ impl ServerAgenticLoopHost {
         action_context: Result<&EdgeActionAdmissionContext, &str>,
         resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
         client_pipeline_skills: &[astra_turn_types::SkillCatalogIdentity],
+        current_task: &str,
         runtime_tool_executor: Option<&crate::server::runtime_tool_executor::RuntimeToolExecutor>,
         executor_permission_mode: astra_turn_types::PermissionMode,
     ) -> AdmittedToolCallOutcome {
@@ -16247,10 +16251,27 @@ impl ServerAgenticLoopHost {
                             json!(
                                 client_pipeline_skills
                                     .iter()
+                                    .filter(|skill| tool_name == "discover_skills"
+                                        || skill.owner
+                                            == astra_turn_types::SkillExecutionOwner::Client)
                                     .map(|skill| &skill.name)
                                     .collect::<Vec<_>>()
                             ),
                         );
+                    }
+                    // Carry the same default as Server execution, outside the
+                    // model arguments and only for invocations that need it.
+                    if tool_name == "skill"
+                        && !current_task.trim().is_empty()
+                        && event.get("args").is_some_and(|args| {
+                            args.get("resource_path").is_none()
+                                && args
+                                    .get("task")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|task| task.trim().is_empty())
+                        })
+                    {
+                        event.insert("skill_task".to_string(), json!(current_task));
                     }
                     if matches!(tool_name.as_str(), "bash" | "task_output") {
                         event.insert(
@@ -27438,6 +27459,7 @@ mod tests {
                 Ok(&context),
                 &HashMap::new(),
                 &[],
+                "",
                 None,
                 astra_turn_types::PermissionMode::Auto,
             )
@@ -27711,6 +27733,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "original-client-skill".into(),
                 aliases: Vec::new(),
             });
@@ -27993,6 +28016,7 @@ mod tests {
             assert_eq!(
                 recovered.client_pipeline_skills,
                 vec![astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
                     name: "original-client-skill".into(),
                     aliases: Vec::new(),
                 }]
@@ -32931,7 +32955,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:get_agent_info"}))
+            .execute_with_metadata("tool_search", &json!({"names":["get_agent_info"]}))
             .await;
         assert!(
             !result.is_error,
@@ -33052,7 +33076,7 @@ mod tests {
         );
         let selected = astra_tools::tool_search::tool_search(
             std::slice::from_ref(bash),
-            &json!({"query": "select:bash"}),
+            &json!({"names":["bash"]}),
         );
         state.deferred_tool_activations =
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(
@@ -33171,7 +33195,7 @@ mod tests {
         );
         let contracts = host.current_deferred_tool_contract_schemas(&state);
         let selected =
-            astra_tools::tool_search::tool_search(&contracts, &json!({"query":"select:reflect"}));
+            astra_tools::tool_search::tool_search(&contracts, &json!({"names":["reflect"]}));
         state.deferred_tool_activations =
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(&selected);
         assert_eq!(state.deferred_tool_activations.len(), 1);
@@ -33255,7 +33279,7 @@ mod tests {
         );
 
         let selection = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:symbols"}))
+            .execute_with_metadata("tool_search", &json!({"names":["symbols"]}))
             .await;
         assert!(
             !selection.is_error,
@@ -33404,10 +33428,7 @@ mod tests {
         assert!(host.current_deferred_tool_names.contains(tool_name));
         let wire_bytes = serde_json::to_vec(&wire).expect("initial wire surface");
         let selection = executor
-            .execute_with_metadata(
-                "tool_search",
-                &json!({"query": format!("select:{tool_name}")}),
-            )
+            .execute_with_metadata("tool_search", &json!({"names":[tool_name]}))
             .await;
         assert!(
             !selection.is_error,
@@ -33493,6 +33514,7 @@ mod tests {
                     state.deferred_tool_activations[0].clone(),
                 )]),
                 &[],
+                "",
                 None,
                 astra_turn_types::PermissionMode::Auto,
             )
@@ -35996,7 +36018,7 @@ mod tests {
         );
         assert!(!host.current_deferred_tool_names.contains("agent"));
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).expect("tool_search JSON");
         assert_eq!(parsed["status"], "completed");
@@ -36693,7 +36715,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(
@@ -36752,11 +36774,7 @@ mod tests {
         let initial = host.visible_turn_tools(&mut state);
         let result = executor
             .execute_server_local_tool(
-                &request(
-                    &fixture.scope,
-                    "tool_search",
-                    json!({"query":format!("select:{key}")}),
-                ),
+                &request(&fixture.scope, "tool_search", json!({"names":[key]})),
                 None,
             )
             .await
@@ -36905,11 +36923,7 @@ mod tests {
                 script.push(("source-select", "skill", json!({"skill_name":key})));
             } else {
                 script.extend([
-                    (
-                        "source-select",
-                        "tool_search",
-                        json!({"query":format!("select:{key}")}),
-                    ),
+                    ("source-select", "tool_search", json!({"names":[key]})),
                     (
                         "source-invoke",
                         "invoke_tool",
@@ -37248,7 +37262,7 @@ mod tests {
         assert!(!schema_names(&wire).contains("agent_fanout"));
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         assert!(!result.is_error, "typed search failed: {result:?}");
         let parsed: Value = serde_json::from_str(&result.output).expect("search result");
@@ -37398,7 +37412,7 @@ mod tests {
             "disabled deferred offers must not be activatable"
         );
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "Select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -37462,7 +37476,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:bash"}))
+            .execute_with_metadata("tool_search", &json!({"names":["bash"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -50004,7 +50018,7 @@ mod tests {
 
         let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &discovery,
-            &json!({"query": "select:agent"}),
+            &json!({"names":["agent"]}),
         ))
         .expect("parallel discovery selection");
         let selected_agent = &selected["matches"][0];
@@ -51333,7 +51347,7 @@ mod tests {
             response_with_tool_call(
                 "call-search-git",
                 "tool_search",
-                json!({"query": "select:glob"}),
+                json!({"names":["glob"]}),
             ),
             text_response("git selected for the next request"),
             response_with_tool_call(
@@ -52069,7 +52083,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} must be discoverable"));
         let selected = astra_tools::tool_search::tool_search(
             std::slice::from_ref(schema),
-            &json!({"query": format!("select:{name}")}),
+            &json!({"names":[name]}),
         );
         state.deferred_tool_activations.extend(
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(
@@ -52637,10 +52651,7 @@ mod tests {
             let _visible = host.visible_turn_tools(&mut state);
             for name in ["skill", "discover_skills"] {
                 let selection = executor
-                    .execute_with_metadata(
-                        "tool_search",
-                        &json!({"query":format!("select:{name}")}),
-                    )
+                    .execute_with_metadata("tool_search", &json!({"names":[name]}))
                     .await;
                 assert!(!selection.is_error, "{name}: {}", selection.output);
                 let parsed: Value = serde_json::from_str(&selection.output)
@@ -52663,10 +52674,12 @@ mod tests {
         host.prefer_client_tool_delivery();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "analyze-session".into(),
                 aliases: Vec::new(),
             });
@@ -52732,6 +52745,8 @@ mod tests {
             host.emitted_events.iter().any(|event| {
                 event.get("type").and_then(Value::as_str) == Some("tool_request")
                     && event.get("request_id").and_then(Value::as_str) == Some("call-skill")
+                    && event["skill_task"] == state.user_intent
+                    && event["args"].get("task").is_none()
             }),
             "a client-declared local skill must be delivered over the existing typed result lane"
         );
@@ -52776,6 +52791,7 @@ mod tests {
         host.executor_binding.status = ExecutorStatus::Offline;
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ListedSkillResolver));
         let tool_calls = vec![json!({
             "id": "call-skill",
@@ -52806,11 +52822,13 @@ mod tests {
         host.prefer_client_tool_delivery();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ListedSkillResolver));
         state
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "review-code".into(),
                 aliases: Vec::new(),
             });
@@ -52877,13 +52895,23 @@ mod tests {
             .build();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ServerSkillResolver));
         state
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "project-review".into(),
                 aliases: Vec::new(),
+            });
+        state
+            .skills
+            .client_pipeline_skills
+            .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Server,
+                name: "server-skill".into(),
+                aliases: vec![],
             });
         let client_call = json!({
             "id": "call-client",
@@ -52931,6 +52959,20 @@ mod tests {
         assert!(
             host.client_pipeline_tool_calls(&state, &[unknown_call])
                 .is_empty()
+        );
+        state
+            .skills
+            .client_pipeline_skills
+            .retain(|skill| skill.owner == astra_turn_types::SkillExecutionOwner::Server);
+        assert_eq!(
+            host.dynamic_service_binding_ready("skill", &state),
+            Some(false),
+            "hosted references alone cannot execute without a Server resolver"
+        );
+        assert_eq!(
+            host.dynamic_service_binding_ready("discover_skills", &state),
+            Some(true),
+            "the client can still search its directory"
         );
         state.skills.client_pipeline_skills.clear();
         let search_call = json!({
@@ -52999,6 +53041,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         // Delegation restricts to bash + read_file, then the active skill narrows
         // that set further to bash only.
         state.skills.request_constraints.allowed_tools = Some(
@@ -53048,6 +53091,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible = host.visible_turn_tools(&mut state);
         let visible_names = schema_names(&visible);
 
@@ -53068,6 +53112,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible = host.visible_turn_tools(&mut state);
         let visible_names = schema_names(&visible);
 
@@ -53339,6 +53384,7 @@ mod tests {
                 .with_execution_binding_snapshot(edge_runtime_snapshot_with_platform(platform))
                 .build();
             let mut state = create_test_state();
+            state.user_intent = "review the current task".into();
             let visible_names = schema_names(&host.visible_turn_tools(&mut state));
             assert_eq!(
                 visible_names.contains("powershell"),
@@ -53357,6 +53403,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible_tools = host.visible_turn_tools(&mut state);
         let final_tools = astra_turn_core::tool_schema_prune::prune_tool_schemas(
             &visible_tools,

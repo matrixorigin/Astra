@@ -2391,7 +2391,7 @@ async fn exercise_primary_continuation_entry(
                 json!({"scope":value["scope"],"data_coverage":value["data_coverage"],"projection_budget":value["projection_budget"],"source_budget":value["source_budget"]})
             });
             if row.1 == "running" && evidence.is_none() && !observer_selected {
-                json!({"role":"assistant","content":null,"tool_calls":[{"id":"continuation-observer-schema","type":"function","function":{"name":"tool_search","arguments":json!({"query":"select:introspect"}).to_string()}}]})
+                json!({"role":"assistant","content":null,"tool_calls":[{"id":"continuation-observer-schema","type":"function","function":{"name":"tool_search","arguments":json!({"names":["introspect"]}).to_string()}}]})
             } else if row.1 == "running" && evidence.is_none() {
                 json!({"role":"assistant","content":null,"tool_calls":[{"id":"continuation-overview","type":"function","function":{"name":"invoke_tool","arguments":json!({"name":"introspect","arguments":{"facet":"overview","depth":"summary","format":"json"}}).to_string()}}]})
             } else if row.1 == "running" && can_settle {
@@ -21795,6 +21795,8 @@ async fn validate_request_constraints_rejects_agent_binding_edge_skills() {
 
 #[derive(Default)]
 struct MockSkillService {
+    endpoint: Option<String>,
+    reads: std::sync::Mutex<Vec<(String, String)>>,
     list_calls: std::sync::atomic::AtomicUsize,
     unsupported_calls: std::sync::atomic::AtomicUsize,
 }
@@ -21862,10 +21864,52 @@ impl SkillService for MockSkillService {
 
     async fn get_skill(
         &self,
-        _user_id: String,
+        user_id: String,
         skill_id: String,
         _version: Option<String>,
     ) -> Result<SkillRecord, (StatusCode, Json<ErrorResponse>)> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((user_id.clone(), skill_id.clone()));
+        if user_id == "test-user" && skill_id == "remote-review" {
+            return Ok(SkillRecord {
+                skill_id: "published".into(),
+                skill_name: skill_id,
+                version: "1.0.0".into(),
+                description: None,
+                created_at: None,
+                metadata: Some(json!({
+                    "skill_type":"remote", "remote_url":self.endpoint,
+                    "instructions":"Do not substitute these instructions for a POST.",
+                    "input_schema":{"type":"object","required":["task"]},
+                    "output_schema":{"type":"object","required":["finding"]}
+                })),
+            });
+        }
+        if user_id == "test-user"
+            && matches!(
+                skill_id.as_str(),
+                "hosted-review" | "hidden-review" | "moved-review"
+            )
+        {
+            return Ok(SkillRecord {
+                skill_id: "server-identity".to_owned(),
+                skill_name: if skill_id == "moved-review" {
+                    "another-skill".into()
+                } else {
+                    skill_id.clone()
+                },
+                version: "1.0.0".into(),
+                description: None,
+                metadata: Some(json!({
+                    "instructions": "Trusted server instructions.",
+                    "execution_context": "fork",
+                    "user_invocable": skill_id != "hidden-review",
+                })),
+                created_at: None,
+            });
+        }
         if skill_id == "remote-db" || skill_id == "remote-db@1.0.0" {
             return Ok(SkillRecord {
                 skill_id: "remote-db@1.0.0".to_string(),
@@ -21927,6 +21971,141 @@ impl SkillService for MockSkillService {
     ) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
         self.unsupported("unpublish_skill")
     }
+}
+
+#[tokio::test]
+async fn cli_directory_references_require_an_authorized_server_lookup_on_use() {
+    use crate::turn::skill_tool::{SkillToolInfo, edge_skill_catalog};
+    use astra_turn_types::SkillExecutionOwner;
+    use std::sync::atomic::Ordering;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Arc::new(MockSkillService {
+        endpoint: Some(format!("http://{}/review", listener.local_addr().unwrap())),
+        ..Default::default()
+    });
+    let svc = test_service().with_skill_service(service.clone());
+    let mut entries = vec![SkillToolInfo {
+        name: "project".into(),
+        source: crate::skills::SkillSourceKind::Local,
+        aliases: vec!["local-alias".into()],
+        ..Default::default()
+    }];
+    entries.extend(
+        [
+            "remote-review",
+            "hosted-review",
+            "hidden-review",
+            "moved-review",
+            "unavailable",
+        ]
+        .map(|name| SkillToolInfo {
+            name: name.into(),
+            description: "Untrusted directory hint.".into(),
+            source: crate::skills::SkillSourceKind::Database,
+            ..Default::default()
+        }),
+    );
+    let mut request = prepared_test_request("review");
+    request
+        .context
+        .get_or_insert_default()
+        .insert("edge_skills".into(), json!(edge_skill_catalog(&entries)));
+    let edge = AgenticRunLifecycleService::extract_edge_context(&request).unwrap();
+    let constraints = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    let mut runtime = svc
+        .prepare_runtime_capabilities("test-user", &request, &constraints)
+        .await
+        .unwrap();
+    runtime
+        .bind_server_skill_references(
+            svc.skill_service.as_ref(),
+            "test-user",
+            &constraints,
+            edge.edge_skills
+                .iter()
+                .filter(|e| e.owner == SkillExecutionOwner::Server)
+                .map(|e| e.name.as_str()),
+        )
+        .await;
+    let state = svc
+        .build_initial_state_inner(
+            "test-user",
+            &request,
+            "session",
+            "run",
+            None,
+            None,
+            None,
+            None,
+            None,
+            constraints,
+            &edge,
+            None,
+            &runtime,
+            None,
+        )
+        .unwrap();
+    let directory = &state.skills.client_pipeline_skills;
+    assert!(
+        directory
+            .iter()
+            .any(|entry| entry.accepts_client_invocation("local-alias"))
+    );
+    assert!(
+        !directory
+            .iter()
+            .any(|entry| entry.accepts_client_invocation("hosted-review"))
+    );
+    let resolver = state.skills.resolver.unwrap();
+    assert!(resolver.resolve_for_execution("project").await.is_err());
+    assert!(service.reads.lock().unwrap().is_empty());
+    for name in ["HOSTED-REVIEW", "hosted-review"] {
+        let skill = resolver.resolve_for_execution(name).await.unwrap();
+        assert_eq!(
+            skill.execution_context,
+            crate::skills::ExecutionContext::Fork
+        );
+        assert_eq!(skill.instructions, "Trusted server instructions.");
+    }
+    assert_eq!(
+        service.reads.lock().unwrap().as_slice(),
+        &[("test-user".to_owned(), "hosted-review".to_owned())]
+    );
+    for name in ["hidden-review", "moved-review", "unavailable"] {
+        assert!(
+            resolver.resolve_for_execution(name).await.is_err(),
+            "{name}"
+        );
+    }
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/review",
+        axum::routing::post(move |Json(body): Json<Value>| async move {
+            sent.send(body).unwrap();
+            Json(json!({"result":"Incomplete review"}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = crate::turn::skill_tool::execute_skill_direct(
+        resolver.as_ref(),
+        None,
+        "remote-review",
+        "Check changes",
+        None,
+        &Default::default(),
+    )
+    .await;
+    server.abort();
+    assert_eq!(
+        received
+            .try_recv()
+            .expect("hosted endpoint must receive the task")["task"],
+        "Check changes"
+    );
+    assert!(!result.succeeded() && result.activation.is_none());
+    assert!(!result.verification.unwrap().all_required_passed);
+    assert_eq!(service.list_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -29977,7 +30156,7 @@ async fn stream_chat_plan_tools_refresh_host_prompt_and_gate() {
         |request| request.path == "/v1/chat/completions"
             && request.body["model"] == "test-model" && request.body["stream"] == true,
         vec![
-            tool_response("select-plan", "tool_search", json!({"query": "select:enter_plan_mode,exit_plan_mode,write_file,read_file"})),
+            tool_response("select-plan", "tool_search", json!({"names":["enter_plan_mode", "exit_plan_mode", "write_file", "read_file"]})),
             invoke("enter-plan", "enter_plan_mode", json!({"goal": goal})),
             invoke("blocked-write", "write_file", json!({"path": "proof.txt", "content": "approved"})),
             invoke("exit-plan", "exit_plan_mode", json!({"plan": "1. Verify the stream\n2. Write proof", "approved": true})),
@@ -42522,7 +42701,7 @@ async fn exercise_delegated_child_request_mcp_tools() {
             tool_response(
                 "select-tools",
                 "tool_search",
-                json!({"query": format!("select:{ALLOWED},{EXCLUDED}")}),
+                json!({"names":[ALLOWED,EXCLUDED]}),
             ),
             invoke("allowed-call", ALLOWED),
             invoke("excluded-call", EXCLUDED),
@@ -42698,11 +42877,7 @@ async fn exercise_pattern_delegation_mcp_permissions() {
             "pattern child requests a permission-gated MCP tool",
             |request| request.path == "/v1/chat/completions",
             vec![
-                tool_response(
-                    "select-tool",
-                    "tool_search",
-                    json!({"query": format!("select:{TOOL}")}),
-                ),
+                tool_response("select-tool", "tool_search", json!({"names":[TOOL]})),
                 tool_response(
                     "invoke-record",
                     "invoke_tool",

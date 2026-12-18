@@ -80,7 +80,13 @@ async fn ordinary_commands_do_not_create_implicit_validation_obligations() {
 
 #[tokio::test]
 async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
-    for command in ["./custom-check", "python3 - <<'PY'\nassert 1 == 1\nPY"] {
+    for command in [
+        "./custom-check",
+        "set -e; cargo test; cargo fmt --check",
+        "cargo fmt --check &&\ncargo test",
+        "build && # tests require the build\n\n  ./custom-check",
+        "python3 - <<'PY'\nassert 1 == 1\nPY",
+    ] {
         let (state, host) = run_written_verification(command, "success", "success", true).await;
         assert!(
             state.interruption.is_none(),
@@ -91,6 +97,24 @@ async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
         assert_eq!(
             missing_explicit_verification_hooks(&state).unwrap(),
             Some(Vec::new())
+        );
+    }
+}
+
+#[tokio::test]
+async fn successful_wrapper_does_not_verify_the_inner_check() {
+    for command in [
+        "cargo test & wait",
+        "set -e; CI=1 set +e; false; echo done",
+        r#"echo "$(cargo test)""#,
+        "cargo test # the next line always runs\necho done",
+        "cargo test ||\necho done",
+    ] {
+        let (state, _) = run_written_verification(command, "success", "success", true).await;
+        assert_eq!(
+            missing_explicit_verification_hooks(&state).unwrap(),
+            Some(vec!["requested check".to_string()]),
+            "{command}"
         );
     }
 }

@@ -2,9 +2,9 @@
 //!
 //! Provides defense-in-depth checks that run *before* a git command is executed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::bash_ast::CommandWord;
+use super::bash_ast::{CommandWord, RemovalTarget};
 
 /// Result of a git safety check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,9 +176,11 @@ pub fn is_bare_git_repo(dir: &Path) -> bool {
 
 /// Inspect each resolved Git invocation separately. Pathspecs, search terms
 /// and commit messages are not switches for other Git subcommands.
-pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSafetyViolation>) {
+pub(crate) fn inspect_git_argv(argv: &[CommandWord], analysis: &mut super::bash_ast::BashAnalysis) {
+    let violations = &mut analysis.git;
     use GitSafetyViolation as V;
     let mut idx = 0;
+    let mut directory = Some(PathBuf::new());
     while let Some(word) = argv.get(idx) {
         let Some(flag) = word.literal() else {
             violations.push(V::UnresolvedGitInvocation);
@@ -209,9 +211,23 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
         ) {
             // A single value stays in this option's slot. If it can split or
             // disappear, later words can become options or the subcommand.
-            if argv.get(idx).is_some_and(CommandWord::may_split) {
+            let value = argv.get(idx);
+            if value.is_some_and(CommandWord::may_split) {
                 violations.push(V::UnresolvedGitInvocation);
-                return;
+                if flag != "-C" {
+                    return;
+                }
+            }
+            // Git applies each -C relative to the preceding one. An absolute
+            // directory resets the base, even after a dynamic directory.
+            if flag == "-C" {
+                directory = value.and_then(CommandWord::literal).and_then(|dir| {
+                    if Path::new(dir).is_absolute() {
+                        Some(dir.into())
+                    } else {
+                        directory.map(|base| base.join(dir))
+                    }
+                });
             }
             idx += 1;
         }
@@ -289,6 +305,41 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
         }
         "submodule" if has("update") && (has("--init") || has("--recursive")) => {
             violations.push(V::SubmoduleUpdateInit)
+        }
+        "worktree"
+            if tail.first().and_then(CommandWord::literal) == Some("remove")
+                && !has("-h")
+                && !has("--help") =>
+        {
+            violations.push(worktree("git worktree remove"));
+            // Before -- an expansion can supply force, even when quoted.
+            // A single unsplit operand alone cannot supply both flag and target.
+            let operands = &tail[1..];
+            let force = operands
+                .iter()
+                .take_while(|word| word.literal() != Some("--"))
+                .any(|word| match word.literal() {
+                    Some(flag) => flag == "--force" || short_git_flag_contains(flag, 'f'),
+                    None => operands.len() > 1 || word.may_split(),
+                });
+            let mut options = true;
+            for word in operands {
+                if options
+                    && let Some(flag) = word.literal()
+                    && flag.starts_with('-')
+                {
+                    options = flag != "--";
+                    continue;
+                }
+                analysis.removals.push(RemovalTarget::Worktree {
+                    directory: directory.clone(),
+                    operand: word
+                        .literal()
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from),
+                    force,
+                });
+            }
         }
         "reset" if has("--hard") => violations.push(worktree("git reset --hard")),
         "restore" if git_restore_touches_worktree(&args) => {
@@ -574,9 +625,65 @@ EOF
     }
 
     #[test]
+    fn worktree_removal_resolves_git_directories_per_invocation() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().join(".worktrees/active");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(repo.path().join(".worktrees/other")).unwrap();
+        let check = |command: &str| crate::check_workspace_removal(command, &root, &root);
+        for command in [
+            "rm -rf ../active # generated files".into(),
+            "echo \"$label\"; rm -r ../active; cd ..".into(),
+            "echo \"$(pwd)\"; git -C .. worktree remove other/../active".into(),
+            "cd .. && rm -rf active".into(),
+            "cd \"$dir\" && rm -rf active".into(),
+            "\"$move\" .. && rm -r active".into(),
+            "find . -execdir rm -r active \\;".into(),
+            "env -C .. rm -rf active".into(),
+            format!(
+                "git -C '{}' worktree remove -f .worktrees/active",
+                repo.path().display()
+            ),
+            "git -C .. -C .. worktree remove --force .worktrees/active".into(),
+            "git -C .. worktree remove -f other/../active".into(),
+            "git -C ../.. -C '' worktree remove -- .worktrees/active".into(),
+            "git -C .. worktree remove -ff active".into(),
+            "git -C \"$repo\" worktree remove -f relative".into(),
+            "git -C $repo worktree remove -f relative".into(),
+        ] {
+            assert!(check(&command).is_err(), "{command}");
+        }
+        for command in [
+            "rm -rf ../other # generated files",
+            "echo \"$label\"; rm -r ../other; cd ..",
+            "(cd .. && pwd); git worktree remove -f ../other",
+            "git -C .. worktree remove -f other # clean up",
+            "git -C ../.. worktree remove --force .worktrees/other",
+            "git -C .. worktree remove other",
+            "git -C \"$repo\" worktree list",
+            "git -C .. status && git worktree remove -f ../other",
+        ] {
+            assert!(check(command).is_ok(), "{command}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, repo.path().join("link")).unwrap();
+            assert!(check("git -C ../.. worktree remove --force link").is_err());
+            assert!(check("rm -r ../../link").is_ok());
+        }
+    }
+
+    #[test]
     fn worktree_destructive_operations_require_approval() {
         for (cmd, operation) in [
             ("git reset --hard HEAD~1", "git reset --hard"),
+            ("git worktree remove help", "git worktree remove"),
+            ("git worktree remove -- --help", "git worktree remove"),
+            ("git worktree remove old", "git worktree remove"),
+            (
+                "git -C repo worktree remove -ff -- old",
+                "git worktree remove",
+            ),
             (
                 "git restore --staged --worktree crates/foo/src/lib.rs",
                 "git restore",
@@ -606,6 +713,8 @@ EOF
             "git checkout main",
             "git clean -nfd",
             "git restore --help",
+            "git worktree list --porcelain",
+            "git worktree remove --help",
         ] {
             let v = validate_git_command(cmd);
             assert!(

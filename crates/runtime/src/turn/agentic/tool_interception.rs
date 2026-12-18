@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use astra_services::SessionArtifactStore;
-use astra_services::session_journal::ToolCallRecord;
+use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
 use serde_json::Value;
 
 use astra_turn_core::headless_tool_assembly::HeadlessPreResolvedToolResult;
@@ -733,7 +733,7 @@ fn intercept_disallowed_tool_calls<'a>(
                 .unwrap_or("unknown")
                 .to_string();
             blocked.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: true,
+                disposition: ToolCallDisposition::Rejected,
                 tool_call_id,
                 tool_name: "<missing>".to_string(),
                 ok: false,
@@ -758,7 +758,7 @@ fn intercept_disallowed_tool_calls<'a>(
             .unwrap_or("unknown")
             .to_string();
         blocked.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: true,
+                disposition: ToolCallDisposition::Rejected,
             tool_call_id,
             tool_name: tool_name.clone(),
             ok: false,
@@ -928,7 +928,7 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             let tool_name =
                 astra_turn_core::tool::args::shape::tool_call_name(tc).unwrap_or("unknown");
             skill_results.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: false,
+                disposition: ToolCallDisposition::Suppressed,
                 tool_call_id: call_id.to_string(),
                 tool_name: tool_name.to_string(),
                 ok: false,
@@ -1026,14 +1026,7 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             Some(buf) => (Some(buf.current_round()), Some(buf.offset_ms())),
             None => (None, None),
         };
-        let disposition = if result.rejected_before_execution {
-            astra_services::session_journal::ToolCallDisposition::Rejected
-        } else if result.result_class.is_some() {
-            // Skill exclusivity defers this sibling without executing it.
-            astra_services::session_journal::ToolCallDisposition::Suppressed
-        } else {
-            astra_services::session_journal::ToolCallDisposition::Executed
-        };
+        let disposition = result.disposition;
         state.stall.tool_call_records.push(ToolCallRecord {
             tool_call_id: Some(result.tool_call_id.clone()),
             name: result.tool_name.clone(),
@@ -1055,8 +1048,9 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             start_offset_ms,
             result_class: result.result_class.clone(),
             disposition: Some(disposition),
-            work_attribution: (disposition
-                == astra_services::session_journal::ToolCallDisposition::Executed)
+            error_kind: (disposition == ToolCallDisposition::Unknown)
+                .then_some(astra_core::ErrorKind::ToolOutcomeUnknown),
+            work_attribution: (disposition == ToolCallDisposition::Executed)
                 .then(|| skill_work_attribution.clone()),
             ..Default::default()
         });
@@ -1234,7 +1228,7 @@ fn client_owns_skill_call(state: &AgenticLoopState, tool_call: &Value) -> bool {
         .skills
         .client_pipeline_skills
         .iter()
-        .any(|skill| skill.matches_selector(&target))
+        .any(|skill| skill.accepts_client_invocation(&target))
 }
 
 pub(crate) fn build_skill_context(
@@ -1249,6 +1243,7 @@ pub(crate) fn build_skill_context(
 
     crate::turn::skill_tool::SkillContext {
         admitted_skill_names: None,
+        cancellation: state.cancellation.token.clone(),
         expose_local_skill_directory: false,
         read_only_execution: state.permission_context.as_ref().is_some_and(|context| {
             context
@@ -1451,6 +1446,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "fixture".into(),
                 aliases: Vec::new(),
             });
@@ -1461,6 +1457,9 @@ mod tests {
         };
         assert!(client_owns_skill_call(&state, &call("skill")));
         assert!(!client_owns_skill_call(&state, &call("read_file")));
+        state.skills.client_pipeline_skills[0].owner =
+            astra_turn_types::SkillExecutionOwner::Server;
+        assert!(!client_owns_skill_call(&state, &call("skill")));
     }
 
     #[test]
@@ -2525,6 +2524,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatched_step_timeout_records_unknown_without_work_or_activation() {
+        use crate::skills::{BundledSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = BundledSkillProvider::new();
+        for definition in [
+            json!({"name":"review","composition":{"steps":[{"skill":"submit","timeout_sec":10}]}}),
+            json!({"name":"submit","composition":{"composable":true},
+                "remote_url":format!("http://{}/submit",listener.local_addr().unwrap())}),
+        ] {
+            provider
+                .register(serde_json::from_value(definition).unwrap(), "review".into())
+                .unwrap();
+        }
+        let mut registry = UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(provider));
+        registry.discover_all().await.unwrap();
+        let mut state = make_state();
+        state.skills.resolver = Some(Arc::new(UnifiedSkillResolver::new(Arc::new(registry))));
+        let batch = [json!({"id":"review-call", "type":"function", "function":{
+            "name":"skill","arguments":r#"{"skill_name":"review"}"#}})];
+        let turn = provider_host_turn_result(&batch);
+        let calls = ordinary_calls(&batch);
+        let mut posted = false;
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 4];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST");
+            posted = true;
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            std::future::pending::<()>().await;
+        };
+        let prepared = tokio::select! {
+            _ = peer => unreachable!(),
+            round = prepare_intercepted_tool_round(&mut state, &turn, &calls, &batch, vec![]) => round,
+        };
+        assert!(posted);
+        let record = &state.stall.tool_call_records[0];
+        assert_eq!(
+            record.effective_disposition(),
+            astra_services::session_journal::ToolCallDisposition::Unknown
+        );
+        assert_eq!(
+            record.error_kind,
+            Some(astra_core::ErrorKind::ToolOutcomeUnknown)
+        );
+        assert!(record.work_attribution.is_none() && !record.ok);
+        assert!(state.skills.execution.invoked.is_empty());
+        let content = &prepared.pre_resolved_results[0].content;
+        assert!(
+            content.contains("Outcome unknown") && !content.contains("<skill-loaded"),
+            "{content}"
+        );
+    }
+
+    #[tokio::test]
     async fn prepare_intercepted_tool_round_admits_mixed_case_skill_call() {
         // Regression: a model emitting "Skill" (mixed-case) used to pass the
         // allowlist gate (which lowercases) but skip is_skill_call (which was
@@ -2643,7 +2701,12 @@ mod tests {
         );
         let feedback: Value = serde_json::from_str(&inactive.rejected[0].result).unwrap();
         assert_eq!(feedback["executed"], false);
-        assert!(feedback["error"].as_str().unwrap().contains("select:NAME"));
+        assert!(
+            feedback["error"]
+                .as_str()
+                .unwrap()
+                .contains(r#"names=["NAME"]"#)
+        );
 
         let resident = super::resolve_carrier_tool_admission_with_identity(
             super::admit_tool_calls(

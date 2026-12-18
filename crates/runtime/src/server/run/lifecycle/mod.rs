@@ -4158,8 +4158,7 @@ fn apply_capability_source_skill_policy(
     apply_normalized_skill_allowlist(resolver, request_constraints)
 }
 
-/// Build a server-side skill executor that supports both Inline and Fork
-/// execution contexts via [`SkillExecutionRouter`].
+/// Only isolated skills need a Server-owned executor.
 fn build_server_skill_executor(
     run_engine: &RunEngine,
     completion_checks: astra_turn_types::StopHookObligations,
@@ -4207,7 +4206,7 @@ fn build_server_skill_executor(
     >,
 ) -> Option<Arc<dyn crate::skills::traits::SkillExecutor>> {
     use crate::server::server_skill_subrun::ServerSkillSubRunExecutor;
-    use astra_skills::executor::isolated::{IsolatedSkillExecutor, SkillExecutionRouter};
+    use astra_skills::executor::IsolatedSkillExecutor;
 
     let mut subrun_executor = ServerSkillSubRunExecutor::new(
         matrixone.clone(),
@@ -4274,10 +4273,9 @@ fn build_server_skill_executor(
         subrun_executor = subrun_executor.with_harness_sink(Some(sink.clone()));
     }
 
-    let isolated = Arc::new(IsolatedSkillExecutor::new(Arc::new(subrun_executor)));
-
-    let router = SkillExecutionRouter::new(Some(isolated));
-    Some(Arc::new(router))
+    Some(Arc::new(IsolatedSkillExecutor::new(Arc::new(
+        subrun_executor,
+    ))))
 }
 
 fn build_runtime_turn_diagnostics_event(
@@ -4930,6 +4928,48 @@ struct PreparedRuntimeCapabilities {
 }
 
 impl PreparedRuntimeCapabilities {
+    /// Local and hosted entries share discovery. Hosted bodies stay on the
+    /// Server and are reauthorized on use. Explicit bindings and policy-scoped
+    /// resolvers retain exclusive ownership of their own catalog.
+    async fn bind_server_skill_references<'a>(
+        &mut self,
+        service: Option<&Arc<dyn SkillService>>,
+        user_id: &str,
+        constraints: &RequestConstraints,
+        names: impl Iterator<Item = &'a str>,
+    ) {
+        if self.agent_binding.is_some()
+            || self.request_scoped_skill_resolver.is_some()
+            || self.capability_source.is_some()
+            || constraints.allowed_skills.is_some()
+            || constraints.allowed_skill_sources.is_some()
+        {
+            return;
+        }
+        let Some(service) = service else { return };
+        let names: Vec<_> = names.map(str::to_owned).collect();
+        if names.is_empty() {
+            return;
+        }
+        let mut registry = crate::skills::UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(crate::capabilities::ServerSkillReferences {
+            user_id: user_id.to_owned(),
+            service: service.clone(),
+            names,
+        }));
+        if let Err(error) = registry.discover_all().await {
+            tracing::warn!(%error, "Server skill references unavailable");
+            return;
+        }
+        let registry = Arc::new(registry);
+        self.server_skill_resolver = ServerSkillResolverBundle {
+            resolver: Some(Arc::new(crate::skills::UnifiedSkillResolver::new(
+                registry.clone(),
+            ))),
+            registry: Some(registry),
+        };
+    }
+
     fn validate_edge_discovery_binding(
         discovery: &server_loop_host::AuthenticatedEdgeDiscovery,
         user_id: &str,
@@ -12702,6 +12742,7 @@ impl AgenticRunLifecycleService {
                 .iter()
                 .filter(|skill| Self::edge_skill_is_allowed(skill, request_constraints))
                 .map(|skill| astra_turn_types::SkillCatalogIdentity {
+                    owner: skill.owner,
                     name: skill.name.clone(),
                     aliases: skill.aliases.clone(),
                 })
@@ -13315,7 +13356,9 @@ impl AgenticRunLifecycleService {
             !astra_turn_types::SkillCatalogIdentity::routing_metadata_is_valid(
                 &skill.name,
                 &skill.aliases,
-            ) || skill.description.len() > MAX_SKILL_METADATA_BYTES
+            ) || (skill.owner == astra_turn_types::SkillExecutionOwner::Server
+                && !skill.aliases.is_empty())
+                || skill.description.len() > MAX_SKILL_METADATA_BYTES
                 || skill
                     .when_to_use
                     .as_deref()
@@ -13334,6 +13377,12 @@ impl AgenticRunLifecycleService {
         skill: &astra_services::edge_context::EdgeSkillRef,
         constraints: &RequestConstraints,
     ) -> bool {
+        // A constrained request uses the authenticated Server resolver's
+        // own catalog. Client references must never broaden it.
+        if skill.owner == astra_turn_types::SkillExecutionOwner::Server {
+            return constraints.allowed_skills.is_none()
+                && constraints.allowed_skill_sources.is_none();
+        }
         // A server cannot attest whether a client-side descriptor really came
         // from a bundled binary, database, or plugin. Treat every edge-owned
         // skill as Local for source-policy purposes and fail closed when that
@@ -16474,6 +16523,18 @@ impl AgenticRunLifecycleService {
 
         let agent_binding_mode = request.has_agent_binding_runtime();
         let edge_context = Self::extract_edge_context(&request)?;
+        runtime_capabilities
+            .bind_server_skill_references(
+                self.skill_service.as_ref(),
+                &user_id,
+                &request_constraints,
+                edge_context
+                    .edge_skills
+                    .iter()
+                    .filter(|entry| entry.owner == astra_turn_types::SkillExecutionOwner::Server)
+                    .map(|entry| entry.name.as_str()),
+            )
+            .await;
         let edge_tools = edge_context.edge_tools.clone();
         let server_service_tool_catalog_enabled =
             Self::server_service_tool_catalog_enabled_for_request(

@@ -458,7 +458,7 @@ impl Default for RuntimeConfig {
 ///   Small set, byte-stable across a session so the Anthropic prompt cache
 ///   hits. Default = 12 coding-core tools (see runtime `DEFAULT_PINNED`).
 /// - **Deferred** — every other tool appears as `name + short_desc` in a
-///   system-reminder block. The model calls `tool_search(query="select:X")`
+///   system-reminder block. The model calls `tool_search(names=["X"])`
 ///   to pull a schema into context when it needs X.
 ///
 /// This is a local prompt-cost policy: a CLI/Edge process and a Server process

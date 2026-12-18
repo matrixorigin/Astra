@@ -2,7 +2,7 @@
 //!
 //! Union of the bound local CLI catalog +
 //! provider-owned dynamic schemas.
-//! This keeps `tool_search(select:...)` aligned with the tool surface the local
+//! This keeps `tool_search(names=["..."])` aligned with the tool surface the local
 //! CLI actually exposes, while still allowing deferred activation of
 //! MCP and CLI-provider tools.
 

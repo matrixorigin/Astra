@@ -181,7 +181,9 @@ pub struct SkillManifest {
     /// Whether users can manually invoke this skill.
     #[serde(default = "default_true")]
     pub user_invocable: bool,
-    /// Tools this skill is allowed to use (empty = all tools).
+    /// Workflow recommendations for inline instructions. A nonempty list
+    /// also restricts the tool set within an isolated sub-run. It never
+    /// grants permissions or loads deferred schemas.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     /// Natural-language hint for when the model should pick this skill.
@@ -372,7 +374,7 @@ pub struct PipelineStep {
     /// Human-readable label (defaults to the skill name if absent).
     #[serde(default)]
     pub label: Option<String>,
-    /// Per-step timeout in seconds (overrides the pipeline's max_duration_sec).
+    /// Per-step timeout in seconds, bounded by the pipeline deadline.
     #[serde(default)]
     pub timeout_sec: Option<u32>,
     /// If true (default), the pipeline stops when this step fails.

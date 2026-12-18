@@ -36,6 +36,15 @@ list of user deliverables. The primary conversation retains those requirements.
 Missing topology remains invalid and may receive only the existing bounded
 repair. Required Work still supplies its initial graph and lifecycle mutations.
 
+The auxiliary judge shares a 4,000-character preview across the previous
+exchange. The reply uses at most 2,000 characters so a short reply leaves
+room for more of the request. When the previous request is clipped
+(`user_truncated`), the same judgment can identify whether the latest
+message itself specifies a change or a read-only review. That explicit
+instruction survives a continuation. An ordinary continuation that relies
+on partial history leaves the mutation obligation and scope unknown.
+The primary conversation and tool output budgets are independent of this preview.
+
 | Layer | Purpose |
 | --- | --- |
 | System contract | Stable rules, tool protocol, provider contract, safety boundaries. |
@@ -84,6 +93,11 @@ facts before rendering. User text and wrapper-like strings never grant authority
 Platform integrations must put invariant rules in `stable_runtime_system_prompt`
 and per-turn data in `runtime_system_prompt`. Switching a runtime policy can
 change the system prefix; changing round facts must not.
+
+Long request previews retain both ends within the same character limit. The
+omission marker signals a gap. The full request remains the authority. Handoff
+summaries should preserve active exclusions, including paths, and distinguish
+completed effects from remaining checks.
 
 Current semantic mailbox input and terminal child outcomes are placed after older
 conversation/tool observations, including stale running-status receipts. Ordinary

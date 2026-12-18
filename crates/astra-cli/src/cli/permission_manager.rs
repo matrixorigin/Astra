@@ -2494,7 +2494,7 @@ impl PermissionManager {
         name: &str,
         args: &serde_json::Value,
     ) -> GateOutcome {
-        self.check_nonblocking_with_mode(name, args, self.mode, false)
+        self.check_nonblocking_with_mode(name, args, self.mode, false, None)
     }
 
     /// Check a request under an inherited immutable execution ceiling while
@@ -2504,7 +2504,7 @@ impl PermissionManager {
         name: &str,
         args: &serde_json::Value,
     ) -> GateOutcome {
-        self.check_nonblocking_with_mode(name, args, self.mode, true)
+        self.check_nonblocking_with_mode(name, args, self.mode, true, None)
     }
 
     /// Evaluate one invocation with its server-issued mode without mutating
@@ -2517,6 +2517,7 @@ impl PermissionManager {
         args: &serde_json::Value,
         mode: PermissionMode,
         read_only_execution: bool,
+        request: Option<(&str, &str)>,
     ) -> GateOutcome {
         let foreground_mode = self.mode;
         let (foreground, foreground_envelope) =
@@ -2537,11 +2538,13 @@ impl PermissionManager {
             }
         };
         astra_turn_core::permission::audit::record_evaluated_envelope_for_session(
-            self.active_session_id(),
+            request
+                .map(|(session, _)| session)
+                .or_else(|| self.active_session_id()),
             name,
             args,
             &envelope,
-            "cli",
+            request.map(|(_, id)| id),
             None,
         );
         if let GateOutcome::Deny(reason) = &decision {
@@ -3441,7 +3444,13 @@ mod tests {
             "content": "must-not-write"
         });
         assert!(matches!(
-            pm.check_nonblocking_with_mode("write_file", &sensitive, PermissionMode::Auto, false),
+            pm.check_nonblocking_with_mode(
+                "write_file",
+                &sensitive,
+                PermissionMode::Auto,
+                false,
+                None
+            ),
             GateOutcome::Deny(_)
         ));
         assert_eq!(pm.mode(), PermissionMode::DangerFullAccess);
@@ -3461,7 +3470,13 @@ mod tests {
         pm.set_mode(PermissionMode::Prompt);
         let ordinary = serde_json::json!({"path": "note.md", "content": "note"});
         assert!(matches!(
-            pm.check_nonblocking_with_mode("write_file", &ordinary, PermissionMode::Auto, false),
+            pm.check_nonblocking_with_mode(
+                "write_file",
+                &ordinary,
+                PermissionMode::Auto,
+                false,
+                None
+            ),
             GateOutcome::NeedApproval { .. }
         ));
         assert_eq!(pm.mode(), PermissionMode::Prompt);

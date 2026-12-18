@@ -136,6 +136,7 @@ pub async fn check_tool_permission_with_provider_policy(
         provider_policy,
         source_discovery_tool,
         None,
+        None,
     )
     .await
 }
@@ -149,6 +150,7 @@ async fn check_tool_permission_inner(
     provider_policy: Option<&ResolvedInvocationPolicy>,
     source_discovery_tool: Option<&str>,
     protected_write_directory: Option<&std::path::Path>,
+    request_id: Option<&str>,
 ) -> PermissionCheckResult {
     let Some(ctx) = permission_context else {
         return PermissionCheckResult::Denied {
@@ -187,11 +189,12 @@ async fn check_tool_permission_inner(
             provider_policy,
             source_discovery_tool,
         );
-        astra_turn_core::permission::audit::record_evaluated_envelope(
+        astra_turn_core::permission::audit::record_evaluated_envelope_for_session(
+            None,
             tool_name,
             &normalized_args,
             &envelope,
-            "runtime",
+            request_id,
             None,
         );
         if ctx_guard.mode().disables_executor_sandbox()
@@ -400,7 +403,7 @@ pub async fn check_tool_permission_in_plan_mode_with_provider_policy(
     provider_policy: Option<&ResolvedInvocationPolicy>,
     source_discovery_tool: Option<&str>,
 ) -> PermissionCheckResult {
-    check_tool_permission_in_plan_mode_inner(
+    check_tool_permission_for_runner(
         tool_name,
         args,
         permission_context,
@@ -409,6 +412,7 @@ pub async fn check_tool_permission_in_plan_mode_with_provider_policy(
         plan_mode_active,
         provider_policy,
         source_discovery_tool,
+        None,
         None,
     )
     .await
@@ -424,31 +428,7 @@ pub(crate) async fn check_tool_permission_for_runner(
     provider_policy: Option<&ResolvedInvocationPolicy>,
     source_discovery_tool: Option<&str>,
     protected_write_directory: Option<&std::path::Path>,
-) -> PermissionCheckResult {
-    check_tool_permission_in_plan_mode_inner(
-        tool_name,
-        args,
-        permission_context,
-        mailbox,
-        timeout,
-        plan_mode_active,
-        provider_policy,
-        source_discovery_tool,
-        protected_write_directory,
-    )
-    .await
-}
-
-async fn check_tool_permission_in_plan_mode_inner(
-    tool_name: &str,
-    args: Option<&str>,
-    permission_context: Option<&PermissionSyncHandle>,
-    mailbox: Option<&mut AgentMailbox>,
-    timeout: Duration,
-    plan_mode_active: bool,
-    provider_policy: Option<&ResolvedInvocationPolicy>,
-    source_discovery_tool: Option<&str>,
-    protected_write_directory: Option<&std::path::Path>,
+    request_id: Option<&str>,
 ) -> PermissionCheckResult {
     let normalized_args = match normalized_tool_args(tool_name, args) {
         Ok(args) => args,
@@ -500,6 +480,7 @@ async fn check_tool_permission_in_plan_mode_inner(
         effective_provider_policy,
         source_discovery_tool,
         protected_write_directory,
+        request_id,
     )
     .await
 }
@@ -585,6 +566,7 @@ mod tests {
                 None,
                 None,
                 Some(directory),
+                None,
             )
         };
         assert!(matches!(
@@ -614,6 +596,7 @@ mod tests {
                 None,
                 None,
                 Some(std::path::Path::new("/workspace/.claude")),
+                None,
             )
             .await,
             PermissionCheckResult::Denied { reason } if reason == DELEGATED_PROTECTED_WRITE_DENIED
@@ -670,6 +653,7 @@ mod tests {
                 None,
                 None,
                 Some(std::path::Path::new("/workspace")),
+                None,
             )
             .await;
             assert!(matches!(
@@ -716,6 +700,7 @@ mod tests {
                 None,
                 None,
                 Some(std::path::Path::new("/workspace")),
+                None,
             )
             .await;
             assert_eq!(
@@ -736,6 +721,7 @@ mod tests {
             None,
             None,
             Some(std::path::Path::new("/workspace")),
+            None,
         )
         .await;
         assert!(

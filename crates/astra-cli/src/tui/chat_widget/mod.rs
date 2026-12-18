@@ -6477,6 +6477,44 @@ mod tests {
     }
 
     #[test]
+    fn parallel_failures_flush_once_per_call_even_when_replayed() {
+        let mut w = fresh();
+        for id in ["first", "second"] {
+            w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+                name: "tool_search".into(),
+                description: "Load tools".into(),
+                tool_use_id: id.into(),
+                parent_tool_use_id: None,
+            }));
+        }
+        for id in ["first", "second"] {
+            let failure = WireEvent::ToolCompleted {
+                name: "tool_search".into(),
+                description: "Load tools".into(),
+                status: "failed".into(),
+                duration_ms: 71,
+                output_summary: Some("invalid names".into()),
+                output: None,
+                tool_use_id: id.into(),
+                parent_tool_use_id: None,
+            };
+            w.handle_event(AppEvent::wire(failure.clone()));
+            let rows = w.drain_new_committed();
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(
+                rows[0].to_persist(),
+                Some(TurnEvent::Tool {
+                    status: crate::tui::turn_event::ToolStatus::Failed,
+                    ..
+                })
+            ));
+            w.handle_event(AppEvent::wire(failure));
+            assert!(w.drain_new_committed().is_empty());
+        }
+        assert_eq!(w.history.len(), 2);
+    }
+
+    #[test]
     fn late_non_agent_terminal_reconciles_without_duplicating_the_row() {
         let mut w = fresh();
         w.handle_event(AppEvent::wire(WireEvent::ToolStarted {

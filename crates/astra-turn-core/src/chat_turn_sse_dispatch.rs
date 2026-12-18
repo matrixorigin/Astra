@@ -913,6 +913,7 @@ pub enum ChatTurnEdgePending {
     ToolRequest {
         work_attribution: Option<astra_services::runs::WorkInvocationAttribution>,
         admitted_skill_names: Option<Vec<String>>,
+        skill_task: Option<String>,
         session_id: String,
         run_id: String,
         turn_chain_id: String,
@@ -1672,6 +1673,10 @@ fn apply_one_event(
                 edge_pending.push(ChatTurnEdgePending::ToolRequest {
                     work_attribution,
                     admitted_skill_names,
+                    skill_task: event
+                        .get("skill_task")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     session_id: event
                         .get("session_id")
                         .and_then(Value::as_str)
@@ -5174,7 +5179,7 @@ mod tests {
                     "schema_admitted_by_server": true,
                     "execution_timeout_ms": 300000,
                     "execution_deadline_unix_ms": 1700000300000_u64,
-                    "tool": tool, "args": {}
+                    "tool": tool, "args": {}, "skill_task": "current task"
                 });
                 if let Some(scope) = scope.clone() {
                     event["admitted_skill_names"] = scope;
@@ -5190,11 +5195,13 @@ mod tests {
                 if accepted {
                     let ChatTurnEdgePending::ToolRequest {
                         admitted_skill_names,
+                        skill_task,
                         ..
                     } = &pending[0]
                     else {
                         panic!("expected tool request")
                     };
+                    assert_eq!(skill_task.as_deref(), Some("current task"));
                     assert_eq!(
                         serde_json::to_value(admitted_skill_names).unwrap(),
                         scope.unwrap()
