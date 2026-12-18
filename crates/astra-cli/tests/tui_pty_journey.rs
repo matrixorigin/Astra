@@ -4054,14 +4054,18 @@ async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
 
     astra.write(b"\x03"); // Ctrl+C stops this unadmitted turn.
     astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
-    astra.wait_for_screen("restored follow-up", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.lines().any(|line| line.contains("› follow-up"))
-    });
+    // The transcript can already contain "› follow-up" while the input
+    // restoration is queued. Wait for the bordered composer itself.
+    astra.wait_for("│› follow-up", UI_TRANSITION_TIMEOUT);
     assert!(mock.cancellation_requests().is_empty());
     astra.write(b"\r");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.received_requests().len() < 3 {
-        assert!(Instant::now() < deadline, "follow-up was not resent");
+        assert!(
+            Instant::now() < deadline,
+            "follow-up was not resent\n{}",
+            astra.screen_diagnostic()
+        );
         astra.receive(Duration::from_millis(25));
         tokio::task::yield_now().await;
     }
