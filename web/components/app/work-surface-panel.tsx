@@ -1321,7 +1321,7 @@ function agentCompactMeta(agent: AgentSurfaceItem) {
       `${(agent.totalPromptTokens ?? 0) + (agent.totalCompletionTokens ?? 0)} tokens`,
     );
   }
-  if (agent.durationMs) {
+  if (agent.durationMs !== undefined) {
     items.push(formatDuration(agent.durationMs));
   }
   const runtime = executorMetaValue(agent.executor, agent.workspace);
@@ -1962,7 +1962,12 @@ function AgentTranscriptSummary({
         (agent.totalPromptTokens ?? 0) + (agent.totalCompletionTokens ?? 0),
       ),
     ],
-    ["Duration", agent.durationMs ? formatDuration(agent.durationMs) : "Live"],
+    [
+      "Duration",
+      agent.durationMs === undefined
+        ? (isAgentActive(agent.status) ? "Live" : "unknown")
+        : formatDuration(agent.durationMs),
+    ],
   ];
   return (
     <div className="space-y-5">
