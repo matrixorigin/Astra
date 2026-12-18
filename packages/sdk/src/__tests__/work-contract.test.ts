@@ -1195,6 +1195,58 @@ test("getWorkBranchTranscript reads one bounded committed page", async () => {
   expect(JSON.stringify(transcriptPage)).not.toContain("session_id");
 });
 
+test("getWorkBranchTranscript rejects a repeated page when loading earlier history", async () => {
+  globalThis.fetch = vi.fn().mockImplementation(() => Promise.resolve(response(200, transcriptPage)));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const first = await client.getWorkBranchTranscript("work-1", "branch-1");
+
+  await expect(
+    client.getWorkBranchTranscript("work-1", "branch-1", {
+      beforeItemSeq: first.next_before_item_seq!,
+    }),
+  ).rejects.toThrow("beforeItemSeq");
+});
+
+const finalTranscriptPage = {
+  ...transcriptPage,
+  items: [...transcriptPage.items, { ...transcriptPage.items[0], item_seq: 9 }],
+  next_before_item_seq: null,
+  has_more: false,
+};
+
+test("getWorkBranchTranscript rejects a final page crossing the exclusive cursor", async () => {
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, finalTranscriptPage));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  await expect(
+    client.getWorkBranchTranscript("work-1", "branch-1", { beforeItemSeq: 8 }),
+  ).rejects.toThrow("beforeItemSeq");
+});
+
+test("getWorkBranchTranscript enforces the caller's page limit", async () => {
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, finalTranscriptPage));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  await expect(
+    client.getWorkBranchTranscript("work-1", "branch-1", { limit: 1 }),
+  ).rejects.toThrow("limit");
+});
+
+test("getWorkBranchTranscript accepts a full page with nonconsecutive sequence numbers", async () => {
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, finalTranscriptPage));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  await expect(
+    client.getWorkBranchTranscript("work-1", "branch-1", { beforeItemSeq: 10, limit: 2 }),
+  ).resolves.toEqual(finalTranscriptPage);
+});
+
+test("getWorkBranchTranscript accepts an empty page at the beginning", async () => {
+  const empty = { ...transcriptPage, items: [], next_before_item_seq: null, has_more: false };
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, empty));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  await expect(
+    client.getWorkBranchTranscript("work-1", "branch-1", { beforeItemSeq: 1, limit: 1 }),
+  ).resolves.toEqual(empty);
+});
+
 test("Work transcript decoder fails closed on incoherent causal or pagination facts", () => {
   const stale = structuredClone(transcriptPage);
   stale.sync = "projection_stale";
