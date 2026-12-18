@@ -1553,23 +1553,24 @@ export class AstraClient {
     branchId: string,
     options: { beforeItemSeq?: number; limit?: number } = {},
   ): Promise<WorkTranscriptPageV1> {
+    const { beforeItemSeq, limit } = options;
     if (
-      options.beforeItemSeq !== undefined &&
-      (!Number.isSafeInteger(options.beforeItemSeq) || options.beforeItemSeq < 1)
+      beforeItemSeq !== undefined &&
+      (!Number.isSafeInteger(beforeItemSeq) || beforeItemSeq < 1)
     ) {
       throw new TypeError("beforeItemSeq must be a positive safe integer");
     }
     if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 50)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
     ) {
       throw new TypeError("limit must be a safe integer between 1 and 50");
     }
     const query = new URLSearchParams();
-    if (options.beforeItemSeq !== undefined) {
-      query.set("before_item_seq", String(options.beforeItemSeq));
+    if (beforeItemSeq !== undefined) {
+      query.set("before_item_seq", String(beforeItemSeq));
     }
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (limit !== undefined) query.set("limit", String(limit));
     const suffix = query.size === 0 ? "" : `?${query.toString()}`;
     const raw = await this.fetch<unknown>(
       `${workBranchTranscriptPath(workId, branchId)}${suffix}`,
@@ -1578,6 +1579,12 @@ export class AstraClient {
     const page = decodeWorkTranscriptPageV1(raw);
     if (page.work_id !== workId || page.branch_id !== branchId) {
       throw new TypeError("Work transcript identity disagrees with the requested branch");
+    }
+    if (beforeItemSeq !== undefined && page.items.some((item) => item.item_seq >= beforeItemSeq)) {
+      throw new TypeError("Work transcript items must precede the requested beforeItemSeq");
+    }
+    if (limit !== undefined && page.items.length > limit) {
+      throw new TypeError("Work transcript page exceeds the requested limit");
     }
     return page;
   }
