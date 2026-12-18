@@ -14,7 +14,7 @@ import { listModels } from "@/lib/api/models";
 import { ChatView } from "@/components/app/chat-view";
 import { ToastProvider } from "@/components/ui/toast";
 import { WEB_CHAT_NOT_FOUND, WebApiError } from "@/lib/api/errors";
-import type { ChatDetail, ComposerOptions } from "@/lib/api/types";
+import type { ChatDetail, ComposerOptions, WorkspaceSelection } from "@/lib/api/types";
 import {
   getEdgeStatus,
   getChat,
@@ -146,11 +146,22 @@ vi.mock("@/components/ui/icon-button", async (importOriginal) => {
 
 vi.mock("@/components/app/composer-plus-menu", () => ({
   ComposerPlusMenu: () => null,
-  ComposerEnvironmentChip: ({ onWorkspaceSelectionChange }: {
-    onWorkspaceSelectionChange?: (value: { kind: "server_sandbox" }) => void;
-  }) => <button type="button" onClick={() => onWorkspaceSelectionChange?.({ kind: "server_sandbox" })}>
-    Test workspace
-  </button>,
+  ComposerEnvironmentChip: ({ onWorkspaceSelectionChange, workspaceSelection }: {
+    onWorkspaceSelectionChange?: (value: WorkspaceSelection) => void;
+    workspaceSelection?: WorkspaceSelection | null;
+  }) => <>
+    <span data-testid="displayed-workspace">
+      {workspaceSelection?.kind === "edge_workspace" ? workspaceSelection.displayName : "Server sandbox"}
+    </span>
+    <button type="button" onClick={() => onWorkspaceSelectionChange?.({ kind: "server_sandbox" })}>
+      Test workspace
+    </button>
+    {["A", "B"].map(name => (
+      <button key={name} type="button" onClick={() => onWorkspaceSelectionChange?.({
+        kind: "edge_workspace", edgeAgentId: `edge-${name}`, displayName: `Edge ${name}`, cwd: `/fixture/${name}`,
+      })}>Select Edge {name}</button>
+    ))}
+  </>,
 }));
 
 vi.mock("@/hooks/use-skill-catalog", () => ({
@@ -446,7 +457,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     return { promise, resolve, reject };
   }
 
-  function renderRealModelChat(model: string | null) {
+  function renderRealModelChat(model: string | null, workspaceSelection?: WorkspaceSelection) {
     useActualComposer = true;
     vi.mocked(listModels).mockResolvedValue({
       items: ["A", "B", "C"].map((name) => ({
@@ -458,7 +469,8 @@ describe("ChatView deferred-input unhappy paths", () => {
     });
     mockStreamChatMessage.mockResolvedValue("streamed answer");
     const initial = makeDetail(null);
-    render(<ChatView initial={{ ...initial, chat: { ...initial.chat, model } }} />);
+    render(<ChatView initial={{ ...initial, chat: { ...initial.chat, model }, workspaceSelection,
+      workspaceSelectionExplicit: Boolean(workspaceSelection) }} />);
   }
 
   async function selectRealModel(from: string, to: string) {
@@ -524,6 +536,41 @@ describe("ChatView deferred-input unhappy paths", () => {
     });
     await expectRealModelSend(newestSucceeds ? "C" : "B", { kind: "server_sandbox" });
   });
+
+  it.each(["both fail", "older succeeds first", "older succeeds last"] as const)(
+    "restores only a confirmed workspace after overlapping saves (%s)",
+    async (order) => {
+      const saveA = deferredModelSave();
+      const saveB = deferredModelSave();
+      const sandbox = { kind: "server_sandbox" } as const;
+      const edgeA = { kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A (confirmed)", cwd: "/canonical/A" } as const;
+      const stored = "astra.web.workspaceSelection.chat-123";
+      mockUpdateChatWorkspaceSelection.mockReturnValueOnce(saveA.promise).mockReturnValueOnce(saveB.promise);
+      renderRealModelChat("model-a", sandbox);
+      fireEvent.click(screen.getByRole("button", { name: "Select Edge A" }));
+      fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+      expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+      const acknowledged = { ...makeDetail(null), workspaceSelection: edgeA, workspaceSelectionExplicit: true };
+      if (order !== "older succeeds last") {
+        await act(async () => {
+          if (order === "both fail") saveA.reject(new Error("A failed"));
+          else saveA.resolve(acknowledged);
+        });
+        expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+        expect(JSON.parse(window.localStorage.getItem(stored) ?? "null"))
+          .toEqual(order === "both fail" ? sandbox : edgeA);
+      }
+      await act(async () => saveB.reject(new Error("B failed")));
+      if (order === "older succeeds last") {
+        await act(async () => saveA.resolve(acknowledged));
+      }
+      const expected = order === "both fail" ? sandbox : edgeA;
+      const label = order === "both fail" ? "Server sandbox" : "Edge A (confirmed)";
+      await expectRealModelSend("A", expected);
+      expect(screen.getByTestId("displayed-workspace")).toHaveTextContent(label);
+      expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(expected);
+    },
+  );
 
   it("does not start a fresh stream when queueing fails for a non-conflict error", async () => {
     const user = userEvent.setup();
