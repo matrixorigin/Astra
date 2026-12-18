@@ -72,7 +72,14 @@ for the correct lane. Pull requests from forks must remain testable without
 repository secrets, so live-provider coverage must have a deterministic
 offline path or stay in an explicitly optional lane.
 
-CI routes required checks by the files changed in a pull request:
+Use a draft pull request to share work in progress. Drafts check the PR title,
+capability assessment, repository metadata, documentation, Actions workflows
+and Rust formatting. Builds, tests and live regression wait until you
+select **Ready for review**. No extra commit or maintainer comment is needed.
+Converting back to draft requests cancellation of active work. Required checks
+can show as expected while the PR is a draft. See [draft CI](docs/guides/repository-automation.md#draft-pull-requests).
+
+For ready pull requests, CI routes required checks by the files changed:
 
 | Change area | Heavy checks selected |
 | --- | --- |
@@ -87,9 +94,9 @@ Required check names remain present when their heavy work is skipped, so this
 routing is compatible with branch protection and the merge queue. The routing
 contract and its tests live in [`scripts/ci/`](scripts/ci/).
 
-The frozen MOI consumer compatibility test runs independently of this routing
-on every Test Suite run. The required online core aggregate also requires that
-fresh-database journey to pass; see the testing guide for its exact scope.
+The required online core aggregate requires the frozen MOI consumer journey
+unless scope classification explicitly excludes it. See the testing guide for
+the exact scope.
 
 CLI tests build and run all library/binary unit tests plus the offline
 `cli_pipe`, `process_supervisor`, `shell_execution_boundaries`,

@@ -211,6 +211,8 @@ def check_current(api, repo, src, run=None):
         pr = api.get(f"repos/{repo}/pulls/{src.pr_number}")
         if pr.get("state") == "closed":
             raise Superseded("PR was closed", src)
+        if pr.get("draft") is True:
+            raise Superseded("PR returned to draft", src)
         if pr.get("state") != "open":
             raise Unavailable("unknown PR state")
         if (pr.get("head", {}).get("repo") or {}).get("id") != src.head_repo_id:

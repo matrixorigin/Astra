@@ -510,22 +510,28 @@ bar = { path = "local/bar" }
         self.assertIn("target: dependency-inputs", job)
         self.assertIn("push: false", job)
         check = workflow.split("\n  check:\n", 1)[1].split("\n  lint:", 1)[0]
-        self.assertIn("needs: [scope, lint, docker-dependencies]", check)
+        self.assertIn("needs: [scope, lint, docker-dependencies, sdk, web]", check)
         lint = workflow.split("\n  lint:\n", 1)[1].split("\n    steps:", 1)[0]
         self.assertIn("needs: scope", lint)
         self.assertNotIn("docker-dependencies", lint)
 
     def test_required_check_aggregates_success_failure_and_legitimate_skips(self):
         script = workflow_run_script(".github/workflows/static-checks.yml", "Require static gates")
-        for lint in ("success", "failure", "cancelled", "skipped"):
-            for docker in ("success", "failure", "cancelled", "skipped"):
-                for required in (True, False):
-                    with self.subTest(lint=lint, docker=docker, required=required):
-                        result = subprocess.run(["bash", "-c", script], env={
-                            **os.environ, "LINT_RESULT": lint, "DOCKER_RESULT": docker,
-                            "DOCKER_REQUIRED": str(required).lower(),
-                        }, capture_output=True, text=True)
-                        success = lint == "success" and (docker == "success" or (not required and docker == "skipped"))
+        optional = ("DOCKER", "SDK", "WEB")
+        baseline = {
+            **os.environ, "SCOPE_RESULT": "success", "LINT_RESULT": "success",
+            **{f"{lane}_RESULT": "success" for lane in optional},
+            **{f"{lane}_REQUIRED": "true" for lane in optional},
+        }
+        for lane in ("SCOPE", "LINT", *optional):
+            for status in ("success", "failure", "cancelled", "skipped", ""):
+                for required in (("true", "false", "") if lane in optional else ("true",)):
+                    with self.subTest(lane=lane, status=status, required=required):
+                        env = {**baseline, f"{lane}_RESULT": status}
+                        if lane in optional:
+                            env[f"{lane}_REQUIRED"] = required
+                        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
+                        success = status == "success" or (required == "false" and status == "skipped")
                         self.assertEqual(result.returncode == 0, success)
 
 

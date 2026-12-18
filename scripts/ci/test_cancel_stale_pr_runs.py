@@ -354,6 +354,20 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             with self.subTest(workflow=relative):
                 self.assertIn(expected, (root / relative).read_text(encoding="utf-8"))
 
+    def test_draft_transitions_dispatch_without_a_new_commit(self) -> None:
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
+        for name in ("test", "static-checks", "harness-regression", "pr-title"):
+            with self.subTest(workflow=name):
+                event = "pull_request_target" if name == "harness-regression" else "pull_request"
+                workflow = (workflows / f"{name}.yml").read_text(encoding="utf-8")
+                trigger = workflow.split(f"\n  {event}:\n", 1)[1].split("\n\n", 1)[0]
+                types = next(line.split(":", 1)[1].strip() for line in trigger.splitlines()
+                             if line.strip().startswith("types:"))
+                events = {value.strip() for value in types.strip("[]").split(",")}
+                expected = {"opened", "synchronize", "reopened", "ready_for_review"}
+                expected.add("edited" if name == "pr-title" else "converted_to_draft")
+                self.assertEqual(events, expected)
+
     def test_cancellation_bound_covers_every_pull_request_workflow(self) -> None:
         workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
         pull_request_workflows = [

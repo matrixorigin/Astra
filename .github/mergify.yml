@@ -6,7 +6,15 @@ queue_rules:
     max_checks_retries: 0
     update_method: rebase
     branch_protection_injection_mode: queue
-    merge_conditions: []
+    # Require actual aggregate successes even if a skipped job would satisfy GitHub.
+    queue_conditions:
+      - -draft
+      - check-success=@github-actions/check
+      - "check-success=@github-actions/Test: online (core)"
+    merge_conditions:
+      - -draft
+      - check-success=@github-actions/check
+      - "check-success=@github-actions/Test: online (core)"
     checks_timeout: 4h
     merge_method: squash
     commit_message_format:
@@ -29,6 +37,7 @@ pull_request_rules:
   - name: Automatic queue on approval for main
     conditions:
       - "#changes-requested-reviews-by<=0"
+      - -draft
       - label!=do-not-merge/wip
       - base=main
       - approved-reviews-by=XuPeng-SH

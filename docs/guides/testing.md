@@ -261,7 +261,7 @@ retain MOI coverage, as do pushes and unknown diffs. Other script changes run
 workflow lint and the CI script suite without starting MOI. The MOI job needs
 no repository secrets or external model service.
 
-Every PR validates repository metadata, the capability reference, the PR
+Every ready PR validates repository metadata, the capability reference, the PR
 template and release version consistency across Cargo, SDK, Web, citation
 and deployment files. Lightweight PRs run these checks without the rest of
 the CI script suite. Full discovery already includes the same tests.

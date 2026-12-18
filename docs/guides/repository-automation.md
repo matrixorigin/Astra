@@ -5,6 +5,29 @@ expressed in the repository. The versioned configuration in
 [`.github/mergify.yml`](../../.github/mergify.yml) remains the source of truth
 for merge behavior.
 
+## Draft pull requests
+
+Drafts validate PR metadata, repository documentation, GitHub Actions workflows
+and Rust formatting. Stale-run cleanup remains active. Test Suite, Static
+Checks and the trusted live regression workflow listen for both Ready and
+Convert to draft. Ready runs normal path
+classification on the current head, even without a push. Converting back uses
+the same per-PR concurrency groups to cancel work. GitHub fork approvals and
+existing harness trust checks still apply. Cleanup of old macOS attempts stays
+active even if the PR is now a draft.
+
+GitHub accepts skipped jobs for required checks. On drafts individual jobs
+can show as skipped, but the two summaries publish only `Draft: repository checks`
+and `Draft: Rust formatting`. The required `check` and `Test: online (core)`
+results remain outstanding on a new head. On a ready PR these summaries
+verify the selected static, SDK, web, CLI, macOS, backend and online lanes.
+Returning to draft cannot replace either aggregate failure with a skip.
+A previous successful result can still exist on an unchanged commit.
+
+To validate a change, push a draft, mark it ready, convert it back while CI is
+running and mark it ready again without pushing. Check the run IDs, required
+names, macOS worker cleanup and queue status through each transition.
+
 ## Merge queue contract
 
 Astra uses a serial, in-place Mergify queue with GitHub's strict branch
@@ -17,8 +40,10 @@ The queue settings are explicit rather than relying on service defaults:
 
 - `batch_size: 1`, `max_checks_retries: 0`, `mode: serial`, and
   `max_parallel_checks: 1` keep validation on the original pull request.
-- `update_method: merge` updates eligible fork branches without rewriting
-  their history.
+- `update_method: rebase` updates eligible branches before validation.
+- Queue entry and merge both require a non-draft PR and successful GitHub
+  Actions results for `check` and `Test: online (core)`. These two aggregates
+  run even on lightweight changes. Keep the two lists identical for in-place CI.
 - `branch_protection_injection_mode: queue` makes Mergify enforce GitHub's
   branch-protection requirements when a pull request enters the queue and when
   it merges, while the required check list remains owned by GitHub.
