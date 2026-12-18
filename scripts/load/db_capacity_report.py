@@ -150,6 +150,7 @@ def build_report(
     )
 
     admission_limited = error_codes.get("run_admission_timeout", 0) > 0
+    no_probe_requests = total <= 0
     incomplete_requests = total > 0 and completed < total
     contract_failed = bool(contract_violations)
     external_failure_suspected = has_external_failure_hint(probe_summary) and not db_saturated
@@ -163,6 +164,8 @@ def build_report(
         failure_modes.append("admission_limited")
     if contract_failed:
         failure_modes.append("contract_violations")
+    if no_probe_requests:
+        failure_modes.append("no_probe_requests")
     if incomplete_requests:
         failure_modes.append("incomplete_requests")
     if external_failure_suspected:
@@ -174,7 +177,7 @@ def build_report(
         verdict = "external_or_harness_failure"
     elif admission_limited:
         verdict = "admission_limited"
-    elif contract_failed or incomplete_requests:
+    elif contract_failed or incomplete_requests or no_probe_requests:
         verdict = "contract_or_request_failure"
     elif db_pressure:
         verdict = "db_pressure_watch"
@@ -205,6 +208,8 @@ def build_report(
         next_steps.append("validate run admission policy separately from DB latency")
     elif external_failure_suspected:
         next_steps.append("fix probe/provider/socket limits before interpreting DB results")
+    elif no_probe_requests:
+        next_steps.append("repeat the probe with at least one request before using it as a baseline")
     elif db_pressure:
         next_steps.append("watch DB latency dashboards and repeat at the next concurrency tier")
     else:
