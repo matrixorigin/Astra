@@ -509,6 +509,98 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
 }
 
 #[tokio::test]
+async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_write() {
+    let session = format!("organize-{}", uuid::Uuid::new_v4());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let content = "Stage releases in two waves.";
+    let index = {
+        let session = session.clone();
+        let reads = reads.clone();
+        move || async move {
+            let items = if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                json!([])
+            } else {
+                json!([{
+                    "memory_id":"first", "user_id":"provider-fixture-user", "session_id":session,
+                    "subject_id":"project:Cedar", "memory_type":"semantic", "content":content
+                }])
+            };
+            axum::Json(json!({"items":items, "next_cursor":null}))
+        }
+    };
+    let store = {
+        let writes = writes.clone();
+        move |axum::Json(body): axum::Json<Value>| async move {
+            writes.fetch_add(1, Ordering::Relaxed);
+            let id = if body["subject_id"] == "project:Cedar" {
+                "first"
+            } else {
+                "other"
+            };
+            axum::Json(json!({"memory_id":id}))
+        }
+    };
+    let db = axum::Router::new().route("/v1/memories", axum::routing::get(index).post(store));
+    let remember = |id, project| {
+        tool(
+            id,
+            json!({"action":"remember","project":project,"content":content}),
+        )
+    };
+    let mut chat = Chat::new(
+        session,
+        db,
+        vec![
+            answer("Agreed."),
+            remember("initial", "Cedar"),
+            answer("Saved."),
+            remember("duplicate", "Cedar"),
+            answer("Already covered."),
+            answer("Agreed."),
+            remember("different", "Birch"),
+            answer("Saved for Birch."),
+        ],
+    )
+    .await;
+    chat.send("For Cedar, stage releases in two waves. Save this when I ask to organize.")
+        .await
+        .unwrap();
+    chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    assert_eq!(
+        writes.load(Ordering::Relaxed),
+        1,
+        "a repeated request must not rewrite a complete matching note"
+    );
+    chat.send("Apply the same rollout rule to Birch too.")
+        .await
+        .unwrap();
+    chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    chat.assert_complete();
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    assert_eq!(writes.load(Ordering::Relaxed), 2);
+    let requests = chat.gateway.requests.lock().await;
+    let repeated = &requests[3].body["messages"];
+    let messages = repeated.as_array().unwrap();
+    let position = |needle: &str| {
+        messages
+            .iter()
+            .position(|m| m.to_string().contains(needle))
+            .unwrap()
+    };
+    assert!(position("Save this when") < position("Stage releases in two waves."));
+    assert!(repeated.to_string().contains("No new conversation"));
+    assert!(
+        !requests[6].body["messages"]
+            .to_string()
+            .contains("No new conversation")
+    );
+    assert!(tool_output(&requests[4].body, "duplicate").contains("already saved"));
+    assert!(tool_output(&requests[7].body, "different").contains("other"));
+}
+
+#[tokio::test]
 async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirmed_writes() {
     use axum::http::StatusCode;
     for (status, first_receipt, next_receipt, expected_writes) in [
