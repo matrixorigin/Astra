@@ -145,7 +145,14 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
         assert_eq!(alias["task_id"], group);
         assert!(alias["output"].as_str().unwrap().contains("agent-old-0"));
         let mut args = json!({"action":"get_results", "group_id":group, "max_bytes":65536});
-        let preview = executor.execute("agent_fanout", &args).await;
+        let result =
+            astra_tools::ToolExecutor::execute_with_metadata(&executor, "agent_fanout", &args)
+                .await;
+        assert_eq!(
+            astra_tools::model_result_presentation(result.metadata.as_ref()),
+            astra_tools::ModelResultPresentation::SourceBounded
+        );
+        let preview = result.output;
         assert!(preview.len() < 65_536 && !preview.contains(secret));
         let preview: Value = serde_json::from_str(&preview).unwrap();
         let rows = preview["recovered_slots"].as_array().unwrap();
@@ -156,10 +163,28 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
         let mut assembled = rows[0]["result"].as_str().unwrap().to_owned();
         args["slot_index"] = json!(0);
         args["max_bytes"] = json!(16385);
+        let first_offset = assembled.len();
         while assembled.len() < safe.len() {
             let start = assembled.len();
             args["offset"] = json!(start);
-            let page = executor.execute("agent_fanout", &args).await;
+            let result =
+                astra_tools::ToolExecutor::execute_with_metadata(&executor, "agent_fanout", &args)
+                    .await;
+            assert!(!result.is_error);
+            assert_eq!(
+                astra_tools::model_result_presentation(result.metadata.as_ref()),
+                astra_tools::ModelResultPresentation::SourceBounded
+            );
+            let page = result.output;
+            if start == first_offset {
+                assert!(
+                    astra_turn_core::tool_result_sanitize::truncate_tool_result_for_model(
+                        "agent_fanout",
+                        &page
+                    ) != page,
+                    "the fixture must exercise lossy generic presentation"
+                );
+            }
             assert!(!page.contains(secret));
             let page: Value = serde_json::from_str(&page).unwrap();
             let rows = page["recovered_slots"].as_array().unwrap();

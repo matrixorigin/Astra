@@ -5485,6 +5485,12 @@ impl ToolExecutor {
         }
         if is_error {
             EdgeToolRun::error(output)
+        } else if name == "agent_fanout" && args["action"] == "get_results" {
+            // Both live and journal pages own their byte windows and next_call.
+            // Generic truncation would separate the cursor from the delivered text.
+            EdgeToolRun::from_tool_result(
+                astra_tools::ToolResult::text(output).with_source_bounded_model_projection(),
+            )
         } else {
             EdgeToolRun::ok(output)
         }
