@@ -221,6 +221,70 @@ describe("AstraClient — Sessions", () => {
     expect(Array.isArray(result)).toBe(true);
   });
 
+  test("listSessions follows both seek fields across equal activity times", async () => {
+    const session = (session_id: string) => ({
+      session_id,
+      created_at: "2026-06-01T10:00:00",
+      updated_at: "2026-06-29T08:00:00",
+    });
+    const updated_at = "2026-06-29T08:00:00.123456";
+    const first = Array.from({ length: 50 }, (_, i) => session(String(99 - i)));
+    const fetchPage = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        sessions: first, total: null, limit: 50,
+        next_cursor: { updated_at, session_id: "50" },
+      }))
+      .mockResolvedValueOnce(Response.json({
+        sessions: [session("49")], total: null, limit: 50, next_cursor: null,
+      }));
+    globalThis.fetch = fetchPage;
+
+    const result = await createClient().listSessions();
+    expect(result).toHaveLength(51);
+    expect(result.map((s) => s.sessionId)).toEqual([...first.map((s) => s.session_id), "49"]);
+    expect(result[50].lastActive).toBe("2026-06-29T08:00:00");
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+    expect(fetchPage.mock.calls[0][0]).toBe("http://localhost:8000/sessions");
+    const query = new URL(fetchPage.mock.calls[1][0]).searchParams;
+    expect(query.get("after_updated_at")).toBe(updated_at);
+    expect(query.get("after_session_id")).toBe("50");
+  });
+
+  test("listSessions rejects a cycle even if cursor keys change order", async () => {
+    const updated_at = "2026-06-29T08:00:00.123456";
+    const page = (next_cursor: object) => Response.json({
+      sessions: [next_cursor], next_cursor,
+    });
+    const fetchPage = vi.fn()
+      .mockResolvedValueOnce(page({ updated_at, session_id: "b" }))
+      .mockResolvedValueOnce(page({ updated_at, session_id: "a" }))
+      .mockResolvedValueOnce(page({ session_id: "b", updated_at }));
+    globalThis.fetch = fetchPage;
+    await expect(createClient().listSessions()).rejects.toThrow(/repeated session.*cursor/i);
+    expect(fetchPage).toHaveBeenCalledTimes(3);
+  });
+
+  test.each([
+    { sessions: [], next_cursor: { updated_at: "2026-06-29T08:00:00.123456", session_id: "s" } },
+    { sessions: [{ session_id: "s" }], next_cursor: { session_id: "s" } },
+    { sessions: [{ session_id: "s" }], next_cursor: { updated_at: "t", session_id: " " } },
+  ])("listSessions rejects invalid continuation without restarting: %j", async (page) => {
+    globalThis.fetch = mockFetch(200, page);
+    await expect(createClient().listSessions()).rejects.toThrow(/invalid session.*cursor/i);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test("listSessions propagates a failed later page instead of returning a partial list", async () => {
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        sessions: [{ session_id: "s" }],
+        next_cursor: { updated_at: "2026-06-29T08:00:00.123456", session_id: "s" },
+      }))
+      .mockResolvedValueOnce(new Response("Unavailable", { status: 503 }));
+    await expect(createClient().listSessions()).rejects.toMatchObject({ status: 503 });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
   test("listRuntimeSessions preserves pagination envelope", async () => {
     globalThis.fetch = mockFetch(200, {
       sessions: [],

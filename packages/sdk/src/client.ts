@@ -39,6 +39,7 @@ import type {
   RuntimeModelListPageResponse,
   RuntimeModelAccessProjection,
   RuntimeSessionCreateBody,
+  RuntimeSessionListCursor,
   RuntimeSessionListParams,
   RuntimeSkillListResponse,
   RuntimeSkillListParams,
@@ -230,7 +231,6 @@ import {
 } from "./work-wire";
 
 type SessionWire = RuntimeSessionResponse;
-type SessionListWire = RuntimeSessionListResponse;
 
 function assertWorkRequestId(value: string): void {
   const bytes = new TextEncoder().encode(value).length;
@@ -1908,8 +1908,28 @@ export class AstraClient {
   }
 
   async listSessions(): Promise<SessionInfo[]> {
-    const raw = await this.fetch<SessionListWire>(PATH_SESSIONS);
-    return raw.sessions.map(normalizeSession);
+    const sessions: SessionInfo[] = [];
+    const seen = new Set<string>();
+    let cursor: RuntimeSessionListCursor | undefined;
+    for (;;) {
+      const page = await this.listRuntimeSessions({ cursor });
+      for (const session of page.sessions) sessions.push(normalizeSession(session));
+      const next = page.next_cursor;
+      if (next == null) return sessions;
+
+      // The cursor preserves microseconds that session.updated_at omits.
+      if (
+        page.sessions.length === 0 ||
+        typeof next.updated_at !== "string" || !next.updated_at.trim() ||
+        typeof next.session_id !== "string" || !next.session_id.trim()
+      ) {
+        throw new Error("Invalid session list cursor");
+      }
+      const key = JSON.stringify([next.updated_at, next.session_id]);
+      if (seen.has(key)) throw new Error("Repeated session list cursor");
+      seen.add(key);
+      cursor = next;
+    }
   }
 
   /** Raw runtime session list for clients that need pagination and metadata. */
