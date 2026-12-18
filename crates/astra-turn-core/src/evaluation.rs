@@ -2509,7 +2509,7 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
         if command.len() > MAX_SHELL_LEX_BYTES {
             return true;
         }
-        let risks = astra_sandbox::analyze_command_risks(command);
+        let risks = astra_sandbox::bash_safety_findings(command).risks;
         if risks.contains(&CommandRisk::ProcessSubstitution) {
             return true;
         }

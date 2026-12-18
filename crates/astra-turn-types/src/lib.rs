@@ -171,7 +171,7 @@ pub use provider_contract::{
     ResolvedSemanticCacheBaseline, ResolvedToolDescriptor, ResolvedToolDescriptorDraft,
     ResolvedToolDescriptorRef, ResolvedToolEffect, ResolvedToolIdempotency, ResolvedToolSemantics,
     STABLE_TOOL_ALIAS_METADATA_KEY, STABLE_TOOL_ALIAS_SCHEMA_KEY, StableToolAlias, ToolIdentity,
-    executable_schema, project_native_collaborator_observation,
+    executable_schema, project_native_collaborator_observation, visit_schema_objects,
 };
 pub use question_correlations::{
     MAX_QUESTION_CORRELATIONS, QuestionCorrelation, QuestionCorrelationsSnapshotV1,

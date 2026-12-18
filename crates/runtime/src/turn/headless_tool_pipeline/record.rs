@@ -67,7 +67,9 @@ fn tool_search_presentation_is_intact(
     if is_error {
         value["mode"] == "error" && value["status"] == "failed"
     } else {
-        value["mode"] == "select" && value["status"] == "completed"
+        value["mode"] == "select"
+            && value["status"] == "completed"
+            && presented.len() <= astra_tools::tool_search::selection_result_budget(&value)
     }
 }
 

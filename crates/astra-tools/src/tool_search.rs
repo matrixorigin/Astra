@@ -12,14 +12,42 @@ use astra_turn_types::STABLE_TOOL_ALIAS_SCHEMA_KEY;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub(crate) const SELECTION_GUIDANCE: &str = r#"Use {"names":["NAME"]} with exact listed names. Call visible tools directly for ordinary arguments. If nothing fits, use an available alternative or explain the limitation."#;
+const SELECTION_GUIDANCE: &str = r#"Use {"names":["NAME"]} with exact listed names. Call visible tools directly for ordinary arguments. If nothing fits, use an available alternative or explain the limitation."#;
 
 const SELECT_DESCRIPTION_MAX_CHARS: usize = 220;
-/// Selection evidence must reach the model whole. The server and CLI mark a
-/// successful selection as source-bounded instead of applying generic 8K
-/// truncation; oversized batches fail atomically and can be selected in
-/// smaller groups.
-pub const MAX_SELECTION_RESULT_BYTES: usize = 16_000;
+/// Keep batches small. A single tool can use the full descriptor budget
+/// when splitting the selection would not help. Never activate partial JSON.
+pub const MAX_SELECTION_NAMES: usize = 8;
+pub const MAX_SELECTION_RESULT_BYTES: usize = 64 * 1024;
+const MAX_BATCH_RESULT_BYTES: usize = 16_000;
+
+pub fn selection_result_budget(result: &Value) -> usize {
+    if result["names"]
+        .as_array()
+        .is_some_and(|names| names.len() == 1)
+        && result["matches"]
+            .as_array()
+            .is_some_and(|matches| matches.len() == 1)
+    {
+        MAX_SELECTION_RESULT_BYTES
+    } else {
+        MAX_BATCH_RESULT_BYTES
+    }
+}
+
+pub(crate) fn selection_guidance(args: &Value) -> String {
+    if args["names"]
+        .as_array()
+        .is_some_and(|names| names.len() > MAX_SELECTION_NAMES)
+    {
+        format!(
+            "Select at most {MAX_SELECTION_NAMES} tool names per call. Split the list into smaller groups."
+        )
+    } else {
+        SELECTION_GUIDANCE.into()
+    }
+}
+
 const TOOL_RESULT_STATUS_COMPLETED: &str = "completed";
 const TOOL_RESULT_STATUS_FAILED: &str = "failed";
 
@@ -35,7 +63,7 @@ pub fn tool_search(schemas: &[Value], args: &Value) -> String {
 /// outcome here so callers never have to reparse the serialized contract.
 pub fn tool_search_result(schemas: &[Value], args: &Value) -> crate::ToolResult {
     let Some(requested) = selected_tool_names(args) else {
-        return crate::ToolResult::error(tool_search_error(SELECTION_GUIDANCE).to_string());
+        return crate::ToolResult::error(tool_search_error(&selection_guidance(args)).to_string());
     };
     let valid_schemas: Vec<&Value> = schemas
         .iter()
@@ -124,19 +152,21 @@ pub fn tool_search_result(schemas: &[Value], args: &Value) -> crate::ToolResult 
         );
     }
     let output = result.to_string();
-    if output.len() <= MAX_SELECTION_RESULT_BYTES {
-        crate::ToolResult::text(output).with_source_bounded_model_projection()
-    } else {
-        crate::ToolResult::error(tool_search_error(
-            "Selection contract is too large to present completely. Select fewer tools at once.",
-        ).to_string())
+    if output.len() <= selection_result_budget(&result) {
+        return crate::ToolResult::text(output).with_source_bounded_model_projection();
     }
+    let guidance = if requested.len() > 1 {
+        "Selection is too large to deliver intact. Select smaller groups or one tool at a time."
+    } else {
+        "This tool's selection is too large to deliver intact and is unavailable. Use another tool or explain the limitation."
+    };
+    crate::ToolResult::error(tool_search_error(guidance).to_string())
 }
 
 pub fn selection_presentation_failure() -> crate::ToolResult {
     crate::ToolResult::error(
         tool_search_error(
-            "Selection result could not be delivered intact; select fewer tools or retry.",
+            "Selection could not be delivered intact. No tools loaded. Use another tool or explain the limitation.",
         )
         .to_string(),
     )
@@ -195,7 +225,7 @@ fn selection_name(value: &Value) -> Option<&str> {
 /// Every spelling matters for case-sensitive source keys.
 pub fn validated_selection_names(args: &Value) -> Option<Vec<&str>> {
     let names = args.get("names")?.as_array()?;
-    if names.is_empty() {
+    if names.is_empty() || names.len() > MAX_SELECTION_NAMES {
         return None;
     }
     names.iter().map(selection_name).collect()
@@ -341,53 +371,15 @@ fn compact_select_parameters(params: &Value) -> Value {
 /// Consumes the summary annotation instead of storing it twice. Resident schemas
 /// retain other internal annotations; selected schemas remove them for the model.
 pub fn compact_parameter_descriptions(value: &mut Value, retain_internal_metadata: bool) {
-    match value {
-        Value::Object(map) => {
-            map.remove("description");
-            if let Some(Value::String(summary)) = map.remove("x-astra-discovery-summary") {
-                map.insert("description".to_string(), Value::String(summary));
-            }
-            if !retain_internal_metadata {
-                map.retain(|key, _| !key.starts_with("x-astra-"));
-            }
-            for (key, child) in map {
-                if is_schema_map_key(key) {
-                    compact_schema_map_descriptions(child, retain_internal_metadata);
-                } else {
-                    compact_parameter_descriptions(child, retain_internal_metadata);
-                }
-            }
+    astra_turn_types::visit_schema_objects(value, &mut |map| {
+        map.remove("description");
+        if let Some(Value::String(summary)) = map.remove("x-astra-discovery-summary") {
+            map.insert("description".to_string(), Value::String(summary));
         }
-        Value::Array(values) => {
-            for child in values {
-                compact_parameter_descriptions(child, retain_internal_metadata);
-            }
+        if !retain_internal_metadata {
+            map.retain(|key, _| !key.starts_with("x-astra-"));
         }
-        _ => {}
-    }
-}
-
-fn compact_schema_map_descriptions(value: &mut Value, retain_internal_metadata: bool) {
-    match value {
-        Value::Object(map) => {
-            for child in map.values_mut() {
-                compact_parameter_descriptions(child, retain_internal_metadata);
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                compact_parameter_descriptions(child, retain_internal_metadata);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn is_schema_map_key(key: &str) -> bool {
-    matches!(
-        key,
-        "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
-    )
+    });
 }
 
 #[cfg(test)]
@@ -961,6 +953,35 @@ mod tests {
     }
 
     #[test]
+    fn selection_preserves_data_inside_schema_constraints() {
+        let literal =
+            json!({"description":"report","x-astra-code":7,"properties":{"title":"value"}});
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "description": {"allOf":[{"description":"annotation","const":literal}]},
+                "choice": {"enum":[literal],"default":literal}
+            }
+        });
+        for resident in [false, true] {
+            let mut compact = parameters.clone();
+            super::compact_parameter_descriptions(&mut compact, resident);
+            assert_eq!(
+                compact["properties"]["description"]["allOf"][0],
+                json!({"const":literal})
+            );
+            assert_eq!(
+                compact["properties"]["choice"],
+                parameters["properties"]["choice"]
+            );
+            assert_eq!(
+                astra_turn_types::executable_schema(&compact),
+                astra_turn_types::executable_schema(&parameters)
+            );
+        }
+    }
+
+    #[test]
     fn discovery_summary_is_producer_owned_and_does_not_leak_into_parameters() {
         let schemas = vec![json!({
             "type": "function",
@@ -1270,31 +1291,42 @@ mod tests {
     }
 
     #[test]
-    fn oversized_selection_fails_atomically_without_activation_evidence() {
-        let schemas = (0..100)
-            .map(|index| {
-                json!({"type":"function","function":{
-                    "name":format!("tool_{index}"),
-                    "description":"bounded selection test",
-                    "parameters":{"type":"object","properties":{
-                        "value":{"type":"string","enum":["x".repeat(200)]}
-                    }}
-                }})
-            })
-            .collect::<Vec<_>>();
-        let query = (0..100)
-            .map(|index| format!("tool_{index}"))
-            .collect::<Vec<_>>();
-        let result = super::tool_search_result(&schemas, &json!({"names":query}));
-        assert!(result.is_error);
-        let parsed: Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(parsed["status"], "failed");
-        assert!(parsed.get("matches").is_none());
-        assert!(result.output.len() <= super::MAX_SELECTION_RESULT_BYTES);
+    fn oversized_selection_distinguishes_splittable_batches_from_unavailable_tools() {
+        let schema = |name: &str, bytes| {
+            json!({"type":"function","function":{
+                "name":name,
+                "parameters":{"type":"object","properties":{"payload":{"enum":["x".repeat(bytes)]}}}
+            }})
+        };
+        let pool = [
+            schema("one", 20_000),
+            schema("two", 100),
+            schema("huge", 70_000),
+        ];
+        let select = |names: Value| super::tool_search_result(&pool, &json!({"names":names}));
+        let one = select(json!(["one"]));
+        assert!(!one.is_error, "{}", one.output);
+        let parsed: Value = serde_json::from_str(&one.output).unwrap();
         assert_eq!(
-            crate::model_result_presentation(result.metadata.as_ref()),
-            crate::ModelResultPresentation::Generic
+            parsed["matches"][0]["parameters"],
+            pool[0]["function"]["parameters"]
         );
+        assert_eq!(
+            crate::model_result_presentation(one.metadata.as_ref()),
+            crate::ModelResultPresentation::SourceBounded
+        );
+        for (names, hint) in [
+            (json!(["one", "two"]), "smaller groups"),
+            (json!(["huge"]), "unavailable"),
+            (json!(vec!["one"; 9]), "at most 8"),
+        ] {
+            let result = select(names);
+            assert!(result.is_error);
+            let parsed: Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(parsed["status"], "failed");
+            assert!(parsed["error"].as_str().unwrap().contains(hint), "{parsed}");
+            assert!(parsed.get("matches").is_none());
+        }
     }
 
     #[test]

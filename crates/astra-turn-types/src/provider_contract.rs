@@ -565,73 +565,67 @@ pub struct ResolvedProviderSnapshotRef {
     pub content_hash: String,
 }
 
-/// Schema annotations inform the model, but do not change validation or
-/// execution. Recurse only through schema positions: a property or enum value
-/// named `description` is data and must retain its exact meaning.
-pub fn executable_schema(schema: &Value) -> Value {
-    let Some(object) = schema.as_object() else {
-        return schema.clone();
+/// Visit JSON Schema objects only. Names inside schema maps and values of
+/// const, enum, default, examples and extension keywords are application data.
+pub fn visit_schema_objects(
+    schema: &mut Value,
+    visit: &mut impl FnMut(&mut serde_json::Map<String, Value>),
+) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
     };
-    Value::Object(
-        object
-            .iter()
-            .filter_map(|(key, value)| {
-                if matches!(
-                    key.as_str(),
-                    "description"
-                        | "title"
-                        | "$comment"
-                        | "examples"
-                        | "deprecated"
-                        | "x-astra-discovery-summary"
-                ) {
-                    return None;
+    visit(object);
+    for (key, child) in object {
+        match key.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependencies"
+            | "dependentSchemas" => {
+                if let Some(map) = child.as_object_mut() {
+                    for sub in map.values_mut() {
+                        visit_schema_objects(sub, visit);
+                    }
                 }
-                let value = match key.as_str() {
-                    "properties" | "patternProperties" | "$defs" | "definitions"
-                    | "dependentSchemas" => value
-                        .as_object()
-                        .map(|schemas| {
-                            Value::Object(
-                                schemas
-                                    .iter()
-                                    .map(|(name, schema)| (name.clone(), executable_schema(schema)))
-                                    .collect(),
-                            )
-                        })
-                        .unwrap_or_else(|| value.clone()),
-                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => value
-                        .as_array()
-                        .map(|schemas| {
-                            Value::Array(schemas.iter().map(executable_schema).collect())
-                        })
-                        .unwrap_or_else(|| value.clone()),
-                    "items" if value.is_array() => Value::Array(
-                        value
-                            .as_array()
-                            .expect("array checked")
-                            .iter()
-                            .map(executable_schema)
-                            .collect(),
-                    ),
-                    "items"
-                    | "additionalProperties"
-                    | "additionalItems"
-                    | "unevaluatedProperties"
-                    | "unevaluatedItems"
-                    | "contains"
-                    | "propertyNames"
-                    | "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "contentSchema" => executable_schema(value),
-                    _ => value.clone(),
-                };
-                Some((key.clone(), value))
-            })
-            .collect(),
-    )
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if child.is_array() => {
+                if let Some(array) = child.as_array_mut() {
+                    for sub in array {
+                        visit_schema_objects(sub, visit);
+                    }
+                }
+            }
+            "items"
+            | "additionalProperties"
+            | "additionalItems"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contains"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contentSchema" => visit_schema_objects(child, visit),
+            _ => {}
+        }
+    }
+}
+
+/// Schema annotations inform the model, but do not change validation or execution.
+pub fn executable_schema(schema: &Value) -> Value {
+    let mut executable = schema.clone();
+    visit_schema_objects(&mut executable, &mut |object| {
+        object.retain(|key, _| {
+            !matches!(
+                key.as_str(),
+                "description"
+                    | "title"
+                    | "$comment"
+                    | "examples"
+                    | "deprecated"
+                    | "x-astra-discovery-summary"
+            )
+        });
+    });
+    executable
 }
 
 /// Resolver output before the parent snapshot reference is known. The public

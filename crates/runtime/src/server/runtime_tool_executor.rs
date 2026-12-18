@@ -1752,21 +1752,16 @@ impl RuntimeToolExecutor {
         request: &ToolExecutionRequest,
     ) -> Option<astra_tools::ToolResult> {
         let source = self.capability_source.as_ref()?;
+        let names = astra_tools::tool_search::validated_selection_names(&request.args)?;
         let mut seen_source_names = HashSet::new();
-        let source_names: Vec<_> =
-            astra_tools::tool_search::validated_selection_names(&request.args)?
-                .into_iter()
-                .filter(|name| source.owns_selection_shape(name))
-                .filter(|name| seen_source_names.insert(*name))
-                .collect();
+        let source_names: Vec<_> = names
+            .iter()
+            .copied()
+            .filter(|name| source.owns_selection_shape(name))
+            .filter(|name| seen_source_names.insert(*name))
+            .collect();
         if source_names.is_empty() {
             return None;
-        }
-        let names = astra_tools::tool_search::selected_tool_names(&request.args)?;
-        if names.len() > 8 || source_names.len() > 8 {
-            return Some(capability_source_tool_search_error_result(
-                super::capability_source::SourceError::InvalidContract,
-            ));
         }
         let scope = match source.request_scope(request) {
             Ok(scope) => scope,
@@ -14134,14 +14129,32 @@ pub(crate) mod tests {
                 "invalid name reached provider"
             );
         }
-        let selected = exec
-            .execute_source_tool_search(&request(
+        // Check the public boundary before materialization. The raw list
+        // limit applies even if the spellings would deduplicate later.
+        let limit = astra_tools::tool_search::MAX_SELECTION_NAMES;
+        let batch = |size| {
+            request(
                 &fixture.scope,
                 "tool_search",
-                json!({"names": vec![key.as_str(); 12]}),
-            ))
+                json!({"names": vec![key.as_str(); size]}),
+            )
+        };
+        let too_many = exec
+            .execute_server_local_tool(&batch(limit + 1), None)
             .await
-            .unwrap();
+            .result;
+        assert!(too_many.is_error);
+        assert!(
+            too_many.output.contains(&format!("at most {limit}")),
+            "{}",
+            too_many.output
+        );
+        assert!(fixture.calls.lock().unwrap().is_empty());
+
+        let selected = exec
+            .execute_server_local_tool(&batch(limit), None)
+            .await
+            .result;
         assert!(!selected.is_error, "{}", selected.output);
         assert_eq!(fixture.calls.lock().unwrap().len(), 1);
     }
