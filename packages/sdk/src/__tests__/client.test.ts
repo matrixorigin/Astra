@@ -1112,6 +1112,19 @@ describe("AstraClient — Memory", () => {
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
+  test("memoryStore rejects HTTP 202 without waiting for the body or its cancellation", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const response = new Response(new ReadableStream({ cancel }), { status: 202 });
+    globalThis.fetch = vi.fn().mockResolvedValue(response);
+
+    await expect(createClient().memoryStore({ content: "fact" })).rejects.toMatchObject({
+      name: "AstraApiError", path: "/memory/store", status: 202, retryable: false,
+      code: "memory_store_unconfirmed",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
   test("memorySearch", async () => {
     globalThis.fetch = mockFetch(200, [
       { id: "m1", content: "hello", score: 0.9 },

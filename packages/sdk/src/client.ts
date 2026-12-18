@@ -2309,10 +2309,13 @@ export class AstraClient {
       method: "POST",
       body: JSON.stringify(entry),
     });
-    const receipt: unknown = await response.json().catch(() => null);
-    const id = response.status === 200 || response.status === 201
-      ? completedMemoryId(receipt)
-      : undefined;
+    let id: string | undefined;
+    if (response.status === 200 || response.status === 201) {
+      id = completedMemoryId(await response.json().catch(() => null));
+    } else {
+      // A 202 cannot confirm persistence, even if the body supplies an ID.
+      void response.body?.cancel().catch(() => undefined);
+    }
     if (!id) {
       throw new AstraApiError(
         response.status,
