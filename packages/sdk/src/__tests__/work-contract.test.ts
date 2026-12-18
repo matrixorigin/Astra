@@ -1560,6 +1560,34 @@ test("listWorkEvents accepts an empty final poll at the event head", async () =>
   await expect(client.listWorkEvents("work-1", { afterEventSeq: 3 })).resolves.toEqual(page);
 });
 
+test("listWorkEvents rejects a stale page returned for the next poll", async () => {
+  const page = pagedWorkEventResponse(2, 4, 1, [3]);
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(response(200, page))
+    .mockResolvedValueOnce(response(200, page));
+  globalThis.fetch = fetchMock;
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+
+  const first = await client.listWorkEvents("work-1", { afterEventSeq: 2 });
+  expect(first.next_after_event_seq).toBe(3);
+  await expect(client.listWorkEvents("work-1", { afterEventSeq: 3 })).rejects.toThrow(
+    "cursor does not match the request",
+  );
+  expect(fetchMock).toHaveBeenNthCalledWith(
+    2, expect.stringContaining("after_event_seq=3"), expect.anything(),
+  );
+});
+
+test("listWorkEvents rejects a retention floor above the event head", async () => {
+  const page = pagedWorkEventResponse(3, 3, 5, []);
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, page));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+
+  await expect(client.listWorkEvents("work-1", { afterEventSeq: 3 })).rejects.toThrow(
+    "retained_from_event_seq must not exceed event_head",
+  );
+});
+
 test("overlapping Work polls apply only fresh events and do not regress on late replies", async () => {
   const first = pagedWorkEventResponse(2, 4, 1, [3, 4]);
   const overlap = pagedWorkEventResponse(2, 6, 1, [3, 4, 5]);

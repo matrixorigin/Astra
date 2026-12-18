@@ -1072,6 +1072,9 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
     object.retained_from_event_seq,
     `${path}.retained_from_event_seq`,
   );
+  if (retained > head) {
+    throw new TypeError(`${path}.retained_from_event_seq must not exceed event_head`);
+  }
   if (!Array.isArray(object.events) || object.events.length > 100) {
     throw new TypeError(`${path}.events must be a bounded array`);
   }
