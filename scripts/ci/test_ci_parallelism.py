@@ -289,7 +289,7 @@ class ParallelGateTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
         job = workflow.split("\n  moi-compatibility:\n", 1)[1].split("\n  test-online:", 1)[0]
         self.assertIn("needs: scope", job)
-        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.repo_contracts != 'false'", job)
+        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.moi_compatibility != 'false'", job)
         self.assertIn("--features moi-compat-tests", job)
         self.assertIn("--test moi_fresh_astra -- --include-ignored --nocapture", job)
         self.assertNotIn("secrets.", job)

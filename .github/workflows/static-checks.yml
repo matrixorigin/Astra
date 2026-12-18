@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      repo_contracts: ${{ steps.scope.outputs.repo_contracts }}
+      ci_contracts: ${{ steps.scope.outputs.ci_contracts }}
       rust: ${{ steps.scope.outputs.rust }}
       sdk: ${{ steps.scope.outputs.sdk }}
       web: ${{ steps.scope.outputs.web }}
@@ -91,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      RUN_REPO_CONTRACTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.repo_contracts != 'false' }}
+      RUN_CI_CONTRACTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.ci_contracts != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -99,18 +99,18 @@ jobs:
       - name: Validate repository metadata and documentation
         run: python3 scripts/ci/validate_repository.py
       - name: Set up Go for actionlint
-        if: env.RUN_REPO_CONTRACTS == 'true'
+        if: env.RUN_CI_CONTRACTS == 'true'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.25.14'
           cache: false
       - name: Validate GitHub Actions workflows
-        if: env.RUN_REPO_CONTRACTS == 'true'
+        if: env.RUN_CI_CONTRACTS == 'true'
         env:
           GOTOOLCHAIN: local
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Test CI contracts
-        if: env.RUN_REPO_CONTRACTS == 'true'
+        if: env.RUN_CI_CONTRACTS == 'true'
         run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
       - name: Validate Terminal-Bench harness contracts
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.harness == 'true' }}

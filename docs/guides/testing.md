@@ -256,10 +256,10 @@ those boundaries require the real database consumer journey below.
 `Test: MOI fresh-Astra compatibility` starts real MatrixOne and the real Astra
 HTTP router over a newly created, uniquely named database. The existing required
 `Test: online (core)` check requires this job to succeed unless a successful
-scope check explicitly excludes it. Client-only and documentation-only PRs
-skip it along with workflow lint and the CI script suite (including offline
-harness tests). Repository metadata validation stays on. Rust, deployment,
-script and CI changes retain these contracts, as do pushes and unknown diffs.
+scope check explicitly excludes it. Rust, deployment and CI routing changes
+retain MOI coverage, as do pushes and unknown diffs. Other script changes run
+workflow lint and the CI script suite without starting MOI. Repository metadata
+validation stays on for every PR.
 The MOI job needs no repository secrets or external model service.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
@@ -569,8 +569,10 @@ that job's checkout, and installs Playwright's Chromium headless shell. The real
 browser checks recovery from an unreadable session, retry and explicit sign-in.
 Web and SDK changes run this lane on push and on PRs that also select backend
 checks. Client-only PRs run Web typechecking, tests and build, plus SDK checks
-when the SDK changes. The shared SDK error-kind manifest still selects its Rust
-contract test. Node-version changes always select integration. Unselected
+when the SDK changes. Changes to `web/e2e/browser-session-recovery.mjs` always
+run integration because the Rust browser test drives that script directly.
+The shared SDK error-kind manifest selects its Rust and CI diagnostic contracts.
+Node-version changes always select integration. Unselected
 required online checks report a no-op without starting services or Rust builds.
 Before running the integration lane, `make test-online` without a lane, or
 `make test-ignored-integration` on a clean local checkout, run:

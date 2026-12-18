@@ -35,7 +35,7 @@ jobs:
       test_services: ${{ steps.scope.outputs.test_services }}
       test_macos: ${{ steps.scope.outputs.test_macos }}
       test_core: ${{ steps.scope.outputs.test_core }}
-      repo_contracts: ${{ steps.scope.outputs.repo_contracts }}
+      moi_compatibility: ${{ steps.scope.outputs.moi_compatibility }}
       online_core: ${{ steps.scope.outputs.online_core }}
       online_integration: ${{ steps.scope.outputs.online_integration }}
     steps:
@@ -513,7 +513,7 @@ jobs:
         shell: bash
         env:
           SHARDS_RESULT: ${{ needs.test-online.result }}
-          MOI_EXPECTED: ${{ needs.scope.result == 'success' && needs.scope.outputs.repo_contracts == 'false' && 'skipped' || 'success' }}
+          MOI_EXPECTED: ${{ needs.scope.result == 'success' && needs.scope.outputs.moi_compatibility == 'false' && 'skipped' || 'success' }}
           MOI_RESULT: ${{ needs.moi-compatibility.result }}
         run: |
           set -euo pipefail
@@ -522,7 +522,7 @@ jobs:
 
   moi-compatibility:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.repo_contracts != 'false') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.moi_compatibility != 'false') }}
     name: "Test: MOI fresh-Astra compatibility"
     runs-on: ubuntu-latest
     timeout-minutes: 35

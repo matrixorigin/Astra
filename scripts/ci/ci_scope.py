@@ -70,7 +70,8 @@ SCOPES = (
     "test_services",
     "test_core",
     "test_macos",
-    "repo_contracts",
+    "ci_contracts",
+    "moi_compatibility",
     "online_core",
     "online_integration",
 )
@@ -194,7 +195,6 @@ def classify(paths: list[str], *, pull_request: bool = True) -> dict[str, bool]:
         return _scopes(*SCOPES)
 
     result = _scopes()
-    result["repo_contracts"] = not pull_request
     for path in normalized:
         # Changes to routing or workflow behavior must exercise every route.
         if path.startswith((".github/workflows/", ".github/actions/", "scripts/ci/")) or path == "Makefile":
@@ -217,13 +217,16 @@ def classify(paths: list[str], *, pull_request: bool = True) -> dict[str, bool]:
             _enable(result, *RUST_SCOPES)
             continue
         if path.startswith("packages/sdk/"):
-            # Web consumes the SDK. Keep the shared ErrorKind contract on PRs.
             _enable(result, "sdk", "web")
             if path == "packages/sdk/src/explain-analyze-error-kinds.json":
-                _enable(result, "test_core")
+                # Both Rust ErrorKind and the harness diagnostic validator consume it.
+                _enable(result, "test_core", "ci_contracts")
             continue
         if path.startswith("web/"):
             _enable(result, "web")
+            # Only browser_session_next_db_it runs this driver. Vitest excludes e2e.
+            if path == "web/e2e/browser-session-recovery.mjs":
+                _enable(result, "online_integration")
             continue
         if path.startswith("scripts/tui-reflow/"):
             _enable(result, "test_cli")
@@ -254,17 +257,20 @@ def classify(paths: list[str], *, pull_request: bool = True) -> dict[str, bool]:
             _rust_scope_for(path, result)
             continue
         if _is_lightweight(path):
-            if path.startswith(("deployment/", "scripts/")):
-                _enable(result, "repo_contracts")
             continue
 
         # A new or unclassified area must not silently bypass its relevant gate.
         return _scopes(*SCOPES)
 
-    # Client and documentation PRs defer repository-wide contracts to push.
-    if any(result[key] for key in ("rust", "test_cli", "harness", "script_contracts")):
-        _enable(result, "repo_contracts")
-    if result["repo_contracts"] and result["web"]:
+    # Pushes keep the full consumer checks. On PRs, scripts can affect CI
+    # contracts without changing the Rust consumer or its MatrixOne stack.
+    backend = not pull_request or result["rust"] or any(
+        path.startswith("deployment/") for path in normalized
+    )
+    result["moi_compatibility"] = backend
+    if backend or ".nvmrc" in normalized or any(path.startswith("scripts/") for path in normalized):
+        _enable(result, "ci_contracts")
+    if backend and result["web"]:
         _enable(result, "online_integration")
     return result
 
