@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use astra_sandbox::CommandRisk;
-#[cfg(any(test, not(unix)))]
+#[cfg(test)]
 use astra_sandbox::analyze_command_risks_in_workspace_from;
 
 use crate::exit_semantics::{
@@ -606,14 +606,16 @@ fn validate_bash_launch(
     workspace_write_admitted: bool,
     danger_full_access: bool,
 ) -> Result<(), ToolResult> {
-    astra_sandbox::check_workspace_removal(command, workspace_root, workdir.path())
-        .map_err(|reason| bash_path_policy_rejection(reason).with_execution_not_started())?;
-    #[cfg(unix)]
-    let risks = astra_sandbox::analyze_command_risks_with_resolver(command, &|path| {
-        workdir.inspection().target_is_inside(path)
-    });
-    #[cfg(not(unix))]
-    let risks = analyze_command_risks_in_workspace_from(command, workdir.path(), workdir.path());
+    let risks = astra_sandbox::analyze_prepared_command(
+        command,
+        workspace_root,
+        workdir.path(),
+        #[cfg(unix)]
+        Some(&|path| workdir.inspection().target_is_inside(path)),
+        #[cfg(not(unix))]
+        None,
+    )
+    .map_err(|reason| bash_path_policy_rejection(reason).with_execution_not_started())?;
     if !danger_full_access {
         let directory = workdir
             .verified_path()

@@ -99,6 +99,16 @@ async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
     }
 }
 
+#[tokio::test]
+async fn successful_wait_does_not_verify_a_background_check() {
+    let (state, _) =
+        run_written_verification("cargo test & wait", "success", "success", true).await;
+    assert_eq!(
+        missing_explicit_verification_hooks(&state).unwrap(),
+        Some(vec!["requested check".to_string()])
+    );
+}
+
 fn external_request() -> AgenticLoopState {
     let mut state = make_state();
     state.task_profile =

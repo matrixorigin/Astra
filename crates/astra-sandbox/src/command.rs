@@ -128,7 +128,7 @@ pub fn analyze_command_risks(command: &str) -> Vec<CommandRisk> {
 pub fn analyze_command_risks_and_findings(
     command: &str,
 ) -> (Vec<CommandRisk>, Vec<super::bash_ast::BashSafetyFinding>) {
-    analyze_command_risks_with_workspace(command, None)
+    analyze_command_risks_with_workspace(command, super::bash_ast::analyze_shell(command), None)
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +161,7 @@ pub fn analyze_command_risks_in_workspace_from(
 ) -> Vec<CommandRisk> {
     analyze_command_risks_with_workspace(
         command,
+        super::bash_ast::analyze_shell(command),
         Some(WorkspaceResolution {
             authority_root: workspace_root,
             execution_dir,
@@ -170,27 +171,30 @@ pub fn analyze_command_risks_in_workspace_from(
     .0
 }
 
-/// Analyze a prepared invocation using its handle-relative target resolver.
-pub fn analyze_command_risks_with_resolver(
+/// Share one analysis for removal checks and command risks at launch.
+/// The active workspace is protected even if the invocation runs elsewhere.
+pub fn analyze_prepared_command(
     command: &str,
-    target_is_inside: &dyn Fn(&Path) -> bool,
-) -> Vec<CommandRisk> {
-    analyze_command_risks_with_workspace(
-        command,
-        Some(WorkspaceResolution {
-            authority_root: Path::new("."),
-            execution_dir: Path::new("."),
-            target_is_inside: Some(target_is_inside),
-        }),
-    )
-    .0
+    workspace_root: &Path,
+    execution_dir: &Path,
+    target_is_inside: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<Vec<CommandRisk>, String> {
+    let analysis = super::bash_ast::analyze_shell(command);
+    super::bash_ast::check_parsed_removals(&analysis, command, workspace_root, execution_dir)?;
+    let workspace = WorkspaceResolution {
+        // Without a pinned resolver the existing write boundary is the call directory.
+        authority_root: execution_dir,
+        execution_dir,
+        target_is_inside,
+    };
+    Ok(analyze_command_risks_with_workspace(command, analysis, Some(workspace)).0)
 }
 
 fn analyze_command_risks_with_workspace(
     command: &str,
+    analysis: super::bash_ast::BashAnalysis,
     workspace: Option<WorkspaceResolution<'_>>,
 ) -> (Vec<CommandRisk>, Vec<super::bash_ast::BashSafetyFinding>) {
-    let analysis = super::bash_ast::analyze_shell(command);
     let mut risks = analysis.risks;
     if let Some(target) = analysis
         .writes
@@ -1788,14 +1792,9 @@ mod tests {
     fn descriptor_redirects_are_not_misclassified_as_external_file_writes() {
         let workspace = tempfile::tempdir().unwrap();
         let exec_dir = tempfile::tempdir().unwrap();
-        let context = Some(WorkspaceResolution {
-            authority_root: workspace.path(),
-            execution_dir: exec_dir.path(),
-            target_is_inside: None,
-        });
-
-        let redirected_write_target = |command: &str, context| {
-            let (risks, _) = analyze_command_risks_with_workspace(command, context);
+        let redirected_write_target = |command: &str| {
+            let risks =
+                analyze_command_risks_in_workspace_from(command, workspace.path(), exec_dir.path());
             risks.into_iter().find_map(|r| match r {
                 CommandRisk::WorkspaceOutWrite(target) => Some(target),
                 _ => None,
@@ -1803,13 +1802,13 @@ mod tests {
         };
         for command in ["echo diagnostic >&2", "printf diagnostic 2>&1", "exec 3>&1"] {
             assert_eq!(
-                redirected_write_target(command, context),
+                redirected_write_target(command),
                 None,
                 "{command} redirects to an existing descriptor, not a file"
             );
         }
         assert_eq!(
-            redirected_write_target("echo payload >&../outside.txt", context),
+            redirected_write_target("echo payload >&../outside.txt"),
             Some("../outside.txt".to_string()),
             "a non-numeric >& destination remains a path write"
         );

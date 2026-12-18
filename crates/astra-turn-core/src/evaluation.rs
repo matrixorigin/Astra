@@ -2498,7 +2498,9 @@ pub fn shell_status_may_mask_failure(command: &str) -> bool {
 }
 
 fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
-    if !command.contains([';', '\n', '|']) {
+    // A bare wait can exit zero even when a background job failed.
+    const CONTROL: [char; 4] = [';', '\n', '|', '&'];
+    if !command.contains(CONTROL) {
         return false;
     }
     if command.contains("<<")
@@ -2558,7 +2560,7 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
                     return true;
                 }
             }
-            if part.contains([';', '\n', '|'])
+            if part.contains(CONTROL)
                 && let Some(script) = astra_sandbox::literal_shell_script(part)
                 && (depth >= 8 || shell_status_may_mask_failure_at(&script, depth + 1))
             {
@@ -3395,6 +3397,13 @@ mod tests {
             ("set -e; set +e; false; true", true),
             ("set -e; false && build; true", true),
             ("set -e; build && check", false),
+            ("false & wait", true),
+            ("cargo test &", true),
+            ("bash -c 'false & wait'", true),
+            ("cat <<'END' &\nhello\nEND", true),
+            ("echo '&'", false),
+            ("cargo test 2>&1", false),
+            ("cargo test && cargo fmt --check", false),
             ("bash -c 'false; true'", true),
             ("env sh -lc 'false || true'", true),
             ("sh -c 'false | true'", true),
@@ -3416,7 +3425,7 @@ mod tests {
             failed.ok = false;
             failed.exit_semantics = Some("execution_error".into());
             failed.result_class = Some("execution_error".into());
-            assert_eq!(tool_outcome_is_positive_success(&ok), !masked);
+            assert_eq!(tool_outcome_is_positive_success(&ok), !masked, "{command}");
             assert_eq!(
                 count_unresolved_tool_outcome_failures(std::slice::from_ref(&ok)),
                 0

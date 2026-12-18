@@ -150,8 +150,10 @@ evaluator emits no blanket incomplete-answer notice from error history.
 
 ## Shell evidence
 
-A successful shell exit can hide an earlier failure in a sequence or fallback.
-This includes literal nested shell scripts. A straight-line sequence with a
+A successful shell exit can hide an earlier failure in a sequence, fallback,
+or background job, including in a literal nested shell script. For example,
+`false & wait` exits successfully without reporting the failed child's status.
+A straight-line sequence with a
 recognized leading `set -e` can supply positive evidence if it does not override
 that setting or mask a failure through control flow.
 Keep the process receipt intact and annotate the model view when the status

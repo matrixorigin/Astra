@@ -14,9 +14,10 @@ fn single_command_words(command: &str) -> Option<(Vec<CommandWord>, bool)> {
     let tree = parse_bash(command)?;
     let root = tree.root_node();
     let mut cursor = root.walk();
+    // Backgrounding is an anonymous token, including after a heredoc header.
     let mut statements = root
-        .named_children(&mut cursor)
-        .filter(|n| n.kind() != "comment");
+        .children(&mut cursor)
+        .filter(|n| n.kind() == "&" || (n.is_named() && n.kind() != "comment"));
     let node = statements.next()?;
     if root.has_error() || statements.next().is_some() {
         return None;
@@ -1141,11 +1142,19 @@ pub fn check_workspace_removal(
     root: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<(), String> {
-    let analysis = analyze_shell(command);
+    check_parsed_removals(&analyze_shell(command), command, root, cwd)
+}
+
+pub(crate) fn check_parsed_removals(
+    analysis: &BashAnalysis,
+    command: &str,
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(), String> {
     if analysis.unresolved_forced_worktree {
         return Err("Command not run. Forced worktree removal needs a literal checkout path. Check the target and any changes to preserve. Prefer normal removal without force.".into());
     }
-    let targets = analysis.recursive_removals;
+    let targets = &analysis.recursive_removals;
     if targets.is_empty() {
         return Ok(());
     }

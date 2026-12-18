@@ -37,7 +37,7 @@ pub use bash_path_words::{
 pub use command::{
     BashCommandPathOperands, CommandRisk, SandboxCommandError, analyze_command_risks,
     analyze_command_risks_and_findings, analyze_command_risks_in_workspace,
-    analyze_command_risks_in_workspace_from, analyze_command_risks_with_resolver,
+    analyze_command_risks_in_workspace_from, analyze_prepared_command,
     bash_command_backup_write_paths, bash_command_path_operands, filter_environment,
     is_rm_catastrophic_rm_path, sandbox_command, wrap_command_with_limits,
 };

@@ -566,7 +566,13 @@ pub fn parse_work_admission_classification(
     };
     let required = answer("required").expect("validated required");
     let parallel = answer("parallel_subruns").expect("validated topology");
+    // A continuation adds no new scope. A preview alone cannot establish
+    // a mutation obligation. Required Work has a separate validated contract.
+    let incomplete_continuation = !required
+        && semantics.objective_relation == ObjectiveRelation::Continue
+        && request.state["context"]["immediate_previous_exchange"]["user_truncated"] == true;
     let workspace_mutation = select("mutation", MUTATIONS)
+        .filter(|_| !incomplete_continuation)
         .map(|value| serde_json::from_value(json!(value)).expect("closed mutation"))
         .unwrap_or(WorkspaceMutationIntent::Unknown);
     // Only material control fields need a determined semantic answer.
@@ -1853,6 +1859,35 @@ mod tests {
             classification.into_not_required().unwrap(),
             WorkAdmissionDecision::NotRequired { .. }
         ));
+    }
+
+    #[test]
+    fn partial_request_cannot_impose_a_mutation_on_a_continuation() {
+        for (partial, relation, expected) in [
+            (true, "continue", WorkspaceMutationIntent::Unknown),
+            (false, "continue", WorkspaceMutationIntent::MustMutate),
+            (true, "replace", WorkspaceMutationIntent::MustMutate),
+        ] {
+            let request = work_admission_classification_request(&TurnIntentJudgeContext {
+                prior_user_message: Some("previous request".into()),
+                prior_user_message_truncated: partial,
+                ..Default::default()
+            });
+            let mut wire: Value = serde_json::from_str(&discrete_fixture(
+                &request,
+                r#"{"true":["mutation.must_mutate","scope.external"],"uncertain":[]}"#,
+            ))
+            .unwrap();
+            wire["answers"][USER_RELATION_ID] = json!(relation);
+            let result = parse_chat(&request, &wire.to_string()).unwrap();
+            assert_eq!(result.workspace_mutation, expected);
+            if expected == WorkspaceMutationIntent::Unknown {
+                assert_eq!(
+                    result.mutation_completion_scope,
+                    MutationCompletionScope::Unknown
+                );
+            }
+        }
     }
 
     #[test]
