@@ -425,7 +425,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
   } = state;
 
   const controllerRef = useRef<AbortController | null>(null);
-  const accumulatedTextRef = useRef("");
   const accumulatedThinkingRef = useRef("");
   const toolCallMapRef = useRef(new Map<string, ToolCall>());
   const assistantIdRef = useRef(0);
@@ -444,7 +443,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
   const processEvent = useCallback((event: StreamEvent, generation?: number) => {
     // Guard against stale events from an aborted stream leaking into the
-    // new stream's state (accumulatedTextRef, toolCallMapRef, etc.).
+    // new stream's state (accumulatedThinkingRef, toolCallMapRef, etc.).
     const expectedGeneration = generation ?? streamGenerationRef.current;
     const isStale = () => streamGenerationRef.current !== expectedGeneration;
 
@@ -587,7 +586,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         break;
 
       case "text_delta":
-        accumulatedTextRef.current += event.content;
         dispatch({
           type: "SET_MESSAGES",
           messages: (prev) => {
@@ -595,7 +593,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
             if (last?.role === "assistant" && last.streaming) {
               return [
                 ...prev.slice(0, -1),
-                { ...last, content: accumulatedTextRef.current },
+                { ...last, content: last.content + event.content },
               ];
             }
             return prev;
@@ -608,7 +606,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         // Output-cap retries can legitimately diverge from the first streamed
         // prefix; appending here would leave the UI showing text that differs
         // from the durable assistant message.
-        accumulatedTextRef.current = event.full_text;
         dispatch({
           type: "SET_MESSAGES",
           messages: (prev) => {
@@ -864,7 +861,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         if (event.assistant_text !== undefined) {
           // The server-owned terminal projection is the final authoritative
           // text even when the live stream began with a provisional retry.
-          accumulatedTextRef.current = event.assistant_text;
           dispatch({
             type: "SET_MESSAGES",
             messages: (prev) => {
@@ -970,7 +966,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
       // Create placeholder assistant message
       turnUsageBaseRef.current = { ...usageRef.current };
-      accumulatedTextRef.current = "";
       accumulatedThinkingRef.current = "";
       toolCallMapRef.current.clear();
       const assistantMsg: ChatMessage = {
@@ -983,8 +978,9 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
       dispatch({
         type: "SET_MESSAGES",
-        messages: (prev) => [...prev, userMsg, assistantMsg],
+        messages: (prev) => [...finishLastAssistant(prev), userMsg, assistantMsg],
       });
+      dispatch({ type: "SET_RUN_ID", runId: null });
       dispatch({ type: "SET_TOOL_CALLS", toolCalls: [] });
       dispatch({ type: "SET_ERROR", error: null });
       dispatch({ type: "SET_RUN_STATUS", status: "running", waitingFor: null });
@@ -1097,7 +1093,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
     dispatch({ type: "RESET" });
     usageRef.current = { ...emptyUsage };
     turnUsageBaseRef.current = { ...emptyUsage };
-    accumulatedTextRef.current = "";
     accumulatedThinkingRef.current = "";
     toolCallMapRef.current.clear();
   }, []);

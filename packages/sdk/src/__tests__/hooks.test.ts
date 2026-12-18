@@ -280,6 +280,54 @@ describe("useAstraChat", () => {
     expect(assistantMsg?.content).toBe("Hello World");
   });
 
+  test("keeps batched text on the superseded assistant and streams only the replacement", () => {
+    const { client, streamChatMock } = createMockClient();
+    const closeFirst = mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "old" },
+      { type: "text_delta", content: "first" },
+    ], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+
+    const first = streamChatMock.mock.calls[0][1];
+    mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "new" },
+      { type: "text_delta", content: "second" },
+    ], true);
+    act(() => {
+      first.onEvent({ type: "text_delta", content: " partial" });
+      result.current.sendMessage("two");
+      first.onEvent({ type: "text_delta", content: " stale" });
+    });
+
+    expect(closeFirst).toHaveBeenCalledTimes(1);
+    expect(result.current.runId).toBe("new");
+    expect(result.current.messages.filter(message => message.role === "assistant")).toMatchObject([
+      { content: "first partial", streaming: false },
+      { content: "second", streaming: true },
+    ]);
+    act(() => result.current.stop());
+    expect(result.current.messages.some(message => message.streaming)).toBe(false);
+  });
+
+  test("a rejected follow-up cannot report failure against the previous run", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "old" },
+      { type: "run_finished", run_id: "old", owner_generation: 1, status: "completed", index: 1 },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.runId).toBe("old");
+    expect(result.current.runStatus).toBe("completed");
+
+    mockStreamEvents(streamChatMock, [{ type: "error", message: "rejected" }]);
+    act(() => result.current.sendMessage("two"));
+    expect(streamChatMock.mock.calls[1][0].sessionId).toBe("session");
+    expect(result.current.runStatus).toBe("failed");
+    expect(result.current.runId).toBeNull();
+  });
+
   test("ignores late events from superseded streams", () => {
     const { client, streamChatMock } = createMockClient();
     const closeSpy = vi.fn();
