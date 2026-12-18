@@ -444,20 +444,17 @@ pub const BYTES_PER_TOKEN_ESTIMATE: usize = 4;
 /// budget estimate rather than a provider-specific tokenizer.
 #[must_use]
 pub fn estimate_text_tokens(text: &str) -> u32 {
-    let mut ascii_bytes = 0usize;
-    let mut non_ascii_chars = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii_bytes = ascii_bytes.saturating_add(ch.len_utf8());
-        } else {
-            non_ascii_chars = non_ascii_chars.saturating_add(1);
-        }
+    let units: usize = text.chars().map(text_token_units).sum();
+    (units / BYTES_PER_TOKEN_ESTIMATE).min(u32::MAX as usize) as u32
+}
+
+/// Keep fractional tokens until all fragments of a section have been counted.
+pub(crate) fn text_token_units(ch: char) -> usize {
+    if ch.is_ascii() {
+        1
+    } else {
+        BYTES_PER_TOKEN_ESTIMATE
     }
-    ascii_bytes
-        .checked_div(BYTES_PER_TOKEN_ESTIMATE)
-        .unwrap_or(0)
-        .saturating_add(non_ascii_chars)
-        .min(u32::MAX as usize) as u32
 }
 
 #[cfg(test)]

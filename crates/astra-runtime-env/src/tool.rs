@@ -513,12 +513,9 @@ fn builtin_tool_specs() -> Vec<ToolSpec> {
         background_control("task_stop", ToolLoadPolicy::Deferred),
         background_control("task_input", ToolLoadPolicy::Deferred),
         background_control("task_list", ToolLoadPolicy::Deferred),
-        // Memory is useful contextual evidence, but explicit memory operations
-        // are not required to answer or execute an ordinary first turn.
-        // Remember/recall, audit, correction, expansion and profile operations
-        // use the canonical deferred catalog and invoke_tool; explicit pins
-        // can retain the compact ordinary shape in the resident surface.
-        server_service("memory", ToolLoadPolicy::Deferred),
+        // The compact contract covers everyday reads and saves. Selecting
+        // the full contract is still required for edits and deletion.
+        server_service("memory", ToolLoadPolicy::AlwaysLoad),
         server_service("mo_query", ToolLoadPolicy::Deferred),
         server_service("rollback_database_snapshots", ToolLoadPolicy::Deferred),
         ToolSpec {

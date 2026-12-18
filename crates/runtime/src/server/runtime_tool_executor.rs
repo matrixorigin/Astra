@@ -1337,31 +1337,49 @@ impl RuntimeToolExecutor {
     pub(super) async fn opening_memory(
         &self,
         health: &astra_tools::memoria::OpeningMemoryHealth,
-    ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
+    ) -> (
+        Vec<astra_turn_core::context_sources::MemoryEntry>,
+        Option<String>,
+    ) {
         use astra_turn_core::context_sources::MemoryEntry;
-        let notes = self
+        let index = match self
             .memoria_client
             .opening_index(health, std::time::Duration::from_millis(250))
-            .await;
-        let notes = match notes {
-            Ok(notes) => notes,
+            .await
+        {
+            Ok(index) => index,
             Err(reason) => {
                 tracing::debug!(target:"astra::memory", ?reason, "optional memory index unavailable");
-                return Vec::new();
+                return (Vec::new(), Some(reason.to_string()));
             }
         };
-        notes.into_iter().map(|note| {
-            let (mut text, source) = match note.project {
-                Some(name) => (format!("Saved project excerpt ({name}): {}", note.content), "memoria.project"),
-                None => (format!("Saved preference excerpt: {}", note.content), "memoria.profile"),
-            };
-            if note.profile_cursor {
-                text.push_str("\nMore preferences available. Use this ID as the profile cursor or recall a specific topic.");
-            }
-            MemoryEntry::new(text)
-                .with_memory_identity(note.memory_id, note.memory_type)
-                .with_source(source)
-        }).collect()
+        let issue = index
+            .partial
+            .map(|(page, reason)| format!("{page} · {reason}"));
+        let entries = index
+            .notes
+            .into_iter()
+            .map(|note| {
+                let excerpt = if note.truncated { " excerpt" } else { "" };
+                let (text, source) = match note.project {
+                    Some(name) => (
+                        format!("Saved project{excerpt} ({name}): {}", note.content),
+                        "memoria.project",
+                    ),
+                    None => (
+                        format!("Saved preference{excerpt}: {}", note.content),
+                        "memoria.profile",
+                    ),
+                };
+                let mut entry = MemoryEntry::new(text)
+                    .with_memory_identity(note.memory_id, note.memory_type)
+                    .with_source(source);
+                entry.preview_range.start = entry.content.len() - note.content.len();
+                entry.profile_cursor = note.profile_cursor;
+                entry
+            })
+            .collect();
+        (entries, issue)
     }
 
     pub(super) async fn session_memory_index(

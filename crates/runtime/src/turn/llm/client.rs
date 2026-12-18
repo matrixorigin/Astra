@@ -3980,7 +3980,15 @@ fn standard_action_union_schema(object: &Map<String, Value>) -> Option<Vec<Value
 
             let mut branch_properties = Map::new();
             for field in allowed_fields {
-                branch_properties.insert(field.to_string(), properties.get(field)?.clone());
+                // The parent validates values. Repeat field names and types so
+                // optional arguments stay visible beside each action without
+                // copying nested schemas or prose. Arrays still need items.
+                let property = properties.get(field)?;
+                let shape = match property.get("type").and_then(Value::as_str) {
+                    Some("array") | None => property.clone(),
+                    Some(kind) => json!({"type": kind}),
+                };
+                branch_properties.insert(field.to_string(), shape);
             }
             let action_schema = branch_properties.get_mut("action")?.as_object_mut()?;
             action_schema.insert("enum".to_string(), json!([action]));
@@ -27438,6 +27446,8 @@ mod tests {
             "selector={",
             "offering_id",
             "configured_name",
+            "model_name:NAME",
+            "source?:SOURCE",
             "no config/substitution",
         ] {
             assert!(policy.contains(term));
@@ -27478,6 +27488,106 @@ mod tests {
     }
 
     #[test]
+    fn default_resident_tool_budget_covers_both_provider_formats() {
+        let surface = crate::tool_registry::surface::ToolSurface::build(
+            astra_tools::schemas::all_tool_schemas(),
+            &astra_config::ToolSurfaceConfig::default(),
+            &[],
+        );
+        let mut tools = surface.always_load_schemas();
+        for work in ["start_work", "run_next_work_item", "settle_work_item"] {
+            assert!(tools.iter().any(|tool| tool["function"]["name"] == work));
+        }
+        // Measure the actual schemas, including the action branches generated
+        // from internal metadata. The fallback receives their text equivalent.
+        for tool in &mut tools {
+            strip_internal_schema_extensions(tool);
+        }
+        let native = serde_json::to_vec(&tools).unwrap().len();
+        for tool in &mut tools {
+            strip_unsupported_schema_fields(&mut tool["function"]["parameters"]);
+        }
+        let fallback = serde_json::to_vec(&tools).unwrap().len();
+        eprintln!("resident bytes: native {native}, fallback {fallback}");
+        assert!(native <= 12 * 1024 + 256, "native tools use {native} bytes");
+        assert!(fallback <= 10 * 1024, "fallback tools use {fallback} bytes");
+    }
+
+    #[test]
+    fn resident_memory_wire_keeps_optional_arguments_and_validates_shared_constraints() {
+        let surface = crate::tool_registry::surface::ToolSurface::build(
+            astra_tools::schemas::all_tool_schemas(),
+            &astra_config::ToolSurfaceConfig::default(),
+            &[],
+        );
+        let mut wire = surface
+            .always_load_schemas()
+            .into_iter()
+            .find(|tool| tool["function"]["name"] == "memory")
+            .unwrap();
+        strip_internal_schema_extensions(&mut wire);
+        let parameters = &wire["function"]["parameters"];
+        assert_eq!(parameters["additionalProperties"], false);
+        let branches = parameters["oneOf"].as_array().unwrap();
+        assert_eq!(branches.len(), 4);
+        for branch in branches {
+            let fields = &branch["properties"];
+            let action = fields["action"]["enum"][0].as_str().unwrap();
+            assert_eq!(
+                fields.get("memory_type").is_some(),
+                matches!(action, "remember" | "recall")
+            );
+            assert_eq!(fields.get("cursor").is_some(), action == "profile");
+            assert_eq!(fields.get("scope").is_some(), action == "recall");
+            assert_eq!(branch["additionalProperties"], false);
+        }
+        let valid = |args: Value| {
+            astra_tools::schemas::validate_tool_arguments_against_schema("memory", &args, &wire)
+                .is_ok()
+        };
+        assert!(valid(
+            json!({"action":"recall","query":"format","memory_type":"profile","scope":"all"})
+        ));
+        assert!(valid(json!({"action":"expand","memory_id":"entry"})));
+        assert!(valid(
+            json!({"action":"profile","cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+        ));
+        assert!(valid(
+            json!({"action":"remember","content":"Use bullets.","memory_type":"profile","project":"notes"})
+        ));
+        assert!(!valid(
+            json!({"action":"remember","content":"Use bullets.","scope":"session"})
+        ));
+        for args in [
+            json!({"action":"expand","memory_id":"entry","view":"full"}),
+            json!({"action":"profile","query":"release notes"}),
+            json!({"action":"recall","query":"release notes","cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+        ] {
+            assert!(!valid(args));
+        }
+        assert!(!valid(json!({"action":"recall"})));
+        assert!(!valid(json!({"action":"expand"})));
+        assert!(!valid(json!({"action":"profile","cursor":"entry"})));
+        assert!(!valid(
+            json!({"action":"remember","content":"Use bullets.","memory_type":"other"})
+        ));
+        assert!(!valid(
+            json!({"action":"remember","content":"Use bullets.","trust_tier":"user"})
+        ));
+        assert!(!valid(json!({"action":"forget","memory_id":"entry"})));
+
+        let mut fallback = parameters.clone();
+        strip_unsupported_schema_fields(&mut fallback);
+        assert!(fallback.get("oneOf").is_none());
+        assert!(
+            fallback["description"]
+                .as_str()
+                .unwrap()
+                .contains("remember accepts only action + content + memory_type + project")
+        );
+    }
+
+    #[test]
     fn resident_agent_wire_exposes_wait_and_keeps_spawn_required_fields() {
         let surface = crate::tool_registry::surface::ToolSurface::build(
             astra_tools::schemas::all_tool_schemas(),
@@ -27501,12 +27611,14 @@ mod tests {
             &ThinkingConfig::Off,
         );
         let schema = &body["tools"][0]["function"]["parameters"];
-        assert!(
-            schema["properties"]["agent_id"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("get_result/list only")
-        );
+        for branch in schema["oneOf"].as_array().unwrap() {
+            let action = branch["properties"]["action"]["enum"][0].as_str().unwrap();
+            assert_eq!(
+                branch["properties"].get("agent_id").is_some(),
+                matches!(action, "get_result" | "list"),
+                "{action} must expose only its own fields"
+            );
+        }
         let spawn = schema["oneOf"]
             .as_array()
             .unwrap()
@@ -27517,7 +27629,19 @@ mod tests {
             spawn["required"],
             json!(["action", "description", "prompt"])
         );
+        // Even a large nested option occurs only once, at the root. The
+        // discriminator still rejects a missing or unrelated field.
+        assert_eq!(spawn["properties"]["reasoning"], json!({"type":"object"}));
         for (arguments, accepted) in [
+            (
+                json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"max"}}),
+                true,
+            ),
+            (
+                json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"unknown"}}),
+                false,
+            ),
+            (json!({"action":"wait","prompt":"Hello"}), false),
             (
                 json!({"action":"spawn", "prompt":"Return a greeting"}),
                 false,
@@ -27569,7 +27693,19 @@ mod tests {
             .unwrap();
         assert_eq!(wait["additionalProperties"], false);
         assert!(wait["properties"].get("agent_id").is_none());
-        assert_eq!(wait["properties"]["timeout_ms"]["maximum"], 300000);
+        assert_eq!(wait["properties"]["timeout_ms"], json!({"type":"integer"}));
+        assert_eq!(
+            canonical_schema["properties"]["timeout_ms"]["maximum"],
+            300000
+        );
+        assert!(
+            astra_tools::schemas::validate_tool_arguments_against_schema(
+                "agent",
+                &json!({"action":"wait","timeout_ms":300001}),
+                &canonical_body["tools"][0],
+            )
+            .is_err()
+        );
         let observation = json!({"action":"wait", "timeout_ms":1000});
         assert!(
             astra_tools::schemas::validate_tool_arguments_against_schema(

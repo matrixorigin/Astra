@@ -923,6 +923,12 @@ fn server_orchestration_response(state: ServerState) -> Response<axum::body::Bod
                 .filter_map(|line| line.strip_prefix("data: "))
             {
                 let mut event: Value = serde_json::from_str(line).expect("fixture event");
+                if event["type"] == "run_finished" {
+                    event["last_request_context"] = serde_json::json!({
+                        "window":{"used_tokens":140,"limit_tokens":8192,"source":"provider_reported"},
+                        "request_identity":{"request_id":root,"request_hash":"mock","round":1,"attempt":0}
+                    });
+                }
                 if event["type"] == "turn_complete" {
                     event["tool_calls_count"] = 1.into();
                     event["tools_used"] = serde_json::json!([tool]);

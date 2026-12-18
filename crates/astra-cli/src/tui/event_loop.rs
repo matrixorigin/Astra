@@ -2736,7 +2736,7 @@ fn show_memory_browser(
                 .with_command("/memory")
                 .with_results(results)
                 .with_tab_result(ViewResult::MemoryActions)
-                .with_footer_hint("Tab actions & types · Enter open · Type to filter · Esc close"),
+                .with_footer_hint("Enter open · Tab actions & types · Type to filter · /memory context · Esc close"),
         ),
         "/memory",
         bottom_pane,
