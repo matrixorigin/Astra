@@ -10,7 +10,7 @@
 //!   Anthropic/Bedrock prompt cache can hit the whole prefix.
 //! - **T2 deferred** = every other known tool, listed as `name + short_desc`
 //!   in a system-reminder block. The model selects one with
-//!   `tool_search(query="select:NAME")`, then invokes it through the stable
+//!   `tool_search(names=["NAME"])`, then invokes it through the stable
 //!   `invoke_tool` carrier. Selection records a compact, schema-addressed
 //!   contract; the target's full schema never re-enters `tools[]`.
 //!
@@ -441,7 +441,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             ][..],
             concat!(
                 astra_tools::agent_parent_scope_guidance!(),
-                " Auto results; wait gets messages; answers need request_id. collaborator_id: provider-owned only. Child tool outcomes: tool_search select:agent."
+                " Auto results. Wait gets messages. Provider-only collaborator_id. Child tool outcomes: tool_search(names=[\"agent\"])."
             ),
         ),
         "introspect" => (
@@ -503,7 +503,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             &["skill_name", "task"][..],
             "Run a listed skill for work this agent owns.",
         ),
-        "tool_search" => (&["query"][..], "Select: select:NAME[,NAME]."),
+        "tool_search" => (&["names"][..], "Load full schemas by exact listed name."),
         "notify" => (&["message", "notification_type"][..], "Notify."),
         "start_work" => (
             &["goal", "activation", "tasks"][..],

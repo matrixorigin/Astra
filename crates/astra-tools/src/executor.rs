@@ -1144,7 +1144,7 @@ mod tests {
             );
         }
         let result = exec
-            .execute("tool_search", &serde_json::json!({"query":"select:bash"}))
+            .execute("tool_search", &serde_json::json!({"names":["bash"]}))
             .await;
         let selected: Value = serde_json::from_str(&result.output).unwrap();
         assert!(!result.is_error);
@@ -1698,16 +1698,13 @@ mod tests {
     async fn dispatch_tool_search() {
         let (_tmp, exec) = test_executor();
         let result = exec
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:read_file"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["read_file"]}))
             .await;
         assert!(!result.is_error);
     }
 
     #[tokio::test]
-    async fn dispatch_tool_search_missing_query_returns_structured_error() {
+    async fn dispatch_tool_search_missing_names_returns_structured_error() {
         let (_tmp, exec) = test_executor();
         let result = exec.execute("tool_search", &serde_json::json!({})).await;
 

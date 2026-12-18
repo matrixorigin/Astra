@@ -454,7 +454,7 @@ async fn stream_chat_sse_inner(
     // Inject MCP tool schemas from connected servers.
     // Tracked separately from the static catalog so the edge `ToolExecutor`
     // can install MCP routing and schemas atomically for
-    // `tool_search(select:mcp__X)` resolution.
+    // `tool_search(names=["mcp__X"])` resolution.
     let mcp_schemas = if let Some(ref mgr) = p.mcp_manager {
         let m = mgr.read().await;
         m.all_tool_schemas()
@@ -479,7 +479,7 @@ async fn stream_chat_sse_inner(
     // probe does not install an authenticated consumer and must not expose a
     // standalone root tool that cannot honor canonical child admission.
     executor.set_cli_local_provider_schemas(all_schemas.clone());
-    // Install MCP schemas on the edge executor so `tool_search(select:NAME)`
+    // Install MCP schemas on the edge executor so `tool_search(names=["NAME"])`
     // can resolve MCP tool schemas by name.
     if let Some(ref mgr) = p.mcp_manager {
         executor.install_mcp_bundle(mgr.clone(), mcp_runtime_schemas);

@@ -27424,7 +27424,7 @@ mod tests {
             agent["function"]["description"]
                 .as_str()
                 .unwrap()
-                .contains("Child tool outcomes: tool_search select:agent")
+                .contains("Child tool outcomes: tool_search(names=[\"agent\"])")
         );
         assert!(properties["reasoning"]["oneOf"].is_array());
         let reasoning = properties["reasoning"]["description"].as_str().unwrap();

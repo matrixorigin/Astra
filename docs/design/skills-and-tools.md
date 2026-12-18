@@ -109,9 +109,19 @@ require integers; compression thresholds accept fractional numbers. The
 shared governor owns supported paths, ranges and drift limits; schemas and executor
 admission must agree with that contract. Numeric strings are rejected.
 
-Resident tools expose a small stable `tools[]` contract. `tool_search` selects
-deferred invocation contracts into canonical conversation evidence; it does not
-inject their schemas into later `tools[]` requests. Invoke selected tools through
+Resident tools expose a small stable `tools[]` contract. Call them directly
+for ordinary arguments. For deferred tools or additional arguments, copy one
+or more names from the catalog into
+`tool_search`, for example `{"names":["symbols","reflect"]}` when both are
+listed. Invalid lists are rejected before dispatch. MCP names are case
+sensitive. Only an unambiguous provider-declared alias can expand a name.
+
+The result records the selection in `names` and the canonical names in
+`resolved`. Use the contracts in `matches`. Entries in `missing`, including
+those with several candidates in `ambiguous`, grant no activation.
+
+Selection keeps the contracts in conversation history without adding their
+schemas to later `tools[]` requests. Invoke selected tools through
 the resident `invoke_tool` carrier and reuse the selection across turns while
 its contract and capability remain current. Selection is knowledge, not a
 permission grant: request projection and execution still enforce current provider
@@ -228,7 +238,7 @@ descriptor digest. Thus identical source descriptors have stable names across
 runs, while same-name capabilities remain distinct. Conflicting full receipts
 at a short key are rejected, never overwritten or automatically renamed.
 A Tool selection enters through
-`tool_search(select:...)`; a Skill selection enters through
+`tool_search(names=["..."])`; a Skill selection enters through
 `skill(skill_name=...)`. The display title is not an invocation name. Both paths
 resolve the selection against runtime custody and policy before reading or
 executing the capability. A stable name is not a grant: each run still needs its

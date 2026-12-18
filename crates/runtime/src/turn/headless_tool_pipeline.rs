@@ -3610,7 +3610,7 @@ mod tests {
     async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
         let selected = astra_tools::tool_search::tool_search_result(
             &astra_tools::schemas::all_tool_schemas(),
-            &json!({"query":"select:agent,agent_fanout"}),
+            &json!({"names":["agent", "agent_fanout"]}),
         );
         assert!(!selected.is_error);
         assert!(
@@ -3624,7 +3624,7 @@ mod tests {
             harness.messages.push(json!({
                 "role":"assistant",
                 "tool_calls":[{"id":"call-search","function":{
-                    "name":"tool_search","arguments":"{\"query\":\"select:agent,agent_fanout\"}"
+                    "name":"tool_search","arguments":"{\"names\":[\"agent\",\"agent_fanout\"]}"
                 }}]
             }));
             let mut pipeline = harness.pipeline();
@@ -3633,7 +3633,7 @@ mod tests {
                     execution: HeadlessResolvedExecution {
                         id: "call-search".into(),
                         name: "tool_search".into(),
-                        args: json!({"query":"select:agent,agent_fanout"}),
+                        args: json!({"names":["agent", "agent_fanout"]}),
                         result_str: selected.output.clone(),
                         tool_result_fields: metadata,
                         authoritative_is_error: Some(false),
@@ -6522,7 +6522,7 @@ mod tests {
             "a name not shown in this turn's deferred manifest must not be treated as activatable: {body}"
         );
         assert!(
-            !body.contains("select:github"),
+            !body.contains(r#"names=["github"]"#),
             "validator must not invent activation guidance without a prompt manifest: {body}"
         );
     }
@@ -6555,7 +6555,7 @@ mod tests {
             "prompt-deferred but unbound tool must report the missing runtime: {body}"
         );
         assert!(
-            body.contains("tool_search") && !body.contains("select:agent_fanout"),
+            body.contains("tool_search") && !body.contains(r#"names=["agent_fanout"]"#),
             "runtime-binding denial must not claim select can make the tool executable: {body}"
         );
         assert!(
@@ -6592,7 +6592,7 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert!(
-            !body.contains("select:agent_fanout"),
+            !body.contains(r#"names=["agent_fanout"]"#),
             "a capability without an owner-scoped runtime must not invite a search retry: {body}"
         );
         assert!(
@@ -6639,7 +6639,7 @@ mod tests {
             "empty deferred set means no deferred manifest was advertised; got: {body}"
         );
         assert!(
-            !body.contains("select:agent_fanout"),
+            !body.contains(r#"names=["agent_fanout"]"#),
             "validator must not invent deferred activation guidance without a manifest; got: {body}"
         );
     }

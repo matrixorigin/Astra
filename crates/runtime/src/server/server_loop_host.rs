@@ -32830,7 +32830,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:get_agent_info"}))
+            .execute_with_metadata("tool_search", &json!({"names":["get_agent_info"]}))
             .await;
         assert!(
             !result.is_error,
@@ -32951,7 +32951,7 @@ mod tests {
         );
         let selected = astra_tools::tool_search::tool_search(
             std::slice::from_ref(bash),
-            &json!({"query": "select:bash"}),
+            &json!({"names":["bash"]}),
         );
         state.deferred_tool_activations =
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(
@@ -33070,7 +33070,7 @@ mod tests {
         );
         let contracts = host.current_deferred_tool_contract_schemas(&state);
         let selected =
-            astra_tools::tool_search::tool_search(&contracts, &json!({"query":"select:reflect"}));
+            astra_tools::tool_search::tool_search(&contracts, &json!({"names":["reflect"]}));
         state.deferred_tool_activations =
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(&selected);
         assert_eq!(state.deferred_tool_activations.len(), 1);
@@ -33154,7 +33154,7 @@ mod tests {
         );
 
         let selection = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:symbols"}))
+            .execute_with_metadata("tool_search", &json!({"names":["symbols"]}))
             .await;
         assert!(
             !selection.is_error,
@@ -33303,10 +33303,7 @@ mod tests {
         assert!(host.current_deferred_tool_names.contains(tool_name));
         let wire_bytes = serde_json::to_vec(&wire).expect("initial wire surface");
         let selection = executor
-            .execute_with_metadata(
-                "tool_search",
-                &json!({"query": format!("select:{tool_name}")}),
-            )
+            .execute_with_metadata("tool_search", &json!({"names":[tool_name]}))
             .await;
         assert!(
             !selection.is_error,
@@ -35895,7 +35892,7 @@ mod tests {
         );
         assert!(!host.current_deferred_tool_names.contains("agent"));
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).expect("tool_search JSON");
         assert_eq!(parsed["status"], "completed");
@@ -36592,7 +36589,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(
@@ -36651,11 +36648,7 @@ mod tests {
         let initial = host.visible_turn_tools(&mut state);
         let result = executor
             .execute_server_local_tool(
-                &request(
-                    &fixture.scope,
-                    "tool_search",
-                    json!({"query":format!("select:{key}")}),
-                ),
+                &request(&fixture.scope, "tool_search", json!({"names":[key]})),
                 None,
             )
             .await
@@ -36804,11 +36797,7 @@ mod tests {
                 script.push(("source-select", "skill", json!({"skill_name":key})));
             } else {
                 script.extend([
-                    (
-                        "source-select",
-                        "tool_search",
-                        json!({"query":format!("select:{key}")}),
-                    ),
+                    ("source-select", "tool_search", json!({"names":[key]})),
                     (
                         "source-invoke",
                         "invoke_tool",
@@ -37147,7 +37136,7 @@ mod tests {
         assert!(!schema_names(&wire).contains("agent_fanout"));
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         assert!(!result.is_error, "typed search failed: {result:?}");
         let parsed: Value = serde_json::from_str(&result.output).expect("search result");
@@ -37297,7 +37286,7 @@ mod tests {
             "disabled deferred offers must not be activatable"
         );
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "Select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -37361,7 +37350,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:bash"}))
+            .execute_with_metadata("tool_search", &json!({"names":["bash"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -49864,7 +49853,7 @@ mod tests {
 
         let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &discovery,
-            &json!({"query": "select:agent"}),
+            &json!({"names":["agent"]}),
         ))
         .expect("parallel discovery selection");
         let selected_agent = &selected["matches"][0];
@@ -51193,7 +51182,7 @@ mod tests {
             response_with_tool_call(
                 "call-search-git",
                 "tool_search",
-                json!({"query": "select:glob"}),
+                json!({"names":["glob"]}),
             ),
             text_response("git selected for the next request"),
             response_with_tool_call(
@@ -51929,7 +51918,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} must be discoverable"));
         let selected = astra_tools::tool_search::tool_search(
             std::slice::from_ref(schema),
-            &json!({"query": format!("select:{name}")}),
+            &json!({"names":[name]}),
         );
         state.deferred_tool_activations.extend(
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(
@@ -52492,10 +52481,7 @@ mod tests {
             let _visible = host.visible_turn_tools(&mut state);
             for name in ["skill", "discover_skills"] {
                 let selection = executor
-                    .execute_with_metadata(
-                        "tool_search",
-                        &json!({"query":format!("select:{name}")}),
-                    )
+                    .execute_with_metadata("tool_search", &json!({"names":[name]}))
                     .await;
                 assert!(!selection.is_error, "{name}: {}", selection.output);
                 let parsed: Value = serde_json::from_str(&selection.output)

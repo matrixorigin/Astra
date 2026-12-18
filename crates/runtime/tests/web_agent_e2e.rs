@@ -2209,7 +2209,7 @@ async fn structured_spawn_journey(pool: Option<astra_core::SharedPool>) {
     let gateway = ProviderGateway::start(vec![
         ProviderScript::new("root discovery, spawn, wait, synthesis", |request|
             request.path == "/v1/chat/completions" && request.body["model"] == "test-model" && root_request(&request.body), vec![
-            primary("", vec![tool_call("call-select-agent", "tool_search", json!({"query":"select:agent"}))]),
+            primary("", vec![tool_call("call-select-agent", "tool_search", json!({"names":["agent"]}))]),
             primary("", vec![tool_call("call-spawn-reviewer", "invoke_tool", json!({"name":"agent","arguments":{
                 "action":"spawn","description":"structured child review","prompt":TASK,"agent_type":"code-review"
             }}))]),
@@ -2577,7 +2577,7 @@ async fn web_agent_parallel_fanout_without_auxiliary_admission_uses_typed_carrie
                             tool_call(
                                 "call-select-agent-parallel",
                                 "tool_search",
-                                json!({"query": "select:agent_fanout,agent"})
+                                json!({"names":["agent_fanout", "agent"]})
                             )
                         ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[
                             tool_call("call-fanout", "invoke_tool", json!({
@@ -2696,7 +2696,7 @@ async fn web_agent_parallel_direct_spawns_with_unavailable_model_policy_fail_clo
             )
         })
         .collect();
-    let (app,gateway,inference)=build_native_test_app(vec![ProviderScript::new("parent actual execution", |request| primary_request_for(request,"Use two independent child agents and combine their findings.") && delegation_assessment(&request.body).is_none(),vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("select-agent", "tool_search", json!({"query": "select:agent"}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":calls},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Continuing without unauthorized parallel children.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
+    let (app,gateway,inference)=build_native_test_app(vec![ProviderScript::new("parent actual execution", |request| primary_request_for(request,"Use two independent child agents and combine their findings.") && delegation_assessment(&request.body).is_none(),vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("select-agent", "tool_search", json!({"names":["agent"]}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":calls},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Continuing without unauthorized parallel children.","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
     let events = chat_stream_collect(&app, json!({
         "message": "Use two independent child agents and combine their findings.","execution_policy":{"turn_intent":"fixed_default","skill_auto_route":"disabled"},
         "context": {
@@ -2754,7 +2754,7 @@ async fn web_agent_dynamic_spawn_inherits_edge_workspace_binding() {
                             tool_call(
                                 "call-select-edge-agent",
                                 "tool_search",
-                                json!({"query": "select:agent"})
+                                json!({"names":["agent"]})
                             )
                         ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[
                             tool_call("call-spawn-edge-reviewer", "invoke_tool", json!({
@@ -3013,7 +3013,7 @@ async fn discovery_only_child_keeps_native_tool_and_first_request_budget() {
     };
     let (app, gateway, inference) = build_native_test_app(vec![
         ProviderScript::new("discovery parent", |request| primary_request_for(request, ROOT) && delegation_assessment(&request.body).is_none(), vec![
-            response(vec![tool_call("select-child-agent", "tool_search", json!({"query":"select:agent"}))], ""),
+            response(vec![tool_call("select-child-agent", "tool_search", json!({"names":["agent"]}))], ""),
             response(vec![tool_call("spawn-discovery-child", "invoke_tool", json!({"name":"agent","arguments":{
                 "action":"spawn","description":"discover GitHub availability","prompt":CHILD,
                 "agent_type":"explore","allowed_tools":["tool_search"],"max_output_tokens":256
@@ -3022,7 +3022,7 @@ async fn discovery_only_child_keeps_native_tool_and_first_request_budget() {
             response(vec![], MARKER),
         ]),
         ProviderScript::new("discovery child", |request| primary_request_for(request, CHILD) && delegation_assessment(&request.body).is_none(), vec![
-            response(vec![tool_call("child-select-github", "tool_search", json!({"query":"select:github"}))], ""),
+            response(vec![tool_call("child-select-github", "tool_search", json!({"names":["github"]}))], ""),
             response(vec![], MARKER),
         ]),
     ]).await;
@@ -6564,10 +6564,7 @@ async fn responses_agent_uses_catalog_and_continues_persisted_session(
     drop(app);
     let (base, lifecycle) = make_app();
     *provider.state.script.lock().unwrap() = vec![
-        (
-            "tool_search".into(),
-            json!({"query":"select:model_catalog"}),
-        ),
+        ("tool_search".into(), json!({"names":["model_catalog"]})),
         (
             "invoke_tool".into(),
             json!({"name":"model_catalog","arguments":{"limit":16}}),

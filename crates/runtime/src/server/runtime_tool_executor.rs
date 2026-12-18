@@ -1135,7 +1135,7 @@ pub struct RuntimeToolExecutor {
     /// Tool names listed in the current turn's `<deferred_tools>` manifest.
     /// Mirrors the CLI executor's `current_activatable_tool_names`. Populated
     /// from `ToolSurface::deferred()` per turn so the validator can emit the
-    /// activation hint and `tool_search` can resolve `select:NAME` for these.
+    /// activation hint and `tool_search` can resolve a named selection for these.
     current_activatable_tool_names: Arc<std::sync::RwLock<Option<HashSet<String>>>>,
     /// Capability-scoped schemas owned by the currently bound edge provider.
     /// These are control-plane contracts for deferred discovery and typed
@@ -1734,23 +1734,17 @@ impl RuntimeToolExecutor {
         request: &ToolExecutionRequest,
     ) -> Option<astra_tools::ToolResult> {
         let source = self.capability_source.as_ref()?;
-        let query = request.args.get("query")?.as_str()?;
-        let names = astra_tools::tool_search::selected_tool_names(query)?;
-        // The shared parser has validated select: syntax but deduplicates local
-        // names case-insensitively. Deduplicate source names exactly so a
-        // differently-cased, invalid sibling still receives owner validation.
         let mut seen_source_names = HashSet::new();
-        let source_names: Vec<_> = query
-            .split_once(':')?
-            .1
-            .split(',')
-            .map(str::trim)
-            .filter(|name| source.owns_selection_shape(name))
-            .filter(|name| seen_source_names.insert(*name))
-            .collect();
+        let source_names: Vec<_> =
+            astra_tools::tool_search::validated_selection_names(&request.args)?
+                .into_iter()
+                .filter(|name| source.owns_selection_shape(name))
+                .filter(|name| seen_source_names.insert(*name))
+                .collect();
         if source_names.is_empty() {
             return None;
         }
+        let names = astra_tools::tool_search::selected_tool_names(&request.args)?;
         if names.len() > 8 || source_names.len() > 8 {
             return Some(capability_source_tool_search_error_result(
                 super::capability_source::SourceError::InvalidContract,
@@ -1795,9 +1789,9 @@ impl RuntimeToolExecutor {
                     tool_schema_name(schema).is_some_and(|name| {
                         names.iter().any(|selected| {
                             if source.owns_selection_shape(selected) {
-                                selected == name
+                                *selected == name
                             } else {
-                                selected.eq_ignore_ascii_case(name)
+                                astra_tools::tool_search::selection_names_equal(selected, name)
                             }
                         })
                     })
@@ -1812,7 +1806,7 @@ impl RuntimeToolExecutor {
     }
 
     /// Install request-scoped MCP schemas so
-    /// `tool_search(select:NAME)` can resolve them for deferred activation.
+    /// `tool_search(names=["NAME"])` can resolve them for deferred activation.
     /// Called by the server loop host after request-scoped MCP discovery.
     ///
     /// Poison handling: MCP schemas are a rebuildable cache. Reset cached
@@ -11123,7 +11117,7 @@ pub(crate) mod tests {
                 "chain",
                 "search",
                 "tool_search",
-                &json!({"query": "select:read_file"}),
+                &json!({"names":["read_file"]}),
                 None,
                 Some(&grant),
             )
@@ -11216,7 +11210,7 @@ pub(crate) mod tests {
         for (name, args, expected) in [
             (
                 "tool_search",
-                json!({"query": "select:read_file"}),
+                json!({"names":["read_file"]}),
                 WorkInvocationAttribution::Control,
             ),
             ("start_work", json!({}), WorkInvocationAttribution::Control),
@@ -11246,7 +11240,7 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
-        let mut search = executor.tool_execution_request("tool_search", &json!({"query": "read"}));
+        let mut search = executor.tool_execution_request("tool_search", &json!({"names":["read"]}));
         search.run_id = "run".into();
         let mut policy = semantic_read_provider_policy(
             astra_turn_types::ResolvedSemanticCacheBaseline::Disabled,
@@ -13852,16 +13846,16 @@ pub(crate) mod tests {
         );
         exec.set_current_activatable_tool_names(HashSet::from(["agent_fanout".to_string()]));
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         assert!(
             !result.is_error,
-            "tool_search must succeed for select:agent_fanout"
+            "tool_search must succeed for agent_fanout"
         );
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
             parsed["missing"].as_array().unwrap().is_empty(),
-            "select:agent_fanout must resolve on server path; got: {}",
+            "agent_fanout must resolve on server path; got: {}",
             result.output
         );
     }
@@ -13879,10 +13873,7 @@ pub(crate) mod tests {
 
         for missing in ["bash", "read_file", "git"] {
             let result = exec
-                .execute_with_metadata(
-                    "tool_search",
-                    &json!({"query": format!("select:{missing}")}),
-                )
+                .execute_with_metadata("tool_search", &json!({"names":[missing]}))
                 .await;
             let parsed: Value = serde_json::from_str(&result.output).unwrap();
             assert!(
@@ -13911,7 +13902,7 @@ pub(crate) mod tests {
         ]);
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:ask_user"}))
+            .execute_with_metadata("tool_search", &json!({"names":["ask_user"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -13962,7 +13953,7 @@ pub(crate) mod tests {
         ]);
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:github"}))
+            .execute_with_metadata("tool_search", &json!({"names":["github"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
 
@@ -13974,7 +13965,7 @@ pub(crate) mod tests {
         assert_eq!(parsed["missing"][0].as_str(), Some("github"));
     }
 
-    /// Deferred tools must still be discoverable via `tool_search(select:NAME)`
+    /// Deferred tools must still be discoverable via `tool_search(names=["NAME"])`
     /// even though they are *not* in the per-turn visible slice. Without this
     /// the activation flow deadlocks: prompt instructs the model to select a
     /// deferred tool, but the search pool excludes it. visible ∪ activatable
@@ -13990,7 +13981,7 @@ pub(crate) mod tests {
         exec.set_current_activatable_tool_names(HashSet::from(["agent_fanout".to_string()]));
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         let matched_names: Vec<String> = parsed["matches"]
@@ -14024,7 +14015,7 @@ pub(crate) mod tests {
         let search_request = request(
             &fixture.scope,
             "tool_search",
-            json!({"query":format!("  SeLeCt:{key},,{key}  ")}),
+            json!({"names":[format!("  {key}  "),key]}),
         );
         let found = exec
             .execute_source_tool_search(&search_request)
@@ -14098,22 +14089,27 @@ pub(crate) mod tests {
         let key =
             register_fixture_candidate(exec.capability_source.as_ref().unwrap(), &fixture).await;
         for invalid in [
-            key.to_ascii_uppercase(),
-            key.replace("get_me", "Get_me"),
-            "mcp__cap__typo".into(),
-            format!("{key},{key},{},{key}", key.to_ascii_uppercase()),
+            vec![key.to_ascii_uppercase()],
+            vec![key.replace("get_me", "Get_me")],
+            vec!["mcp__cap__typo".into()],
+            vec![
+                key.clone(),
+                key.clone(),
+                key.to_ascii_uppercase(),
+                key.clone(),
+            ],
         ] {
             let rejected = exec
                 .execute_source_tool_search(&request(
                     &fixture.scope,
                     "tool_search",
-                    json!({"query": format!("select:{invalid}")}),
+                    json!({"names":invalid}),
                 ))
                 .await
                 .unwrap();
             assert!(
                 rejected.is_error,
-                "case-folded or malformed key was accepted: {invalid}"
+                "case-folded or malformed key was accepted: {invalid:?}"
             );
             assert!(
                 fixture.calls.lock().unwrap().is_empty(),
@@ -14124,7 +14120,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query": format!("select:{}", [key.as_str(); 12].join(","))}),
+                json!({"names": vec![key.as_str(); 12]}),
             ))
             .await
             .unwrap();
@@ -14149,7 +14145,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query": format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14181,7 +14177,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query":format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14232,7 +14228,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query":format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14278,7 +14274,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query":format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14330,11 +14326,7 @@ pub(crate) mod tests {
         );
         assert!(!next.tool_runtime_ready(&key));
         let rejected = next
-            .execute_source_tool_search(&request(
-                &scope,
-                "tool_search",
-                json!({"query":format!("select:{key}")}),
-            ))
+            .execute_source_tool_search(&request(&scope, "tool_search", json!({"names":[key]})))
             .await
             .unwrap();
         assert!(rejected.is_error);
@@ -14356,7 +14348,7 @@ pub(crate) mod tests {
             "agent_fanout".to_string(),
         ]));
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query":"select:agent,agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent", "agent_fanout"]}))
             .await;
         assert!(!result.is_error);
         assert_eq!(
@@ -14380,7 +14372,7 @@ pub(crate) mod tests {
         exec.set_current_searchable_tool_schemas(&searchable);
 
         let task = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:task"}))
+            .execute_with_metadata("tool_search", &json!({"names":["task"]}))
             .await;
         let parsed_task: Value = serde_json::from_str(&task.output).unwrap();
         assert!(
@@ -14394,7 +14386,7 @@ pub(crate) mod tests {
         );
 
         let mo_query = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mo_query"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mo_query"]}))
             .await;
         let parsed_mo_query: Value = serde_json::from_str(&mo_query.output).unwrap();
         assert!(
@@ -14435,7 +14427,7 @@ pub(crate) mod tests {
         let searchable = exec.capability_filtered_server_tool_schemas();
         exec.set_current_searchable_tool_schemas(&searchable);
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:bash"}))
+            .execute_with_metadata("tool_search", &json!({"names":["bash"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14493,7 +14485,7 @@ pub(crate) mod tests {
         let searchable = exec.capability_filtered_server_tool_schemas();
         exec.set_current_searchable_tool_schemas(&searchable);
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:web_search"}))
+            .execute_with_metadata("tool_search", &json!({"names":["web_search"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap_or_else(|error| {
             panic!(
@@ -14526,7 +14518,7 @@ pub(crate) mod tests {
         exec.set_request_scoped_mcp_schemas(vec![schema]);
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14561,7 +14553,7 @@ pub(crate) mod tests {
         ));
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14608,7 +14600,7 @@ pub(crate) mod tests {
             "policy-disabled MCP offers must not be readiness-visible"
         );
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14633,7 +14625,7 @@ pub(crate) mod tests {
             "a disabled selector must not synthesize a request-scoped MCP offer"
         );
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__ghost__query"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__ghost__query"]}))
             .await;
         assert!(!result.is_error, "{result:?}");
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
@@ -14784,7 +14776,7 @@ pub(crate) mod tests {
             "provider-disallowed MCP tools must not be readiness-visible"
         );
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14874,7 +14866,7 @@ pub(crate) mod tests {
         ));
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
 
@@ -16251,7 +16243,7 @@ for line in sys.stdin:
                 .execute_source_tool_search(&request(
                     &fixture.scope,
                     "tool_search",
-                    json!({"query":format!("select:{key}")}),
+                    json!({"names":[key]}),
                 ))
                 .await
                 .unwrap();

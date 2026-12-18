@@ -4294,7 +4294,7 @@ mod tests {
         executor.set_current_visible_tool_schemas(&[schema("tool_search")]);
         executor.set_current_activatable_tool_names(HashSet::from(["web_fetch".to_string()]));
         let search = executor
-            .execute("tool_search", &json!({"query": "select:web_fetch"}))
+            .execute("tool_search", &json!({"names":["web_fetch"]}))
             .await;
         let search_json: Value = serde_json::from_str(&search)
             .unwrap_or_else(|error| panic!("tool_search must return JSON, got {error}: {search}"));
@@ -4602,7 +4602,7 @@ mod tests {
             "executor activatable set must agree with the payload deferred manifest"
         );
         let search = executor
-            .execute("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let search_json: Value = serde_json::from_str(&search).unwrap();
         assert!(

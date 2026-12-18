@@ -608,7 +608,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             ) {
                 DirectDeferredCallAdmission::Activate { name } => (
                     format!(
-                        "Tool '{name}' is deferred. Call tool_search with query 'select:{name}', then invoke it through invoke_tool."
+                        "Tool '{name}' is deferred. Call tool_search with names=[\"{name}\"], then invoke it through invoke_tool."
                     ),
                     "direct_deferred_call_requires_carrier",
                 ),
@@ -1574,7 +1574,7 @@ mod tests {
         assert!(body.contains("not available in this turn yet"));
         assert!(body.contains("`<deferred-tools>`"));
         assert!(body.contains("tool_search"));
-        assert!(body.contains("query=\"select:grep\""));
+        assert!(body.contains("names=[\"grep\"]"));
         assert!(body.contains("invoke_tool"));
         assert!(!body.contains("after it appears in `tools[]`"));
         assert!(!body.contains("Unknown tool"));
@@ -1588,7 +1588,7 @@ mod tests {
         let body = validator_denial_body("grep", &valid, &deferred);
 
         assert!(body.contains("Unknown tool"));
-        assert!(!body.contains("query=\"select:grep\""));
+        assert!(!body.contains("names=[\"grep\"]"));
     }
 
     #[test]
@@ -1599,6 +1599,6 @@ mod tests {
         let body = validator_denial_body("grep", &valid, &deferred);
 
         assert!(body.contains("Unknown tool"));
-        assert!(!body.contains("query=\"select:grep\""));
+        assert!(!body.contains("names=[\"grep\"]"));
     }
 }

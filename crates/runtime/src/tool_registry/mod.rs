@@ -124,7 +124,7 @@ mod tests {
             assert!(surface.deferred().iter().any(|entry| entry.name == name));
             let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
                 &astra_tools::schemas::all_tool_schemas(),
-                &json!({"query":format!("select:{name}")}),
+                &json!({"names":[name]}),
             ))
             .unwrap();
             assert_eq!(selected["matches"][0]["name"], name);

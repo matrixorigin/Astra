@@ -603,7 +603,7 @@ async fn memory_recall_does_not_trigger_implicit_observation() {
         "recall followed by an answer",
         |request| request.body["stream"] == true,
         vec![
-            call("discover-memory", "tool_search", json!({"query":"select:memory"})),
+            call("discover-memory", "tool_search", json!({"names":["memory"]})),
             call("recall-memory", "invoke_tool", json!({
                 "name":"memory", "arguments":{"action":"recall", "query":"language preference"}
             })),
@@ -741,7 +741,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool,
                         "function": if executes_agent {
                             json!({"name":"invoke_tool", "arguments":json!({"name":"agent","arguments":{"action":"list"}}).to_string()})
                         } else {
-                            json!({"name":"tool_search", "arguments":"{\"query\":\"select:agent\"}"})
+                            json!({"name":"tool_search", "arguments":"{\"names\":[\"agent\"]}"})
                         }
                     }]}),
                     "tool_calls",
@@ -754,7 +754,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool,
                 answer(
                     json!({"role":"assistant","content":"", "tool_calls":[{
                         "id":"select-agent", "type":"function",
-                        "function":{"name":"tool_search","arguments":"{\"query\":\"select:agent\"}"}
+                        "function":{"name":"tool_search","arguments":"{\"names\":[\"agent\"]}"}
                     }]}),
                     "tool_calls",
                 ),
@@ -1353,7 +1353,7 @@ async fn post_provider_context_limit_preserves_answer_usage_and_tool_facts() {
         vec![
             answer(json!({"role":"assistant", "content":"", "tool_calls":[{
                 "id":"select-agent", "type":"function",
-                "function":{"name":"tool_search", "arguments":"{\"query\":\"select:agent\"}"}
+                "function":{"name":"tool_search", "arguments":"{\"names\":[\"agent\"]}"}
             }]}), "tool_calls"),
             answer(json!({"role":"assistant", "content":"", "tool_calls":[{
                 "id":"list-agent", "type":"function",

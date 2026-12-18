@@ -1901,7 +1901,7 @@ mod tests {
     fn tool_search_presentation_requires_the_complete_producer_result() {
         let result = astra_tools::tool_search::tool_search_result(
             &astra_tools::schemas::all_tool_schemas(),
-            &serde_json::json!({"query":"select:agent,agent_fanout"}),
+            &serde_json::json!({"names":["agent", "agent_fanout"]}),
         );
         assert!(!result.is_error);
         assert!(result.output.len() > astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS);

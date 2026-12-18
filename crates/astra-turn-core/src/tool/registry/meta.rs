@@ -58,7 +58,7 @@ pub struct ToolMeta {
     pub name: &'static str,
     /// Short description for deferred discovery metadata.
     pub description: &'static str,
-    /// Trigger phrases — search hints for `tool_search`.
+    /// Trigger phrases for catalog discovery.
     pub triggers: &'static [&'static str],
     /// Intent classification tags
     pub intents: &'static [IntentType],
@@ -345,8 +345,7 @@ pub static TOOL_CATALOG: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "tool_search",
-        description: "Search and materialize deferred tools. `select:NAME` makes the selected \
-             schema callable in retained session context and returns its full callable shape.",
+        description: "Load contracts for names listed in <deferred-tools>. Use invoke_tool for the selected calls.",
         triggers: &[
             "tool_search",
             "find tool",

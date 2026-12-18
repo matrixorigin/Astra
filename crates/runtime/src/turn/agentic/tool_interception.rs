@@ -2643,7 +2643,12 @@ mod tests {
         );
         let feedback: Value = serde_json::from_str(&inactive.rejected[0].result).unwrap();
         assert_eq!(feedback["executed"], false);
-        assert!(feedback["error"].as_str().unwrap().contains("select:NAME"));
+        assert!(
+            feedback["error"]
+                .as_str()
+                .unwrap()
+                .contains(r#"names=["NAME"]"#)
+        );
 
         let resident = super::resolve_carrier_tool_admission_with_identity(
             super::admit_tool_calls(

@@ -1022,7 +1022,7 @@ pub trait AgenticLoopHost: Send {
     ///
     /// The validator uses this to differentiate "unknown tool" denials
     /// (truly hallucinated names) from "not yet activated" denials
-    /// (deferred but reachable via `tool_search(query="select:NAME")`).
+    /// (deferred but reachable via `tool_search(names=["NAME"])`).
     /// Default: empty — hosts that don't render a deferred manifest get
     /// the legacy "Unknown tool" copy on every miss.
     ///

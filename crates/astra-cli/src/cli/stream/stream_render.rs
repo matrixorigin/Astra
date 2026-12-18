@@ -8382,6 +8382,10 @@ impl StreamRenderState {
         let line_count = output.lines().count();
         let byte_size = output.len();
         match tool {
+            "tool_search" => {
+                astra_turn_core::headless_tool_status_display::tool_result_summary(tool, output)
+                    .map(structural)
+            }
             "mo_query" => summarize_mo_query_output(output).map(structural),
             "web_fetch" => summarize_web_fetch_output(output).map(structural),
             "bash" | "shell" | "shell_exec" => {
@@ -9211,7 +9215,7 @@ pub(crate) fn format_tool_display_from_preview(name: &str, args_preview: Option<
         "rollback_session_state" => format!("Rollback session state: {preview}"),
         "ask_user" => format!("Asking user: \"{preview}\""),
         "sleep" => format!("Sleeping: {preview}"),
-        "tool_search" => format!("Activating tools: {preview}"),
+        "tool_search" => format!("Loading: {preview}"),
         "enter_plan_mode" => format!("Enter plan mode: \"{preview}\""),
         "exit_plan_mode" => "Exit plan mode".to_string(),
         "mo_query" => format!("MatrixOne query: \"{preview}\""),
@@ -21331,8 +21335,8 @@ mod tests {
             "Sleeping: 1500ms (waiting for CI)"
         );
         assert_eq!(
-            format_tool_display_from_preview("tool_search", Some("\"select:git\"")),
-            "Activating tools: \"select:git\""
+            format_tool_display_from_preview("tool_search", Some("git")),
+            "Loading: git"
         );
         // meta / agent
         assert_eq!(
@@ -21593,6 +21597,27 @@ mod tests {
             "edit rows must not receive the generic four-column preview indent: {:?}",
             rows[1]
         );
+    }
+
+    #[test]
+    fn tool_selection_summary_reports_the_actual_matches() {
+        let render = StreamRenderState::new();
+        let schemas = [serde_json::json!({"type":"function","function":{"name":"symbols"}})];
+        for (names, expected) in [
+            (vec!["symbols"], "1 loaded"),
+            (vec!["symbols", "unknown"], "1 loaded, 1 unavailable"),
+            (vec!["unknown"], "No matching tools"),
+        ] {
+            let result = astra_tools::tool_search::tool_search(
+                &schemas,
+                &serde_json::json!({"names":names}),
+            );
+            let summary = render
+                .format_output_summary("tool_search", &result, "completed")
+                .unwrap();
+            assert_eq!(summary.kind, ToolOutputSummaryKind::Structural);
+            assert_eq!(summary.text, expected);
+        }
     }
 
     #[test]

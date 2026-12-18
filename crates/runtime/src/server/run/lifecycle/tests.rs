@@ -2391,7 +2391,7 @@ async fn exercise_primary_continuation_entry(
                 json!({"scope":value["scope"],"data_coverage":value["data_coverage"],"projection_budget":value["projection_budget"],"source_budget":value["source_budget"]})
             });
             if row.1 == "running" && evidence.is_none() && !observer_selected {
-                json!({"role":"assistant","content":null,"tool_calls":[{"id":"continuation-observer-schema","type":"function","function":{"name":"tool_search","arguments":json!({"query":"select:introspect"}).to_string()}}]})
+                json!({"role":"assistant","content":null,"tool_calls":[{"id":"continuation-observer-schema","type":"function","function":{"name":"tool_search","arguments":json!({"names":["introspect"]}).to_string()}}]})
             } else if row.1 == "running" && evidence.is_none() {
                 json!({"role":"assistant","content":null,"tool_calls":[{"id":"continuation-overview","type":"function","function":{"name":"invoke_tool","arguments":json!({"name":"introspect","arguments":{"facet":"overview","depth":"summary","format":"json"}}).to_string()}}]})
             } else if row.1 == "running" && can_settle {
@@ -29977,7 +29977,7 @@ async fn stream_chat_plan_tools_refresh_host_prompt_and_gate() {
         |request| request.path == "/v1/chat/completions"
             && request.body["model"] == "test-model" && request.body["stream"] == true,
         vec![
-            tool_response("select-plan", "tool_search", json!({"query": "select:enter_plan_mode,exit_plan_mode,write_file,read_file"})),
+            tool_response("select-plan", "tool_search", json!({"names":["enter_plan_mode", "exit_plan_mode", "write_file", "read_file"]})),
             invoke("enter-plan", "enter_plan_mode", json!({"goal": goal})),
             invoke("blocked-write", "write_file", json!({"path": "proof.txt", "content": "approved"})),
             invoke("exit-plan", "exit_plan_mode", json!({"plan": "1. Verify the stream\n2. Write proof", "approved": true})),
@@ -42522,7 +42522,7 @@ async fn exercise_delegated_child_request_mcp_tools() {
             tool_response(
                 "select-tools",
                 "tool_search",
-                json!({"query": format!("select:{ALLOWED},{EXCLUDED}")}),
+                json!({"names":[ALLOWED,EXCLUDED]}),
             ),
             invoke("allowed-call", ALLOWED),
             invoke("excluded-call", EXCLUDED),
@@ -42698,11 +42698,7 @@ async fn exercise_pattern_delegation_mcp_permissions() {
             "pattern child requests a permission-gated MCP tool",
             |request| request.path == "/v1/chat/completions",
             vec![
-                tool_response(
-                    "select-tool",
-                    "tool_search",
-                    json!({"query": format!("select:{TOOL}")}),
-                ),
+                tool_response("select-tool", "tool_search", json!({"names":[TOOL]})),
                 tool_response(
                     "invoke-record",
                     "invoke_tool",

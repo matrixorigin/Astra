@@ -400,31 +400,24 @@ pub fn build_deferred_tool_names_prompt_block_with_budget<'a>(
         .map(|t| (u64::from(t) * DEFERRED_TOOLS_BUDGET_NUM / DEFERRED_TOOLS_BUDGET_DEN) as usize)
         .unwrap_or(DEFERRED_TOOLS_DEFAULT_CHAR_BUDGET);
 
-    const OPEN: &str = "<!-- Deferred catalog -->\n<deferred-tools>\n";
-    const CLOSE: &str = "</deferred-tools>\n";
-    let overhead = OPEN.len() + CLOSE.len();
+    const OPEN: &str = "<deferred-tools>\n";
+    const CLOSE: &str = "</deferred-tools>\nUse tool_search(names=[\"NAME\"]) then invoke_tool.";
 
     let mut body = String::with_capacity(char_budget.min(4096));
     body.push_str(OPEN);
 
-    let mut listing_chars = 0usize;
     let mut rendered_names = Vec::new();
     let mut omitted_names = Vec::new();
 
-    for (idx, name) in entries.iter().enumerate() {
+    for name in entries {
         let escaped_name = xml_escape_text(name);
-        // Each name is rendered as one line: "{name}\n"
-        let line_len = escaped_name.len() + 1; // +1 for newline
-
-        if overhead + listing_chars + line_len > char_budget {
-            omitted_names.extend(entries.iter().skip(idx).map(|name| (*name).to_string()));
-            break;
+        if body.len() + escaped_name.len() + 1 + CLOSE.len() > char_budget {
+            omitted_names.push(name.to_string());
+            continue;
         }
-
         body.push_str(&escaped_name);
         body.push('\n');
-        listing_chars += line_len;
-        rendered_names.push((*name).to_string());
+        rendered_names.push(name.to_string());
     }
 
     if rendered_names.is_empty() {
@@ -432,11 +425,6 @@ pub fn build_deferred_tool_names_prompt_block_with_budget<'a>(
     }
 
     body.push_str(CLOSE);
-    body.push_str(
-        "\nDo NOT call any tool above directly. \
-         Select its contract with `tool_search(query=\"select:NAME\")`, then use `invoke_tool`. \
-         Reuse selected contracts across turns while available.",
-    );
 
     // The manifest contains names only. A model deciding whether to select
     // memory needs the cue before selection. Never displace a tool for it.
@@ -657,7 +645,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
     );
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
-            "         - Absent fields/actions: Tool Availability Protocol; select via `tool_search(query=\"select:NAME\")`, then `invoke_tool`. Reuse contracts; runtime revalidates access; selection never adds schemas to `tools[]`.\n",
+            "         - Absent fields/actions: Tool Availability Protocol; select via `tool_search(names=[\"NAME\"])`, then `invoke_tool`. Reuse contracts; runtime revalidates access; selection never adds schemas to `tools[]`.\n",
         );
     } else {
         body.push_str(
@@ -786,7 +774,7 @@ fn tool_precedence_section(tool_names: &[&str]) -> String {
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
             "         - A name in `<deferred-tools>` is discovery metadata, not an executable tool; activate the capability through the visible selection protocol first.\n\
-             - Symbol-aware navigation is optional: select `symbols` with `tool_search(query=\"select:symbols\")` only when it is listed in `<deferred-tools>`, then use its selected contract.\n",
+             - Symbol-aware navigation is optional: select `symbols` with `tool_search(names=[\"symbols\"])` only when it is listed in `<deferred-tools>`, then use its selected contract.\n",
         );
     }
     body
@@ -806,12 +794,12 @@ fn self_diagnosis_section(tool_names: &[&str]) -> String {
         s.push_str("- For a prior `/explain` report or run, use the explicit Server Explain selector (`target=previous` for the preceding run). For follow-ups, reuse its run ID or artifact handle. For local reports, text `introspect` overview can surface the handle.\n");
         s.push_str("- Conversation history is not runtime telemetry. Current live-state claims without Introspect are conversation-only.\n");
     } else if can_activate {
-        s.push_str("- If listed, use `tool_search(query=\"select:introspect\")` for current state or `/explain`.\n");
+        s.push_str("- If listed, use `tool_search(names=[\"introspect\"])` for current state or `/explain`.\n");
     }
     if has_reflect {
         s.push_str("- For session-level prior execution, use resident `reflect` with one concrete question: topic=overview facet=overview (summary/session) combines tools, errors, trace and coverage. Reuse it; follow up only for an unanswered fact or reported omission. A directly requested facet needs no overview first. Reflect is session-scoped, has no exact run/turn selector, and does not require live `introspect`. For one exact historical run, use Server Explain. Do not present session aggregates as facts about one run. Select depth=diagnostic|forensic only for a gap or requested audit; audit depth does not require facet fanout. Wait duration is not child runtime.\n");
     } else if can_activate {
-        s.push_str("- Prior execution: select `reflect` with `tool_search(query=\"select:reflect\")` only if listed; it is session-scoped and has no live prerequisite. For an exact run, use Server Explain, never session aggregates; if unavailable, say so.\n");
+        s.push_str("- Prior execution: select `reflect` with `tool_search(names=[\"reflect\"])` only if listed; it is session-scoped and has no live prerequisite. For an exact run, use Server Explain, never session aggregates; if unavailable, say so.\n");
     }
     s.push_str(
         "Reuse evidence; verify acceptance gaps or counter-evidence, not merely because work was delegated.\n",
@@ -1285,7 +1273,7 @@ mod tests {
             agent_surface
                 .contains("Use the visible `agent` schema directly for its permitted actions")
         );
-        assert!(!agent_surface.contains("tool_search select:agent"));
+        assert!(!agent_surface.contains("tool_search(names=[\"agent\"])"));
         let agent_with_discovery = tool_conditional_section(&["agent", "tool_search"]);
         assert!(
             agent_with_discovery
@@ -1538,8 +1526,8 @@ mod tests {
         // authoritative manifest rather than pretending the schemas are live.
         let p_deferred_diag = tool_conditional_section(&["tool_search", "bash"]);
         assert!(p_deferred_diag.contains("Self-Diagnosis"));
-        assert!(p_deferred_diag.contains("tool_search(query=\"select:introspect\")"));
-        assert!(p_deferred_diag.contains("tool_search(query=\"select:reflect\")"));
+        assert!(p_deferred_diag.contains("tool_search(names=[\"introspect\"])"));
+        assert!(p_deferred_diag.contains("tool_search(names=[\"reflect\"])"));
         assert!(p_deferred_diag.contains("only when it is listed in `<deferred-tools>`"));
 
         // Without diagnostics or the activation carrier, do not advertise an
@@ -1571,13 +1559,13 @@ mod tests {
             );
         }
         assert!(
-            !p_nav.contains("tool_search(query=\"select:symbols\")"),
+            !p_nav.contains("tool_search(names=[\"symbols\"])"),
             "symbols activation guidance must not mention tool_search when tool_search is hidden"
         );
         let p_nav_with_search =
             tool_conditional_section(&["glob", "grep", "read_file", "tool_search"]);
         assert!(
-            p_nav_with_search.contains("tool_search(query=\"select:symbols\")"),
+            p_nav_with_search.contains("tool_search(names=[\"symbols\"])"),
             "symbols guidance must require deferred activation when tool_search is visible"
         );
 
@@ -1600,7 +1588,7 @@ mod tests {
             "prompt should state the current tools[] admission boundary"
         );
         assert!(
-            p_no_grep.contains("tool_search(query=\"select:NAME\")"),
+            p_no_grep.contains("tool_search(names=[\"NAME\"])"),
             "prompt should route deferred tools through tool_search activation"
         );
 
@@ -1763,7 +1751,7 @@ mod tests {
         assert!(direct.contains("message_type=question"));
         assert!(direct.contains("answer with the incoming `request_id`"));
         assert!(direct.contains("Final prose is not a coordination message"));
-        assert!(!direct.contains("tool_search select:agent"));
+        assert!(!direct.contains("tool_search(names=[\"agent\"])"));
         assert!(!direct.contains("select `agent` then use `invoke_tool`"));
 
         let discoverable = tool_conditional_section(&["agent", "tool_search"]);
@@ -2270,6 +2258,20 @@ mod tests {
     }
 
     #[test]
+    fn deferred_budget_includes_instructions_and_skips_an_oversized_name() {
+        let long = "a".repeat(100);
+        let block = build_deferred_tool_names_prompt_block_with_budget(
+            [long.as_str(), "symbols"],
+            Some(1_200),
+        )
+        .unwrap();
+        assert_eq!(block.names, ["symbols"]);
+        assert_eq!(block.omitted_names, [long]);
+        assert!(block.section.text.len() <= 100);
+        assert!(block.section.text.contains("invoke_tool"));
+    }
+
+    #[test]
     fn deferred_memory_cue_uses_only_spare_budget_and_never_promotes_an_omitted_tool() {
         let render = |names: &[&str], tokens| {
             build_deferred_tool_names_prompt_block_with_budget(names.iter().copied(), Some(tokens))
@@ -2281,7 +2283,7 @@ mod tests {
         let tight = render(&["memory"], 1_200);
         assert_eq!(tight.names, full.names);
         assert!(!tight.section.text.contains(cue));
-        let omitted = render(&["a_tool_that_fills_the_listing_budget", "memory"], 1_200);
+        let omitted = render(&["a_tool_name", "memory"], 1_200);
         assert_eq!(omitted.omitted_names, ["memory"]);
         assert!(!omitted.section.text.contains(cue));
     }
@@ -2395,19 +2397,8 @@ mod tests {
             "deferred tool manifest must expose names only: {}",
             block.section.text
         );
-        assert!(
-            block
-                .section
-                .text
-                .contains("tool_search(query=\"select:NAME\")")
-        );
-        assert!(
-            block
-                .section
-                .text
-                .contains("Do NOT call any tool above directly")
-        );
-        assert!(!block.section.text.contains("CALLABLE directly"));
+        assert!(block.section.text.contains("tool_search(names=[\"NAME\"])"));
+        assert!(block.section.text.contains("invoke_tool"));
     }
 
     #[test]

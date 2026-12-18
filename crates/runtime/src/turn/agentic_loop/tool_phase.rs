@@ -2793,7 +2793,7 @@ mod tests {
                     "type": "function",
                     "function": {
                         "name": "tool_search",
-                        "arguments": "{\"query\":\"select:web_fetch\"}"
+                        "arguments": "{\"names\":[\"web_fetch\"]}"
                     }
                 }]
             }),
@@ -2803,8 +2803,7 @@ mod tests {
                 "content": json!({
                     "mode": "select",
                     "status": "completed",
-                    "query": "select:web_fetch",
-                    "requested": ["web_fetch"],
+                    "names":["web_fetch"],
                     "resolved": ["web_fetch"],
                     "matches": [{"name": "web_fetch", "schema_digest": digest}],
                     "missing": []

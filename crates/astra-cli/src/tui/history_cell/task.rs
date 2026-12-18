@@ -25,7 +25,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::HistoryCell;
-use crate::cli::cli_config::cli_formatting::humanize_tool_name;
+use crate::cli::cli_config::cli_formatting::friendly_tool_display_name;
 use crate::cli::tool_result_status::tool_result_status_is_success;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,21 +213,6 @@ impl TaskCell {
     }
 }
 
-fn child_display_name(name: &str) -> String {
-    match name {
-        "bash" => "Bash".into(),
-        "read" | "read_file" => "Read".into(),
-        "write_file" => "Write file".into(),
-        "str_replace" => "Replace text".into(),
-        "grep" | "glob" => "Search".into(),
-        "list_dir" => "List directory".into(),
-        "task" => "Task".into(),
-        "memory" => "Memory".into(),
-        "tool_search" => "Tool search".into(),
-        _ => humanize_tool_name(name),
-    }
-}
-
 /// Max children shown inline when the task is no longer running.
 /// Beyond this threshold the cell collapses to a summary line.
 const COLLAPSE_THRESHOLD: usize = 3;
@@ -328,7 +313,7 @@ impl HistoryCell for TaskCell {
                         .map(|ms| format!("failed · {}", format_duration_ms(ms)))
                         .or_else(|| Some("failed".into())),
                 };
-                let name = child_display_name(&child.name);
+                let name = friendly_tool_display_name(&child.name);
                 let desc = truncate_by_width(
                     &child.description,
                     max_child_w.saturating_sub(
