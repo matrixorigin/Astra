@@ -71,6 +71,12 @@ impl SkillProvider for LocalSkillProvider {
         SkillSourceKind::Local
     }
 
+    fn for_discovery(&self) -> Option<std::sync::Arc<dyn SkillProvider>> {
+        Some(std::sync::Arc::new(Self::with_paths(
+            self.search_paths.clone(),
+        )))
+    }
+
     async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError> {
         let mut manifests = Vec::new();
         let mut files = HashMap::new();

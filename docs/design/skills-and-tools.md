@@ -395,7 +395,9 @@ can supply the exact name or alias for activation.
 The registry resolves ordinary names and aliases without regard to ASCII case.
 Canonical names take precedence over aliases. Discovery selects the provider
 and the first execution loads from that provider, including MCP. A failed
-load can be retried. Refresh replaces the catalog and its cached instructions.
+load can be retried. Each discovery pass binds local names to its own file
+index. A refresh publishes that index with the catalog, so cold loads during
+a slow external refresh still use the files selected by the visible catalog.
 Capability Source selection keys retain their own exact matching rules.
 
 When the admitted directory belongs to the client, search uses that directory

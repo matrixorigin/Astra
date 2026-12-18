@@ -17,6 +17,13 @@ pub trait SkillProvider: Send + Sync {
     /// What kind of source this provider represents.
     fn source_kind(&self) -> SkillSourceKind;
 
+    /// Providers whose discovery builds a mutable name-to-resource index
+    /// supply a fresh instance for each catalog. Stateless sources and live
+    /// connections can share their registered instance.
+    fn for_discovery(&self) -> Option<std::sync::Arc<dyn SkillProvider>> {
+        None
+    }
+
     /// Discover all available skills (metadata only).
     async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError>;
 

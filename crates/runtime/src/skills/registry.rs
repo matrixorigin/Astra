@@ -149,10 +149,15 @@ impl UnifiedSkillRegistry {
             {
                 continue;
             }
+            // Keep the instance that built the index alive with its entries.
+            // A later refresh may still be waiting on another provider.
+            let provider = provider.for_discovery().unwrap_or_else(|| provider.clone());
             match provider.discover().await {
-                Ok(manifests) => {
-                    all_manifests.extend(manifests.into_iter().map(|manifest| (manifest, provider)))
-                }
+                Ok(manifests) => all_manifests.extend(
+                    manifests
+                        .into_iter()
+                        .map(|manifest| (manifest, provider.clone())),
+                ),
                 Err(error) => failures.push(SkillDiscoveryFailure {
                     source,
                     message: error.to_string(),
@@ -210,7 +215,7 @@ impl UnifiedSkillRegistry {
                 manifest.name.to_ascii_lowercase(),
                 Arc::new(CachedSkill {
                     manifest,
-                    provider: provider.clone(),
+                    provider,
                     loaded: tokio::sync::OnceCell::new(),
                 }),
             );
@@ -951,6 +956,73 @@ mod tests {
 
         let registered = registry.discover_all().await.unwrap();
         assert_eq!(registered, vec!["from-good-provider"]);
+    }
+
+    #[tokio::test]
+    async fn refresh_publishes_the_local_file_and_manifest_together() {
+        use astra_skills::providers::local::LocalSkillProvider;
+        use tokio::sync::Barrier;
+
+        struct SlowCatalog(Arc<Barrier>);
+        #[async_trait]
+        impl SkillProvider for SlowCatalog {
+            fn source_kind(&self) -> SkillSourceKind {
+                SkillSourceKind::Database
+            }
+            async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError> {
+                self.0.wait().await;
+                self.0.wait().await;
+                Ok(Vec::new())
+            }
+            async fn load(&self, _: &str) -> Result<LoadedSkill, SkillError> {
+                unreachable!()
+            }
+            async fn refresh(&self) -> Result<(), SkillError> {
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let write = |folder: &str| {
+            let dir = root.path().join(folder);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: shared\ndescription: {folder}\n---\n{folder}"),
+            )
+            .unwrap();
+        };
+        let gate = Arc::new(Barrier::new(2));
+        let mut registry = UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(LocalSkillProvider::with_paths(vec![
+            root.path().into(),
+        ])));
+        registry.add_provider(Box::new(SlowCatalog(gate.clone())));
+        write("original");
+        registry.discover_local_bootstrap().await.unwrap();
+        // The new candidate wins discovery, but the external catalog has
+        // not returned yet. Cold execution still belongs to the old catalog.
+        write("earlier");
+        let (refresh, ()) = tokio::join!(registry.refresh(), async {
+            gate.wait().await;
+            assert_eq!(
+                registry.get_manifest("shared").unwrap().description,
+                "original"
+            );
+            assert_eq!(
+                registry.load("shared").await.unwrap().instructions,
+                "original"
+            );
+            gate.wait().await;
+        });
+        refresh.unwrap();
+        assert_eq!(
+            registry.get_manifest("shared").unwrap().description,
+            "earlier"
+        );
+        assert_eq!(
+            registry.load("shared").await.unwrap().instructions,
+            "earlier"
+        );
     }
 
     #[tokio::test]
