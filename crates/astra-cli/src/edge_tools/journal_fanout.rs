@@ -1,6 +1,7 @@
 //! Local, disposable fanout lookup. Only locations survive indexing; keep one
 //! redacted group for paging. No task authority is reconstructed here.
 use super::{BgTaskOutputSnapshot, FanoutTaskOutputProjection, ToolExecutor, WorkUnitStatus};
+use astra_core::ErrorKind;
 use astra_runtime::orchestration::agent_tool::FanoutResultReadOptions;
 use astra_services::session_journal::{
     JournalEvent, JournalEventType, is_journal_content_marker,
@@ -9,10 +10,37 @@ use astra_services::session_journal::{
 use astra_text_utils::credential_redaction::{
     SafeOutputProjection, redact_credentials_for_display,
 };
+use astra_turn_core::orchestration::agent_result_wire::agent_tool_error_body;
 use astra_turn_core::orchestration_fanout_group::AgentFanoutSlotIdentity;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
+
+enum ReadError {
+    Identity,
+    Read(io::ErrorKind),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Read(error.kind())
+    }
+}
+
+impl ReadError {
+    fn render(self) -> String {
+        let (kind, message, retryable) = match self {
+            Self::Identity => (ErrorKind::ContractViolation, "Ambiguous or invalid fanout identity in session history".to_owned(), false),
+            Self::Read(io::ErrorKind::WouldBlock) => (ErrorKind::ToolUnavailable, "Session history changed during observation. Retry the same read; do not restart children.".to_owned(), true),
+            Self::Read(reason) => (ErrorKind::ToolUnavailable, format!("Cannot read session history ({reason}). No child was restarted."), !matches!(reason, io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput)),
+        };
+        let mut body = agent_tool_error_body(None, &message, Some(kind));
+        body["retryable"] = json!(retryable);
+        body.to_string()
+    }
+}
+
 use tokio_util::sync::CancellationToken;
 
 const MAX_SLOTS: usize = astra_tools::agent_tool_contract::AGENT_FANOUT_MAX_TARGET_COUNT as usize;
@@ -96,6 +124,17 @@ impl Index {
         if event.event_type == JournalEventType::AgentTerminated {
             latest(&mut self.terminal, child);
         } else if let Some(id) = meta["fanout_slot"]["group_id"].as_str() {
+            // Unrelated membership cannot affect a focused group except through
+            // a collision with one of its retained identities. Never index a
+            // partial history for a different group.
+            if self.focused && !self.groups.contains_key(id) {
+                for key in [run, agent, id] {
+                    if let Some(alias) = self.aliases.get_mut(key) {
+                        *alias = None;
+                    }
+                }
+                return;
+            }
             self.oversized_key |= run.len() + agent.len() + id.len() > 512;
             for alias in [run, agent, id] {
                 let known = self
@@ -120,21 +159,26 @@ impl Index {
         cursor: &mut ProjectionCursor,
         task: &str,
         alias: bool,
-    ) -> Option<&mut Group> {
+    ) -> Result<Option<&mut Group>, ReadError> {
         let id = if alias {
-            self.aliases.get(task)?.as_deref()?
+            let Some(known) = self.aliases.get(task) else {
+                return Ok(None);
+            };
+            known.as_deref().ok_or(ReadError::Identity)?
         } else {
             task
         };
-        let slots = self.groups.get(id)?;
+        let Some(slots) = self.groups.get(id) else {
+            return Ok(None);
+        };
         if slots.len() > MAX_SLOTS {
-            return None;
+            return Err(ReadError::Identity);
         }
         let mut positions = Vec::new();
         for (key, spawn) in slots {
             // An appended conflicting spawn must also invalidate a warm group.
-            if self.aliases.get(&key.0)?.as_deref() != Some(id) {
-                return None;
+            if self.aliases.get(&key.0).and_then(Option::as_deref) != Some(id) {
+                return Err(ReadError::Identity);
             }
             positions.push(*spawn);
             if let Some((_, terminal)) = self.terminal.get(key) {
@@ -149,9 +193,9 @@ impl Index {
             .as_ref()
             .is_some_and(|last| last.positions == positions)
         {
-            self.last = Some(self.materialize(cursor, id, positions)?);
+            self.last = self.materialize(cursor, id, positions)?;
         }
-        self.last.as_mut()
+        Ok(self.last.as_mut())
     }
 
     fn materialize(
@@ -159,27 +203,32 @@ impl Index {
         cursor: &mut ProjectionCursor,
         group_id: &str,
         positions: Vec<RecordPosition>,
-    ) -> Option<Group> {
+    ) -> Result<Option<Group>, ReadError> {
         let mut owner = None;
         let mut recovered = Vec::new();
         let mut observed = 0;
         let mut seen = HashSet::new();
         let mut runs = HashSet::new();
-        for (key, pos) in self.groups.get(group_id)? {
+        for (key, pos) in &self.groups[group_id] {
             let (run_id, agent_id) = key;
-            let metadata = cursor.read_record(*pos).ok()?.metadata?;
-            let identity = metadata.get("fanout_slot")?;
-            let slot: AgentFanoutSlotIdentity = serde_json::from_value(identity.clone()).ok()?;
+            let metadata = cursor
+                .read_record(*pos)?
+                .metadata
+                .ok_or(ReadError::Identity)?;
+            let identity = metadata.get("fanout_slot").ok_or(ReadError::Identity)?;
+            let slot: AgentFanoutSlotIdentity =
+                serde_json::from_value(identity.clone()).map_err(|_| ReadError::Identity)?;
             let slot = AgentFanoutSlotIdentity::new(
                 slot.group_id,
                 slot.target_count,
                 slot.slot_index,
                 slot.slot_id,
             )
-            .ok()?;
+            .map_err(|_| ReadError::Identity)?;
             let parent = metadata["parent_run_id"]
                 .as_str()
-                .filter(|id| !id.is_empty())?;
+                .filter(|id| !id.is_empty())
+                .ok_or(ReadError::Identity)?;
             let owner_key = (parent.to_owned(), slot.target_count);
             if owner
                 .replace(owner_key.clone())
@@ -187,14 +236,19 @@ impl Index {
                 || !seen.insert(slot.slot_index)
                 || !runs.insert(run_id)
             {
-                return None;
+                return Err(ReadError::Identity);
             }
             let terminal = match self.terminal.get(key) {
-                Some((_, pos)) => Some(cursor.read_record(*pos).ok()?.metadata?),
+                Some((_, pos)) => Some(
+                    cursor
+                        .read_record(*pos)?
+                        .metadata
+                        .ok_or(ReadError::Identity)?,
+                ),
                 None => None,
             };
             let status = match &terminal {
-                Some(meta) => meta["status"].as_str()?,
+                Some(meta) => meta["status"].as_str().ok_or(ReadError::Identity)?,
                 None => WorkUnitStatus::Unavailable.as_str(),
             };
             // Resumable observations are not delivery evidence, even when
@@ -207,9 +261,9 @@ impl Index {
                 }));
                 continue;
             }
-            let terminal = terminal.as_ref()?;
+            let terminal = terminal.as_ref().ok_or(ReadError::Identity)?;
             if !matches!(status, "completed" | "failed" | "cancelled" | "interrupted") {
-                return None;
+                return Err(ReadError::Identity);
             }
             observed += 1;
             let usable = |text: &&str| !text.trim().is_empty() && !is_journal_content_marker(text);
@@ -217,7 +271,10 @@ impl Index {
             let result = if let Some(text) = terminal["full_text"].as_str().filter(usable) {
                 Some(text)
             } else if let Some((_, pos)) = self.transcripts.get(key) {
-                transcript = cursor.read_record(*pos).ok()?.transcript_item?;
+                transcript = cursor
+                    .read_record(*pos)?
+                    .transcript_item
+                    .ok_or(ReadError::Identity)?;
                 transcript.message["content"].as_str().filter(usable)
             } else {
                 None
@@ -233,10 +290,10 @@ impl Index {
                 "result": result,
             }));
         }
-        let (_, target_count) = owner?;
+        let (_, target_count) = owner.ok_or(ReadError::Identity)?;
         recovered.sort_by_key(|slot| slot["slot_index"].as_u64());
         if observed == 0 {
-            return None;
+            return Ok(None);
         }
         let status = if observed < target_count {
             WorkUnitStatus::Unavailable
@@ -255,23 +312,22 @@ impl Index {
             "recovery": {
                 "source": "session_journal",
                 "runtime_binding_required": false,
-                "get_results_call": format!("agent_fanout(action='get_results', group_id='{group_id}')"),
+                "get_results_call": format!("agent_fanout(action='get_results', group_id={})", json!(group_id)),
                 "do_not_rerun_when_user_asks_for_results": true,
             },
             "observed_terminal_slots": observed,
             "hint": "Read-only session history, not a live control handle. Unavailable slots have no confirmed terminal result.",
         });
-        // Before any cursor or JSON escaping: a credential may straddle pages.
-        astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
-            &mut output,
-        );
-        Some(Group {
+        // Govern the complete historical group before any result or task-output
+        // window. Both routes share the same safety owner as live fanout.
+        let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut output);
+        Ok(Some(Group {
             positions,
             id: group_id.to_owned(),
             status,
             output,
             task_view: None,
-        })
+        }))
     }
 }
 
@@ -281,8 +337,32 @@ struct SessionIndex {
     index: Index,
 }
 
+struct SharedResultCache {
+    state: tokio::sync::Mutex<Option<(LocalJournalSource, SessionIndex)>>,
+    worker: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for SharedResultCache {
+    fn default() -> Self {
+        Self {
+            state: tokio::sync::Mutex::new(None),
+            worker: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-pub(super) struct ResultCache(Arc<tokio::sync::Mutex<Option<(LocalJournalSource, SessionIndex)>>>);
+pub(super) struct ResultCache(
+    Arc<SharedResultCache>,
+    #[cfg(test)] pub(super) Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
+);
+
+#[cfg(test)]
+impl ResultCache {
+    pub(super) async fn lock_for_test(&self) -> impl Drop + '_ {
+        self.0.state.lock().await
+    }
+}
 
 impl ToolExecutor {
     // Check access on every call, even when the last projection is warm.
@@ -291,8 +371,11 @@ impl ToolExecutor {
         task: String,
         alias: bool,
         render: impl FnOnce(&mut Group) -> T + Send + 'static,
-    ) -> Option<T> {
-        let session = self.active_session_id()?.trim().to_owned();
+    ) -> Result<Option<T>, ReadError> {
+        let Some(session) = self.active_session_id() else {
+            return Ok(None);
+        };
+        let session = session.trim().to_owned();
         if self.read_only_execution
             || self
                 .spawn_context
@@ -300,21 +383,40 @@ impl ToolExecutor {
                 .and_then(|ctx| ctx.spawner.current_session_id())
                 .is_some_and(|bound| bound != session)
         {
-            return None;
+            return Ok(None);
         }
-        let source = LocalJournalSource::new(&session).ok()?;
+        let source = LocalJournalSource::new(&session)?;
+        #[cfg(test)]
+        let on_record = self.journal_results.1.clone();
+        // Hold the permit until the blocking worker exits, even if its async
+        // observer times out. Otherwise retries can accumulate orphan workers.
+        let worker_permit = self
+            .journal_results
+            .0
+            .worker
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ReadError::Read(io::ErrorKind::Other))?;
         // Acquire before scheduling so concurrent readers don't occupy the
         // blocking pool while waiting for the first cold read.
-        let mut cache = self.journal_results.0.lock().await;
+        let mut cache = self.journal_results.0.state.lock().await;
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
         // Only the async observer holds the lock and publishes the finished index.
-        let mut state = cache
-            .take()
-            .filter(|(key, _)| *key == source)
-            .map(|(_, s)| s)
+        // Leave an empty, source-bound marker in the cache while scanning. If
+        // the observer is cancelled or any read fails, the invalid index is
+        // discarded but a previously observed journal is not forgotten.
+        let existing = cache.as_mut().filter(|(key, _)| *key == source);
+        let had_snapshot = existing.is_some();
+        let mut state = existing
+            .map(|(_, state)| std::mem::take(state))
             .unwrap_or_default();
+        if !had_snapshot {
+            *cache = None;
+        }
         let (result, next) = tokio::task::spawn_blocking(move || {
+            let _worker_permit = worker_permit;
             let covered = if alias {
                 state.index.aliases.contains_key(&task)
             } else {
@@ -325,26 +427,40 @@ impl ToolExecutor {
             }
             loop {
                 let previous_spawns = state.index.spawns;
-                source
-                    .refresh(
-                        &mut state.cursor,
-                        &mut state.index,
-                        &cancel,
-                        |ty| {
-                            matches!(
-                                ty,
-                                JournalEventType::AgentSpawned
-                                    | JournalEventType::AgentTerminated
-                                    | JournalEventType::TranscriptItem
-                            )
-                        },
-                        |index, pos, event| {
-                            if event.session_id.as_deref() == Some(&session) {
-                                index.insert(pos, event);
-                            }
-                        },
-                    )
-                    .ok()?;
+                let scan = source.refresh(
+                    &mut state.cursor,
+                    &mut state.index,
+                    &cancel,
+                    |ty| {
+                        matches!(
+                            ty,
+                            JournalEventType::AgentSpawned
+                                | JournalEventType::AgentTerminated
+                                | JournalEventType::TranscriptItem
+                        )
+                    },
+                    |index, pos, event| {
+                        #[cfg(test)]
+                        if let Some(hook) = on_record.get() {
+                            hook();
+                        }
+                        if event.session_id.as_deref() == Some(&session) {
+                            index.insert(pos, event);
+                        }
+                    },
+                );
+                match scan {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && !had_snapshot => {
+                        return Ok((Ok(None), None));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok((
+                            Err(ReadError::Read(io::ErrorKind::WouldBlock)),
+                            Some((source, state)),
+                        ));
+                    }
+                    other => other?,
+                }
                 if !state.index.focused || state.index.spawns == previous_spawns {
                     break;
                 }
@@ -352,19 +468,29 @@ impl ToolExecutor {
                 state = SessionIndex::default();
             }
             if cancel.is_cancelled() {
-                return None;
+                return Err(ReadError::Read(io::ErrorKind::Interrupted));
             }
             let index = &mut state.index;
-            let result = index.lookup(&mut state.cursor, &task, alias).map(render);
-            source.validate(&state.cursor).ok()?;
+            let group = index.lookup(&mut state.cursor, &task, alias);
+            if let Err(error) = source.validate(&state.cursor) {
+                // Keep only the fact that this session previously had a journal;
+                // never reuse the invalid snapshot after a failed validation.
+                return Ok((Err(error.into()), Some((source, SessionIndex::default()))));
+            }
+            let result = match group {
+                Ok(group) => group.map(render),
+                Err(error) => {
+                    return Ok((Err(error), Some((source, SessionIndex::default()))));
+                }
+            };
             if index.oversized_key {
-                return Some((result, None));
+                return Ok((Ok(result), Some((source, SessionIndex::default()))));
             }
             if index.spawns + index.aliases.len() + index.terminal.len() + index.transcripts.len()
                 > 8192
             {
                 let Some(id) = index.last.as_ref().map(|g| g.id.clone()) else {
-                    return Some((result, None));
+                    return Ok((Ok(result), Some((source, SessionIndex::default()))));
                 };
                 index.focus(&id);
             }
@@ -376,10 +502,10 @@ impl ToolExecutor {
             }) {
                 index.last = None;
             }
-            Some((result, Some((source, state))))
+            Ok((Ok(result), Some((source, state))))
         })
         .await
-        .ok()??;
+        .map_err(|_| ReadError::Read(io::ErrorKind::Other))??;
         *cache = next;
         result
     }
@@ -402,9 +528,19 @@ impl ToolExecutor {
                 }
             }
             out["recovered_slots"] = Value::Array(slots);
-            out.to_string()
+            let page = out.to_string();
+            if page.len() > 65_536 {
+                return agent_tool_error_body(
+                    None,
+                    "Fanout page metadata exceeds the delivery limit",
+                    Some(ErrorKind::ResourceLimit),
+                )
+                .to_string();
+            }
+            page
         })
         .await
+        .unwrap_or_else(|error| Some(error.render()))
     }
 
     pub(super) async fn journal_fanout_task_output_snapshot(
@@ -412,7 +548,7 @@ impl ToolExecutor {
         task_id: &str,
         offset: u64,
         max_bytes: usize,
-    ) -> Option<FanoutTaskOutputProjection> {
+    ) -> Result<Option<FanoutTaskOutputProjection>, String> {
         self.read_journal_group(task_id.to_owned(), true, move |group| {
             let view = group.task_view.get_or_insert_with(|| {
                 SafeOutputProjection::new(
@@ -439,5 +575,6 @@ impl ToolExecutor {
             }
         })
         .await
+        .map_err(ReadError::render)
     }
 }

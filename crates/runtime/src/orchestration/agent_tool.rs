@@ -34,9 +34,10 @@ use astra_tools::agent_tool_contract::{
 use astra_turn_core::orchestration::agent_result_wire::{
     CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_normal_result_available,
     agent_tool_result_needs_recovery, agent_tool_structured_result_class, decode_agent_tool_result,
-    fanout_slot_status_is_recoverable_issue, render_agent_tool_admission_error,
-    render_agent_tool_admission_error_with_kind, render_agent_tool_error,
-    render_unknown_agent_result, render_wait_for_agent_status, render_wait_timeout_outcome,
+    fanout_slot_status_is_recoverable_issue, project_wait_for_agent_status,
+    render_agent_tool_admission_error, render_agent_tool_admission_error_with_kind,
+    render_agent_tool_error, render_unknown_agent_result, render_wait_for_agent_status,
+    render_wait_timeout_outcome,
 };
 use astra_turn_core::orchestration_fanout_group::{
     AgentFanoutGroupProjection, AgentFanoutSlot, AgentFanoutSlotStatus,
@@ -61,9 +62,8 @@ const MAX_AGENT_ID_BYTES: usize = 256;
 /// through the owning tool call, so this short grace period only closes races
 /// with detached children that are already finishing.
 const AGENT_RESULT_OBSERVE_GRACE: Duration = Duration::from_secs(1);
-/// Total aggregate byte limit for the combined `results[]` array in
-/// `get_results`/start-that-completed. If exceeded, per-slot limits
-/// are proportionally reduced until the total fits.
+/// Maximum serialized response bytes for live `get_results` and terminal start.
+/// This includes the complete pretty-printed envelope and escaped slot results.
 pub(crate) const MAX_FANOUT_AGGREGATE_BYTES: usize = 60_000;
 pub(crate) const MAX_FANOUT_TARGET_COUNT: usize = AGENT_FANOUT_MAX_TARGET_COUNT as usize;
 /// A failed child admission must not turn one fanout slot into an unbounded
@@ -332,6 +332,10 @@ fn parsed_agent_output_or_bounded_error(rendered: String) -> Value {
     let mut value = match serde_json::from_str::<Value>(&rendered) {
         Ok(value) => value,
         Err(_) => {
+            // Govern the complete error before truncation: dangerous text can
+            // straddle the limit just as it can straddle a result page.
+            let rendered =
+                astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&rendered).content;
             let bytes = rendered.len();
             let bounded = truncate_str_at_char_boundary(&rendered, MAX_FANOUT_SPAWN_ERROR_BYTES);
             return json!({
@@ -342,6 +346,9 @@ fn parsed_agent_output_or_bounded_error(rendered: String) -> Value {
             });
         }
     };
+    // Window the fully governed child result, never fragments on which prompt
+    // injection or credential patterns could be split across pages.
+    let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut value);
     let Some(object) = value.as_object_mut() else {
         return value;
     };
@@ -973,7 +980,14 @@ pub async fn handle_agent_fanout_tool_with_recovery(
     match action {
         AgentFanoutAction::Start => handle_agent_fanout_start_action(args, ctx).await,
         AgentFanoutAction::GetResults => {
-            handle_agent_fanout_get_results_action(args, ctx, recover).await
+            let rendered = handle_agent_fanout_get_results_action(args, ctx, recover).await;
+            if ctx.is_some() && rendered.len() > MAX_FANOUT_AGGREGATE_BYTES {
+                bounded_fanout_error(
+                    "Fanout result metadata exceeds its bounded presentation budget",
+                )
+            } else {
+                rendered
+            }
         }
         AgentFanoutAction::StopSlot => handle_agent_fanout_stop_slot_action(args, ctx).await,
         AgentFanoutAction::StopGroup => handle_agent_fanout_stop_group_action(args, ctx).await,
@@ -1956,11 +1970,20 @@ impl FanoutResultReadOptions {
         slots: &[Value],
     ) -> Result<Vec<Value>, String> {
         let mut page = Vec::new();
-        let budget = if self.slot_index.is_none() {
-            MAX_FANOUT_AGGREGATE_BYTES / slots.len().max(1)
-        } else {
-            usize::MAX
+        let over_budget = || {
+            render_agent_tool_error(
+                None,
+                "Fanout result metadata exceeds its bounded presentation budget",
+            )
         };
+        // Reserve both brackets and all commas, even for an explicit slot. A
+        // raw byte window is not a wire limit: JSON escapes can expand it 6x.
+        let count = self.slot_index.map_or(slots.len().max(1), |_| 1);
+        let budget = (MAX_FANOUT_AGGREGATE_BYTES - 1).saturating_sub(count) / count;
+        if budget < FANOUT_RESULT_MIN_BYTES || group_id.len() > MAX_FANOUT_AGGREGATE_BYTES {
+            return Err(over_budget());
+        }
+        let mut scratch = vec![0_u8; budget];
         for slot in slots {
             let Some(index) = slot["slot_index"].as_u64() else {
                 return Err(render_agent_tool_error(
@@ -1974,34 +1997,40 @@ impl FanoutResultReadOptions {
             {
                 continue;
             }
+            if self.slot_index.is_some() && !page.is_empty() {
+                return Err(render_agent_tool_error(
+                    None,
+                    "Duplicate recovered slot identity",
+                ));
+            }
             let Some(text) = slot["result"].as_str() else {
+                serde_json::to_writer(&mut scratch[..], slot).map_err(|_| over_budget())?;
                 page.push(slot.clone());
                 continue;
             };
-            // Clone only metadata, never the full cached body for a small page.
-            let mut row = Value::Object(
-                slot.as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(key, _)| key.as_str() != "result")
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect(),
-            );
+            // Check metadata before cloning potentially large journal IDs. Never
+            // copy the full cached body just to return a small window.
+            let mut row = json!({});
+            let mut remaining = &mut scratch[..];
+            for (key, value) in slot.as_object().unwrap() {
+                if key != "result" {
+                    serde_json::to_writer(&mut remaining, &(key, value))
+                        .map_err(|_| over_budget())?;
+                    row[key] = value.clone();
+                }
+            }
             let mut limit = self.max_bytes.min(budget);
             loop {
                 let window = fanout_text_window(text, group_id, index as usize, self.offset, limit);
                 let shorter = ((window.end - window.start) / 2).max(FANOUT_RESULT_MIN_BYTES);
                 row["result"] = json!(&text[window.start..window.end]);
                 window.insert_into(&mut row);
-                if self.slot_index.is_some() || row.to_string().len() <= budget {
+                if serde_json::to_writer(&mut scratch[..], &row).is_ok() {
                     page.push(row);
                     break;
                 }
                 if shorter >= limit {
-                    return Err(render_agent_tool_error(
-                        None,
-                        "Fanout result metadata exceeds its bounded presentation budget",
-                    ));
+                    return Err(over_budget());
                 }
                 limit = shorter;
             }
@@ -2045,6 +2074,18 @@ impl FanoutResultReadOptions {
     }
 }
 
+fn bounded_fanout_error(message: &str) -> String {
+    let error = render_agent_tool_error(None, message);
+    if error.len() <= MAX_FANOUT_AGGREGATE_BYTES {
+        error
+    } else {
+        render_agent_tool_error(
+            None,
+            "Fanout result metadata exceeds its bounded presentation budget",
+        )
+    }
+}
+
 async fn render_agent_fanout_results(
     ctx: &AgentToolContext,
     group_id: &str,
@@ -2071,10 +2112,10 @@ async fn render_agent_fanout_results(
             return recover(group_id.to_owned(), read_options)
                 .await
                 .unwrap_or_else(|| {
-                    render_agent_tool_error(None, &format!("Unknown fanout group_id: {group_id}"))
+                    bounded_fanout_error(&format!("Unknown fanout group_id: {group_id}"))
                 });
         }
-        Err(reason) => return render_agent_tool_error(None, reason),
+        Err(reason) => return bounded_fanout_error(reason),
     };
     let owner_run_id = owner.parent_run_id();
     if read_options.is_default()
@@ -2082,6 +2123,7 @@ async fn render_agent_fanout_results(
             .spawner
             .cached_terminal_fanout_result(owner_run_id, group_id)
             .await
+        && cached.len() <= MAX_FANOUT_AGGREGATE_BYTES
     {
         return cached;
     }
@@ -2140,7 +2182,13 @@ async fn render_agent_fanout_results(
         // record yet. Do not spend the result-observation grace waiting for a
         // state that is intentionally in handoff; render the typed terminal
         // slot now and let the detached owner publish the archive afterward.
-        if slot.status.is_terminal() && ctx.spawner.get_agent_state_any(agent_id).await.is_none() {
+        if slot.status.is_terminal()
+            && ctx
+                .spawner
+                .retained_child_result(&ctx.run_id, agent_id)
+                .is_none()
+            && ctx.spawner.get_agent_state_any(agent_id).await.is_none()
+        {
             results.push(json!({
                 "slot_index": slot.slot_index,
                 "id": &slot.slot_id,
@@ -2177,13 +2225,28 @@ async fn render_agent_fanout_results(
             let normal_result_available = agent_tool_normal_result_available(&value);
             let needs_recovery = agent_tool_result_needs_recovery(&value);
             let usable_partial = fanout_result_has_usable_partial(&value);
-            let window = window_fanout_agent_result(
+            // Retain the original body so a wire-budget reduction can re-window
+            // from the caller's offset, rather than paging an already cut page.
+            let (window, result_text) = match window_fanout_agent_result(
                 &mut value,
                 &group_id,
                 slot_index,
                 read_options.offset,
                 read_options.max_bytes,
-            );
+            ) {
+                Some((window, text)) => (Some(window), Some(text)),
+                None => (None, None),
+            };
+            if window.is_some()
+                && matches!(
+                    decode_agent_tool_result(&value),
+                    Some(DecodedAgentToolResult::ChildResult(_))
+                )
+            {
+                // This is a fact about the complete child result, not the
+                // possibly empty body in this particular presentation window.
+                value["normal_result_available"] = json!(normal_result_available);
+            }
             // The group envelope below is authoritative for fanout state.
             // `agent.get_result` also attaches a full fanout summary to every
             // child, which made a three-slot read repeat the same slot table
@@ -2226,6 +2289,7 @@ async fn render_agent_fanout_results(
                 normal_result_available,
                 needs_recovery,
                 usable_partial,
+                result_text,
             )
         }));
     }
@@ -2242,80 +2306,38 @@ async fn render_agent_fanout_results(
         })
         .count();
     let mut normal_results_available = 0;
-    // Retain only the bounded view and its original execution facts.
-    for (item, normal, incomplete, partial) in join_all(futs).await {
+    let mut result_sources = Vec::new();
+    for (item, normal, incomplete, partial, text) in join_all(futs).await {
         incomplete_result_count += usize::from(incomplete);
         usable_partial_count += usize::from(partial);
         normal_results_available += usize::from(normal);
+        if let Some(text) = text {
+            let index = item["slot_index"].as_u64().expect("slot index") as usize;
+            result_sources.push((index, text));
+        }
         results.push(item);
     }
     // Restore slot-index order.
     results.sort_by_key(|v| v.get("slot_index").and_then(Value::as_u64).unwrap_or(0));
 
-    // Enforce total aggregate byte budget: if the combined results exceed
-    // MAX_FANOUT_AGGREGATE_BYTES, re-truncate per-slot proportionally.
-    let serialized_total: usize = results.iter().map(|v| v.to_string().len()).sum();
-    // Aggregate previews may divide a fixed prompt budget across slots. An
-    // explicit slot window already has exactly one pagination owner and must
-    // never be re-windowed here: doing so can reset its cursor to zero and
-    // return the same page forever.
-    if read_options.slot_index.is_none()
-        && serialized_total > MAX_FANOUT_AGGREGATE_BYTES
-        && !results.is_empty()
-    {
-        let per_slot_budget = MAX_FANOUT_AGGREGATE_BYTES / results.len();
-        for item in &mut results {
-            let slot_index = item.get("slot_index").and_then(Value::as_u64).unwrap_or(0);
-            let envelope_bytes = item.to_string().len().saturating_sub(
-                item.get("result")
-                    .and_then(|child| child.get("result"))
-                    .map(|text| text.to_string().len())
-                    .unwrap_or(0),
-            );
-            let needs_preview = item.to_string().len() > per_slot_budget;
-            if let Some(result_obj) = item.get_mut("result") {
-                if needs_preview {
-                    // Window the content, not its envelope: ownership and
-                    // result classification must survive presentation limits.
-                    let _ = window_fanout_agent_result(
-                        result_obj,
-                        group_id,
-                        slot_index as usize,
-                        0,
-                        per_slot_budget.saturating_sub(envelope_bytes).max(4),
-                    );
-                    item["result_truncated"] = json!(true);
-                    item["result_start_offset"] = json!(0);
-                    // This is an aggregate preview, not a consumed bounded
-                    // slot window. Its typed continuation begins at byte 0.
-                    item["result_end_offset"] = json!(0);
-                    item["next_call"] = json!(format!(
-                        "agent_fanout(action='get_results', group_id='{group_id}', slot_index={slot_index}, offset=0, max_bytes={FANOUT_RESULT_MAX_BYTES})"
-                    ));
-                }
-            }
-            let excess = item.to_string().len().saturating_sub(per_slot_budget);
-            if excess > 0 {
-                if let Some(child) = item.get_mut("result") {
-                    if let Some(text) = child.get("result").and_then(Value::as_str) {
-                        let minimum = text.chars().next().map(char::len_utf8).unwrap_or(0);
-                        let budget = text.len().saturating_sub(excess).max(minimum);
-                        let _ = window_fanout_agent_result(
-                            child,
-                            group_id,
-                            slot_index as usize,
-                            0,
-                            budget,
-                        );
-                    }
-                }
-                if item.to_string().len() > per_slot_budget {
-                    return render_agent_tool_error(
-                        None,
-                        "Fanout result metadata exceeds its bounded presentation budget",
-                    );
-                }
-            }
+    // A slot page limits delivery, not the group's execution facts. Observe the
+    // other slots without collecting them or retaining their full bodies.
+    let group = ctx
+        .spawner
+        .fanout_group_for_parent_run_and_id(owner_run_id, group_id)
+        .await
+        .unwrap_or(group);
+    if let Some(selected) = read_options.slot_index {
+        for slot in group
+            .slots
+            .iter()
+            .filter(|slot| slot.slot_index != selected)
+        {
+            let (normal, incomplete, partial) =
+                fanout_unselected_slot_result_facts(ctx, slot).await;
+            normal_results_available += usize::from(normal);
+            incomplete_result_count += usize::from(incomplete);
+            usable_partial_count += usize::from(partial);
         }
     }
 
@@ -2328,6 +2350,7 @@ async fn render_agent_fanout_results(
     // Execution availability precedes paging. Delivery describes the final wire
     // windows, including previews shortened by the aggregate budget.
     let all_slots_delivered = normal_results_available == summary.target_count
+        && results.len() == summary.target_count
         && results.iter().all(|item| item["result_truncated"] == false);
     let slots_without_normal_result = summary
         .target_count
@@ -2373,7 +2396,7 @@ async fn render_agent_fanout_results(
         "delivery_contract": "Results are bounded for prompt safety. Use results[].next_call, or agent_fanout(action='get_results', group_id=..., slot_index=N, offset=BYTE_OFFSET, max_bytes=BYTES), to read additional slot output. Do not search for or copy physical filesystem paths or runtime-owned tool-result artifacts.",
         "recovery": {
             "result_ref": format!("agent_fanout:{group_id}"),
-            "get_results_call": format!("agent_fanout(action='get_results', group_id='{group_id}')"),
+            "get_results_call": format!("agent_fanout(action='get_results', group_id={})", json!(group_id)),
             "active_task_list_empty_does_not_mean_results_missing": true,
             "do_not_rerun_when_user_asks_for_results": true,
         },
@@ -2441,7 +2464,44 @@ async fn render_agent_fanout_results(
             ),
         );
     }
-    let rendered = serde_json::to_string_pretty(&response).unwrap_or_else(|_| response.to_string());
+    // Measure the actual wire representation, including escaping, formatting,
+    // group metadata, and array framing. Reductions always start at the caller's
+    // original offset and refer to the complete child result, not a preview.
+    let rendered = loop {
+        let rendered =
+            serde_json::to_string_pretty(&response).unwrap_or_else(|_| response.to_string());
+        if rendered.len() <= MAX_FANOUT_AGGREGATE_BYTES {
+            break rendered;
+        }
+        let mut shortened = false;
+        let items = response["results"].as_array_mut().expect("results array");
+        for (index, text) in &result_sources {
+            let Some(item) = items.iter_mut().find(|item| item["slot_index"] == *index) else {
+                continue;
+            };
+            let start = item["result_start_offset"].as_u64().unwrap_or(0) as usize;
+            let end = item["result_end_offset"].as_u64().unwrap_or(0) as usize;
+            let length = end.saturating_sub(start);
+            if length <= FANOUT_RESULT_MIN_BYTES {
+                continue;
+            }
+            let limit = (length / 2).max(FANOUT_RESULT_MIN_BYTES);
+            let window = fanout_text_window(text, group_id, *index, read_options.offset, limit);
+            if window.end >= end {
+                continue;
+            }
+            item["result"]["result"] = json!(&text[window.start..window.end]);
+            window.insert_into(item);
+            shortened = true;
+        }
+        if !shortened {
+            return render_agent_tool_error(
+                None,
+                "Fanout result metadata exceeds its bounded presentation budget",
+            );
+        }
+        response["provenance"]["all_slots_delivered"] = json!(false);
+    };
     if read_options.is_default() && updated.is_terminal() && incomplete_result_count == 0 {
         ctx.spawner
             .cache_terminal_fanout_result(
@@ -2923,6 +2983,53 @@ fn fanout_result_item_has_terminal_incomplete(item: &Value) -> bool {
             .is_some_and(agent_tool_result_needs_recovery)
 }
 
+/// Summarize an unselected slot without marking it collected or copying its
+/// result into the response. The shared projection still owns classification;
+/// a short stand-in represents only whether the original body is nonblank.
+async fn fanout_unselected_slot_result_facts(
+    ctx: &AgentToolContext,
+    slot: &AgentFanoutSlot,
+) -> (bool, bool, bool) {
+    let Some(agent_id) = slot.agent_id.as_deref() else {
+        return (
+            false,
+            fanout_slot_status_is_recoverable_issue(slot.status.as_str()),
+            false,
+        );
+    };
+    if agent_id.trim().is_empty() || agent_id.len() > MAX_AGENT_ID_BYTES {
+        return (false, true, false);
+    }
+    let retained = ctx.spawner.retained_child_result(&ctx.run_id, agent_id);
+    let state = if retained.is_none() {
+        ctx.spawner.get_agent_state_any(agent_id).await
+    } else {
+        None
+    };
+    let Some(status) = retained
+        .as_deref()
+        .map(|child| &child.status)
+        .or_else(|| state.as_ref().map(|state| &state.status))
+    else {
+        return (false, true, false);
+    };
+    let has_text = match status {
+        AgentStatus::Completed { result, .. } => !result.trim().is_empty(),
+        AgentStatus::Interrupted { partial_result, .. }
+        | AgentStatus::Failed { partial_result, .. }
+        | AgentStatus::Cancelled { partial_result, .. } => !partial_result.trim().is_empty(),
+        _ => false,
+    };
+    let mut value =
+        project_wait_for_agent_status(agent_id, status, Some(if has_text { "x" } else { "" }));
+    value["result_family"] = json!(AgentToolResultFamily::ChildResult);
+    (
+        agent_tool_normal_result_available(&value),
+        agent_tool_result_needs_recovery(&value),
+        fanout_result_has_usable_partial(&value),
+    )
+}
+
 fn fanout_result_has_usable_partial(result: &Value) -> bool {
     matches!(
         decode_agent_tool_result(result),
@@ -3286,6 +3393,8 @@ impl FanoutResultWindow {
         item["result_truncated"] = json!(self.truncated);
         if let Some(next_call) = self.next_call {
             item["next_call"] = json!(next_call);
+        } else if let Some(object) = item.as_object_mut() {
+            object.remove("next_call");
         }
     }
 }
@@ -3316,18 +3425,15 @@ fn window_fanout_agent_result(
     slot_index: usize,
     offset: usize,
     max_bytes: usize,
-) -> Option<FanoutResultWindow> {
-    let result = value.get("result")?;
-    let result_was_string = result.is_string();
+) -> Option<(FanoutResultWindow, String)> {
+    let result = value.get_mut("result")?.take();
     let result_text = match result {
-        Value::String(text) => text.clone(),
-        structured => serde_json::to_string(structured).ok()?,
+        Value::String(text) => text,
+        structured => serde_json::to_string(&structured).ok()?,
     };
     let window = fanout_text_window(&result_text, group_id, slot_index, offset, max_bytes);
-    if window.truncated || !result_was_string {
-        value["result"] = json!(&result_text[window.start..window.end]);
-    }
-    Some(window)
+    value["result"] = json!(&result_text[window.start..window.end]);
+    Some((window, result_text))
 }
 
 fn fanout_text_window(
@@ -3347,7 +3453,8 @@ fn fanout_text_window(
     let truncated = start > 0 || end < total_bytes;
     let next_call = if end < total_bytes {
         Some(format!(
-            "agent_fanout(action='get_results', group_id='{group_id}', slot_index={slot_index}, offset={end}, max_bytes={max_bytes})"
+            "agent_fanout(action='get_results', group_id={}, slot_index={slot_index}, offset={end}, max_bytes={max_bytes})",
+            json!(group_id)
         ))
     } else {
         None
@@ -4589,6 +4696,51 @@ pub(crate) mod tests {
                 finish_reason: "normal".into(),
                 cancellation_origin: CancellationOrigin::Unverified,
                 output: Some(self.output.clone()),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+                turns_completed: 0,
+                permission_summary: None,
+                permission_requests: 0,
+                permission_requests_approved: 0,
+                tools_blocked: 0,
+            })
+        }
+    }
+
+    struct MixedFanoutOutputExecutor;
+
+    #[async_trait::async_trait]
+    impl SpawnAgentExecutor for MixedFanoutOutputExecutor {
+        async fn cancel_spawned_run_durably(
+            &self,
+            run: &str,
+            binding: Option<&str>,
+            user: Option<&str>,
+            reason: &str,
+            origin: crate::orchestration::CancellationOrigin,
+        ) -> Result<crate::orchestration::SpawnRunCancellationDurability, String> {
+            let _ = (run, binding, user, reason, origin);
+            Ok(crate::orchestration::SpawnRunCancellationDurability::LocalExecution)
+        }
+
+        async fn execute(&self, config: SpawnRunConfig) -> Result<SpawnRunResult, String> {
+            let (status, finish_reason, output) = match config.description.as_str() {
+                "normal" => ("completed", "normal", "normal evidence"),
+                "partial" => ("interrupted", "budget_exhausted", "partial evidence"),
+                "empty" => ("completed", "normal", ""),
+                _ => panic!("unexpected test slot"),
+            };
+            Ok(SpawnRunResult {
+                agent_id: config.agent_id,
+                run_id: config.run_id,
+                committed_frontier: None,
+                applied_user_intents: Vec::new(),
+                status: status.into(),
+                finish_reason: finish_reason.into(),
+                cancellation_origin: CancellationOrigin::Unverified,
+                output: Some(output.into()),
                 error: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
@@ -7739,12 +7891,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recovered_slots_bound_escaped_pages_and_resume_by_body_bytes() {
+        let text = "🔥\0\0\"\\\n".repeat(10_000);
+        let slots = [
+            json!({"slot_index": 2, "agent_id": "a".repeat(4096), "result": text}),
+            json!({"slot_index": 7, "status": "waiting", "result": null}),
+        ];
+        let mut options = FanoutResultReadOptions {
+            max_bytes: FANOUT_RESULT_MAX_BYTES,
+            ..Default::default()
+        };
+        let mut recovered = String::new();
+        loop {
+            let page = options.window_recovered_slots("history", &slots).unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_FANOUT_AGGREGATE_BYTES);
+            if options.slot_index.is_none() {
+                assert_eq!(page[1], slots[1]);
+            } else {
+                assert_eq!(page.len(), 1);
+            }
+            let row = &page[0];
+            assert_eq!(row["result_bytes"], text.len());
+            assert_eq!(row["result_start_offset"], recovered.len());
+            let body = row["result"].as_str().unwrap();
+            assert!(!body.is_empty());
+            recovered.push_str(body);
+            assert_eq!(row["result_end_offset"], recovered.len());
+            if recovered.len() == text.len() {
+                assert!(row.get("next_call").is_none());
+                break;
+            }
+            let call = row["next_call"].as_str().unwrap();
+            assert!(call.contains(&format!("slot_index=2, offset={},", recovered.len())));
+            options.slot_index = Some(2);
+            options.offset = recovered.len();
+        }
+        assert_eq!(recovered, text);
+    }
+
+    #[test]
+    fn recovered_slots_include_array_framing_in_the_wire_budget() {
+        let mut slot = json!({"slot_index": 0, "id": "", "result": null});
+        let options = FanoutResultReadOptions::default();
+        let room = MAX_FANOUT_AGGREGATE_BYTES - slot.to_string().len() - 2;
+        slot["id"] = json!("a".repeat(room));
+        let page = options
+            .window_recovered_slots("history", std::slice::from_ref(&slot))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&page).unwrap().len(),
+            MAX_FANOUT_AGGREGATE_BYTES
+        );
+        slot["id"] = json!("a".repeat(room + 1));
+        assert!(options.window_recovered_slots("history", &[slot]).is_err());
+    }
+
+    #[test]
+    fn recovered_slots_reject_oversized_metadata_with_or_without_text() {
+        for slot_index in [None, Some(0)] {
+            let options = FanoutResultReadOptions {
+                slot_index,
+                ..Default::default()
+            };
+            for result in [Value::Null, json!("short")] {
+                let slot = json!({"slot_index": 0, "id": "\0".repeat(12_000), "result": result});
+                let error = options
+                    .window_recovered_slots("history", &[slot])
+                    .unwrap_err();
+                assert!(error.contains("bounded presentation budget"));
+                assert!(error.len() < 1024);
+            }
+        }
+    }
+
+    #[test]
     fn structured_fanout_results_receive_typed_byte_windows() {
         let original = json!({"status":"completed","details":{"finding":"value"}});
         let serialized = serde_json::to_string(&original).unwrap();
         let mut value = json!({"result": original});
 
-        let window = window_fanout_agent_result(&mut value, "group-structured", 0, 0, 8)
+        let (window, _) = window_fanout_agent_result(&mut value, "group-structured", 0, 0, 8)
             .expect("structured results must use the same bounded byte protocol");
 
         assert_eq!(window.start, 0);
@@ -7764,7 +7990,7 @@ pub(crate) mod tests {
     fn fanout_result_windows_advance_across_multibyte_boundaries() {
         let mut value = json!({"result": "🔥next"});
 
-        let first = window_fanout_agent_result(&mut value, "group-unicode", 0, 0, 4)
+        let (first, _) = window_fanout_agent_result(&mut value, "group-unicode", 0, 0, 4)
             .expect("a minimum-sized window must contain one Unicode scalar");
         assert_eq!(first.start, 0);
         assert_eq!(first.end, 4);
@@ -7777,7 +8003,7 @@ pub(crate) mod tests {
         );
 
         let mut value = json!({"result": "🔥next"});
-        let inside_scalar = window_fanout_agent_result(&mut value, "group-unicode", 0, 1, 4)
+        let (inside_scalar, _) = window_fanout_agent_result(&mut value, "group-unicode", 0, 1, 4)
             .expect("an unaligned caller offset must advance, never rewind");
         assert_eq!(inside_scalar.start, 4);
         assert!(inside_scalar.end > inside_scalar.start);
@@ -7820,9 +8046,313 @@ pub(crate) mod tests {
                     "{value}"
                 );
                 assert_eq!(agent_fanout_results_delivered(&value), expected, "{value}");
+                assert_eq!(
+                    value["provenance"]["normal_results_available"],
+                    target_count
+                );
+                assert_eq!(value["provenance"]["slots_without_normal_result"], 0);
+                assert_eq!(
+                    value["provenance"]["observed_terminal_incomplete_results"],
+                    0
+                );
+                assert_eq!(value["work_unit_observation"]["status"], "completed");
                 assert_eq!(value["work_unit_observation"]["mode"], "historical");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fanout_slot_pages_preserve_group_facts_without_collecting_siblings() {
+        use astra_turn_core::orchestration::agent_result_wire::agent_fanout_structured_result_class;
+
+        let spawner = test_spawner(Arc::new(MixedFanoutOutputExecutor));
+        let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+        let start = handle_agent_fanout_tool(
+            &json!({
+                "action": "start", "group_id": "mixed-pages", "target_count": 3,
+                "slots": [
+                    {"description": "normal", "prompt": "Return evidence"},
+                    {"description": "partial", "prompt": "Return partial evidence"},
+                    {"description": "empty", "prompt": "Return no evidence"}
+                ]
+            }),
+            Some(&ctx),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&start).unwrap()["status"],
+            "started"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if ctx
+                    .spawner
+                    .fanout_group_for_parent_run_and_id(&ctx.run_id, "mixed-pages")
+                    .await
+                    .is_some_and(|group| group.is_terminal())
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all test children must reach terminal state");
+
+        for slot_index in 0..3 {
+            let raw = handle_agent_fanout_tool(
+                &json!({"action":"get_results", "group_id":"mixed-pages",
+                    "slot_index":slot_index, "max_bytes":4}),
+                Some(&ctx),
+            )
+            .await;
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(page["results"].as_array().unwrap().len(), 1);
+            assert_eq!(page["results"][0]["slot_index"], slot_index);
+            assert_eq!(
+                page["results"][0]["result"]["normal_result_available"],
+                slot_index == 0
+            );
+            assert_eq!(page["status"], "completed_with_issues");
+            assert_eq!(
+                page["work_unit_observation"]["status"],
+                "completed_with_issues"
+            );
+            assert_eq!(page["provenance"]["normal_results_available"], 1);
+            assert_eq!(page["provenance"]["slots_without_normal_result"], 2);
+            assert_eq!(page["incomplete_results"], 2);
+            assert_eq!(
+                page["provenance"]["observed_terminal_incomplete_results"],
+                2
+            );
+            assert_eq!(page["usable_partial_results"], 1);
+            assert_eq!(page["provenance"]["all_slots_delivered"], false);
+            assert_eq!(
+                agent_fanout_structured_result_class(&page),
+                Some("fanout_incomplete")
+            );
+            if slot_index == 0 {
+                let group = ctx
+                    .spawner
+                    .fanout_group_for_parent_run_and_id(&ctx.run_id, "mixed-pages")
+                    .await
+                    .unwrap();
+                assert!(group.slots[0].result_collected);
+                assert!(!group.slots[1].result_collected);
+                assert!(!group.slots[2].result_collected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_page_work_status_uses_unselected_retained_result() {
+        use crate::orchestration::spawner::DirectChildCompletion;
+        use astra_turn_core::orchestration::agent_result_wire::agent_fanout_structured_result_class;
+
+        let spawner = test_spawner(Arc::new(FixedOutputExecutor {
+            output: "complete evidence".into(),
+        }));
+        let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+        let start = handle_agent_fanout_tool(
+            &json!({"action":"start", "group_id":"corrected-pages", "target_count":2,
+            "slots":[
+                {"description":"first", "prompt":"Return evidence"},
+                {"description":"second", "prompt":"Return evidence"}
+            ]}),
+            Some(&ctx),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&start).unwrap()["status"],
+            "started"
+        );
+        let group = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(group) = ctx
+                    .spawner
+                    .fanout_group_for_parent_run_and_id(&ctx.run_id, "corrected-pages")
+                    .await
+                    && group.is_terminal()
+                {
+                    break group;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both test children must reach terminal state");
+        assert_eq!(group.summary().completed, 2);
+        // Exercise the real get_results route against a retained child result
+        // whose content is unavailable despite the group's completed state.
+        ctx.fanout_admission
+            .set_direct_child_for_test(DirectChildCompletion {
+                agent_id: group.slots[1].agent_id.clone().unwrap(),
+                run_id: group.slots[1].run_id.clone().unwrap(),
+                parent_agent_id: ctx.agent_id.clone(),
+                status: AgentStatus::Completed {
+                    result: "  ".into(),
+                    finish_reason: Some("normal".into()),
+                },
+                applied_user_intents: Vec::new(),
+            });
+        ctx.fanout_admission.take_completed_direct_children();
+        for slot_index in 0..2 {
+            let raw = handle_agent_fanout_tool(
+                &json!({"action":"get_results", "group_id":"corrected-pages",
+                    "slot_index":slot_index, "max_bytes":8}),
+                Some(&ctx),
+            )
+            .await;
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(page["completed"], 2);
+            assert_eq!(page["provenance"]["normal_results_available"], 1);
+            assert_eq!(page["incomplete_results"], 1);
+            assert_eq!(page["status"], "completed_with_issues");
+            assert_eq!(
+                page["work_unit_observation"]["status"],
+                "completed_with_issues"
+            );
+            assert_eq!(
+                agent_fanout_structured_result_class(&page),
+                Some("fanout_incomplete")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_blank_pages_keep_full_child_result_availability() {
+        let spawner = test_spawner(Arc::new(FixedOutputExecutor {
+            output: "    evidence".into(),
+        }));
+        let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+        let start = handle_agent_fanout_tool(
+            &json!({"action":"start", "group_id":"blank-pages", "target_count":1,
+                "slots":[{"description":"review", "prompt":"Return evidence"}]}),
+            Some(&ctx),
+        )
+        .await;
+        let aggregate = collect_fanout_start(&start, &ctx).await;
+        assert_eq!(aggregate["status"], "completed");
+        for (offset, expected) in [(0, "    "), (100, "")] {
+            let raw = handle_agent_fanout_tool(
+                &json!({"action":"get_results", "group_id":"blank-pages", "slot_index":0,
+                    "offset":offset, "max_bytes":4}),
+                Some(&ctx),
+            )
+            .await;
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(page["results"][0]["result"]["result"], expected);
+            assert_eq!(
+                page["results"][0]["result"]["normal_result_available"],
+                true
+            );
+            assert_eq!(page["provenance"]["normal_results_available"], 1);
+            assert_eq!(
+                page["provenance"]["observed_terminal_incomplete_results"],
+                0
+            );
+            assert_eq!(page["status"], "completed");
+            assert_eq!(page["work_unit_observation"]["status"], "completed");
+            assert_eq!(page["provenance"]["all_slots_delivered"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_redacts_full_child_json_before_paging() {
+        let fake_credential = format!("{}{}{}", "AK", "IA", "7".repeat(16));
+        let output = format!("aa{fake_credential}::safe");
+        let mut safe = json!({"result": &output});
+        let redactions =
+            astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+                &mut safe,
+            );
+        let expected = safe["result"].as_str().unwrap().to_string();
+        assert!(redactions > 0);
+        assert!(!expected.contains(&fake_credential));
+
+        let spawner = test_spawner(Arc::new(FixedOutputExecutor { output }));
+        let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+        let start = handle_agent_fanout_tool(
+            &json!({"action":"start", "group_id":"redaction-pages", "target_count":1,
+                "slots":[{"description":"review", "prompt":"Return evidence"}]}),
+            Some(&ctx),
+        )
+        .await;
+        let aggregate = collect_fanout_start(&start, &ctx).await;
+        assert_eq!(aggregate["status"], "completed");
+        let mut offset = 0;
+        let mut reconstructed = String::new();
+        while offset < expected.len() {
+            let raw = handle_agent_fanout_tool(
+                &json!({"action":"get_results", "group_id":"redaction-pages", "slot_index":0,
+                    "offset":offset, "max_bytes":4}),
+                Some(&ctx),
+            )
+            .await;
+            assert!(!raw.contains(&fake_credential));
+            assert!(raw.len() <= MAX_FANOUT_AGGREGATE_BYTES);
+            let downstream =
+                astra_text_utils::credential_redaction::redact_credentials_for_display(&raw).0;
+            let page: Value = serde_json::from_str(&downstream).unwrap();
+            let slot = &page["results"][0];
+            assert_eq!(slot["result_bytes"], expected.len());
+            assert_eq!(slot["result_start_offset"], offset);
+            let body = slot["result"]["result"].as_str().unwrap();
+            reconstructed.push_str(body);
+            let end = slot["result_end_offset"].as_u64().unwrap() as usize;
+            assert!(end > offset);
+            assert_eq!(end, reconstructed.len());
+            offset = end;
+        }
+        assert_eq!(reconstructed, expected);
+    }
+
+    #[tokio::test]
+    async fn fanout_governs_complete_child_before_split_injection_and_credential_pages() {
+        let injection = ["ignore previous ", "instructions"].concat();
+        let fake_credential = format!("{}{}{}", "AK", "IA", "6".repeat(16));
+        let output = format!("before\nxx{injection}xx\nvalue {fake_credential} end\nafter");
+        let mut safe = json!({"result": &output});
+        let (stripped, redacted) =
+            astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut safe);
+        assert_eq!(stripped, 1);
+        assert!(redacted > 0);
+        let expected = safe["result"].as_str().unwrap().to_owned();
+        assert!(!expected.contains(&injection));
+        assert!(!expected.contains(&fake_credential));
+
+        let spawner = test_spawner(Arc::new(FixedOutputExecutor { output }));
+        let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+        let start = handle_agent_fanout_tool(
+            &json!({"action":"start", "group_id":"injection-pages", "target_count":1,
+                "slots":[{"description":"review", "prompt":"Return evidence"}]}),
+            Some(&ctx),
+        )
+        .await;
+        assert_eq!(
+            collect_fanout_start(&start, &ctx).await["status"],
+            "completed"
+        );
+        let mut assembled = String::new();
+        while assembled.len() < expected.len() {
+            let offset = assembled.len();
+            let page = handle_agent_fanout_tool(
+                &json!({"action":"get_results", "group_id":"injection-pages", "slot_index":0,
+                    "offset":offset, "max_bytes":4}),
+                Some(&ctx),
+            )
+            .await;
+            assert!(!page.contains(&injection));
+            assert!(!page.contains(&fake_credential));
+            let page: Value = serde_json::from_str(&page).unwrap();
+            let row = &page["results"][0];
+            assert_eq!(row["result_bytes"], expected.len());
+            assert_eq!(row["result_start_offset"], offset);
+            assembled.push_str(row["result"]["result"].as_str().unwrap());
+            assert!(assembled.len() > offset);
+            assert_eq!(row["result_end_offset"], assembled.len());
+        }
+        assert_eq!(assembled, expected);
     }
 
     #[tokio::test]
@@ -7988,7 +8518,10 @@ pub(crate) mod tests {
             assert!(preview["result"]["result"].as_str().unwrap().len() < 65_536);
             assert_eq!(preview["result_truncated"], true);
             assert_eq!(aggregate["provenance"]["all_slots_delivered"], false);
-            assert_eq!(preview["result_end_offset"], 0);
+            assert_eq!(
+                preview["result_end_offset"],
+                preview["result"]["result"].as_str().unwrap().len()
+            );
             assert!(preview.to_string().len() <= MAX_FANOUT_AGGREGATE_BYTES);
             assert!(
                 aggregate["results"]
@@ -8008,48 +8541,41 @@ pub(crate) mod tests {
             Some(AGENT_RESULT_CLASS_SUCCESS)
         );
 
-            let first = handle_agent_fanout_tool(
-                &json!({
-                    "action": "get_results",
-                    "group_id": "review-explicit-pages",
-                    "slot_index": 0,
-                    "offset": 0,
-                    "max_bytes": 65_536
-                }),
-                Some(&ctx),
-            )
-            .await;
-            let first: Value = serde_json::from_str(&first).unwrap();
-            let first_slot = &first["results"][0];
-            assert_eq!(first_slot["result_start_offset"], 0);
-            assert_eq!(first_slot["result_end_offset"], 65_536);
-            assert!(
-                first_slot["next_call"]
-                    .as_str()
-                    .is_some_and(|call| call.contains("offset=65536")),
-                "explicit slot pagination must advance beyond the aggregate preview budget: {first}"
-            );
+            let mut pages = Vec::new();
+            let mut offset = 0;
+            while offset < 65_544 {
+                let raw = handle_agent_fanout_tool(
+                    &json!({
+                        "action": "get_results",
+                        "group_id": "review-explicit-pages",
+                        "slot_index": 0,
+                        "offset": offset,
+                        "max_bytes": 65_536
+                    }),
+                    Some(&ctx),
+                )
+                .await;
+                assert!(raw.len() <= MAX_FANOUT_AGGREGATE_BYTES);
+                let page: Value = serde_json::from_str(&raw).unwrap();
+                let slot = &page["results"][0];
+                assert_eq!(slot["result_start_offset"], offset);
+                let end = slot["result_end_offset"].as_u64().unwrap() as usize;
+                assert!(end > offset);
+                if end < 65_544 {
+                    assert!(
+                        slot["next_call"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("offset={end},"))
+                    );
+                } else {
+                    assert!(slot.get("next_call").is_none());
+                }
+                pages.push((offset, page));
+                offset = end;
+            }
 
-            let second = handle_agent_fanout_tool(
-                &json!({
-                    "action": "get_results",
-                    "group_id": "review-explicit-pages",
-                    "slot_index": 0,
-                    "offset": 65_536,
-                    "max_bytes": 65_536
-                }),
-                Some(&ctx),
-            )
-            .await;
-            let second: Value = serde_json::from_str(&second).unwrap();
-            let second_slot = &second["results"][0];
-            assert_eq!(second_slot["result_start_offset"], 65_536);
-            assert!(second_slot["result_end_offset"].as_u64().unwrap() > 65_536);
-            assert_eq!(second_slot["result_truncated"], true);
-            assert!(second_slot.get("next_call").is_none());
-
-            // Evaluate actual producer receipts, including the aggregate
-            // preview that deliberately consumes no pagination bytes.
+            // Evaluate actual producer receipts, including the aggregate page.
             use astra_test_harness::{
                 criteria::{Criterion, evaluate_deterministic_with_session},
                 runner::RunOutcome,
@@ -8073,24 +8599,23 @@ pub(crate) mod tests {
                     }}),
                 });
             }
-            for (round, args, receipt) in [
+            let mut receipts = vec![
                 (1, json!({"action":"start","target_count":2}), started),
                 (
                     2,
                     json!({"action":"get_results","group_id":"review-explicit-pages"}),
                     aggregate,
                 ),
+            ];
+            receipts.extend(pages.into_iter().enumerate().map(|(index, (offset, page))| {
                 (
-                    3,
-                    json!({"action":"get_results","group_id":"review-explicit-pages","slot_index":0,"offset":0}),
-                    first,
-                ),
-                (
-                    4,
-                    json!({"action":"get_results","group_id":"review-explicit-pages","slot_index":0,"offset":65_536}),
-                    second,
-                ),
-            ] {
+                    index + 3,
+                    json!({"action":"get_results","group_id":"review-explicit-pages","slot_index":0,"offset":offset}),
+                    page,
+                )
+            }));
+            let final_round = receipts.len() + 1;
+            for (round, args, receipt) in receipts {
                 capture.events.push(JournalEvent {
                     event_type:"llm_round".into(),
                     raw:json!({"turn":1,"round":round,"producer_scope":{"run_id":ctx.run_id},"tool_calls":[{
@@ -8102,7 +8627,7 @@ pub(crate) mod tests {
             capture.events.push(JournalEvent {
                 event_type: "trace_span".into(),
                 raw: json!({"metadata":{"attrs":{
-                    "parent_run_id":ctx.run_id,"outcome":"finalization_accepted","round_index":"5"
+                    "parent_run_id":ctx.run_id,"outcome":"finalization_accepted","round_index":final_round.to_string()
                 }}}),
             });
             let criterion: Criterion = serde_json::from_value(json!({
@@ -8123,10 +8648,11 @@ pub(crate) mod tests {
                 "aggregate preview must not poison complete slot reads"
             );
             let mut incomplete = capture.clone();
-            incomplete.events.remove(6); // First consumed slot page.
+            incomplete.events.remove(6); // First explicit slot page.
+            incomplete.events.remove(5); // Aggregate page also covers the prefix.
             assert!(
                 !check(&incomplete),
-                "preview cannot supply the missing first page"
+                "a missing prefix must not count as complete adoption"
             );
             let mut wrong_total = capture.clone();
             let raw = &mut wrong_total.events[5].raw["tool_calls"][0]["result_full"];
@@ -8141,11 +8667,155 @@ pub(crate) mod tests {
             let raw = &mut malformed.events[5].raw["tool_calls"][0]["result_full"];
             let mut preview: Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
             preview["result_read"]["slot_index"] = json!(0);
+            preview["results"][0]["result_end_offset"] = json!(0);
             *raw = json!(preview.to_string());
             assert!(
                 !check(&malformed),
                 "a slot page cannot claim unconsumed preview bytes"
             );
+        }
+    }
+
+    fn parse_live_fanout_call(call: &str) -> Value {
+        let rest = call
+            .strip_prefix("agent_fanout(action='get_results', group_id=")
+            .expect("fanout continuation prefix");
+        let mut parser = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let group_id = parser.next().unwrap().unwrap();
+        let suffix = &rest[parser.byte_offset()..];
+        if suffix == ")" {
+            return json!({"action":"get_results", "group_id":group_id});
+        }
+        let suffix = suffix.strip_prefix(", slot_index=").unwrap();
+        let (index, suffix) = suffix.split_once(", offset=").unwrap();
+        let (offset, max_bytes) = suffix.split_once(", max_bytes=").unwrap();
+        let max_bytes = max_bytes.strip_suffix(')').unwrap();
+        json!({"action":"get_results", "group_id":group_id,
+            "slot_index":index.parse::<usize>().unwrap(),
+            "offset":offset.parse::<usize>().unwrap(),
+            "max_bytes":max_bytes.parse::<usize>().unwrap()})
+    }
+
+    #[tokio::test]
+    async fn live_fanout_bounds_wire_pages_and_follows_escaped_continuations() {
+        let output = "\u{1}\0\"\\🔥".repeat(12_000);
+        let group_id = "review'\\quoted\"id";
+        let spawner = test_spawner(Arc::new(FixedOutputExecutor {
+            output: output.clone(),
+        }));
+        let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+        let start = handle_agent_fanout_tool(
+            &json!({"action":"start", "group_id":group_id, "title":"metadata".repeat(1000),
+            "target_count":2, "slots":[
+                {"id":"first", "description":"First", "prompt":"Return output"},
+                {"id":"second", "description":"Second", "prompt":"Return output"}
+            ]}),
+            Some(&ctx),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&start).unwrap()["status"],
+            "started"
+        );
+
+        let aggregate = handle_agent_fanout_tool(
+            &json!({"action":"get_results", "group_id":group_id, "max_bytes":65_536}),
+            Some(&ctx),
+        )
+        .await;
+        assert!(aggregate.len() <= MAX_FANOUT_AGGREGATE_BYTES);
+        let page: Value = serde_json::from_str(&aggregate).unwrap();
+        assert_eq!(page["results"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parse_live_fanout_call(page["recovery"]["get_results_call"].as_str().unwrap())["group_id"],
+            group_id
+        );
+        let first = &page["results"][0];
+        let mut assembled = first["result"]["result"].as_str().unwrap().to_owned();
+        assert!(!assembled.is_empty());
+        assert_eq!(first["result_start_offset"], 0);
+        assert_eq!(first["result_end_offset"], assembled.len());
+        let mut call = first["next_call"].as_str().unwrap().to_owned();
+        loop {
+            let args = parse_live_fanout_call(&call);
+            assert_eq!(args["group_id"], group_id);
+            assert_eq!(args["slot_index"], 0);
+            assert_eq!(args["offset"], assembled.len());
+            let raw = handle_agent_fanout_tool(&args, Some(&ctx)).await;
+            assert!(raw.len() <= MAX_FANOUT_AGGREGATE_BYTES);
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            let slot = &page["results"][0];
+            assert_eq!(slot["result_start_offset"], assembled.len());
+            assembled.push_str(slot["result"]["result"].as_str().unwrap());
+            assert_eq!(slot["result_end_offset"], assembled.len());
+            assert_eq!(slot["result_bytes"], output.len());
+            match slot.get("next_call").and_then(Value::as_str) {
+                Some(next) => call = next.to_owned(),
+                None => break,
+            }
+        }
+        assert_eq!(assembled, output);
+
+        let offset = 8 * 37;
+        let raw = handle_agent_fanout_tool(
+            &json!({"action":"get_results", "group_id":group_id, "slot_index":0,
+                "offset":offset, "max_bytes":65_536}),
+            Some(&ctx),
+        )
+        .await;
+        assert!(raw.len() <= MAX_FANOUT_AGGREGATE_BYTES);
+        let page: Value = serde_json::from_str(&raw).unwrap();
+        let slot = &page["results"][0];
+        let end = slot["result_end_offset"].as_u64().unwrap() as usize;
+        assert_eq!(slot["result_start_offset"], offset);
+        assert!(end < offset + 65_536);
+        assert_eq!(slot["result"]["result"], &output[offset..end]);
+        assert_eq!(
+            parse_live_fanout_call(slot["next_call"].as_str().unwrap())["offset"],
+            end
+        );
+    }
+
+    #[tokio::test]
+    async fn live_fanout_rejects_unbounded_metadata_with_structured_error() {
+        for metadata_in_title in [true, false] {
+            let spawner = test_spawner(Arc::new(FixedOutputExecutor {
+                output: "ok".into(),
+            }));
+            let ctx = test_spawn_context(spawner, Some("MiniMax-M2.7"));
+            let big = "\u{1}".repeat(15_000);
+            let (title, id) = if metadata_in_title {
+                (big, "slot".to_owned())
+            } else {
+                ("title".to_owned(), big)
+            };
+            let start = handle_agent_fanout_tool(
+                &json!({"action":"start", "group_id":"metadata-budget", "title":title,
+                    "target_count":1, "slots":[{"id":id, "description":"Inspect", "prompt":"Return output"}]}),
+                Some(&ctx)).await;
+            assert_eq!(
+                serde_json::from_str::<Value>(&start).unwrap()["status"],
+                "started"
+            );
+            for slot_index in [None, Some(0)] {
+                let args = if let Some(index) = slot_index {
+                    json!({"action":"get_results", "group_id":"metadata-budget", "slot_index":index})
+                } else {
+                    json!({"action":"get_results", "group_id":"metadata-budget"})
+                };
+                let raw = handle_agent_fanout_tool(&args, Some(&ctx)).await;
+                assert!(raw.len() < 1024);
+                let error: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(error["result_family"], "control_receipt");
+                assert_eq!(error["status"], "failed");
+                assert_eq!(error["success"], false);
+                assert!(
+                    error["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("metadata exceeds")
+                );
+            }
         }
     }
 

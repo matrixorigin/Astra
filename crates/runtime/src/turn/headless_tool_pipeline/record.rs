@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use astra_services::{SessionArtifactStore, session_journal::ToolCallDisposition};
+use serde_json::json;
 
 use super::super::agentic::headless_round::HeadlessStderrStyle;
 use super::execute::execution_error_kind;
@@ -71,6 +72,123 @@ fn tool_search_presentation_is_intact(
             && value["status"] == "completed"
             && presented.len() <= astra_tools::tool_search::selection_result_budget(&value)
     }
+}
+
+/// A fanout cursor describes bytes of one particular, ordered page. Retain
+/// only hashes of the bodies while checking its typed identity and cursor
+/// facts across every governance and presentation boundary.
+#[derive(Debug, PartialEq, Eq)]
+struct FanoutPageFacts {
+    recovered: bool,
+    group_id: Value,
+    result_read: Option<Value>,
+    rows: Vec<FanoutPageRowFacts>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FanoutPageRowFacts {
+    identity: Vec<Option<Value>>,
+    body_sha256: Option<[u8; 32]>,
+    cursor: Vec<Option<Value>>,
+}
+
+fn fanout_page_facts(content: &str) -> Result<Option<FanoutPageFacts>, ()> {
+    use sha2::{Digest, Sha256};
+
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
+        return Ok(None);
+    };
+    let (recovered, rows) = match (value.get("results"), value.get("recovered_slots")) {
+        (None, None) => return Ok(None),
+        (Some(rows), None) => (false, rows),
+        (None, Some(rows)) => (true, rows),
+        _ => return Err(()),
+    };
+    let group_id = value.get("group_id").filter(|v| v.is_string()).ok_or(())?;
+    let mut facts = Vec::new();
+    for row in rows.as_array().ok_or(())? {
+        let object = row.as_object().ok_or(())?;
+        if object.get("slot_index").and_then(Value::as_u64).is_none() {
+            return Err(());
+        }
+        let result = object.get("result");
+        let body = if recovered {
+            result.and_then(Value::as_str)
+        } else {
+            result.and_then(|v| v.get("result")).and_then(Value::as_str)
+        };
+        let cursor = [
+            "result_bytes",
+            "result_start_offset",
+            "result_end_offset",
+            "result_truncated",
+            "next_call",
+        ]
+        .map(|key| object.get(key).cloned())
+        .to_vec();
+        if cursor.iter().any(Option::is_some) || body.is_some() {
+            let (total, start, end, truncated, body) = (
+                cursor[0].as_ref().and_then(Value::as_u64),
+                cursor[1].as_ref().and_then(Value::as_u64),
+                cursor[2].as_ref().and_then(Value::as_u64),
+                cursor[3].as_ref().and_then(Value::as_bool),
+                body,
+            );
+            let (Some(total), Some(start), Some(end), Some(truncated), Some(body)) =
+                (total, start, end, truncated, body)
+            else {
+                return Err(());
+            };
+            if end > total
+                || end.checked_sub(start) != Some(body.len() as u64)
+                || truncated != (start > 0 || end < total)
+                || (end < total) != cursor[4].as_ref().is_some_and(Value::is_string)
+                || (end == total && cursor[4].is_some())
+            {
+                return Err(());
+            }
+        }
+        let mut identity = ["slot_index", "id", "agent_id", "run_id"]
+            .map(|key| object.get(key).cloned())
+            .to_vec();
+        if !recovered {
+            identity.push(result.and_then(|v| v.get("agent_id")).cloned());
+            identity.push(result.and_then(|v| v.get("run_id")).cloned());
+        }
+        facts.push(FanoutPageRowFacts {
+            identity,
+            body_sha256: body.map(|text| Sha256::digest(text.as_bytes()).into()),
+            cursor,
+        });
+    }
+    Ok(Some(FanoutPageFacts {
+        recovered,
+        group_id: group_id.clone(),
+        result_read: value.get("result_read").cloned(),
+        rows: facts,
+    }))
+}
+
+fn reject_fanout_page_presentation(execution: &mut HeadlessResolvedExecution, stage: &str) {
+    let mut failure = astra_turn_core::orchestration::agent_result_wire::agent_tool_error_body(
+        None,
+        "The fanout page body or cursor was changed during presentation; no page was delivered. Correct the presentation before reading again; do not restart children.",
+        Some(astra_core::ErrorKind::ContractViolation),
+    );
+    failure["error_code"] = json!("fanout_page_integrity");
+    failure["failure_stage"] = json!(stage);
+    failure["result_delivery_complete"] = json!(false);
+    execution.result_str = failure.to_string();
+    let fields = execution
+        .tool_result_fields
+        .get_or_insert_with(Default::default);
+    fields.insert(
+        "error_kind".into(),
+        json!(astra_core::ErrorKind::ContractViolation.as_str()),
+    );
+    fields.insert("fanout_page_integrity_failure".into(), json!(true));
+    fields.remove("structuredContent");
+    fields.remove("structuredContentTruncated");
 }
 
 /// A catalog page is a complete, revision-bound JSON document. Hooks and
@@ -892,6 +1010,23 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             (execution.name == "tool_search").then(|| execution.result_str.clone());
         let model_catalog_produced =
             (execution.name == "model_catalog" && !is_err).then(|| execution.result_str.clone());
+        let fanout_page_produced = (execution.name == "agent_fanout").then(|| {
+            let facts = fanout_page_facts(&execution.result_str);
+            if !is_err
+                && matches!(
+                    astra_tools::agent_tool_contract::agent_fanout_action_from_args(
+                        &execution.args
+                    ),
+                    Ok(astra_tools::agent_tool_contract::AgentFanoutAction::GetResults)
+                )
+                && serde_json::from_str::<Value>(&execution.result_str).is_err()
+            {
+                Err(())
+            } else {
+                facts
+            }
+        });
+        let mut fanout_page_rejected = false;
         // The executor may briefly hold a raw result, but no downstream
         // ledger, hook, event, journal, step recorder, or model message may.
         // Redact before any persistence or presentation so a failed edit or
@@ -913,6 +1048,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 );
             execution.tool_result_fields = Some(sanitized.metadata);
         }
+        if let Some(produced) = fanout_page_produced.as_ref()
+            && (produced.is_err() || *produced != fanout_page_facts(&execution.result_str))
+        {
+            reject_fanout_page_presentation(&mut execution, "initial_governance");
+            fanout_page_rejected = true;
+            is_err = true;
+        }
         // Host presentation is not executor metadata. In particular a large
         // hook context must not cross the invocation-ledger payload limit
         // before its independent artifact projection has been prepared.
@@ -929,6 +1071,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             runtime_advisories.push(format!("[Hook context]: {context}"));
         }
         let mut post_tool_modified = false;
+        let mut fanout_hook_rewrote_page = false;
         if !self.ctx.tool_event_hooks.is_empty() && !is_err {
             if let Some(modified) = crate::skills::hooks::evaluate_post_tool_hooks(
                 self.ctx.tool_event_hooks,
@@ -938,6 +1081,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             )
             .await
             {
+                // Compare structured values, not display text or a trust marker.
+                // The hook output is still governed below before any rejection.
+                if matches!(fanout_page_produced.as_ref(), Some(Ok(Some(_)))) {
+                    fanout_hook_rewrote_page = serde_json::from_str::<Value>(&execution.result_str)
+                        .ok()
+                        != serde_json::from_str::<Value>(&modified).ok();
+                }
                 execution.result_str = modified;
                 post_tool_modified = true;
             }
@@ -947,6 +1097,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         execution.result_str =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&execution.result_str)
                 .content;
+        if !fanout_page_rejected
+            && let Some(produced) = fanout_page_produced.as_ref()
+            && (fanout_hook_rewrote_page || *produced != fanout_page_facts(&execution.result_str))
+        {
+            reject_fanout_page_presentation(&mut execution, "post_tool_hook_or_governance");
+            fanout_page_rejected = true;
+            is_err = true;
+        }
         let mut selection_presentation_rejected = false;
         if let Some(produced) = tool_search_produced.as_deref()
             && !tool_search_presentation_is_intact(
@@ -979,6 +1137,19 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             execution.tool_result_fields = failure.metadata;
             is_err = true;
             catalog_presentation_rejected = true;
+        }
+        // `govern_runtime_tool_result` applies the same sanitizer once more
+        // immediately before durable completion. Check that exact operation
+        // before it can persist a mismatched page.
+        if !fanout_page_rejected && let Some(produced) = fanout_page_produced.as_ref() {
+            let next = astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(
+                &execution.result_str,
+            );
+            if *produced != fanout_page_facts(&next.content) {
+                reject_fanout_page_presentation(&mut execution, "runtime_governance");
+                fanout_page_rejected = true;
+                is_err = true;
+            }
         }
         let exit_semantics = execution
             .tool_result_fields
@@ -1068,6 +1239,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             astra_turn_core::safety_middleware::sanitize_tool_metadata_for_persistence(metadata)
                 .metadata
         });
+        if !fanout_page_rejected
+            && let Some(produced) = fanout_page_produced.as_ref()
+            && *produced != fanout_page_facts(&execution.result_str)
+        {
+            reject_fanout_page_presentation(&mut execution, "finalization");
+            fanout_page_rejected = true;
+            is_err = true;
+        }
         if !selection_presentation_rejected
             && let Some(produced) = tool_search_produced.as_deref()
             && !tool_search_presentation_is_intact(
@@ -1102,7 +1281,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         let mut error_kind =
             execution_error_kind(execution.tool_result_fields.as_ref()).or(source_error_kind);
-        if selection_presentation_rejected || catalog_presentation_rejected {
+        if selection_presentation_rejected || catalog_presentation_rejected || fanout_page_rejected
+        {
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
 
@@ -1110,6 +1290,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             &execution.name,
             &mcp_result_for_model(&execution.result_str, execution.tool_result_fields.as_ref()),
         );
+        if !fanout_page_rejected
+            && let Some(produced) = fanout_page_produced.as_ref()
+            && *produced != fanout_page_facts(&journal_result_source)
+        {
+            reject_fanout_page_presentation(&mut execution, "journal_projection");
+            journal_result_source.clone_from(&execution.result_str);
+            fanout_page_rejected = true;
+            is_err = true;
+            error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        }
         if execution.name == "tool_search" && journal_result_source != execution.result_str {
             let failure = astra_tools::tool_search::selection_presentation_failure();
             execution.result_str = failure.output.clone();
@@ -1146,6 +1336,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             String::new()
         };
+        if !fanout_page_rejected
+            && let Some(produced) = fanout_page_produced.as_ref()
+            && *produced != fanout_page_facts(&journal_result_inline)
+        {
+            reject_fanout_page_presentation(&mut execution, "model_projection");
+            journal_result_source.clone_from(&execution.result_str);
+            journal_result_inline.clone_from(&execution.result_str);
+            is_err = true;
+            error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        }
         if !is_err
             && execution.name == "bash"
             && shell_status_needs_caution(&execution.args, execution.tool_result_fields.as_ref())

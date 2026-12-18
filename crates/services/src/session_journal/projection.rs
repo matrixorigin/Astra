@@ -185,7 +185,10 @@ impl LocalJournalSource {
                     .is_ok_and(|current| current.as_ref() == Some(&*version))
             })
         {
-            return Err(io::Error::other("journal changed during projection"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "journal changed during projection",
+            ));
         }
         Ok(())
     }

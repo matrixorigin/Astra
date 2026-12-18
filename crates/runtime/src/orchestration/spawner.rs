@@ -10143,17 +10143,17 @@ impl DynamicAgentSpawner {
             .get_agent_state_any(agent_id)
             .await
             .filter(|state| accepted_child.is_none_or(|child| state.run_id == child.run_id));
-        if let Some(state) = state.as_ref() {
-            self.mark_fanout_result_collected(state).await;
-        }
         // Historical session reads are observations, not a collection action
-        // by the original parent. The read tool has its own invocation trace;
-        // do not write a child lifecycle event under a different parent run.
+        // by the original parent. Check the run before either updating its
+        // fanout projection or writing a child lifecycle event.
         if state
             .as_ref()
             .is_some_and(|state| parent_run_id != state.parent_run_id)
         {
             return;
+        }
+        if let Some(state) = state.as_ref() {
+            self.mark_fanout_result_collected(state).await;
         }
         let child_run_id = accepted_child
             .map(|child| child.run_id.as_str())
@@ -21805,6 +21805,209 @@ pub(crate) mod tests {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("deadline expired"))
         );
+    }
+
+    #[tokio::test]
+    async fn fanout_pages_use_parent_results_after_archive_eviction() {
+        use crate::orchestration::agent_tool::{
+            handle_agent_fanout_tool, tests::test_spawn_context,
+        };
+        let spawner = Arc::new(
+            DynamicAgentSpawner::new(mock_router())
+                .with_executor(Arc::new(ImmediateSuccessExecutor)),
+        );
+        let owner = test_spawn_context(Arc::clone(&spawner), None);
+        let start = handle_agent_fanout_tool(&json!({"action":"start", "group_id":"evicted", "target_count":2,
+            "slots":[{"description":"one","prompt":"first"},{"description":"two","prompt":"second"}]}), Some(&owner)).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&start).unwrap()["status"],
+            "started",
+            "{start}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                owner.fanout_admission.take_completed_direct_children();
+                if spawner.completed_agents.read().await.len() == 2
+                    && !owner.fanout_admission.has_pending_direct_children()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        spawner.completed_agents.write().await.clear();
+        let raw = handle_agent_fanout_tool(
+            &json!({"action":"get_results","group_id":"evicted","slot_index":0}),
+            Some(&owner),
+        )
+        .await;
+        let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(page["results"][0]["result"]["result"], "ok", "{raw}");
+        assert_eq!(page["provenance"]["normal_results_available"], 2, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn historical_fanout_reads_do_not_collect_another_parent_run() {
+        use crate::orchestration::agent_tool::{
+            handle_agent_fanout_tool, handle_agent_get_result_action, tests::test_spawn_context,
+        };
+
+        struct ImmediateOutcomeExecutor(bool);
+        #[async_trait]
+        impl SpawnAgentExecutor for ImmediateOutcomeExecutor {
+            async fn execute(&self, config: SpawnRunConfig) -> Result<SpawnRunResult, String> {
+                if self.0 {
+                    Err("child failed".into())
+                } else {
+                    ImmediateSuccessExecutor.execute(config).await
+                }
+            }
+        }
+
+        for (retired, failed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let spawner = Arc::new(
+                DynamicAgentSpawner::new(mock_router())
+                    .with_executor(Arc::new(ImmediateOutcomeExecutor(failed))),
+            );
+            let mut owner = test_spawn_context(Arc::clone(&spawner), None);
+            owner.agent_id = "shared-parent-agent".into();
+            let mut spawn_context = make_bg_context_with_parent(&owner.run_id);
+            spawn_context.parent_agent_id = owner.agent_id.clone();
+            let mut input = make_bg_input();
+            input.fanout_group_id = Some("historical-read".into());
+            input.fanout_target_count = Some(1);
+            input.fanout_slot_index = Some(0);
+            let agent_id = match spawner.spawn(input, &spawn_context).await.unwrap() {
+                SpawnAgentOutput::Launched { agent_id, .. } => agent_id,
+            };
+            let status = spawner
+                .wait_for_agent(&agent_id, Duration::from_secs(2))
+                .await
+                .expect("child reaches a terminal status");
+            let expected_status = if failed { "failed" } else { "completed" };
+            assert_eq!(
+                DynamicAgentSpawner::agent_status_trace_label(&status),
+                expected_status
+            );
+
+            if retired {
+                for index in 0..MAX_FANOUT_GROUPS {
+                    let group_id = format!("eviction-filler-{index}");
+                    let parent_run_id = format!("eviction-parent-{index}");
+                    spawner
+                        .publish_fanout_fixture(&group_id, &group_id, 1, None, &parent_run_id, None)
+                        .await
+                        .unwrap();
+                }
+                assert!(spawner.fanout_group("historical-read").await.is_none());
+            }
+            let before = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .expect("owner retains the group");
+            let assert_uncollected = |group: &AgentFanoutGroupProjection| {
+                assert_eq!(group.summary().collected, 0);
+                assert_eq!(group.summary().uncollected, 1);
+                assert!(!group.slots[0].result_collected);
+            };
+            assert_uncollected(&before);
+
+            // The display-level agent ID is the same across turns; only the
+            // run ID distinguishes this session observation from collection.
+            let mut observer = owner.clone();
+            observer.run_id = "later-parent-run".into();
+            observer.fanout_admission = spawner.fanout_parent(&observer.run_id);
+            let observed = handle_agent_fanout_tool(
+                &json!({"action": "get_results", "group_id": "historical-read", "slot_index": 0}),
+                Some(&observer),
+            )
+            .await;
+            let observed: serde_json::Value = serde_json::from_str(&observed).unwrap();
+            assert_eq!(
+                observed["results"][0]["result"]["status"], expected_status,
+                "{observed}"
+            );
+            assert_eq!(observed["fanout"]["collected"], 0, "{observed}");
+            let after_observation = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_uncollected(&after_observation);
+
+            let observed =
+                handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&observer))
+                    .await;
+            let observed: serde_json::Value = serde_json::from_str(&observed).unwrap();
+            assert_eq!(observed["status"], expected_status, "{observed}");
+            let after_child_read = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_uncollected(&after_child_read);
+
+            let accepted = owner
+                .fanout_admission
+                .take_completed_direct_children()
+                .pop()
+                .expect("the parent receives the exact child");
+            assert_eq!(accepted.agent_id, agent_id);
+            spawner
+                .record_agent_result_collected(
+                    &observer.run_id,
+                    &observer.agent_id,
+                    &agent_id,
+                    None,
+                    &status,
+                    None,
+                    Some(&accepted),
+                )
+                .await;
+            let mut stale = accepted.as_ref().clone();
+            stale.run_id.push_str("-different-run");
+            spawner
+                .record_agent_result_collected(
+                    &owner.run_id,
+                    &owner.agent_id,
+                    &agent_id,
+                    None,
+                    &status,
+                    None,
+                    Some(&stale),
+                )
+                .await;
+            let after_mismatches = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_uncollected(&after_mismatches);
+
+            // Recovery may change display IDs; the same parent run still owns
+            // the result, including an actually delivered failed child result.
+            owner.agent_id = "recovered-parent-display".into();
+            let collected =
+                handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&owner)).await;
+            let collected: serde_json::Value = serde_json::from_str(&collected).unwrap();
+            assert_eq!(collected["status"], expected_status, "{collected}");
+            let after_collection = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_eq!(after_collection.summary().collected, 1);
+            assert_eq!(after_collection.summary().uncollected, 0);
+            assert!(after_collection.slots[0].result_collected);
+            handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&owner)).await;
+            assert_eq!(
+                spawner
+                    .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                    .await
+                    .unwrap()
+                    .revision,
+                after_collection.revision,
+                "repeated collection must be idempotent"
+            );
+        }
     }
 
     #[tokio::test]

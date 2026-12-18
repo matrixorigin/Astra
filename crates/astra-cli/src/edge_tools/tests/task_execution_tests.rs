@@ -3020,6 +3020,73 @@ async fn task_observation_cancellation_does_not_claim_parent_or_task_stopped() {
 }
 
 #[tokio::test]
+async fn task_output_journal_contention_preserves_child_reads_and_wait_release() {
+    let root = tempfile::tempdir().unwrap();
+    let _journal = astra_services::session_journal::JournalDirGuard::new(root.path());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let spawner = gated_test_spawner(gate.clone());
+    let executor = test_executor()
+        .with_active_session_id("journal-contention")
+        .with_spawn_context(fanout_test_context(spawner));
+    let child = call(
+        &executor,
+        "agent",
+        json!({"action":"spawn", "description":"Review", "prompt":"Review"}),
+    )
+    .await;
+    let launched: Value = serde_json::from_str(&child.output).unwrap();
+    let id = launched["agent_id"].as_str().unwrap();
+    let _held = executor.journal_results.lock_for_test().await;
+    let live = tokio::time::timeout(
+        Duration::from_secs(1),
+        call(&executor, "task_output", json!({"task_id":id})),
+    )
+    .await
+    .expect("a direct child must bypass the journal lock");
+    assert!(!live.is_error, "{live:?}");
+    let timed_out = call(
+        &executor,
+        "task_output",
+        json!({"task_id":"missing-group", "block":false, "timeout_ms":10}),
+    )
+    .await;
+    assert!(timed_out.is_error, "{timed_out:?}");
+    let timeout_fields = timed_out.tool_result_fields.unwrap();
+    assert_eq!(timeout_fields["retryable"], true);
+    assert_eq!(timeout_fields["recovery_evidence"]["retryable"], true);
+    for task_id in [id, "missing-group"] {
+        let wait = call(
+            &executor,
+            "task_output",
+            json!({"task_id":task_id, "block":true, "timeout_ms":5000}),
+        );
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        assert!(executor.foreground_wait_control.release());
+        let released = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("release must interrupt both child waits and queued journal reads");
+        assert_eq!(
+            released.tool_result_fields.as_ref().unwrap()["wait_result"],
+            "released"
+        );
+        assert!(output_chunk(&released).is_empty());
+    }
+    gate.add_permits(1);
+    let completed = tokio::time::timeout(
+        Duration::from_secs(2),
+        call(
+            &executor,
+            "task_output",
+            json!({"task_id":id, "block":true}),
+        ),
+    )
+    .await
+    .expect("the released child remains independently observable");
+    assert!(completed.output.contains("child result"), "{completed:?}");
+}
+
+#[tokio::test]
 async fn task_output_prefers_the_retained_shell_over_a_matching_fanout_name() {
     let (_root, executor) = fixture();
     let id = launch(&executor, "read -r line; echo shell:$line", true, 10.0).await;
@@ -3066,7 +3133,7 @@ async fn task_output_prefers_the_retained_shell_over_a_matching_fanout_name() {
     assert_eq!(group["completed"], 1);
     assert_eq!(
         group["recovery"]["get_results_call"],
-        format!("agent_fanout(action='get_results', group_id='{id}')")
+        format!("agent_fanout(action='get_results', group_id={})", json!(id))
     );
     assert!(group["recovery"].get("task_output_call").is_none());
     assert!(group["recovery"].get("task_output_id").is_none());
@@ -3371,6 +3438,7 @@ async fn task_observation_keeps_admitted_cap_and_absolute_cutoff() {
     let fields = rejected.tool_result_fields.unwrap();
     assert_eq!(fields["execution_started"], false);
     assert_eq!(fields["error_kind"], "tool_timeout");
+    assert_eq!(fields["recovery_evidence"]["retryable"], true);
     let running = call(
         &executor,
         "task_output",

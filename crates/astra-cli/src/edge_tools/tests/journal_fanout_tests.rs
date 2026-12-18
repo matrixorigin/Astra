@@ -203,6 +203,48 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
 }
 
 #[tokio::test]
+async fn journal_fanout_governs_complete_history_before_page_windows() {
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let session = "injection-history";
+    let injection = ["ignore previous ", "instructions"].concat();
+    let fake_credential = format!("{}{}{}", "AK", "IA", "5".repeat(16));
+    let raw = format!("before\nxx{injection}xx\nvalue {fake_credential} end\nafter");
+    // A historical journal can contain content written before current governance.
+    append_group(session, "parent", "security-pages", &raw);
+    let mut safe = json!({"result": raw});
+    let (stripped, redacted) =
+        astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut safe);
+    assert_eq!(stripped, 1);
+    assert!(redacted > 0);
+    let expected = safe["result"].as_str().unwrap();
+    let executor = ToolExecutor::new(dir.path()).with_active_session_id(session);
+    executor.set_current_tool_surface(&crate::edge_tools::local_tool_schemas(), Default::default());
+    let mut assembled = String::new();
+    while assembled.len() < expected.len() {
+        let offset = assembled.len();
+        let page = astra_tools::ToolExecutor::execute_with_metadata(
+            &executor,
+            "agent_fanout",
+            &json!({"action":"get_results",
+                "group_id":"security-pages", "slot_index":0, "offset":offset, "max_bytes":4}),
+        )
+        .await;
+        assert!(!page.is_error);
+        assert!(!page.output.contains(&injection));
+        assert!(!page.output.contains(&fake_credential));
+        let page: Value = serde_json::from_str(&page.output).unwrap();
+        let row = &page["recovered_slots"][0];
+        assert_eq!(row["result_bytes"], expected.len());
+        assert_eq!(row["result_start_offset"], offset);
+        assembled.push_str(row["result"].as_str().unwrap());
+        assert!(assembled.len() > offset);
+        assert_eq!(row["result_end_offset"], assembled.len());
+    }
+    assert_eq!(assembled, expected);
+}
+
+#[tokio::test]
 async fn journal_fanout_keeps_confirmed_slots_after_an_interrupted_write() {
     let dir = crate::tests::test_temp_dir();
     let _guard = JournalDirGuard::new(dir.path());
@@ -420,6 +462,7 @@ async fn journal_fanout_incremental_work() {
     let warm = HistoryWorkSnapshot::capture();
     assert_eq!(warm.delta_since(&cold).measurement(site).bytes, 0);
     writer.append(&unrelated).unwrap();
+    append_group(session, "unrelated", "unrelated-group", "new sibling group");
     page(350).await;
     let appended = std::fs::metadata(&path).unwrap().len() - length;
     let end = HistoryWorkSnapshot::capture();
@@ -532,6 +575,12 @@ async fn journal_fanout_warm_group_respects_event_time_and_conflicting_run_owner
     writer.append(spawn).unwrap();
     let rejected = read().await;
     assert!(rejected.is_error && !rejected.output.contains("late arrival"));
+    let body: Value = serde_json::from_str(&rejected.output).unwrap();
+    assert_eq!(
+        body["error_kind"],
+        astra_core::ErrorKind::ContractViolation.as_str()
+    );
+    assert_eq!(body["retryable"], false);
 }
 
 #[tokio::test]
@@ -590,10 +639,252 @@ async fn journal_fanout_rejects_ambiguous_foreign_invalid_and_disallowed_reads()
         .with_spawn_context(fanout_test_context(test_spawner()));
     let ambiguous = executor.execute_with_metadata("agent_fanout", &args).await;
     assert!(ambiguous.is_error && !ambiguous.output.contains("evidence"));
+    let ambiguous_task = executor
+        .execute_with_metadata("task_output", &json!({"task_id":"review"}))
+        .await;
+    assert!(ambiguous_task.is_error && !ambiguous_task.output.contains("evidence"));
+    assert_eq!(
+        ambiguous_task.tool_result_fields.as_ref().unwrap()["error_kind"],
+        astra_core::ErrorKind::ContractViolation.as_str()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn journal_fanout_missing_after_observation_remains_retryable_until_restored() {
+    use astra_services::session_journal::journal_file_path;
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let session = "temporarily-missing-fanout";
+    append_group(session, "parent", "review", "confirmed evidence");
+    let executor = ToolExecutor::new(dir.path())
+        .with_active_session_id(session)
+        .with_spawn_context(fanout_test_context(test_spawner()));
+    let args = json!({"action":"get_results", "group_id":"review"});
     assert!(
         !executor
-            .task_output(&json!({"task_id":"review"}))
+            .execute_with_metadata("agent_fanout", &args)
             .await
-            .contains("session_journal")
+            .is_error
+    );
+    let path = journal_file_path(session);
+    let parked = dir.path().join("parked");
+    std::fs::rename(&path, &parked).unwrap();
+    for (name, request) in [
+        ("agent_fanout", args.clone()),
+        ("agent_fanout", args.clone()),
+        ("task_output", json!({"task_id":"review"})),
+    ] {
+        let output = executor.execute_with_metadata(name, &request).await;
+        assert!(output.is_error && !output.output.contains("confirmed evidence"));
+        let body: Value = serde_json::from_str(&output.output).unwrap_or_else(|error| {
+            panic!(
+                "{name}: expected structured error: {error}; output: {}",
+                output.output
+            )
+        });
+        assert_eq!(body["retryable"], true);
+        let fields = output.tool_result_fields.unwrap();
+        assert_eq!(
+            fields["error_kind"],
+            astra_core::ErrorKind::ToolUnavailable.as_str()
+        );
+        assert_eq!(fields["retryable"], true);
+        assert_eq!(fields["recovery_evidence"]["retryable"], true);
+    }
+    std::fs::rename(parked, path).unwrap();
+    let restored = executor.execute_with_metadata("agent_fanout", &args).await;
+    assert!(!restored.is_error && restored.output.contains("confirmed evidence"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn journal_fanout_keeps_seen_marker_after_oversized_index_eviction() {
+    use astra_services::session_journal::journal_file_path;
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let session = "evicted-fanout";
+    // Long run and agent identities force the index's oversized-key eviction.
+    append_group(session, &"p".repeat(300), "review", "confirmed");
+    let executor = ToolExecutor::new(dir.path()).with_active_session_id(session);
+    let args = json!({"action":"get_results", "group_id":"review"});
+    let first = executor.execute_with_metadata("agent_fanout", &args).await;
+    assert!(
+        !first.is_error && first.output.contains("confirmed"),
+        "{first:?}"
+    );
+    let path = journal_file_path(session);
+    let parked = dir.path().join("evicted-journal");
+    std::fs::rename(&path, parked).unwrap();
+    let second = executor.execute_with_metadata("agent_fanout", &args).await;
+    assert!(second.is_error);
+    let body: Value = serde_json::from_str(&second.output).unwrap();
+    assert_eq!(body["retryable"], true);
+}
+
+#[tokio::test]
+async fn journal_fanout_escapes_recovery_call_group_id() {
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let group = "odd'\\\\id";
+    append_group("quoted-fanout", "parent", group, &"evidence".repeat(5000));
+    let executor = ToolExecutor::new(dir.path()).with_active_session_id("quoted-fanout");
+    let output = executor
+        .execute_with_metadata(
+            "agent_fanout",
+            &json!({"action":"get_results", "group_id":group}),
+        )
+        .await;
+    assert!(!output.is_error, "{output:?}");
+    let body: Value = serde_json::from_str(&output.output).unwrap();
+    let expected = format!("group_id={}", json!(group));
+    assert!(
+        body["recovery"]["get_results_call"]
+            .as_str()
+            .unwrap()
+            .contains(&expected)
+    );
+    assert!(
+        body["recovered_slots"][0]["next_call"]
+            .as_str()
+            .unwrap()
+            .contains(&expected)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn journal_fanout_rotation_during_scan_is_retryable_without_leaking_results() {
+    use astra_services::session_journal::journal_file_path;
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let session = "rotating-during-read";
+    append_group(session, "parent", "review", "old evidence");
+    let executor = ToolExecutor::new(dir.path()).with_active_session_id(session);
+    let path = journal_file_path(session);
+    let replacement = dir.path().join("replacement");
+    let args = json!({"action":"get_results", "group_id":"review"});
+    assert!(
+        !executor
+            .execute_with_metadata("agent_fanout", &args)
+            .await
+            .is_error
+    );
+    append_group(session, "sibling", "other", "unrelated");
+    let old = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&replacement, old.replace("old evidence", "new evidence")).unwrap();
+    let once = std::sync::Once::new();
+    let rotate_path = path.clone();
+    assert!(
+        executor
+            .journal_results
+            .1
+            .set(Box::new(move || {
+                once.call_once(|| std::fs::rename(&replacement, &rotate_path).unwrap());
+            }))
+            .is_ok()
+    );
+    let first = executor.execute_with_metadata("agent_fanout", &args).await;
+    assert!(first.is_error && !first.output.contains("evidence"));
+    let body: Value = serde_json::from_str(&first.output).unwrap();
+    assert_eq!(body["retryable"], true);
+    assert_eq!(
+        first.tool_result_fields.unwrap()["error_kind"],
+        astra_core::ErrorKind::ToolUnavailable.as_str()
+    );
+    let parked = dir.path().join("after-failed-refresh");
+    std::fs::rename(&path, &parked).unwrap();
+    let missing = executor.execute_with_metadata("agent_fanout", &args).await;
+    let body: Value = serde_json::from_str(&missing.output).unwrap();
+    assert!(missing.is_error);
+    assert_eq!(body["retryable"], true);
+    std::fs::rename(&parked, &path).unwrap();
+    let next = executor.execute_with_metadata("agent_fanout", &args).await;
+    assert!(!next.is_error && next.output.contains("new evidence"));
+}
+
+#[tokio::test]
+async fn journal_fanout_cancelled_worker_holds_permit_until_exit() {
+    use std::sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let session = "cancelled-worker-bound";
+    append_group(session, "parent", "review", "evidence");
+    let executor = Arc::new(ToolExecutor::new(dir.path()).with_active_session_id(session));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let hook_calls = Arc::clone(&calls);
+    let hook_release = Arc::clone(&release);
+    assert!(
+        executor
+            .journal_results
+            .1
+            .set(Box::new(move || {
+                if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let (lock, wake) = &*hook_release;
+                    let released = lock.lock().unwrap();
+                    drop(
+                        wake.wait_timeout_while(released, Duration::from_secs(5), |ready| !*ready),
+                    );
+                }
+            }))
+            .is_ok()
+    );
+
+    let first_executor = Arc::clone(&executor);
+    let first = tokio::spawn(async move {
+        first_executor
+            .execute_with_metadata(
+                "agent_fanout",
+                &json!({"action":"get_results", "group_id":"review"}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let second_executor = Arc::clone(&executor);
+    let mut second = tokio::spawn(async move {
+        second_executor
+            .execute_with_metadata(
+                "agent_fanout",
+                &json!({"action":"get_results", "group_id":"review"}),
+            )
+            .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "retry must not start a second worker"
+    );
+    let (lock, wake) = &*release;
+    *lock.lock().unwrap() = true;
+    wake.notify_one();
+    let output = tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !output.is_error && output.output.contains("evidence"),
+        "{output:?}"
     );
 }

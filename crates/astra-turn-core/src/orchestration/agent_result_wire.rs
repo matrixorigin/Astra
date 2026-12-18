@@ -260,7 +260,12 @@ pub fn agent_tool_structured_result_class(value: &Value) -> Option<&'static str>
             if value
                 .get("result")
                 .and_then(Value::as_str)
-                .is_some_and(|result| !result.trim().is_empty()) =>
+                .is_some_and(|result| {
+                    !result.trim().is_empty()
+                        // A producer-owned fanout window can be blank even
+                        // though the full, pre-window result was usable.
+                        || value.get("normal_result_available") == Some(&Value::Bool(true))
+                }) =>
         {
             Some(AGENT_RESULT_CLASS_SUCCESS)
         }
@@ -1033,7 +1038,7 @@ pub fn render_agent_tool_error_with_kind(
     agent_tool_error_body(agent_id, message, error_kind).to_string()
 }
 
-fn agent_tool_error_body(
+pub fn agent_tool_error_body(
     agent_id: Option<&str>,
     message: &str,
     error_kind: Option<astra_core::ErrorKind>,
@@ -1283,6 +1288,23 @@ mod tests {
             Some(AGENT_RESULT_CLASS_AGENT_INCOMPLETE)
         );
         assert!(agent_tool_result_needs_recovery(&empty_completed_agent));
+
+        let whitespace_page = child(json!({
+            "status": "completed",
+            "agent_id": "a2",
+            "result": "   ",
+            "normal_result_available": true
+        }));
+        assert_eq!(
+            agent_tool_structured_result_class(&whitespace_page),
+            Some(AGENT_RESULT_CLASS_SUCCESS)
+        );
+        let paged_group = json!({"status":"completed", "group_id":"review", "results":[{"result": whitespace_page}]});
+        assert!(!agent_fanout_result_has_recoverable_issue(&paged_group));
+        let failed_page = child(
+            json!({"status":"failed", "agent_id":"a2", "result":" ", "normal_result_available":true}),
+        );
+        assert!(agent_tool_result_needs_recovery(&failed_page));
 
         let fanout = json!({
             "status": "completed",
