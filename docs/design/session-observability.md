@@ -94,6 +94,11 @@ Numeric fields remain known observed subtotals; qualified usage and its coverage
 identify missing buckets or calls. This changes reporting, not provider prompts,
 cache keys, or cacheable prefixes.
 
+A cache miss with no established cause produces a single cache diagnostic
+with the reported token counts. Cache creation alone cannot establish a
+prompt change or an inaccurate input estimate. The trace retains the actual
+usage and context estimates for comparison.
+
 ## Status model
 
 A session status projection should include:
