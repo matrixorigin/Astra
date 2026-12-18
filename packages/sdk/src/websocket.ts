@@ -187,6 +187,11 @@ export class AstraWebSocket {
     this.clearReconnectTimer();
     const previous = this.ws;
     this.ws = null;
+    // The displaced socket's close event will be ignored. Preserve its pending
+    // run and cursor just as onclose would before opening a new transport.
+    if (this.pendingAttachment) {
+      this.rejectAttachment(new Error("WebSocket closed before run attachment"));
+    }
     previous?.close();
     this.pendingConnection = { promise, reject };
     this.closed = false;
