@@ -100,13 +100,15 @@ async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
 }
 
 #[tokio::test]
-async fn successful_wait_does_not_verify_a_background_check() {
-    let (state, _) =
-        run_written_verification("cargo test & wait", "success", "success", true).await;
-    assert_eq!(
-        missing_explicit_verification_hooks(&state).unwrap(),
-        Some(vec!["requested check".to_string()])
-    );
+async fn successful_wrapper_does_not_verify_the_inner_check() {
+    for command in ["cargo test & wait", r#"echo "$(cargo test)""#] {
+        let (state, _) = run_written_verification(command, "success", "success", true).await;
+        assert_eq!(
+            missing_explicit_verification_hooks(&state).unwrap(),
+            Some(vec!["requested check".to_string()]),
+            "{command}"
+        );
+    }
 }
 
 fn external_request() -> AgenticLoopState {

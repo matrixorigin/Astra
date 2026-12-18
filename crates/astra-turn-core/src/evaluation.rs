@@ -103,7 +103,7 @@ fn result_class_is_outcome_failure(class: &str) -> bool {
 }
 
 fn result_class_resolves_outcome_failure(class: &str) -> bool {
-    matches!(class, "success" | "domain_negative")
+    matches!(class, "success" | "empty_result" | "domain_negative")
 }
 
 /// Whether a non-zero process result is explicitly a domain outcome rather
@@ -2498,6 +2498,35 @@ pub fn shell_status_may_mask_failure(command: &str) -> bool {
 }
 
 fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
+    // Only a standalone assignment propagates its single substitution's
+    // status. The outer command normally reports its own exit instead.
+    if command.contains('`')
+        || command.contains("$(")
+        || command.contains("<(")
+        || command.contains(">(")
+    {
+        use astra_sandbox::CommandRisk;
+        if command.len() > MAX_SHELL_LEX_BYTES {
+            return true;
+        }
+        let risks = astra_sandbox::analyze_command_risks(command);
+        if risks.contains(&CommandRisk::ProcessSubstitution) {
+            return true;
+        }
+        if risks.contains(&CommandRisk::CommandSubstitution) {
+            let bodies = command_substitution_bodies(command);
+            let Some([body]) = bodies.as_deref() else {
+                return true;
+            };
+            if command.contains('`')
+                || depth >= 8
+                || !matches!(shell_outer_words(command).as_deref(), Some([word]) if shell_assignment(word))
+                || shell_status_may_mask_failure_at(body, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
     // A bare wait can exit zero even when a background job failed.
     const CONTROL: [char; 4] = [';', '\n', '|', '&'];
     if !command.contains(CONTROL) {
@@ -3404,6 +3433,19 @@ mod tests {
             ("echo '&'", false),
             ("cargo test 2>&1", false),
             ("cargo test && cargo fmt --check", false),
+            (r#"echo "$(cargo test)""#, true),
+            ("printf '%s' `false`", true),
+            (r#"bash -c 'echo "$(false)"'"#, true),
+            (r#"log=$(false) echo complete"#, true),
+            ("x=$(false) y=$(true)", true),
+            ("x=`false`$(true)", true),
+            ("x=$(false; true)", true),
+            ("x=$(false);true", true),
+            ("x=$(cargo test)", false),
+            ("cat <(false)", true),
+            ("echo ok # $(false)", false),
+            (r#"echo '$(false)'"#, false),
+            ("echo $((1 + 2))", false),
             ("bash -c 'false; true'", true),
             ("env sh -lc 'false || true'", true),
             ("sh -c 'false | true'", true),
@@ -4276,6 +4318,25 @@ mod tests {
                 "{class} must not become successful because its envelope arrived"
             );
         }
+    }
+
+    #[test]
+    fn empty_search_resolves_only_an_identical_retry_without_verifying_a_check() {
+        let args = r#"{"pattern":"needle","path":"src"}"#;
+        let mut unknown = record_with_args("grep", 0, args);
+        unknown.ok = false;
+        unknown.error_kind = Some(astra_core::ErrorKind::ToolOutcomeUnknown);
+        let mut empty = record_with_args("grep", 1, args);
+        empty.result_class = Some("empty_result".into());
+        empty.exit_semantics = Some("empty_result".into());
+        assert!(!tool_outcome_is_positive_success(&empty));
+        let mut other = empty.clone();
+        other.args_full = Some(r#"{"pattern":"another","path":"src"}"#.into());
+        let mut records = vec![unknown, other];
+        assert_eq!(count_unresolved_tool_outcome_failures(&records), 1);
+        records.push(empty);
+        assert_eq!(count_unresolved_tool_outcome_failures(&records), 0);
+        assert!(active_terminal_execution_failure_operation_keys(&records).is_empty());
     }
 
     #[test]

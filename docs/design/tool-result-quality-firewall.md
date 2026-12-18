@@ -153,11 +153,14 @@ evaluator emits no blanket incomplete-answer notice from error history.
 A successful shell exit can hide an earlier failure in a sequence, fallback,
 or background job, including in a literal nested shell script. For example,
 `false & wait` exits successfully without reporting the failed child's status.
-A straight-line sequence with a
-recognized leading `set -e` can supply positive evidence if it does not override
-that setting or mask a failure through control flow.
+In `echo "$(false)"`, the status belongs to `echo`. A standalone assignment
+such as `result=$(false)` propagates the substitution's status. A straight-line
+sequence with a recognized leading `set -e` can supply positive evidence if it
+does not override that setting or mask a failure through control flow.
 Keep the process receipt intact and annotate the model view when the status
 is ambiguous. An inconclusive result cannot settle an earlier failed operation.
+A completed search with zero matches resolves an earlier unknown outcome for
+the same tool and arguments. It cannot establish that a verification check passed.
 A known nonzero exit for a read-only probe can be useful evidence. A failed
 mutation still needs attention. No automatic replay or extra model call is
 required by this distinction.
