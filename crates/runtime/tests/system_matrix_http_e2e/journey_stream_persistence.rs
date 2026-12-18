@@ -1156,10 +1156,14 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
     const TASK: &str = "Identify the project language.";
     const QUESTION: &str = "Should I use it instead?";
     const REPLY: &str = "Yes, that is correct.";
+    const CHILD: &str = "Child check complete.";
+    const ANSWER: &str = "Understood.";
     let b = bootstrap().await;
     let ctx = &b.ctx;
     let child = ReleaseProviderGatesOnDrop(vec![std::sync::Arc::new(tokio::sync::Notify::new())]);
-    let parent = ProviderScript::new(
+    // The confirmation and child result can wake the parent together or
+    // separately. Require progress on every synthesis request in either case.
+    let parent = ProviderScript::bounded(
         "parent asks before the child completes",
         |r| {
             r.body["stream"] == true
@@ -1168,6 +1172,7 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
                         .any(|m| m["role"] == "user" && m["content"] == OPENING)
                 })
         },
+        4,
         vec![
             native_search_response("select-agent", &["agent"]),
             native_invoke_response(
@@ -1178,8 +1183,8 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
                 }),
             ),
             native_text_response(QUESTION),
-            native_text_response("Understood."),
-            native_text_response("Understood."),
+            native_text_response(ANSWER),
+            native_text_response(ANSWER),
         ],
     );
     ctx.install_native_provider(
@@ -1190,11 +1195,7 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
                 format!("mock-{}", ctx.suffix),
                 OPENING,
                 TASK,
-                gated_native_delta(
-                    json!({"content":"Child check complete."}),
-                    "stop",
-                    child.0[0].clone(),
-                ),
+                gated_native_delta(json!({"content":CHILD}), "stop", child.0[0].clone()),
             ),
         ],
     )
@@ -1252,7 +1253,53 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
     {
         bytes.extend_from_slice(&chunk.unwrap());
     }
-    assert!(String::from_utf8_lossy(&bytes).contains("Understood."));
+    let events = parse_sse_events(&String::from_utf8_lossy(&bytes));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "text_delta" && event["content"] == ANSWER)
+    );
+    assert!(events.iter().any(|event| event["type"] == "run_finished"
+        && event["run_id"] == run_id
+        && event["status"] == "completed"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "user_intent_applied")
+            .count(),
+        1
+    );
+
+    let deliveries: Vec<_> = ctx
+        .native_provider_requests()
+        .await
+        .iter()
+        .filter(|request| request.body["stream"] == true)
+        .filter_map(|request| request.body["messages"].as_array())
+        .filter(|messages| {
+            messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == QUESTION)
+        })
+        .map(|messages| {
+            let received = |text: &str| {
+                messages.iter().any(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains(text))
+                })
+            };
+            (received(REPLY), received(CHILD))
+        })
+        .collect();
+    assert!(
+        matches!(
+            deliveries.as_slice(),
+            [(true, true)] | [(true, false) | (false, true), (true, true)]
+        ),
+        "each parent request must add evidence and the last must see both inputs: {deliveries:?}"
+    );
     assert!(
         ctx.app_state
             .drain_background_runs(std::time::Duration::from_secs(5))

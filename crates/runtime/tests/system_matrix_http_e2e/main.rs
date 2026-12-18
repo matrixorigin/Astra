@@ -75,7 +75,7 @@ macro_rules! current_thread_matrix_test {
 
 matrix_test! {
     e2e_matrix_guidance_isolates_a_confirmation_after_omitted_tool_output, 4,
-    "live MatrixOne + scripted provider; send only the user confirmation for standalone extraction after tool output",
+    "live MatrixOne + scripted provider; deliver the confirmation and child result without implicit memory writes",
     journey_stream_persistence::run_guidance_isolates_a_confirmation_after_omitted_tool_output
 }
 
