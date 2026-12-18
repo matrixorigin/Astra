@@ -411,12 +411,25 @@ their manifest and composition admission checks.
 
 A Server reference in `edge_skills` supplies a bounded canonical name for
 routing. It grants no access and supplies no executable content. On first use
-the Server resolves that name through the authenticated lookup used by
-`GET /skills/{name}` and checks public visibility. This reuses the CLI's
+the Server uses the same HOME-first precedence and authenticated database
+lookup as `GET /skills/{name}`. It checks public visibility again when
+loading the definition. This reuses the CLI's
 discovery work without another catalog scan. Explicit bindings and scoped
 policies keep their own resolvers. A hosted fork runs in its Server child,
 and the parent receives only the result. A missing resolver never transfers
 execution to a local callback.
+
+Server-installed skills keep their typed definitions and verification
+directories through execution. Database skills use one decoder for both
+direct selection and CLI discovery. A published HTTP skill requires the
+remote type and endpoint set by the publishing service. Its schemas and
+header declarations remain subject to runtime validation. Publisher metadata
+cannot grant trust, run hooks, invoke hidden steps or access Server files
+for verification. Unsupported executable declarations reject the load.
+
+If a local skill changes public visibility between discovery and first
+load, the stale entry must be refreshed. An internal composable step can
+still be invoked by a trusted pipeline after refresh.
 
 ## Skill execution
 
@@ -442,6 +455,13 @@ pipeline step consumes one level of depth. The earlier of the inherited
 deadline and the step timeout covers resolution and execution. A failed
 optional step lets later steps run, but the pipeline cannot claim success
 or activate its accumulated changes.
+
+Automatic routing assigns its invocation ID before dispatch. The receipt
+and the isolated child's invocation ledger use that same ID so replay can
+recover the original result. A timeout during admission rejects the step.
+After dispatch, an unconfirmed timeout or cancellation records an unknown
+outcome and carries no Work attribution. A later successful step cannot
+resolve it.
 
 MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
 a ten-second budget. A timed-out pre-invocation hook stops the skill. A

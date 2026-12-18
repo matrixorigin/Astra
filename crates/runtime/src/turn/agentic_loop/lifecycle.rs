@@ -773,48 +773,15 @@ pub(crate) fn record_current_user_turn_semantics(
     recorded && record_feedback
 }
 
-fn auto_route_tool_call_id(skill_name: &str) -> String {
-    let mut normalized = String::with_capacity(skill_name.len());
-    let mut last_was_dash = true;
-    for ch in skill_name.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            normalized.push(ch);
-            last_was_dash = false;
-        } else if !last_was_dash {
-            normalized.push('-');
-            last_was_dash = true;
-        }
-    }
-    let normalized = normalized.trim_matches('-');
-    if normalized.is_empty() {
-        "skill-auto-route".to_string()
-    } else {
-        format!("skill-auto-route-{normalized}")
-    }
-}
-
-fn skill_auto_route_attempt_key(query: &str, skill_name: &str) -> String {
-    let mut normalized_skill = String::with_capacity(skill_name.len());
-    let mut last_was_dash = true;
-    for ch in skill_name.trim().chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            normalized_skill.push(ch);
-            last_was_dash = false;
-        } else if !last_was_dash {
-            normalized_skill.push('-');
-            last_was_dash = true;
-        }
-    }
-    let normalized_skill = normalized_skill.trim_matches('-');
-    let normalized_skill = if normalized_skill.is_empty() {
-        "unknown"
-    } else {
-        normalized_skill
-    };
-    let mut hasher = Sha256::new();
-    hasher.update(query.trim().as_bytes());
-    let query_hash = hasher.finalize();
-    format!("{normalized_skill}:{query_hash:x}")
+/// The invocation ledger already scopes IDs to the parent run and turn chain.
+/// Use the same stable identity for deduplication, dispatch and the receipt.
+fn auto_route_tool_call_id(query: &str, skill_name: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update((skill_name.len() as u64).to_be_bytes());
+    digest.update(skill_name.as_bytes());
+    digest.update(query.trim().as_bytes());
+    let id = format!("{:x}", digest.finalize());
+    format!("skill-auto-route-{}", &id[..32])
 }
 
 #[cfg(test)]
@@ -878,12 +845,12 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
         return;
     };
     let skill_name = decision.skill_name.trim().to_string();
-    let attempt_key = skill_auto_route_attempt_key(&query, &skill_name);
-    if state
+    let tool_call_id = auto_route_tool_call_id(&query, &skill_name);
+    if !state
         .skills
         .execution
         .auto_route_attempts
-        .contains(&attempt_key)
+        .insert(tool_call_id.clone())
     {
         tracing::debug!(
             skill_name,
@@ -892,11 +859,6 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
         return;
     }
     if skill_name.is_empty() || !visible.iter().any(|skill| skill.name == skill_name) {
-        state
-            .skills
-            .execution
-            .auto_route_attempts
-            .insert(attempt_key);
         tracing::warn!(
             skill_name,
             "skill auto-route judge returned a skill outside the visible catalog"
@@ -905,7 +867,8 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
     }
 
     let composition_ctx = crate::skills::composition::CompositionContext::root();
-    let skill_ctx = crate::turn::agentic::tool_interception::build_skill_context(state);
+    let mut skill_ctx = crate::turn::agentic::tool_interception::build_skill_context(state);
+    skill_ctx.set_invocation_id(&tool_call_id);
     let result = crate::turn::skill_tool::execute_skill_direct(
         resolver.as_ref(),
         state.skills.executor.as_ref(),
@@ -916,15 +879,9 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
     )
     .await;
     if !result.succeeded() {
-        state
-            .skills
-            .execution
-            .auto_route_attempts
-            .insert(attempt_key);
         return;
     }
 
-    let tool_call_id = auto_route_tool_call_id(&skill_name);
     let mut skill_result =
         crate::turn::skill_tool::append_skill_loaded_marker(&result.output, &skill_name);
     if let Some(activation) = result.activation {
@@ -974,11 +931,6 @@ async fn maybe_pre_route_skill<H: AgenticLoopHost>(host: &mut H, state: &mut Age
     state.push_prompt_history_message(tool_msg);
     state.tool_results.push(tool_result);
     state.telemetry.all_selected_skills.push(skill_name.clone());
-    state
-        .skills
-        .execution
-        .auto_route_attempts
-        .insert(attempt_key);
     let execution_topology =
         crate::turn::skill_tool::declared_execution_topology(resolver.as_ref(), &skill_name);
     state.skills.execution.invoked.insert(
@@ -4598,7 +4550,7 @@ mod tests {
                     .get("id")?
                     .as_str()
             }),
-            Some("skill-auto-route-review-changes")
+            Some(auto_route_tool_call_id(&state.message, "review-changes").as_str())
         );
         assert_eq!(
             state.messages.iter().find_map(|msg| {
@@ -5129,12 +5081,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_route_tool_call_id_is_deterministic_and_sanitized() {
-        assert_eq!(
-            auto_route_tool_call_id("Review Changes"),
-            "skill-auto-route-review-changes"
-        );
-        assert_eq!(auto_route_tool_call_id("  !!!  "), "skill-auto-route");
+    fn auto_route_identity_is_stable_and_distinguishes_names_and_tasks() {
+        let id = auto_route_tool_call_id("review", "a b");
+        assert_eq!(id, auto_route_tool_call_id("review", "a b"));
+        assert_ne!(id, auto_route_tool_call_id("review", "a-b"));
+        assert_ne!(id, auto_route_tool_call_id("retry", "a b"));
     }
 
     #[tokio::test]

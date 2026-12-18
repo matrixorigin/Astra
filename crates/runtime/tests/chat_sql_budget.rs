@@ -1481,6 +1481,7 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
         Explicit,
         Missing,
         HostedFork,
+        UnverifiedFork,
     }
     const TASK: &str = "Check the draft independently.";
     const CHILD_ONLY: &str = "Only the isolated reviewer receives these instructions.";
@@ -1496,14 +1497,19 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
         Selection::Explicit,
         Selection::Missing,
         Selection::HostedFork,
+        Selection::UnverifiedFork,
     ] {
         let b = bootstrap().await;
         let name = format!("review-probe-{}", b.ctx.suffix);
-        let definition = if selection == Selection::HostedFork {
+        let hosted = matches!(selection, Selection::HostedFork | Selection::UnverifiedFork);
+        let mut definition = if hosted {
             json!({"execution_context":"fork", "instructions": CHILD_ONLY})
         } else {
             json!({"instructions":INLINE})
         };
+        if selection == Selection::UnverifiedFork {
+            definition["output_schema"] = json!({"type":"object","required":["finding"]});
+        }
         sqlx::query("INSERT INTO skills_registry (skill_id, skill_name, version, skill_definition, created_by) VALUES (?, ?, '1.0.0', CAST(? AS JSON), ?)")
             .bind(uuid::Uuid::new_v4().to_string()).bind(&name).bind(definition.to_string())
             .bind(&b.ctx.user_id).execute(&b.ctx.pool).await.unwrap();
@@ -1541,7 +1547,7 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
                 ),
             ],
         )];
-        if selection == Selection::HostedFork {
+        if hosted {
             chat["context"] = json!({"edge_skills": cli_server_skill_catalog(&b, &name).await});
             scripts.push(ProviderScript::new(
                 "isolated reviewer",
@@ -1603,7 +1609,7 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
             .expect("missing parent skill result");
         assert_eq!(
             result.contains("<skill-loaded"),
-            selection != Selection::Missing,
+            matches!(selection, Selection::Explicit | Selection::HostedFork),
             "{result}"
         );
         match selection {
@@ -1612,7 +1618,12 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
                 result.contains(&format!("Unknown skill `{target}`")),
                 "{result}"
             ),
-            Selection::HostedFork => {
+            Selection::HostedFork | Selection::UnverifiedFork => {
+                assert_eq!(
+                    result.contains("Output schema validation failed"),
+                    selection == Selection::UnverifiedFork,
+                    "{result}"
+                );
                 assert!(
                     result.contains(FINDING) && !result.contains(CHILD_ONLY),
                     "{result}"

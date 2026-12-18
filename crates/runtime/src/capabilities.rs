@@ -13,7 +13,6 @@
 //! Keeping those rules here prevents the Web picker, runtime prompt assembly,
 //! and CLI tool-surface assembly from growing separate capability policies.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,14 +20,13 @@ use serde_json::Value;
 
 use astra_runtime_env::CapacityProvider;
 use astra_services::skills::{SkillListCursor, SkillListRecord, SkillRecord, SkillService};
-use astra_skills::manifest::{
-    ExecutionContext, LoadedSkill, SkillManifest, SkillSourceKind, TrustTier,
-};
+use astra_skills::manifest::{LoadedSkill, SkillManifest, SkillSourceKind};
 use astra_skills::traits::{SkillError, SkillProvider};
-use astra_turn_core::section_types::estimate_text_tokens;
 use astra_turn_core::tool::schema::tool_schema_name;
 
-use crate::skills::{BundledSkillProvider, LocalSkillProvider, UnifiedSkillRegistry};
+use crate::skills::{
+    BundledSkillProvider, DatabaseSkillProvider, LocalSkillProvider, UnifiedSkillRegistry,
+};
 
 const REMOTE_SKILL_PAGE_SIZE: u32 = 500;
 const REMOTE_SKILL_MAX_ROWS: u32 = 5_000;
@@ -541,7 +539,7 @@ impl SkillProvider for RemoteSkillCatalogProvider {
     }
 
     async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
-        loaded_skill_from_record(self.load_record(name).await?)
+        DatabaseSkillProvider::from_record(self.load_record(name).await?)
     }
 
     async fn refresh(&self) -> Result<(), SkillError> {
@@ -577,19 +575,24 @@ impl SkillProvider for ServerSkillReferences {
     }
 
     async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
-        let record = crate::skills::catalog::get_server_visible_skill(
-            self.service.clone(),
-            self.user_id.clone(),
-            name.to_owned(),
-            None,
-        )
-        .await
-        .map_err(|(status, _)| {
-            SkillError::LoadFailed(format!(
-                "Server skill unavailable ({status}). Refresh the skill catalog."
-            ))
-        })?;
-        let skill = loaded_skill_from_record(record)?;
+        let skill =
+            if let Some(mut local) = crate::skills::catalog::load_server_home_skill(name).await? {
+                // This catalog identifies all hosted entries as Server references.
+                // Keep the original instructions, directory and typed checks.
+                local.manifest.source = self.source_kind();
+                local
+            } else {
+                let record = self
+                    .service
+                    .get_skill(self.user_id.clone(), name.to_owned(), None)
+                    .await
+                    .map_err(|(status, _)| {
+                        SkillError::LoadFailed(format!(
+                            "Server skill unavailable ({status}). Refresh the skill catalog."
+                        ))
+                    })?;
+                DatabaseSkillProvider::from_record(record)?
+            };
         if !skill.manifest.user_invocable || skill.manifest.name != name {
             return Err(SkillError::PermissionDenied(
                 "Skill is not publicly invocable by this name.".into(),
@@ -601,91 +604,6 @@ impl SkillProvider for ServerSkillReferences {
     async fn refresh(&self) -> Result<(), SkillError> {
         Ok(())
     }
-}
-
-pub fn loaded_skill_from_record(record: SkillRecord) -> Result<LoadedSkill, SkillError> {
-    let metadata = record.metadata.unwrap_or_else(|| serde_json::json!({}));
-    let metadata_obj = metadata.as_object().cloned().unwrap_or_default();
-    let instructions = metadata_obj
-        .get("instructions")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            SkillError::LoadFailed(format!(
-                "remote skill '{}' did not include metadata.instructions",
-                record.skill_name
-            ))
-        })?
-        .to_string();
-    let instruction_tokens = estimate_text_tokens(&instructions);
-    let version = record.version.parse().unwrap_or_default();
-
-    let execution_context = match metadata_obj
-        .get("execution_context")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "fork" => ExecutionContext::Fork,
-        _ => ExecutionContext::Inline,
-    };
-    let trust_tier = match metadata_obj
-        .get("trust_tier")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "bundled" => TrustTier::Bundled,
-        "verified" => TrustTier::Verified,
-        "community" => TrustTier::Community,
-        _ => TrustTier::Unverified,
-    };
-    let user_invocable = metadata_obj
-        .get("user_invocable")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let category = metadata_obj
-        .get("category")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let tags = string_array_field(&metadata_obj, "tags");
-    let allowed_tools = string_array_field(&metadata_obj, "allowed_tools");
-    let metadata_map: HashMap<String, Value> = metadata_obj.into_iter().collect();
-
-    Ok(LoadedSkill {
-        manifest: SkillManifest {
-            name: record.skill_name,
-            version,
-            description: record.description.unwrap_or_default(),
-            source: SkillSourceKind::Database,
-            execution_context,
-            user_invocable,
-            allowed_tools,
-            category,
-            tags,
-            metadata: metadata_map,
-            trust_tier,
-            ..Default::default()
-        },
-        instructions,
-        instruction_tokens,
-        resources: None,
-        skill_dir: None,
-    })
-}
-
-fn string_array_field(map: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
-    map.get(key)
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1490,7 +1408,8 @@ mod tests {
             metadata: Some(json!({})),
             created_at: None,
         };
-        let err = loaded_skill_from_record(record).expect_err("missing instructions must fail");
+        let err =
+            DatabaseSkillProvider::from_record(record).expect_err("missing instructions must fail");
         assert!(matches!(err, SkillError::LoadFailed(m) if m.contains("metadata.instructions")));
 
         // Missing token → LoadFailed

@@ -1545,38 +1545,79 @@ mod tests {
         assert!(gateway.requests.lock().await.is_empty());
         assert!(inference.requests().is_empty());
         assert_eq!(inference.attempt_count(), 0);
-        let mut expected_epochs = std::collections::HashSet::new();
-        for (name, invocation) in [
-            ("first", "first-outer-call"),
-            ("second", "second-outer-call"),
-        ] {
-            let record = engine.load_run(USER_ID, parent).await.unwrap().unwrap();
-            expected_epochs.insert(record.last_event_idx);
-            let result = executor
-                .execute_skill_subrun(
-                    "explanation",
-                    "Explain only; do not modify files.",
-                    TASK,
-                    Some(4096),
-                    &allowed_tools,
-                    0,
-                    None,
-                    None,
-                    Some(invocation),
-                    Some(record.last_event_idx),
-                    Some("parent-chain"),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                result.outcome,
-                SubRunOutcome::Completed,
-                "{name}: {:?}",
-                result.outcome
-            );
-            assert_eq!(result.output, format!("{name} explanation is complete."));
-            assert_eq!(result.tokens_used, 44);
-        }
+        // Route the first fork through the real automatic selection and
+        // Server admission path. The synthetic receipt must replay that
+        // exact invocation without another child or another inference.
+        use crate::skills::{BundledSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
+        use crate::turn::agentic_loop::host::tests::{MockHost, make_state};
+        let executor = Arc::new(executor);
+        let provider = BundledSkillProvider::new();
+        provider
+            .register(
+                crate::skills::SkillManifest {
+                    name: "explanation".into(),
+                    execution_context: crate::skills::ExecutionContext::Fork,
+                    max_tokens: Some(4096),
+                    allowed_tools: allowed_tools.clone(),
+                    ..Default::default()
+                },
+                "Explain only; do not modify files.".into(),
+            )
+            .unwrap();
+        let mut registry = UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(provider));
+        registry.discover_all().await.unwrap();
+        let mut host = MockHost::new(vec![]).with_skill_auto_route_decision("explanation");
+        let mut state = make_state();
+        state.message = TASK.into();
+        state.user_intent = TASK.into();
+        state.messages = vec![json!({"role":"user","content":TASK})];
+        state.turn_intent = Some(Default::default());
+        state.canonical_turn_chain_id = Some("parent-chain".into());
+        state
+            .user_intents
+            .set_user_intent_cursor_for_test(record.last_event_idx as usize);
+        state.skills.resolver = Some(Arc::new(UnifiedSkillResolver::new(Arc::new(registry))));
+        state.skills.executor = Some(Arc::new(astra_skills::IsolatedSkillExecutor::new(
+            executor.clone(),
+        )));
+        crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
+            .await
+            .unwrap();
+        let receipt = state
+            .messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("the auto-routed fork must produce a receipt");
+        let first_id = receipt["tool_call_id"].as_str().unwrap();
+        assert!(
+            receipt["content"]
+                .as_str()
+                .unwrap()
+                .contains("first explanation is complete.")
+        );
+        let second = engine.load_run(USER_ID, parent).await.unwrap().unwrap();
+        let expected_epochs =
+            std::collections::HashSet::from([record.last_event_idx, second.last_event_idx]);
+        let result = executor
+            .execute_skill_subrun(
+                "explanation",
+                "Explain only; do not modify files.",
+                TASK,
+                Some(4096),
+                &allowed_tools,
+                0,
+                None,
+                None,
+                Some("second-outer-call"),
+                Some(second.last_event_idx),
+                Some("parent-chain"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, SubRunOutcome::Completed);
+        assert_eq!(result.output, "second explanation is complete.");
+        assert_eq!(result.tokens_used, 44);
         let record = engine.load_run(USER_ID, parent).await.unwrap().unwrap();
         let replay = executor
             .execute_skill_subrun(
@@ -1588,7 +1629,7 @@ mod tests {
                 0,
                 None,
                 None,
-                Some("first-outer-call"),
+                Some(first_id),
                 Some(record.last_event_idx),
                 Some("parent-chain"),
             )
@@ -1686,7 +1727,7 @@ mod tests {
                 !wire.contains("advisory-for-work-profile"),
                 "child profile filters advisory checks"
             );
-            assert!(!request.body.to_string().contains("first-outer-call"));
+            assert!(!request.body.to_string().contains(first_id));
             assert!(!request.body.to_string().contains("parent-chain"));
         }
     }

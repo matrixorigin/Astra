@@ -21795,6 +21795,7 @@ async fn validate_request_constraints_rejects_agent_binding_edge_skills() {
 
 #[derive(Default)]
 struct MockSkillService {
+    endpoint: Option<String>,
     reads: std::sync::Mutex<Vec<(String, String)>>,
     list_calls: std::sync::atomic::AtomicUsize,
     unsupported_calls: std::sync::atomic::AtomicUsize,
@@ -21871,6 +21872,21 @@ impl SkillService for MockSkillService {
             .lock()
             .unwrap()
             .push((user_id.clone(), skill_id.clone()));
+        if user_id == "test-user" && skill_id == "remote-review" {
+            return Ok(SkillRecord {
+                skill_id: "published".into(),
+                skill_name: skill_id,
+                version: "1.0.0".into(),
+                description: None,
+                created_at: None,
+                metadata: Some(json!({
+                    "skill_type":"remote", "remote_url":self.endpoint,
+                    "instructions":"Do not substitute these instructions for a POST.",
+                    "input_schema":{"type":"object","required":["task"]},
+                    "output_schema":{"type":"object","required":["finding"]}
+                })),
+            });
+        }
         if user_id == "test-user"
             && matches!(
                 skill_id.as_str(),
@@ -21963,7 +21979,11 @@ async fn cli_directory_references_require_an_authorized_server_lookup_on_use() {
     use astra_turn_types::SkillExecutionOwner;
     use std::sync::atomic::Ordering;
 
-    let service = Arc::new(MockSkillService::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Arc::new(MockSkillService {
+        endpoint: Some(format!("http://{}/review", listener.local_addr().unwrap())),
+        ..Default::default()
+    });
     let svc = test_service().with_skill_service(service.clone());
     let mut entries = vec![SkillToolInfo {
         name: "project".into(),
@@ -21973,6 +21993,7 @@ async fn cli_directory_references_require_an_authorized_server_lookup_on_use() {
     }];
     entries.extend(
         [
+            "remote-review",
             "hosted-review",
             "hidden-review",
             "moved-review",
@@ -22057,6 +22078,33 @@ async fn cli_directory_references_require_an_authorized_server_lookup_on_use() {
             "{name}"
         );
     }
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/review",
+        axum::routing::post(move |Json(body): Json<Value>| async move {
+            sent.send(body).unwrap();
+            Json(json!({"result":"Incomplete review"}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = crate::turn::skill_tool::execute_skill_direct(
+        resolver.as_ref(),
+        None,
+        "remote-review",
+        "Check changes",
+        None,
+        &Default::default(),
+    )
+    .await;
+    server.abort();
+    assert_eq!(
+        received
+            .try_recv()
+            .expect("hosted endpoint must receive the task")["task"],
+        "Check changes"
+    );
+    assert!(!result.succeeded() && result.activation.is_none());
+    assert!(!result.verification.unwrap().all_required_passed);
     assert_eq!(service.list_calls.load(Ordering::SeqCst), 0);
 }
 

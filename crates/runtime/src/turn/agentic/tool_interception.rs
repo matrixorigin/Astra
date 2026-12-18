@@ -2524,6 +2524,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatched_step_timeout_records_unknown_without_work_or_activation() {
+        use crate::skills::{BundledSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = BundledSkillProvider::new();
+        for definition in [
+            json!({"name":"review","composition":{"steps":[{"skill":"submit","timeout_sec":10}]}}),
+            json!({"name":"submit","composition":{"composable":true},
+                "remote_url":format!("http://{}/submit",listener.local_addr().unwrap())}),
+        ] {
+            provider
+                .register(serde_json::from_value(definition).unwrap(), "review".into())
+                .unwrap();
+        }
+        let mut registry = UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(provider));
+        registry.discover_all().await.unwrap();
+        let mut state = make_state();
+        state.skills.resolver = Some(Arc::new(UnifiedSkillResolver::new(Arc::new(registry))));
+        let batch = [json!({"id":"review-call", "type":"function", "function":{
+            "name":"skill","arguments":r#"{"skill_name":"review"}"#}})];
+        let turn = provider_host_turn_result(&batch);
+        let calls = ordinary_calls(&batch);
+        let mut posted = false;
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut method = [0; 4];
+            socket.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST");
+            posted = true;
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            std::future::pending::<()>().await;
+        };
+        let prepared = tokio::select! {
+            _ = peer => unreachable!(),
+            round = prepare_intercepted_tool_round(&mut state, &turn, &calls, &batch, vec![]) => round,
+        };
+        assert!(posted);
+        let record = &state.stall.tool_call_records[0];
+        assert_eq!(
+            record.effective_disposition(),
+            astra_services::session_journal::ToolCallDisposition::Unknown
+        );
+        assert_eq!(
+            record.error_kind,
+            Some(astra_core::ErrorKind::ToolOutcomeUnknown)
+        );
+        assert!(record.work_attribution.is_none() && !record.ok);
+        assert!(state.skills.execution.invoked.is_empty());
+        let content = &prepared.pre_resolved_results[0].content;
+        assert!(
+            content.contains("Outcome unknown") && !content.contains("<skill-loaded"),
+            "{content}"
+        );
+    }
+
+    #[tokio::test]
     async fn prepare_intercepted_tool_round_admits_mixed_case_skill_call() {
         // Regression: a model emitting "Skill" (mixed-case) used to pass the
         // allowlist gate (which lowercases) but skip is_skill_call (which was

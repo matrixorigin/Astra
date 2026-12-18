@@ -257,6 +257,7 @@ impl UnifiedSkillRegistry {
                 let mut skill = entry.provider.load(&entry.manifest.name).await?;
                 if skill.manifest.name != entry.manifest.name
                     || skill.manifest.source != entry.manifest.source
+                    || skill.manifest.user_invocable != entry.manifest.user_invocable
                 {
                     return Err(SkillError::LoadFailed(format!(
                         "Skill '{}' changed since discovery. Refresh the catalog.",
@@ -956,6 +957,43 @@ mod tests {
 
         let registered = registry.discover_all().await.unwrap();
         assert_eq!(registered, vec!["from-good-provider"]);
+    }
+
+    #[tokio::test]
+    async fn cold_load_cannot_use_stale_public_visibility() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("review");
+        std::fs::create_dir(&dir).unwrap();
+        let write = |public| {
+            std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: review\nuser_invocable: {public}\ncomposition:\n  composable: true\n---\nPrivate body."),
+        ).unwrap()
+        };
+        write(true);
+        let mut registry = UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(
+            astra_skills::providers::local::LocalSkillProvider::with_paths(vec![
+                root.path().into(),
+            ]),
+        ));
+        registry.discover_all().await.unwrap();
+        write(false);
+        assert!(registry.load("review").await.is_err());
+        assert!(registry.get_loaded_skill("review").is_none());
+        registry.discover_all().await.unwrap();
+        let resolver = UnifiedSkillResolver::new(Arc::new(registry));
+        use crate::turn::skill_tool::SkillResolver;
+        assert!(resolver.available_skills().is_empty());
+        assert!(
+            resolver
+                .resolve_for_execution("review")
+                .await
+                .unwrap()
+                .composition
+                .unwrap()
+                .composable
+        );
     }
 
     #[tokio::test]
