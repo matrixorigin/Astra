@@ -32,6 +32,42 @@ export async function readHttpErrorMessage(response: Response): Promise<string> 
   }
 }
 
+/** A custom transport's body may ignore the fetch signal, even on a failed request. */
+async function readStreamHttpError(
+  response: Response,
+  signal: AbortSignal | undefined,
+  decode: (response: Response) => Promise<StreamEvent | string>,
+): Promise<StreamEvent | string> {
+  if (!signal || !response.body) return decode(response);
+
+  const reader = response.body.getReader();
+  // A tee can leave cancel() pending until the other consumer finishes.
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const { done, value } = await reader.read();
+        signal.throwIfAborted();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      cancel,
+    });
+    // ResponseInit copies the status and headers but omits fetch metadata.
+    const errorResponse = Object.defineProperties(new Response(body, response), {
+      url: { value: response.url },
+      redirected: { value: response.redirected },
+      type: { value: response.type },
+    });
+    return await decode(errorResponse);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
 function decodeHttpErrorMessage(response: Response, text: string): string {
   if (!text?.trim()) return `${response.status} ${response.statusText}`.trim();
   try {
@@ -301,18 +337,20 @@ export class SSEClient {
       if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
       this.heartbeatTimer?.progress();
       if (!response.ok) {
-        if (this.options.decodeHttpError) {
-          const event = await this.options.decodeHttpError(response);
-          if (this.closed || linkedSignal.aborted) return;
-          if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
-          this.options.onStateChange?.('error');
-          if (this.closed || linkedSignal.aborted) return;
-          this.options.onEvent(event);
-          return;
-        }
-        const detail = decodeHttpErrorMessage(response, await response.text());
+        const error = await readStreamHttpError(
+          response,
+          this.options.transport ? fetchSignal.signal : undefined,
+          this.options.decodeHttpError ?? (res => res.text()),
+        );
         if (this.closed || linkedSignal.aborted) return;
         if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
+        if (typeof error !== 'string') {
+          this.options.onStateChange?.('error');
+          if (this.closed || linkedSignal.aborted) return;
+          this.options.onEvent(error);
+          return;
+        }
+        const detail = decodeHttpErrorMessage(response, error);
         if (!allowsObservationRetry(response.status)
           || (this.options.method === 'POST' && response.status === 429)) {
           this.options.onStateChange?.('error');
