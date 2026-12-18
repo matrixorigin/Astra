@@ -1187,6 +1187,56 @@ describe("AstraClient — Memory", () => {
     expect(body.top_k).toBe(3);
   });
 
+  test.each(["memorySearch", "memoryRetrieve"] as const)(
+    "%s normalizes actual Memoria recall fields",
+    async (method) => {
+      const rows = [
+        { memory_id: "m1", content: "ranked", retrieval_score: 0.9, memory_type: "semantic" },
+        { memory_id: "m2", content: "zero", retrieval_score: 0 },
+        { memory_id: "m3", content: "unscored", retrieval_score: null },
+      ];
+      globalThis.fetch = mockFetch(200, rows);
+
+      const result = await createClient()[method]("query", 3);
+      expect(result).toEqual([
+        { ...rows[0], id: "m1", score: 0.9 },
+        { ...rows[1], id: "m2", score: 0 },
+        { ...rows[2], id: "m3", score: null },
+      ]);
+      const calls = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls;
+      expect(calls).toHaveLength(1);
+      expect(calls[0][0]).toContain(method === "memorySearch" ? "/memory/search" : "/memory/retrieve");
+      expect(JSON.parse(calls[0][1].body)).toEqual({ query: "query", top_k: 3 });
+    },
+  );
+
+  test.each(["memorySearch", "memoryRetrieve"] as const)(
+    "%s preserves normalized legacy rows and empty results",
+    async (method) => {
+      const row = { id: "legacy", score: 0, content: "legacy content" };
+      globalThis.fetch = mockFetch(200, [row]);
+      await expect(createClient()[method]("query")).resolves.toEqual([row]);
+      globalThis.fetch = mockFetch(200, []);
+      await expect(createClient()[method]("query")).resolves.toEqual([]);
+    },
+  );
+
+  test.each(["memorySearch", "memoryRetrieve"] as const)(
+    "%s rejects malformed recall responses without fabricating an ID or score",
+    async (method) => {
+      for (const invalid of [
+        { results: [] },
+        [null],
+        [{ memory_id: "", content: "example", retrieval_score: 0.5 }],
+        [{ memory_id: "m1", content: "example", retrieval_score: "0.5" }],
+        [{ memory_id: "m1", content: "example" }],
+      ]) {
+        globalThis.fetch = mockFetch(200, invalid);
+        await expect(createClient()[method]("query")).rejects.toThrow(TypeError);
+      }
+    },
+  );
+
   test("memoryPurge", async () => {
     globalThis.fetch = mockFetch(200);
     await createClient().memoryPurge("old-topic");

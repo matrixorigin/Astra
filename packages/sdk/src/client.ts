@@ -414,6 +414,29 @@ function normalizeEventList(raw: EventListResponse): EventListResponse {
   };
 }
 
+/** Normalize the Memoria wire fields without inventing a ranking score. */
+function normalizeMemorySearchResults(raw: unknown): MemorySearchResult[] {
+  if (!Array.isArray(raw)) {
+    throw new TypeError("Invalid memory recall response: expected an array");
+  }
+  return raw.map((value: unknown) => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new TypeError("Invalid memory recall result: expected an object");
+    }
+    const row = value as Record<string, unknown>;
+    const id = "memory_id" in row ? row.memory_id : row.id;
+    const score = "retrieval_score" in row ? row.retrieval_score : row.score;
+    if (
+      typeof id !== "string" || !id.trim() ||
+      typeof row.content !== "string" ||
+      (score !== null && (typeof score !== "number" || !Number.isFinite(score)))
+    ) {
+      throw new TypeError("Invalid memory recall result: invalid id, content or score");
+    }
+    return { ...row, id, content: row.content, score };
+  });
+}
+
 function normalizeReflectReport(
   raw: unknown,
   fallback: { sessionId: string; focus: string },
@@ -2345,17 +2368,19 @@ export class AstraClient {
   }
 
   async memorySearch(query: string, topK = 10): Promise<MemorySearchResult[]> {
-    return this.post<MemorySearchResult[]>(PATH_MEMORY_SEARCH, {
+    const raw = await this.post<unknown>(PATH_MEMORY_SEARCH, {
       query,
       top_k: topK,
     });
+    return normalizeMemorySearchResults(raw);
   }
 
   async memoryRetrieve(query: string, topK = 5): Promise<MemorySearchResult[]> {
-    return this.post<MemorySearchResult[]>(PATH_MEMORY_RETRIEVE, {
+    const raw = await this.post<unknown>(PATH_MEMORY_RETRIEVE, {
       query,
       top_k: topK,
     });
+    return normalizeMemorySearchResults(raw);
   }
 
   async memoryPurge(topic: string): Promise<void> {
