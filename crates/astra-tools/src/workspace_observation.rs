@@ -6279,7 +6279,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn another_or_foreign_incident_cannot_forge_alias_confirmation() {
-        let temp = tempfile::tempdir().unwrap();
+        // The incident and its alias must share a filesystem for hard_link.
+        let temp = tempfile::tempdir_in(stable_coordination_root().unwrap()).unwrap();
         let canonical = temp.path().join("canonical");
         let alias = temp.path().join("alias");
         let canonical_marker = ownership_unsettled_marker_path(&canonical).unwrap();
