@@ -2520,8 +2520,23 @@ export class AstraClient {
   }
 
   async listSkills(): Promise<SkillInfo[]> {
-    const raw = await this.listRuntimeSkills();
-    return (raw.skills ?? [])
+    let page = await this.listRuntimeSkills();
+    const skills = [...(page.skills ?? [])];
+    const seenCursors = new Set<string>();
+    while (page.next_cursor) {
+      const cursor = page.next_cursor;
+      if (!page.skills?.length) {
+        throw new Error("Skill catalog returned a cursor without skills");
+      }
+      const key = JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
+      if (seenCursors.has(key)) {
+        throw new Error("Skill catalog cycled its continuation cursor");
+      }
+      seenCursors.add(key);
+      page = await this.listRuntimeSkills({ cursor });
+      skills.push(...(page.skills ?? []));
+    }
+    return skills
       .map((s) => ({
         id: s.skill_id ?? s.skill_name ?? "",
         name: s.skill_name ?? s.skill_id ?? "",
