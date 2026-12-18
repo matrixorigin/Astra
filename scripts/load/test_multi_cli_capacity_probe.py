@@ -41,6 +41,48 @@ class CapacityProbeTests(unittest.TestCase):
         events = parser.feed(',"run_id":"r1"}\n\n')
         self.assertEqual(events, [{"type": "session_info", "run_id": "r1"}])
 
+    def test_sse_parser_accepts_line_endings_across_chunks(self) -> None:
+        for ending in ("\n", "\r\n", "\r"):
+            with self.subTest(ending=ending):
+                parser = probe.SseParser()
+                text = ending.join([
+                    ": heartbeat", "", 'data: {"type":"session_info",',
+                    'data: "run_id":"r1"}', "", 'data: {"type":"run_finished"}', "", "",
+                ])
+                events = [event for char in text for event in parser.feed(char)]
+                self.assertEqual(events, [
+                    {"type": "session_info", "run_id": "r1"},
+                    {"type": "run_finished"},
+                ])
+
+    def test_stream_request_recognizes_crlf_terminal_event(self) -> None:
+        async def run() -> None:
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(2)
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'data: {"type":"session_info","run_id":"r1"}\r\n\r\n'
+                    b'data: {"type":"run_finished","status":"completed"}\r\n\r\n'
+                )
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                result = await probe.stream_sse_request(
+                    request_id=1, user_index=1, token_index=None,
+                    url_text=f"http://127.0.0.1:{port}/chat/stream",
+                    headers={}, body=b"{}", connect_timeout_secs=1, request_timeout_secs=1,
+                )
+            self.assertEqual(result.outcome, "completed")
+            self.assertEqual(result.event_count, 2)
+            self.assertEqual(result.run_id, "r1")
+
+        asyncio.run(run())
+
     def test_sse_parser_reports_malformed_json(self) -> None:
         events = probe.parse_sse_events_from_text("data: not-json\n\n")
         self.assertEqual(events[0]["type"], "malformed")

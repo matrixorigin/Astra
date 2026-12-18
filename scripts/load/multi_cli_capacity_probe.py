@@ -546,9 +546,17 @@ async def stream_sse_request(
 class SseParser:
     def __init__(self) -> None:
         self.buffer = ""
+        self._after_cr = False
 
     def feed(self, text: str) -> list[dict[str, Any]]:
-        self.buffer += text
+        if not text:
+            return []
+        # CR ends a line immediately. A following LF belongs to that same
+        # line ending even when the two arrive in different chunks.
+        if self._after_cr:
+            text = text.removeprefix("\n")
+        self._after_cr = text.endswith("\r")
+        self.buffer += text.replace("\r\n", "\n").replace("\r", "\n")
         events: list[dict[str, Any]] = []
         while "\n\n" in self.buffer:
             frame, self.buffer = self.buffer.split("\n\n", 1)
