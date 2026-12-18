@@ -189,7 +189,13 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay, startSseIdleTimeout } from "./sse-client";
+import {
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
+  SSEClient,
+  readSseReplay,
+  readStreamHttpError,
+  startSseIdleTimeout,
+} from "./sse-client";
 import {
   decodeAstraError,
   headersInitToRecord,
@@ -810,16 +816,22 @@ export class AstraClient {
     return res;
   }
 
-  private async request(path: string, init?: RequestInit, options?: { auth?: "optional" | "none" }): Promise<Response> {
+  private async request(
+    path: string,
+    init?: RequestInit,
+    options?: { auth?: "optional" | "none"; stream?: boolean },
+  ): Promise<Response> {
     const method = (init?.method ?? "GET").toUpperCase();
     const json = init?.body != null && ["POST", "PUT", "PATCH", "DELETE"].includes(method);
     const res = await this.fetchResponse(path, {
       ...init,
       headers: headersInitToRecord(json ? { "Content-Type": "application/json" } : {}, init?.headers),
-    }, { ...options, retryUnauthorized: true });
+    }, { auth: options?.auth, retryUnauthorized: true });
 
     if (!res.ok) {
-      const error = await readAstraError(res);
+      const signal = options?.stream ? init?.signal ?? undefined : undefined;
+      const error = await readStreamHttpError(res, signal, readAstraError);
+      signal?.throwIfAborted();
       throw new AstraApiError(
         res.status,
         error.detail,
@@ -2191,15 +2203,16 @@ export class AstraClient {
     if (mode === "reconcile-pause") query.set("reconcile_pause", "true");
     const path = `${chatRunStreamPath(runId)}?${query}`;
     const idle = new AbortController();
+    const replaySignal = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
     const timer = startSseIdleTimeout(60_000,
       () => idle.abort(new Error("Run replay made no progress for 60 seconds")));
     try {
       const response = await this.request(path, {
         headers: { Accept: "text/event-stream" },
-        signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
-      });
+        signal: replaySignal,
+      }, { stream: true });
       if (!response.body) throw new Error("SSE response has no body");
-      return await readSseReplay(response.body, timer.progress);
+      return await readSseReplay(response.body, timer.progress, replaySignal);
     } finally {
       timer.dispose();
     }

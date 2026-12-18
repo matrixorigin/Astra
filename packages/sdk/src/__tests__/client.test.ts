@@ -518,6 +518,38 @@ describe("AstraClient — Runs", () => {
     }
   });
 
+  test.each([
+    [200, "abort"], [200, "idle"], [429, "abort"], [429, "idle"],
+  ] as const)("run replay releases a stalled HTTP %i body on %s", async (status, reason) => {
+    vi.useFakeTimers();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: [DONE]"));
+      },
+    });
+    const [body, other] = source.tee();
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(body, { status }));
+    const caller = new AbortController();
+    const rejected = vi.fn();
+    const pending = createClient().getRunEvents("r1", 0, { signal: caller.signal }).catch(rejected);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(body.locked).toBe(true);
+      if (reason === "abort") caller.abort(new Error("left replay"));
+      await vi.advanceTimersByTimeAsync(reason === "idle" ? 60_000 : 0);
+      expect(rejected).toHaveBeenCalledOnce();
+      expect(rejected.mock.calls[0][0].message).toContain(
+        reason === "idle" ? "made no progress" : "left replay",
+      );
+      expect(body.locked).toBe(false);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      await pending;
+    } finally {
+      void other.cancel();
+      vi.useRealTimers();
+    }
+  });
+
   test("getRunEvents preserves structured API errors", async () => {
     globalThis.fetch = mockFetch(429, {
       detail: "Try later", code: "rate_limited", category: "capacity",
