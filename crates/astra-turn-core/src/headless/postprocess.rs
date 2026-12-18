@@ -3,7 +3,7 @@
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crate::guardrails::error_recovery::{ErrorCategory, build_recovery_message_with_evidence};
+use crate::guardrails::error_recovery::ErrorCategory;
 use crate::guardrails::turn_guard::TurnGuard;
 use crate::headless_tool_assembly::headless_timeout_aborted_tool_names;
 use crate::result_quality::ResultQuality;
@@ -27,6 +27,8 @@ pub struct HeadlessOutputEnrichCtx<'a> {
     pub turn_guard: &'a mut TurnGuard,
     /// Runtime-authored guidance, separate from the executor's result document.
     pub advisories: &'a mut Vec<String>,
+    /// The current call surface, not a catalog of potential capabilities.
+    pub can_suggest: &'a dyn Fn(&str) -> bool,
 }
 
 /// Immutable executor output and mutable classification for one tool result.
@@ -88,12 +90,13 @@ pub fn enrich_headless_tool_output_for_errors_and_limits(
         }
 
         let avoidance_advised = ctx.turn_guard.health.health_avoidance_tools();
-        let recovery_msg = build_recovery_message_with_evidence(
+        let recovery_msg = crate::error_recovery::build_recovery_message_for_surface(
             name,
             result_str,
             category,
             &avoidance_advised,
             source_recovery_evidence,
+            ctx.can_suggest,
         );
         ctx.advisories.push(recovery_msg);
     }
@@ -306,6 +309,7 @@ mod tests {
         let mut is_err = true;
         let mut signals = Vec::new();
         let mut ctx = HeadlessOutputEnrichCtx {
+            can_suggest: &|_| true,
             turn_guard: &mut tg,
             advisories: &mut Vec::new(),
         };
@@ -340,6 +344,7 @@ mod tests {
         let mut is_err = true;
         let mut signals = Vec::new();
         let mut ctx = HeadlessOutputEnrichCtx {
+            can_suggest: &|_| true,
             turn_guard: &mut tg,
             advisories: &mut Vec::new(),
         };
@@ -385,6 +390,7 @@ mod tests {
                 outcome_unknown: false,
             },
             &mut HeadlessOutputEnrichCtx {
+                can_suggest: &|_| true,
                 turn_guard: &mut tg,
                 advisories: &mut advisories,
             },
@@ -420,6 +426,7 @@ mod tests {
         let mut is_err = false;
         let mut signals = Vec::new();
         let mut ctx = HeadlessOutputEnrichCtx {
+            can_suggest: &|_| true,
             turn_guard: &mut tg,
             advisories: &mut Vec::new(),
         };
@@ -468,6 +475,7 @@ mod tests {
                     outcome_unknown: false,
                 },
                 &mut HeadlessOutputEnrichCtx {
+                    can_suggest: &|_| true,
                     turn_guard: &mut turn_guard,
                     advisories: &mut advisories,
                 },
@@ -493,6 +501,7 @@ mod tests {
         let expected = output.clone();
         let mut is_error = false;
         let mut context = HeadlessOutputEnrichCtx {
+            can_suggest: &|_| true,
             turn_guard: &mut turn_guard,
             advisories: &mut Vec::new(),
         };
@@ -542,6 +551,7 @@ mod tests {
                     outcome_unknown: false,
                 },
                 &mut HeadlessOutputEnrichCtx {
+                    can_suggest: &|_| true,
                     turn_guard: &mut guard,
                     advisories: &mut advisories,
                 },
@@ -594,6 +604,7 @@ mod tests {
                 outcome_unknown: false,
             },
             &mut HeadlessOutputEnrichCtx {
+                can_suggest: &|_| true,
                 turn_guard: &mut turn_guard,
                 advisories: &mut advisories,
             },
@@ -615,6 +626,7 @@ mod tests {
         let mut output = "opaque external failure".to_string();
         let mut is_error = true;
         let mut context = HeadlessOutputEnrichCtx {
+            can_suggest: &|_| true,
             turn_guard: &mut turn_guard,
             advisories: &mut Vec::new(),
         };
@@ -664,6 +676,38 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(out, "ok");
+    }
+
+    #[test]
+    fn observation_deadline_is_not_an_empty_query_or_execution_error() {
+        let result = json!({"ok":true,"task_id":"t1","status":"running","terminal":false,"wait_result":"timeout"});
+        let live = json!({"result_family":"child_result", "agent_id":"child", "status":"still_running", "observation_timed_out":true});
+        let invalid = json!({"status":"still_running", "observation_timed_out":true});
+        for (name, result, failed, expected) in [
+            ("task_output", &result, false, ResultQuality::Success),
+            ("task_output", &result, true, ResultQuality::Error),
+            ("read_file", &result, false, ResultQuality::Empty),
+            ("agent", &live, false, ResultQuality::Success),
+            ("agent", &live, true, ResultQuality::Error),
+            ("agent", &invalid, false, ResultQuality::Empty),
+        ] {
+            let mut advisories = Vec::new();
+            let quality = append_headless_result_quality_feedback(
+                HeadlessResultQualityRequest {
+                    name,
+                    result_str: &result.to_string(),
+                    source_error_kind: None,
+                    execution_failed: failed,
+                    execution_disposition: ToolCallDisposition::Executed,
+                    outcome_unknown: false,
+                    resource_limit_recorded: false,
+                },
+                &mut TurnGuard::new(),
+                &mut advisories,
+            );
+            assert_eq!(quality, expected);
+            assert_eq!(advisories.is_empty(), expected != ResultQuality::Empty);
+        }
     }
 
     #[test]

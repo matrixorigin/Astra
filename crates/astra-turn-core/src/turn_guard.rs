@@ -319,18 +319,30 @@ impl TurnGuard {
         source_error_kind: Option<astra_core::ErrorKind>,
     ) -> ResultQuality {
         use crate::orchestration::agent_result_wire::{
-            DecodedAgentToolResult, agent_control_result_value, decode_agent_tool_result,
+            AgentToolResultStatusKind, DecodedAgentToolResult, agent_control_result_value,
+            decode_agent_tool_result,
         };
-        let admitted_control = tool_name == "agent"
+        // A successful observation is meaningful, not proof of child completion.
+        let agent_observation = tool_name == "agent"
             && agent_control_result_value(result_str).is_some_and(|value| {
                 matches!(
                     decode_agent_tool_result(&value),
-                    Some(DecodedAgentToolResult::ControlReceipt(_))
+                    Some(
+                        DecodedAgentToolResult::ControlReceipt(_)
+                            | DecodedAgentToolResult::ChildResult(
+                                AgentToolResultStatusKind::StillRunning
+                            )
+                    )
                 )
             });
-        // An accepted coordination operation is meaningful, even without a
-        // finished child result. This does not promote it to child completion.
-        let quality = if admitted_control {
+        let observed_wait = tool_name == "task_output"
+            && serde_json::from_str::<serde_json::Value>(result_str).is_ok_and(|value| {
+                value["wait_result"] == "timeout"
+                    && value["task_id"].as_str().is_some_and(|id| !id.is_empty())
+                    && value["terminal"] == false
+                    && value["ok"] == true
+            });
+        let quality = if agent_observation || observed_wait {
             ResultQuality::Success
         } else {
             ResultQuality::from_success(result_str)
