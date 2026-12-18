@@ -124,10 +124,10 @@ pub fn memory_project(row: &Value) -> Option<&str> {
     }
 }
 
-fn project_subject(args: &Value) -> Option<String> {
-    args.get("project")?
-        .as_str()
-        .map(|name| format!("project:{}", name.trim()))
+fn project_subject(name: &str, git: Option<&str>) -> String {
+    let name = name.trim();
+    git.filter(|subject| git_project_name(subject) == Some(name))
+        .map_or_else(|| format!("project:{name}"), str::to_owned)
 }
 
 fn recall_limit(args: &Value) -> usize {
@@ -1383,11 +1383,11 @@ impl MemoriaToolGateway {
 
         // Only bind a matching explicit project. The model cannot supply a
         // raw subject ID. All response checks use the subject actually sent.
-        if let Some(git) = self.git_project.as_deref()
+        if self.git_project.is_some()
             && let Some(name) = args.get("project").and_then(Value::as_str)
-            && git_project_name(git) == Some(name.trim())
         {
-            payload["subject_id"] = json!(git);
+            payload["subject_id"] =
+                Value::String(project_subject(name, self.git_project.as_deref()));
         }
 
         // `build_request_transport` preserves the old `if ep.is_empty()`
@@ -1914,7 +1914,8 @@ impl MemoriaToolGateway {
                 payload["memory_type"] = json!(resolved_type);
 
                 // Memoria deduplicates within a subject. This is not an access boundary.
-                if let Some(subject) = project_subject(args) {
+                if let Some(name) = args.get("project").and_then(Value::as_str) {
+                    let subject = project_subject(name, None);
                     payload["subject_id"] = Value::String(subject);
                 }
 
@@ -1977,7 +1978,8 @@ impl MemoriaToolGateway {
                 if let Some(kind) = args.get("memory_type").and_then(Value::as_str) {
                     pl["memory_types"] = json!([kind]);
                 }
-                if let Some(subject) = project_subject(args) {
+                if let Some(name) = args.get("project").and_then(Value::as_str) {
+                    let subject = project_subject(name, None);
                     pl["subject_id"] = Value::String(subject);
                 }
                 // v2 `scope` → v1 `session_scope`. Memoria v1 understands
@@ -3001,6 +3003,33 @@ mod tests {
                 .notes
                 .is_empty()
         );
+
+        // Only the exact subject can satisfy another write to this name.
+        let items: Vec<_> = [git, other, "project:Juniper"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, subject)| {
+                let mut note = row.clone();
+                note["memory_id"] = json!(format!("note-{i}"));
+                note["subject_id"] = json!(subject);
+                note
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(query_param("session_id", "s"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":items,"next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let session = gateway.session_index("s", budget).await.unwrap();
+        assert_eq!(session.len(), 3);
+        for (i, note) in session.iter().enumerate() {
+            assert_eq!(note.project.as_deref(), Some("Juniper"));
+            assert_eq!(note.different_project_scope, i != 0);
+            assert!(!json!(note).to_string().contains("git:"));
+        }
 
         for subject in [git, other] {
             let mut returned = row.clone();

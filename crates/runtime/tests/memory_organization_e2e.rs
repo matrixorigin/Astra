@@ -524,6 +524,10 @@ async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_wri
                 json!([{
                     "memory_id":"first", "user_id":"provider-fixture-user", "session_id":session,
                     "subject_id":"project:Cedar", "memory_type":"semantic", "content":content
+                }, {
+                    "memory_id":"old-checkout", "user_id":"provider-fixture-user", "session_id":session,
+                    "subject_id":"git:0123456789abcdef0123456789abcdef:Birch",
+                    "memory_type":"semantic", "content":content
                 }])
             };
             axum::Json(json!({"items":items, "next_cursor":null}))
@@ -536,6 +540,7 @@ async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_wri
             let id = if body["subject_id"] == "project:Cedar" {
                 "first"
             } else {
+                assert_eq!(body["subject_id"], "project:Birch");
                 "other"
             };
             axum::Json(json!({"memory_id":id}))
@@ -591,6 +596,8 @@ async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_wri
     };
     assert!(position("Save this when") < position("Stage releases in two waves."));
     assert!(repeated.to_string().contains("No new conversation"));
+    assert!(repeated.to_string().contains("different_project_scope"));
+    assert!(!repeated.to_string().contains("git:0123456789abcdef"));
     assert!(
         !requests[6].body["messages"]
             .to_string()

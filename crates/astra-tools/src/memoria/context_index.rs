@@ -34,6 +34,9 @@ pub struct ContextNote {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The displayed name would address a different subject on this request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub different_project_scope: bool,
     #[serde(skip)]
     pub profile_cursor: bool,
 }
@@ -146,7 +149,18 @@ impl MemoriaToolGateway {
         let (rows, _) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
-        Ok(distinct_rows(&rows).filter_map(preview).collect())
+        Ok(distinct_rows(&rows)
+            .filter_map(|row| {
+                let mut note = preview(row)?;
+                // A session can span checkouts. Compare before discarding the
+                // raw subject; only the scope distinction belongs in the prompt.
+                if let Some(name) = note.project.as_deref() {
+                    note.different_project_scope = row["subject_id"]
+                        != super::project_subject(name, self.git_project.as_deref());
+                }
+                Some(note)
+            })
+            .collect())
     }
 
     async fn index_reader(&self, budget: Duration) -> Result<IndexReader, IndexError> {
@@ -330,6 +344,7 @@ fn preview(row: &Value) -> Option<ContextNote> {
         truncated: end.is_some() || text != content || row["truncated"] == true,
         content,
         project,
+        different_project_scope: false,
         profile_cursor: false,
     })
 }

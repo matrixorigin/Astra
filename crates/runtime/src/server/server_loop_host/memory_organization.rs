@@ -366,6 +366,7 @@ impl Input {
             && args.get("importance").is_none()
             && self.notes.iter().any(|note| {
                 !note.truncated
+                    && !note.different_project_scope
                     && note.project.as_deref() == project
                     && note.memory_type == kind
                     && args["content"] == note.content
@@ -500,6 +501,7 @@ mod tests {
                 content: "saved notes".into(),
                 truncated: false,
                 project: None,
+                different_project_scope: false,
                 profile_cursor: false,
             }],
         }

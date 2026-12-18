@@ -148,9 +148,10 @@ command. On consecutive requests the view also indicates that there was no
 new conversation. The earlier request alone cannot establish a successful
 save. The model can still reconcile missed topics or retry a failed check.
 Before a plain `remember`, Astra checks for a complete note with the same
-content, type and project in the current snapshot. An exact match prevents
-a redundant write. A partial preview or a different project cannot establish
-a match. The model judges paraphrases and corrections.
+content, type and storage subject in the current snapshot. An exact match
+prevents a redundant write. A partial preview or a matching project name
+alone is insufficient: different Git roots and plain projects can share a
+name. The model judges paraphrases and corrections.
 The model should reply in the language of the latest user conversation.
 The snapshot and memory schema remain stable across tool rounds.
 The command keeps its own tool results. The next ordinary request returns to
