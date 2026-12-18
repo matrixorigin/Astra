@@ -1246,21 +1246,29 @@ def summarize_counter_family(
     metric_name: str,
     label_fields: tuple[str, ...],
 ) -> tuple[float | None, float | None, dict[str, dict[str, float | None]]]:
-    keys = sorted(
-        key
-        for key in set(first_metrics) | set(last_metrics)
-        if split_metric_key(key)[0] == metric_name
-    )
+    # Prometheus series identity depends on the label set, not its text order.
+    # Normalize both snapshots here so previously saved raw metric keys work too.
+    def series(metrics: dict[str, float]) -> dict[tuple[tuple[str, str], ...], float]:
+        result: dict[tuple[tuple[str, str], ...], float] = {}
+        for key, value in metrics.items():
+            name, labels = split_metric_key(key)
+            if name == metric_name:
+                result[tuple(sorted(labels.items()))] = value
+        return result
+
+    first_series = series(first_metrics)
+    last_series = series(last_metrics)
+    keys = sorted(set(first_series) | set(last_series))
     last_total = 0.0
     delta_total = 0.0
     saw_last = False
     saw_delta = False
     by_label: dict[str, dict[str, float | None]] = {}
     for key in keys:
-        _, labels = split_metric_key(key)
+        labels = dict(key)
         label_key = ":".join(labels.get(field, "none") for field in label_fields)
-        first = first_metrics.get(key)
-        last = last_metrics.get(key)
+        first = first_series.get(key)
+        last = last_series.get(key)
         delta = counter_delta(first, last)
         if last is not None:
             saw_last = True
