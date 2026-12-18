@@ -1715,7 +1715,9 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         terminal["source"] = json!("provider_response");
         terminal["provider_http_status"] = json!(200);
         terminal["stream_failure_reason"] = json!("provider_error_event");
-        terminal["provider_diagnostic"] = json!({"code":"unrecognized","error_type":"missing"});
+        terminal["stream_delivery"] = json!("assistant_text");
+        terminal["provider_diagnostic"] =
+            json!({"code":"unrecognized","error_type":"missing","fingerprint":12345});
         terminal["recovery_block"] = json!("missing_recovery_evidence");
         terminal["upstream_message"] = json!("private provider payload");
     }
@@ -1974,7 +1976,8 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
                 details.contains("provider_error_event · HTTP 200"),
                 "{details}"
             );
-            assert!(details.contains("code unrecognized · type missing"));
+            assert!(details.contains("code unrecognized · type missing · reference 12345"));
+            assert!(details.contains("Answer text had already started"));
             assert!(details.contains("missing_recovery_evidence"));
             assert!(!details.contains("private provider payload"));
             assert!(

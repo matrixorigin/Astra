@@ -1151,6 +1151,8 @@ def summarize_metrics_file(path: Path) -> dict[str, Any]:
     statuses: list[str] = []
     first_unix_ms = None
     last_unix_ms = None
+    first_metrics_ms = None
+    last_metrics_ms = None
     first_metrics: dict[str, float] = {}
     last_metrics: dict[str, float] = {}
     with path.open("r", encoding="utf-8") as f:
@@ -1174,12 +1176,17 @@ def summarize_metrics_file(path: Path) -> dict[str, Any]:
             metrics = sample.get("metrics")
             if isinstance(metrics, dict) and metrics:
                 samples_with_metrics += 1
+                # Pair each counter snapshot with its own timestamp. Empty
+                # scrapes still count toward the overall observation window.
+                metrics_ms = unix_ms if type(unix_ms) is int else None
                 if not first_metrics:
                     first_metrics = metrics
+                    first_metrics_ms = metrics_ms
                 last_metrics = metrics
+                last_metrics_ms = metrics_ms
     elapsed_ms = (
-        last_unix_ms - first_unix_ms
-        if isinstance(first_unix_ms, int) and isinstance(last_unix_ms, int)
+        last_metrics_ms - first_metrics_ms
+        if first_metrics_ms is not None and last_metrics_ms is not None
         else None
     )
     durable_run_events = summarize_durable_run_event_metrics(first_metrics, last_metrics, elapsed_ms)

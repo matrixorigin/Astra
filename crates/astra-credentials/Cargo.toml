@@ -10,8 +10,10 @@ base64.workspace = true
 url.workspace = true
 tempfile.workspace = true
 jsonwebtoken.workspace = true
+rsa = "0.9"
 dirs.workspace = true
 fs2.workspace = true
+httpdate = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,5 +27,5 @@ uuid = { workspace = true, features = ["serde"] }
 [dev-dependencies]
 axum.workspace = true
 rand = "0.8"
-rsa = "0.9"
 temp-env.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

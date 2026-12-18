@@ -120,6 +120,47 @@ export type RunResumedEvent = {
   reason?: string;
 };
 
+/** First observed stream delivery fact. Tool selection alone does not confirm execution. */
+export type StreamDeliveryEvidence =
+  | "no_output_observed"
+  | "reasoning_only"
+  | "assistant_text"
+  | "tool_selection"
+  | "unverified_frame"
+  | "unverified_event"
+  | "response_id_changed"
+  | "extra_data"
+  | "tail_timeout"
+  | "tail_interrupted";
+
+/** Recognized values are canonical labels, never raw provider text. */
+export type ProviderFieldState =
+  | "missing"
+  | "malformed"
+  | "unrecognized"
+  | "filtered"
+  | { recognized: string };
+
+export type ProviderStreamDiagnostic = {
+  code: ProviderFieldState;
+  error_type: ProviderFieldState;
+  /** Fixed explanation independent of filtered labels. Grants no retry authority. */
+  policy?: 'cybersecurity' | 'content';
+  event_status?: number;
+  /** Process-local correlation only. Never use this value to decide whether to retry. */
+  fingerprint?: number;
+};
+
+export type ProviderRecoveryBlock =
+  | "no_turns_remaining"
+  | "insufficient_cooldown_time"
+  | "recovery_exhausted"
+  | "missing_stream_evidence"
+  | "done_before_terminal"
+  | "output_or_uncertain_delivery"
+  | "invalid_partial_evidence"
+  | "missing_recovery_evidence";
+
 /** Bounded model-error facts; absent values are unknown. */
 export type ModelErrorEvidence = {
   source?: string;
@@ -130,6 +171,9 @@ export type ModelErrorEvidence = {
   provider_http_status?: number;
   provider_request_id?: string;
   stream_failure_reason?: string;
+  stream_delivery?: StreamDeliveryEvidence;
+  provider_diagnostic?: ProviderStreamDiagnostic;
+  recovery_block?: ProviderRecoveryBlock;
 };
 
 export type RunFinishedEvent = {

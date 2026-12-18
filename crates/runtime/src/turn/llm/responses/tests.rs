@@ -50,26 +50,113 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
 #[test]
 fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_them() {
     let route = LlmExecutionRoute {
-        api_key: "server_error",
+        api_key: "model_not_found",
         ..test_responses_route()
     };
-    let inspect = |event| json!(stream_rejection_diagnostics(&route, None, None, &event));
+    let inspect = |event| {
+        json!(stream_rejection_diagnostics(
+            &route, None, None, &event, false
+        ))
+    };
     assert_eq!(
         inspect(json!({"type":"error","message":"private"})),
         json!({"code":"missing","error_type":"missing"})
     );
     assert_eq!(
         inspect(
-            json!({"type":"error","status":503,"error":{"status":502,"code":"server_error","type":42}})
+            json!({"type":"error","status":503,"error":{"status":502,"code":"model_not_found","type":42}})
         ),
         json!({"code":"filtered","error_type":"malformed"})
     );
-    assert_eq!(
-        inspect(
-            json!({"type":"error","error":{"status_code":503,"code":"private","type":"invalid_request_error"}})
-        ),
-        json!({"code":"unrecognized","error_type":{"recognized":"invalid_request_error"},"event_status":503})
+    let refusal = inspect(
+        json!({"type":"error","error":{"code":"cyber_policy","type":"invalid_request","message":"private"}}),
     );
+    assert_eq!(
+        refusal,
+        json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"},"policy":"cybersecurity"})
+    );
+    let filtered = inspect(
+        json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}),
+    );
+    assert_eq!(filtered["code"]["recognized"], "content_filter");
+    assert_eq!(filtered["policy"], "content");
+    for event in [
+        json!({"type":"error","error":{"code":"cyber_policy","type":"content_filter"}}),
+        json!({"type":"error","code":"cyber_policy","error":{"code":"content_filter"}}),
+        json!({"type":"response.failed","error":{"type":"content_filter"},"response":{"error":{"type":"cyber_policy"}}}),
+        json!({"type":"response.incomplete","response":{"error":{"code":"cyber_policy"},"incomplete_details":{"reason":"content_filter"}}}),
+    ] {
+        let diagnostic = inspect(event);
+        assert!(diagnostic.get("policy").is_none(), "{diagnostic}");
+    }
+    let consistent = inspect(
+        json!({"type":"error","code":"content_policy_violation","error":{"code":"content_filter"}}),
+    );
+    assert_eq!(consistent["policy"], "content");
+    let nested =
+        inspect(json!({"type":"response.failed","response":{"error":{"status_code":503}}}));
+    assert_eq!(nested["event_status"], 503);
+    let opaque = |code, message| {
+        inspect(json!({"type":"error","error":{
+            "status_code":503,"code":code,"type":"invalid_request_error","message":message
+        }}))
+    };
+    let evidence = opaque("private", "one");
+    assert!(evidence["fingerprint"].is_u64());
+    assert_eq!(evidence, opaque("private", "two"));
+    assert_ne!(
+        evidence["fingerprint"],
+        opaque("other", "one")["fingerprint"]
+    );
+    assert_eq!(evidence["code"], "unrecognized");
+    assert_eq!(evidence["event_status"], 503);
+    assert_eq!(
+        evidence["error_type"]["recognized"],
+        "invalid_request_error"
+    );
+    assert!(!evidence.to_string().contains("private"));
+    for code in ["private text", "model_not_found", &"x".repeat(129)] {
+        assert!(opaque(code, "one").get("fingerprint").is_none());
+    }
+}
+
+#[test]
+fn stream_logs_limit_provider_fields_to_direct_http_and_filter_credentials() {
+    use tracing_subscriber::prelude::*;
+    let capture = super::super::tests::ProviderLogCapture::default();
+    let route = LlmExecutionRoute {
+        api_key: "private-credential-canary",
+        ..test_responses_route()
+    };
+    let event = json!({"type":"response.failed","response":{
+        "output":"private output",
+        "error":{"code":"unknown_code","type":"private-credential-canary",
+                 "message":format!("diagnostic line\n{}", "x".repeat(600))}
+    }});
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+        for direct_http in [false, true] {
+            let diagnostic = stream_rejection_diagnostics(
+                &route,
+                None,
+                Some("req_0123456789abcdef"),
+                &event,
+                direct_http,
+            );
+            let public = json!(diagnostic).to_string();
+            assert!(!public.contains("diagnostic line") && !public.contains("unknown_code"));
+        }
+    });
+    let logs = capture.0.lock().unwrap();
+    let details: Vec<_> = logs
+        .iter()
+        .filter(|e| e.contains_key("upstream_message"))
+        .collect();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["upstream_code"], "unknown_code");
+    assert_eq!(details[0]["provider_request_id"], "req_0123456789abcdef");
+    assert!(details[0]["upstream_message"].starts_with("diagnostic line "));
+    assert!(details[0]["upstream_message"].len() <= 512);
+    assert!(!format!("{logs:?}").contains("private"));
 }
 
 #[test]
@@ -115,6 +202,9 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
     let error = "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n";
     let cases = [
         (format!(": ping\n\n{error}"), true),
+        (format!("event: message\n{error}"), true),
+        (format!("event: other\nevent: message\n{error}"), true),
+        (format!("event: message\nevent: other\n{error}"), false),
         (
             format!("event: response.function_call_arguments.delta\ndata:\n\n{error}"),
             false,
@@ -267,6 +357,14 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["code"], code);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        assert_eq!(
+            details["stream_delivery"],
+            if wait_ms > 0 {
+                "tail_timeout"
+            } else {
+                "reasoning_only"
+            }
+        );
         if code == "server_error" {
             assert_eq!(details["stream_before_output"], false);
         }
@@ -320,8 +418,52 @@ async fn caller_cancellation_interrupts_the_eof_check() {
 #[tokio::test]
 async fn interrupted_responses_report_transport_and_in_flight_output_without_replay() {
     use std::io::{Error, ErrorKind};
-    let created = json!({"type":"response.created","response":{"id":"resp-1","output":[]}});
+    let created = json!({"type":"response.created","sequence_number":0,"response":{
+        "id":"resp-1","status":"in_progress","output":[],
+        "access_programs":{"cyber":"default"},"image":{"context_compression":"auto"},
+        "input_transformations":[],"moderation":null,
+        "tool_usage":{"image_gen":{
+            "input_tokens":0,"output_tokens":0,"total_tokens":0,
+            "input_tokens_details":{"text_tokens":0,"image_tokens":0},
+            "output_tokens_details":{"image_tokens":0,"text_tokens":0}
+        },"web_search":{"num_requests":0}}
+    }});
+    let usage = &created["response"]["tool_usage"];
+    let mut minimal = usage.clone();
+    minimal["image_gen"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_tokens_details");
+    let mut cached = usage.clone();
+    cached["image_gen"]["cached_tokens"] = json!(0);
+    cached["image_gen"]["cached_tokens_details"] =
+        json!({"cached_image_tokens":0,"cached_text_tokens":0});
+    let with_usage = |value: Value| {
+        json!({"type":"response.in_progress","sequence_number":1,
+        "response":{"id":"resp-1","status":"in_progress","output":[],"tool_usage":value}})
+    };
+    let invalid_usage = |path: &str, value: Value| {
+        let mut event = cached.clone();
+        *event.pointer_mut(path).unwrap() = value;
+        (with_usage(event), false)
+    };
     for (event, before_output) in [
+        (with_usage(minimal.clone()), true),
+        (with_usage(cached.clone()), true),
+        (with_usage(json!({})), false),
+        (with_usage(json!({"web_search":usage["web_search"]})), false),
+        (with_usage(json!({"image_gen":usage["image_gen"]})), false),
+        invalid_usage("/web_search/num_requests", json!(1)),
+        invalid_usage("/web_search/num_requests", json!({"not_a_counter":0})),
+        invalid_usage("/image_gen/input_tokens", json!("0")),
+        invalid_usage("/image_gen/output_tokens_details", json!({"unknown":0})),
+        invalid_usage("/image_gen/input_tokens_details/text_tokens", json!(1)),
+        invalid_usage("/image_gen/cached_tokens", json!(1)),
+        invalid_usage(
+            "/image_gen/cached_tokens_details/cached_text_tokens",
+            json!(1),
+        ),
+        invalid_usage("", json!({"unknown_tool":{"num_requests":0}})),
         (
             json!({"type":"response.reasoning_text.delta","delta":"private"}),
             true,
@@ -454,6 +596,24 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
             let raw = error.details_json.unwrap();
             assert!(!raw.contains("private"));
             let details: Value = serde_json::from_str(&raw).unwrap();
+            assert!(details.get("provider_diagnostic").is_none());
+            match event["type"].as_str() {
+                Some("response.output_text.delta") => {
+                    assert_eq!(details["stream_delivery"], "assistant_text")
+                }
+                Some("response.output_item.added" | "response.output_item.done")
+                    if event["item"]["type"] == "function_call" =>
+                {
+                    assert_eq!(details["stream_delivery"], "tool_selection")
+                }
+                Some("response.in_progress") if !before_output => {
+                    assert_eq!(details["stream_delivery"], "unverified_event")
+                }
+                Some("response.function_call_arguments.delta") => {
+                    assert_eq!(details["stream_delivery"], "unverified_event")
+                }
+                _ => {}
+            }
             assert_eq!(details["provider_response_id"], "resp-1");
             assert_eq!(
                 details["stream_before_output"],
@@ -618,6 +778,7 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
     for event in [
         json!({"type":"error","code":"invalid_api_key","status_code":401,"error":{"code":"server_error"}}),
         json!({"type":"error","code":"server_error","status_code":403}),
+        json!({"type":"error","code":"server_error","response":{"error":{"status":403}}}),
         json!({"type":"error","code":"server_error","error":{"type":"authentication_error"}}),
         json!({"type":"error","code":"server_error","error":{"code":"unknown_code"}}),
     ] {
@@ -630,6 +791,8 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
     for event in [
         json!({"type":"error","message":"503 unavailable"}),
         json!({"type":"error","status":501}),
+        json!({"type":"error","response":{"error":{"status":503}}}),
+        json!({"type":"error","status":503,"response":{"error":{"status":403}}}),
         json!({"type":"error","status":"503"}),
         json!({"type":"error","status":503,"error":{"status":401}}),
         json!({"type":"error","status":503,"status_code":501}),
@@ -654,6 +817,7 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
 async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
     use std::collections::HashSet;
     for (code, expected) in [
+        ("cyber_policy", astra_core::ErrorKind::ProviderFailure),
         ("rate_limit_exceeded", astra_core::ErrorKind::RateLimit),
         (
             "insufficient_quota",
@@ -783,7 +947,15 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                         _ => "provider_error_event",
                     }
                 );
-                if expected == astra_core::ErrorKind::ProviderFailure {
+                if code == "cyber_policy" {
+                    assert!(error.message.contains("cybersecurity policy"), "{error:?}");
+                    assert_eq!(
+                        ProviderStreamDiagnostic::from_value(&details["provider_diagnostic"])
+                            .unwrap()
+                            .policy_message(),
+                        Some(error.message.as_str())
+                    );
+                } else if expected == astra_core::ErrorKind::ProviderFailure {
                     assert!(error.message.contains(if shape == "incomplete-code" {
                         "incomplete response"
                     } else {
@@ -807,6 +979,7 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
 #[test]
 fn stream_diagnostics_only_include_recognized_machine_values() {
     for (upstream, expected) in [
+        ("invalid_request", Some("invalid_request_error")),
         ("server_error", Some("server_error")),
         ("internal_server_error", Some("internal_server_error")),
         ("upstream_error", Some("upstream_error")),
@@ -829,8 +1002,21 @@ fn stream_diagnostics_only_include_recognized_machine_values() {
 #[tokio::test]
 async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
     let error = json!({"type":"error","error":{"code":"server_error"}});
-    for (events, before_output, expected_text) in [
-        (vec![json!({"type":"error","status":503})], true, ""),
+    for (events, before_output, expected_text, delivery) in [
+        (
+            vec![json!({"type":"error","status":503,"response":{
+                "id":"resp-1","status":"failed","output":[],"error":null
+            }})],
+            true,
+            "",
+            "no_output_observed",
+        ),
+        (
+            vec![json!({"type":"error","status":503})],
+            true,
+            "",
+            "no_output_observed",
+        ),
         (
             vec![
                 json!({"type":"response.output_text.delta","delta":"answer"}),
@@ -838,6 +1024,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "answer",
+            "assistant_text",
         ),
         (
             vec![
@@ -847,6 +1034,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             true,
             "",
+            "no_output_observed",
         ),
         (
             vec![
@@ -856,6 +1044,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "",
+            "tool_selection",
         ),
         (
             vec![
@@ -864,6 +1053,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "answer",
+            "assistant_text",
         ),
         (
             vec![
@@ -873,6 +1063,25 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "",
+            "unverified_event",
+        ),
+        (
+            vec![
+                json!({"type":"response.function_call_arguments.delta","item_id":null,"delta":null}),
+                error.clone(),
+            ],
+            false,
+            "",
+            "unverified_event",
+        ),
+        (
+            vec![
+                json!({"type":"response.function_call_arguments.done","item_id":"orphan","arguments":"{}"}),
+                error.clone(),
+            ],
+            false,
+            "",
+            "unverified_event",
         ),
     ] {
         let body = events
@@ -915,6 +1124,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
         assert_eq!(details["stream_before_output"], before_output);
+        assert_eq!(details["stream_delivery"], delivery);
     }
 }
 
@@ -3031,6 +3241,125 @@ async fn responses_transport_recovery_and_credential_fencing() {
             .map(|terminal| terminal.status),
         Some(astra_services::InferenceTerminalStatus::DeliveryUnknown)
     );
+}
+
+#[test]
+fn responses_mixed_tool_results_plan_and_prepare_the_same_next_round() {
+    use crate::turn::wire_assembly::runtime_system_context_message;
+    use astra_core::model_wire::responses::CONTINUATION_KEY;
+    use astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+
+    let continuation = ResponseOutput {
+        items: vec![
+            json!({"type":"reasoning","summary":[],"encrypted_content":"private-canary"}),
+            json!({"type":"function_call","name":"introspect","call_id":"cloud"}),
+            json!({"type":"function_call","name":"bash","call_id":"edge"}),
+        ],
+        ..Default::default()
+    }
+    .continuation("scope", "model");
+    let assistant = json!({"role":"assistant", CONTINUATION_KEY:continuation,"tool_calls":[
+        {"id":"local-a", PROVIDER_TOOL_CALL_ID_FIELD:"cloud", "type":"function","function":{"name":"introspect","arguments":"{}"}},
+        {"id":"local-b", PROVIDER_TOOL_CALL_ID_FIELD:"edge", "type":"function","function":{"name":"bash","arguments":"{\"command\":\"rg\"}"}}
+    ]});
+    let mut history = vec![
+        json!({"role":"user","content":"inspect"}),
+        assistant,
+        json!({"role":"tool","tool_call_id":"local-a","content":"ok"}),
+        json!({"role":"tool","tool_call_id":"local-b","content":"exit 127: rg not found"}),
+        runtime_system_context_message("not a human turn", true).unwrap(),
+    ];
+    let plan = |messages: &[Value], model: &str| {
+        project_responses_input(messages, "openai", None, model, "scope", false)
+    };
+    let prepare_next = |messages: &[Value], model: &str| {
+        let call = LlmCall {
+            purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+            messages,
+            tools: &[],
+            cache_capability: None,
+            route: LlmExecutionRoute {
+                wire_model_name: Some(model),
+                ..test_responses_route()
+            },
+            max_output_tokens: Some(1024),
+            temperature: None,
+            thinking: &ThinkingConfig::ModelDefault,
+        };
+        prepare_streaming_call(call, RuntimeToolChoice::Auto).map(|prepared| {
+            let body: Value = serde_json::from_slice(&prepared.request.body).unwrap();
+            body["input"].clone()
+        })
+    };
+    for _ in 0..2 {
+        let input = prepare_next(&history, "model").unwrap();
+        assert_eq!(input, Value::Array(plan(&history, "model").unwrap()));
+        let outputs: Vec<_> = input
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        for (item, result) in outputs.into_iter().zip(&history[2..4]) {
+            let id = if result["tool_call_id"] == "local-a" {
+                "cloud"
+            } else {
+                "edge"
+            };
+            assert_eq!(item["call_id"], id);
+            assert_eq!(item["output"], result["content"]);
+        }
+        history.swap(2, 3);
+    }
+
+    let check = |messages: &[Value], model: &str, reason: &str| {
+        for failure in [
+            plan(messages, model).unwrap_err(),
+            prepare_next(messages, model).unwrap_err(),
+        ] {
+            assert_eq!(failure.kind, astra_core::ErrorKind::InvalidRequest);
+            let details: Value =
+                serde_json::from_str(failure.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["stage"], "active_continuation");
+            assert_eq!(details["reason"], reason);
+            assert!(
+                failure
+                    .to_string()
+                    .contains(&format!("[responses:active_continuation:{reason}]"))
+            );
+            for private in ["private-canary", "local-a", "exit 127", "command"] {
+                assert!(!failure.to_string().contains(private));
+                assert!(!details.to_string().contains(private));
+            }
+        }
+    };
+    let mut bad = history.clone();
+    bad.remove(3);
+    check(&bad, "model", "missing_result");
+    let mut bad = history.clone();
+    bad[3]["tool_call_id"] = json!("local-a");
+    check(&bad, "model", "duplicate_result");
+    bad[3]["tool_call_id"] = json!("edge");
+    check(&bad, "model", "unmatched_result");
+    let mut bad = history.clone();
+    bad[1]["tool_calls"][1]["id"] = json!("local-a");
+    check(&bad, "model", "duplicate_call_id");
+    let mut bad = history.clone();
+    bad[1]["tool_calls"][1][PROVIDER_TOOL_CALL_ID_FIELD] = json!("cloud");
+    check(&bad, "model", "duplicate_call_id");
+    check(&history, "changed-model", "scope_changed");
+
+    // Only a real human boundary makes this a previous turn. The old
+    // encrypted state stays off the new route; public tool pairs survive.
+    history.push(json!({"role":"user", "content":"continue"}));
+    let switched = prepare_next(&history, "changed-model").unwrap();
+    assert_eq!(
+        switched,
+        Value::Array(plan(&history, "changed-model").unwrap())
+    );
+    assert!(!switched.to_string().contains("private-canary"));
+    assert!(switched.to_string().contains("exit 127"));
 }
 
 #[test]

@@ -1,6 +1,9 @@
 //! Responses execution under the ordinary inference-attempt owner.
 use super::*;
-use astra_core::error_kind::{ProviderFieldState, ProviderStreamDiagnostic};
+use astra_core::error_kind::{
+    ProviderFieldState, ProviderPolicy, ProviderStreamDiagnostic,
+    StreamDeliveryEvidence as Delivery,
+};
 use astra_core::model_wire::responses::{
     ResponseAccumulator, ResponseOutput, ResponsesStreamError, recognized_stream_diagnostic,
     temporary_server_error_code,
@@ -42,6 +45,7 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
         "provider_quota_exhausted" => {
             "The model provider account balance or quota is exhausted.".to_string()
         }
+        RESPONSES_POLICY_REFUSAL => ProviderPolicy::Cybersecurity.message().to_owned(),
         "provider_incomplete" => {
             "The model provider reported an incomplete response.".to_string()
         }
@@ -102,6 +106,89 @@ pub(super) fn credential_error(
         provider_http_error_kind(value.0.as_u16(), code)
     };
     error(kind, code)
+}
+
+/// Only closed, local codes cross the durable subrun boundary. The parent gets
+/// Display, not details_json, so keep the stage and reason in both projections.
+fn projection_error(
+    cause: &str,
+    stage: &'static str,
+    subscription: bool,
+) -> astra_core::ClassifiedError {
+    use astra_core::model_wire::responses as codec;
+    let incomplete = "responses_continuation_incomplete";
+    let (code, reason) = match cause {
+        codec::CONTINUATION_SCOPE_CHANGED => {
+            ("responses_continuation_scope_changed", "scope_changed")
+        }
+        codec::CONTINUATION_HISTORY_INCOMPLETE => (
+            "responses_continuation_history_incomplete",
+            "history_incomplete",
+        ),
+        codec::MISSING_RESULT => (incomplete, "missing_result"),
+        codec::DUPLICATE_RESULT => (incomplete, "duplicate_result"),
+        codec::UNMATCHED_RESULT => (incomplete, "unmatched_result"),
+        codec::DUPLICATE_CALL_ID => (incomplete, "duplicate_call_id"),
+        codec::CALL_MISMATCH => (incomplete, "call_mismatch"),
+        codec::CONTINUATION_INCOMPLETE => (incomplete, "incomplete_continuation"),
+        _ if stage == "active_continuation" => (incomplete, "invalid_continuation"),
+        _ if subscription => ("unsupported_subscription_input", "unsupported_input"),
+        _ => ("unsupported_responses_input", "unsupported_input"),
+    };
+    let mut classified = error(astra_core::ErrorKind::InvalidRequest, code);
+    classified.message = format!("[responses:{stage}:{reason}] {}", classified.message);
+    classified.with_details_json(
+        json!({"source":"responses", "code":code, "stage":stage, "reason":reason}).to_string(),
+    )
+}
+
+fn validated_history(
+    messages: &[Value],
+    provider: &str,
+    cache: Option<CacheCapability>,
+    model: &str,
+    scope: &str,
+    verified_origin: bool,
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    // Runtime context becomes user-role input on the wire. It must not turn
+    // an incomplete active group into a recoverable previous human turn.
+    let active_start = messages
+        .iter()
+        .rposition(astra_turn_types::is_human_user_message)
+        .map_or(0, |index| index + 1);
+    astra_core::model_wire::responses::validate_active_continuations_with_foreign(
+        &messages[active_start..],
+        model,
+        scope,
+        astra_turn_core::tool::args::shape::provider_tool_call_id,
+        |message| verified_origin && message[crate::turn::llm::model_origin::FOREIGN_GROUP] == true,
+    )
+    .map_err(|cause| projection_error(&cause, "active_continuation", false))?;
+    Ok(consolidate_system_messages_for_protocol(
+        messages,
+        provider,
+        cache,
+        LlmProviderProtocol::OpenAiResponses,
+    ))
+}
+
+/// Server budget planning consumes the disposable model-origin projection.
+/// Dispatch independently re-verifies its origin before preparing a request.
+pub(crate) fn project_responses_input(
+    history: &[Value],
+    provider: &str,
+    cache: Option<CacheCapability>,
+    model: &str,
+    scope: &str,
+    verified_origin: bool,
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    let wire = validated_history(history, provider, cache, model, scope, verified_origin)?;
+    let mut items = Vec::new();
+    astra_core::model_wire::responses::visit_input_items(model, &wire, scope, |item| {
+        items.push(item)
+    })
+    .map_err(|cause| projection_error(&cause, "input_projection", false))?;
+    Ok(items)
 }
 
 pub(super) fn prepare(
@@ -190,40 +277,14 @@ pub(super) fn prepare(
     }
     call.validate_declared_reasoning()?;
     let model = call.route.wire_model_name.unwrap_or(call.route.model_name);
-    // Decide whether this is a new human turn before runtime-owned context is
-    // projected into user-role messages for the provider.
-    let active_start = call
-        .messages
-        .iter()
-        .rposition(astra_turn_types::is_human_user_message)
-        .map_or(0, |index| index + 1);
-    astra_core::model_wire::responses::validate_active_continuations_with_foreign(
-        &call.messages[active_start..],
-        model,
-        scope,
-        astra_turn_core::tool::args::shape::provider_tool_call_id,
-        |message| verified_origin && message[crate::turn::llm::model_origin::FOREIGN_GROUP] == true,
-    )
-    .map_err(|cause| {
-        error(
-            astra_core::ErrorKind::InvalidRequest,
-            if cause == astra_core::model_wire::responses::CONTINUATION_SCOPE_CHANGED {
-                "responses_continuation_scope_changed"
-            } else if cause == astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE {
-                "responses_continuation_history_incomplete"
-            } else {
-                "responses_continuation_incomplete"
-            },
-        )
-    })?;
-    // Direct and pre-projected calls share runtime authority/order, continuation
-    // and provider-call-ID projection before the codec encodes the request.
-    let messages = consolidate_system_messages_for_protocol(
+    let messages = validated_history(
         call.messages,
         call.route.provider,
         call.cache_capability,
-        LlmProviderProtocol::OpenAiResponses,
-    );
+        model,
+        scope,
+        verified_origin,
+    )?;
     let mut tools = call.tools.to_vec();
     for tool in &mut tools {
         strip_internal_schema_extensions(tool);
@@ -237,19 +298,10 @@ pub(super) fn prepare(
         call.max_output_tokens,
     )
     .map_err(|cause| {
-        error(
-            astra_core::ErrorKind::InvalidRequest,
-            if cause == astra_core::model_wire::responses::CONTINUATION_SCOPE_CHANGED {
-                "responses_continuation_scope_changed"
-            } else if cause == astra_core::model_wire::responses::CONTINUATION_INCOMPLETE {
-                "responses_continuation_incomplete"
-            } else if cause == astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE {
-                "responses_continuation_history_incomplete"
-            } else if call.route.subscription.is_some() {
-                "unsupported_subscription_input"
-            } else {
-                "unsupported_responses_input"
-            },
+        projection_error(
+            &cause,
+            "request_encoding",
+            call.route.subscription.is_some(),
         )
     })?;
     call.thinking.apply_openai_protocol(
@@ -380,7 +432,7 @@ fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
 }
 
 fn stream_error_statuses(event: &Value) -> impl Iterator<Item = &Value> {
-    [event, &event["error"]]
+    [event, &event["error"], &event["response"]["error"]]
         .into_iter()
         .flat_map(|source| [&source["status"], &source["status_code"]])
         .filter(|status| !status.is_null())
@@ -419,6 +471,25 @@ fn consistent_temporary_stream_error(event: &Value) -> bool {
     })
 }
 
+// A policy refusal is still a provider failure. Only the specific machine
+// code without contrary facts qualifies for a single delayed attempt.
+fn cooldown_refusal(event: &Value, failure: &ResponsesStreamError) -> bool {
+    matches!(failure, ResponsesStreamError::Provider(Some(code)) if code == "cyber_policy")
+        && event["type"] == "error"
+        && event.get("response").is_none()
+        && stream_error_statuses(event).next().is_none()
+        && ["/code", "/error/code"].iter().all(|path| {
+            event
+                .pointer(path)
+                .is_none_or(|v| v.is_null() || v == "cyber_policy")
+        })
+        && (event["error"]["type"].is_null()
+            || event["error"]["type"]
+                .as_str()
+                .and_then(recognized_stream_diagnostic)
+                == Some("invalid_request_error"))
+}
+
 fn classify_stream_failure(
     event: &Value,
     failure: &ResponsesStreamError,
@@ -446,6 +517,7 @@ fn classify_stream_failure(
         // before output and a remaining recovery attempt.
         let temporary_status = code.is_none()
             && event["type"] == "error"
+            && event["response"]["error"].is_null()
             && matches!(stream_error_status(event), Some(502..=504));
         if !incomplete
             && (code.and_then(temporary_server_error_code).is_some() || temporary_status)
@@ -464,26 +536,83 @@ fn classify_stream_failure(
     )
 }
 
-fn stream_rejection_diagnostics(
+// Correlate opaque machine labels within one process without persisting the
+// labels or a reusable dictionary hash. Never include provider messages.
+fn label_fingerprint(labels: &[(u8, &str)]) -> Option<u64> {
+    use hmac::{Hmac, Mac};
+    static KEY: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+    if labels.is_empty() {
+        return None;
+    }
+    let key = KEY.get_or_init(uuid::Uuid::new_v4);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).expect("valid HMAC key");
+    for (field, label) in labels {
+        mac.update(&[*field]);
+        mac.update(label.as_bytes());
+    }
+    // Exact even through JSON clients using doubles.
+    Some(u64::from_be_bytes(mac.finalize().into_bytes()[..8].try_into().unwrap()) >> 12)
+}
+
+fn stream_rejection_diagnostics<'a>(
     route: &LlmExecutionRoute<'_>,
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     request_id: Option<&str>,
-    event: &Value,
+    event: &'a Value,
+    direct_http: bool,
 ) -> ProviderStreamDiagnostic {
-    let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()), false);
-    let field = |paths: &[&str]| {
+    let response = &event["response"];
+    let incomplete_reason =
+        (event["type"] == "response.incomplete").then(|| &response["incomplete_details"]["reason"]);
+    let codes = [
+        &response["error"]["code"],
+        &event["error"]["code"],
+        &event["code"],
+    ];
+    // The top-level type describes the event, never the provider error.
+    let types = [&response["error"]["type"], &event["error"]["type"]];
+    let code = codes
+        .into_iter()
+        .find(|v| !v.is_null())
+        .or_else(|| incomplete_reason.filter(|v| *v == "content_filter"));
+    let error_type = types.into_iter().find(|v| !v.is_null());
+
+    // Projection preserves field precedence. A policy explanation also needs
+    // agreement from all other policy labels, even ones hidden by redaction.
+    let policy_of = |v: &Value| v.as_str().and_then(ProviderPolicy::from_label);
+    let policy = code
+        .and_then(policy_of)
+        .or_else(|| error_type.and_then(policy_of))
+        .filter(|candidate| {
+            codes
+                .into_iter()
+                .chain(types)
+                .chain(incomplete_reason)
+                .filter_map(policy_of)
+                .all(|other| other == *candidate)
+        });
+
+    let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()));
+    let mut opaque = Vec::new();
+    let mut field = |index, raw: Option<&'a Value>| {
         use ProviderFieldState::*;
-        let Some(raw) = paths
-            .iter()
-            .filter_map(|p| event.pointer(p))
-            .find(|v| !v.is_null())
-        else {
+        let Some(raw) = raw else {
             return Missing;
         };
         let Some(text) = raw.as_str().filter(|s| !s.trim().is_empty()) else {
             return Malformed;
         };
         let Some(label) = recognized_stream_diagnostic(text) else {
+            if text.len() <= 128
+                && text
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            {
+                if project(text, 128).as_deref() != Some(text) {
+                    return Filtered;
+                }
+                opaque.push((index, text));
+            }
             return Unrecognized;
         };
         match project(label, 128) {
@@ -491,14 +620,13 @@ fn stream_rejection_diagnostics(
             _ => Filtered,
         }
     };
-    let code = field(&["/response/error/code", "/error/code", "/code"]);
-    // The top-level type describes the event, never the provider error.
-    let error_type = field(&["/response/error/type", "/error/type"]);
     let event_status = stream_error_status(event);
     let diagnostics = ProviderStreamDiagnostic {
-        code,
-        error_type,
+        code: field(0, code),
+        error_type: field(1, error_type),
+        policy,
         event_status,
+        fingerprint: label_fingerprint(&opaque),
     };
     if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
         return diagnostics;
@@ -511,13 +639,34 @@ fn stream_rejection_diagnostics(
     };
     let safe_request_id =
         request_id.and_then(|id| safe_provider_request_id(id, route, lease.map(|l| l.bearer())));
+    // Only the direct HTTP owner has the original route for credential filtering.
+    // Keep provider prose out of the durable diagnostic and all recovery decisions.
+    let error = event
+        .pointer("/response/error")
+        .filter(|v| v.is_object())
+        .or_else(|| event.get("error").filter(|v| v.is_object()));
+    let field = |key: &str, limit| {
+        if !direct_http {
+            return None;
+        }
+        error
+            .and_then(|v| v.get(key))
+            .filter(|v| !v.is_null())
+            .or_else(|| if key == "type" { None } else { event.get(key) })
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim_start().starts_with(['<', '{', '[']))
+            .and_then(|text| project(text, limit))
+    };
     tracing::warn!(
         target: "astra_runtime::llm_client",
         provider_request_id = safe_request_id.as_deref().unwrap_or(""),
         event_type,
         upstream_status = event_status,
-        upstream_code = diagnostics.code.description(),
-        upstream_type = diagnostics.error_type.description(),
+        policy = diagnostics.policy_message(),
+        provider_error_fingerprint = diagnostics.fingerprint,
+        upstream_code = field("code", 128).as_deref().unwrap_or(diagnostics.code.description()),
+        upstream_type = field("type", 128).as_deref().unwrap_or(diagnostics.error_type.description()),
+        upstream_message = field("message", 512),
         "Responses stream reported a provider error"
     );
     diagnostics
@@ -582,6 +731,44 @@ fn response_item_before_output(item: &Value) -> bool {
     }
 }
 
+// Both tool families are required when usage is supplied. Only the
+// output breakdown and cache counters can be omitted or null.
+fn zero_tool_usage(value: &Value) -> bool {
+    let zero = |v: &Value| v.as_u64() == Some(0);
+    let details =
+        |v: &Value, keys: [&str; 2]| only_fields(v, &keys) && keys.iter().all(|key| zero(&v[*key]));
+    let web = &value["web_search"];
+    let image = &value["image_gen"];
+    let tokens = ["image_tokens", "text_tokens"];
+    only_fields(value, &["web_search", "image_gen"])
+        && only_fields(web, &["num_requests"])
+        && zero(&web["num_requests"])
+        && only_fields(
+            image,
+            &[
+                "input_tokens",
+                "output_tokens",
+                "total_tokens",
+                "input_tokens_details",
+                "output_tokens_details",
+                "cached_tokens",
+                "cached_tokens_details",
+            ],
+        )
+        && zero(&image["input_tokens"])
+        && zero(&image["output_tokens"])
+        && zero(&image["total_tokens"])
+        && details(&image["input_tokens_details"], tokens)
+        && (image["output_tokens_details"].is_null()
+            || details(&image["output_tokens_details"], tokens))
+        && (image["cached_tokens"].is_null() || zero(&image["cached_tokens"]))
+        && (image["cached_tokens_details"].is_null()
+            || details(
+                &image["cached_tokens_details"],
+                ["cached_image_tokens", "cached_text_tokens"],
+            ))
+}
+
 fn response_object_before_output(event: &Value) -> bool {
     let response = &event["response"];
     let status = &response["status"];
@@ -604,7 +791,17 @@ fn response_object_before_output(event: &Value) -> bool {
             fields.iter().all(|(key, value)| match key.as_str() {
                 "id" | "status" | "output" => true, // checked above
                 "object" => value.is_null() || value == "response",
-                "completed_at" | "error" | "incomplete_details" => value.is_null(),
+                "completed_at" | "error" | "incomplete_details" | "moderation" => value.is_null(),
+                "input_transformations" => {
+                    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                }
+                "tool_usage" => value.is_null() || zero_tool_usage(value),
+                "access_programs" | "image" => {
+                    value.is_null()
+                        || value
+                            .as_object()
+                            .is_some_and(|fields| fields.values().all(Value::is_string))
+                }
                 "model"
                 | "previous_response_id"
                 | "prompt_cache_key"
@@ -776,10 +973,52 @@ fn before_response_output(event: &Value) -> bool {
     }
 }
 
+fn observe_delivery(previous: Delivery, event: &Value, response_id: Option<&str>) -> Delivery {
+    if !previous.before_output() {
+        return previous;
+    }
+    let kind = event["type"].as_str().unwrap_or_default();
+    if !before_response_output(event) {
+        return match kind {
+            "response.output_text.delta"
+                if event["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Delivery::AssistantText
+            }
+            "response.output_text.done"
+                if event["text"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Delivery::AssistantText
+            }
+            // Argument fragments alone cannot prove a selection. An earlier
+            // function item has already latched ToolSelection above.
+            "response.output_item.added" | "response.output_item.done"
+                if event["item"]["type"] == "function_call"
+                    && event["item"]["name"]
+                        .as_str()
+                        .is_some_and(|name| !name.trim().is_empty()) =>
+            {
+                Delivery::ToolSelection
+            }
+            _ => Delivery::UnverifiedEvent,
+        };
+    }
+    if response_id
+        .zip(event["response"]["id"].as_str())
+        .is_some_and(|(a, b)| a != b)
+    {
+        Delivery::ResponseIdChanged
+    } else if kind.starts_with("response.reasoning_") || event["item"]["type"] == "reasoning" {
+        Delivery::ReasoningOnly
+    } else {
+        previous
+    }
+}
+
 /// Treat comment-only frames as heartbeats, but do not infer safety from
 /// ignored fields, empty data, or a named event contradicting its JSON type.
 fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
-    let mut event_name = None;
+    let mut named = false;
     let mut saw_data = false;
     let mut saw_field = false;
     for line in block.split(['\r', '\n']) {
@@ -791,7 +1030,7 @@ fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "data" => saw_data = true,
-            "event" if !value.is_empty() && event_name.is_none() => event_name = Some(value),
+            "event" => named = true,
             "id" if !value.contains('\0') => {}
             "retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {}
             _ => return false,
@@ -802,7 +1041,7 @@ fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
     }
     saw_data
         && events.len() == 1
-        && event_name.is_none_or(|name| events[0]["type"].as_str() == Some(name))
+        && (!named || astra_core::sse_blocks::event_type_matches(block, &events[0]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,14 +1057,19 @@ pub(super) async fn collect(
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     usage_observer: Option<(&dyn super::ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, StreamCollectError> {
-    let gateway_error_contract = response
+    let source = if response
         .headers()
-        .contains_key(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER);
+        .contains_key(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER)
+    {
+        StreamSource::GatewayHttp
+    } else {
+        StreamSource::Http
+    };
     collect_stream(
         response.bytes_stream(),
         request_id,
         route,
-        gateway_error_contract,
+        source,
         names,
         cancel,
         callback,
@@ -837,6 +1081,12 @@ pub(super) async fn collect(
     .await
 }
 
+pub(super) enum StreamSource {
+    Http,
+    GatewayHttp,
+    RunnerEvents,
+}
+
 /// Both a live Server response and authenticated device custody use this
 /// codec and the same tool admission, continuation and usage rules.
 #[allow(clippy::too_many_arguments)]
@@ -844,7 +1094,7 @@ pub(super) async fn collect_stream(
     stream: impl futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Unpin,
     request_id: Option<&str>,
     route: &LlmExecutionRoute<'_>,
-    gateway_error_contract: bool,
+    source: StreamSource,
     names: &HashSet<String>,
     cancel: LlmCancel<'_>,
     mut callback: Option<&mut LlmStreamCallback<'_>>,
@@ -856,7 +1106,7 @@ pub(super) async fn collect_stream(
     let binding = route.subscription;
     let direct_provider = binding.is_none()
         && !uses_moi_model_gateway_error_contract(route.header_overrides)
-        && !gateway_error_contract;
+        && !matches!(source, StreamSource::GatewayHttp);
     let scope = binding
         .map(|credential| credential.connection_id())
         .or(route.response_scope)
@@ -873,7 +1123,7 @@ pub(super) async fn collect_stream(
     let mut latest_usage = None;
     let mut rejected = false;
     let mut diagnostics = None;
-    let mut before_output = true;
+    let mut delivery = Delivery::NoOutputObserved;
     let mut frames = SseBlankLineUtf8Buf::new();
     let mut stream = stream.fuse();
     let deadline = budget.map(|budget| TokioInstant::from_std(started + budget));
@@ -935,23 +1185,24 @@ pub(super) async fn collect_stream(
                 })?;
                 let events = match parsed.as_ref() {
                     Some(ParsedSseEvent::Done) => {
-                        before_output = false;
+                        if delivery.before_output() {
+                            delivery = Delivery::UnverifiedFrame;
+                        }
                         return Err(interrupted_stream("done_before_terminal"));
                     }
                     Some(ParsedSseEvent::Data(event)) => std::slice::from_ref(event),
                     None => &[],
                 };
-                before_output = before_output && sse_frame_before_output(&block, events);
+                if delivery.before_output() && !sse_frame_before_output(&block, events) {
+                    delivery = Delivery::UnverifiedFrame;
+                }
                 if let Some(ParsedSseEvent::Data(event)) = parsed {
                     // Check continuity before observe_with_usage updates the stored ID.
-                    before_output = before_output
-                        && before_response_output(&event)
-                        && accumulator
-                            .output
-                            .response_id
-                            .as_deref()
-                            .zip(event["response"]["id"].as_str())
-                            .is_none_or(|(previous, current)| previous == current);
+                    delivery = observe_delivery(
+                        delivery,
+                        &event,
+                        accumulator.output.response_id.as_deref(),
+                    );
                     if event["type"] == "response.output_item.added"
                         && event["item"]["type"] == "function_call"
                     {
@@ -988,8 +1239,10 @@ pub(super) async fn collect_stream(
                         Err(failure) => {
                             // The decoder may leave later or torn frames in
                             // the same chunk. Bare line endings carry no data.
-                            if input.iter().any(|byte| !matches!(byte, b'\r' | b'\n')) {
-                                before_output = false;
+                            if delivery.before_output()
+                                && input.iter().any(|byte| !matches!(byte, b'\r' | b'\n'))
+                            {
+                                delivery = Delivery::ExtraData;
                             }
                             let stream_reason = match event["type"].as_str() {
                                 Some("response.incomplete") => Some("provider_incomplete_event"),
@@ -1003,13 +1256,26 @@ pub(super) async fn collect_stream(
                             ) {
                                 rejected = true;
                             }
+                            let direct_http = matches!(source, StreamSource::Http)
+                                && direct_provider
+                                && lease.is_none();
                             if matches!(failure, ResponsesStreamError::Provider(_)) {
                                 diagnostics = Some(stream_rejection_diagnostics(
-                                    route, lease, request_id, &event,
+                                    route,
+                                    lease,
+                                    request_id,
+                                    &event,
+                                    direct_http,
                                 ));
                             }
-                            let classified =
-                                classify_stream_failure(&event, &failure, direct_provider);
+                            let classified = if direct_http && cooldown_refusal(&event, &failure) {
+                                error(
+                                    astra_core::ErrorKind::ProviderFailure,
+                                    RESPONSES_POLICY_REFUSAL,
+                                )
+                            } else {
+                                classify_stream_failure(&event, &failure, direct_provider)
+                            };
                             return Err(match stream_reason {
                                 Some(reason) => attach_provider_stream_event(classified, reason),
                                 None => classified,
@@ -1099,50 +1365,73 @@ pub(super) async fn collect_stream(
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .filter(Value::is_object)
     {
-        // A torn frame or a codec failure cannot prove absence of output.
-        before_output &= frames.buffered_bytes() == 0
-            && (failure.kind != astra_core::ErrorKind::StreamTransport
-                || matches!(
-                    details["code"].as_str(),
-                    Some("response_interrupted" | "response_completion_missing")
-                ));
-        if before_output && is_temporary_responses_error(&details) {
+        // Runner custody retains JSON events, not SSE fields or a buffered
+        // partial frame. Even a genuine EOF cannot verify the original framing.
+        // Keep positive observations (e.g. tool selection) on either path.
+        if delivery.before_output()
+            && (matches!(source, StreamSource::RunnerEvents)
+                || frames.buffered_bytes() != 0
+                || (failure.kind == astra_core::ErrorKind::StreamTransport
+                    && !matches!(
+                        details["code"].as_str(),
+                        Some("response_interrupted" | "response_completion_missing")
+                    )))
+        {
+            delivery = Delivery::UnverifiedFrame;
+        }
+        if delivery.before_output()
+            && (is_temporary_responses_error(&details)
+                || details["code"] == RESPONSES_POLICY_REFUSAL)
+        {
             // The provider rejection is already known. The remaining budget
             // only bounds how long we can wait for proof that no output follows.
             let grace = TokioInstant::now() + Duration::from_millis(200);
             let timeout = tokio::time::sleep_until(deadline.map_or(grace, |end| end.min(grace)));
             tokio::pin!(timeout);
-            before_output = loop {
+            delivery = loop {
                 let tail = tokio::select! {
                     biased;
                     cancelled = &mut cancellation => {
                         failure = cancelled;
-                        break false;
+                        break Delivery::TailInterrupted;
                     }
-                    _ = &mut timeout => break false,
+                    _ = &mut timeout => break Delivery::TailTimeout,
                     tail = stream.next() => tail,
                 };
                 match tail {
-                    None => break true,
+                    None => break delivery,
                     Some(Ok(bytes)) if bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n')) => {}
-                    _ => break false,
+                    Some(Ok(_)) => break Delivery::ExtraData,
+                    Some(Err(_)) => break Delivery::TailInterrupted,
                 }
             };
         }
         if failure.kind != astra_core::ErrorKind::Cancelled {
-            details["stream_before_output"] = json!(before_output);
+            // Runner replay requires retained events or a transport EOF.
+            // It proves a response, but carries no successful HTTP status.
+            if matches!(source, StreamSource::RunnerEvents) {
+                details["provider_response_observed"] = true.into();
+            }
+            details["stream_before_output"] = json!(delivery.before_output());
+            details["stream_delivery"] = json!(delivery);
             if let Some(evidence) = diagnostics {
                 details["provider_diagnostic"] = json!(evidence);
+                if failure.kind == astra_core::ErrorKind::ProviderFailure {
+                    if let Some(message) = evidence.policy_message() {
+                        failure.message = message.into();
+                    } else if details["code"] == "provider_failed"
+                        && [evidence.code.label(), evidence.error_type.label()]
+                            .contains(&Some("invalid_request_error"))
+                    {
+                        failure.message = "The model provider reported an invalid request. Check the selected model and its settings before retrying.".into();
+                    }
+                }
                 for (key, field) in [
                     ("upstream_code", evidence.code),
                     ("upstream_type", evidence.error_type),
                 ] {
                     if let Some(label) = field.label() {
                         details[key] = label.into();
-                        if details["code"] == "provider_failed" && label == "invalid_request_error"
-                        {
-                            failure.message = "The model provider reported an invalid request. Check the selected model and its settings before retrying.".into();
-                        }
                     }
                 }
             }

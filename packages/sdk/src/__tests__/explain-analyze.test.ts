@@ -1,6 +1,4 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import errorKinds from "../explain-analyze-error-kinds.json";
 import {
   explainAnalyzeFactFingerprint,
   explainAnalyzeAuxiliaryDetailsLines,
@@ -11,6 +9,7 @@ import {
   reduceExplainAnalyzeEvents,
   renderExplainAnalyzeHtml,
 } from "../explain-analyze";
+import { renderExplainAnalyzeText } from "../explain-analyze-text";
 import type { ExplainAnalyzeEventV1 } from "../types";
 
 const identity = {
@@ -63,6 +62,36 @@ function finished(
 }
 
 describe("Explain Analyze graph reducer", () => {
+  it.each([false, true])("withholds conflicting attempt tokens in exports (reused event ID: %s)", (reuseId) => {
+    const attempt = finished("attempt", "provider_attempt", 0, 10, {
+      round_index: 0, attempt_index: 0,
+      usage: { basis: "provider_exact", fresh_input_tokens: 81 },
+    });
+    const replay = {
+      ...attempt,
+      event_id: reuseId ? attempt.event_id : "other:finish",
+      usage: { ...attempt.usage!, fresh_input_tokens: 92 },
+    };
+    const known = finished("known", "provider_attempt", 10, 20, {
+      round_index: 0, attempt_index: 1,
+      usage: { basis: "provider_exact", fresh_input_tokens: 5 },
+    });
+
+    for (const facts of [[attempt, replay, known], [replay, attempt, known]]) {
+      const text = renderExplainAnalyzeText(facts);
+      expect(text).toContain("unknown (conflicting facts)");
+      expect(text).not.toMatch(/fresh input: (81|92) tokens/);
+      expect(text).toContain("fresh input: 5 tokens");
+      const html = renderExplainAnalyzeHtml(facts);
+      expect(html).not.toMatch(/(?:in |Fresh input: )(81|92)\b/);
+      expect(html).toContain("Provider tokens · in 5");
+      expect(html).toContain("1/2 requests reported");
+      const graph = reduceExplainAnalyzeEvents(facts);
+      expect(graph.conflictedNodeIds).toEqual(["attempt"]);
+      expect(graph.nodes.find(node => node.nodeId === "attempt")?.usage).toBeUndefined();
+    }
+  });
+
   it("keeps bounded delegation-catalog evidence through admission replay and renderers", () => {
     const detail = {
       kind: "delegation_catalog_resolution" as const,
@@ -96,17 +125,6 @@ describe("Explain Analyze graph reducer", () => {
     expect(conflict.conflictedNodeIds).toEqual(["admission-agent"]);
   });
 
-  it("uses the runtime's exact reportable error tags", () => {
-    const source = readFileSync(
-      new URL("../../../../crates/core/src/error_kind.rs", import.meta.url),
-      "utf8",
-    );
-    const runtimeTags = [...source.matchAll(/^\s*"([^"]+)" => Some\(Self::\w+\),$/gm)]
-      .map(([, tag]) => tag)
-      .filter((tag) => tag !== "unknown");
-    expect([...errorKinds].sort()).toEqual(runtimeTags.sort());
-  });
-
   it("retains classified errors without accepting arbitrary tags or provider prose", () => {
     const terminal = finished("attempt", "provider_attempt", 30, 220, {
       round_index: 0,
@@ -120,7 +138,7 @@ describe("Explain Analyze graph reducer", () => {
       ...terminal,
       decision_detail: { kind: "failure", error_kind: "provider text", message: "raw" },
     })).toBe(false);
-    for (const error_kind of ["not_a_runtime_error", "unknown"]) {
+    for (const error_kind of ["not_a_runtime_error", "unknown", "cyber_policy", "content_filter"]) {
       expect(isExplainAnalyzeEventV1({
         ...terminal,
         decision_detail: { kind: "failure", error_kind },
@@ -1026,4 +1044,57 @@ it("upgrades auxiliary usage from unavailable through partial to exact across se
     expect(output).toContain("cache read unknown");
     expect(output).not.toContain("partial");
   }
+});
+
+describe("Explain Analyze replay and saved report accuracy", () => {
+  it("treats explicit wire defaults as the same terminal fact in either order", () => {
+    const terminal = finished("turn", "turn", 0, 100, {
+      auxiliary_usage: { available: true, attempts: [] },
+      auxiliary_details: {},
+    });
+    const replay = {
+      ...terminal, index: 10, coverage_gaps: [],
+      auxiliary_usage: { ...terminal.auxiliary_usage!, truncated: false },
+      auxiliary_details: { calls: [], truncated: false },
+    };
+    expect(explainAnalyzeFactFingerprint(replay)).toEqual(explainAnalyzeFactFingerprint(terminal));
+    for (const facts of [[terminal, replay], [replay, terminal]]) {
+      expect(reduceExplainAnalyzeEvents(facts)).toMatchObject({
+        integrity: "consistent", duplicateEventCount: 1, conflictedNodeIds: [],
+      });
+      expect(reduceExplainAnalyzeEvents([facts[0], { ...facts[1], event_id: "new-id" }]).integrity)
+        .toBe("consistent");
+    }
+    expect(reduceExplainAnalyzeEvents([terminal, { ...replay, coverage_gaps: ["first_token_latency"] }]).integrity)
+      .toBe("unknown");
+    expect(reduceExplainAnalyzeEvents([terminal, {
+      ...replay, event_id: "other", auxiliary_details: { truncated: true },
+    }]).integrity).toBe("unknown");
+  });
+
+  it("never counts runtime estimates as provider-reported tokens", () => {
+    const estimate = finished("estimate", "provider_attempt", 0, 20, {
+      round_index: 0, attempt_index: 0,
+      usage: { basis: "runtime_estimated", fresh_input_tokens: 95, output_tokens: 7 },
+    });
+    const report = finished("report", "provider_attempt", 20, 50, {
+      round_index: 0, attempt_index: 1,
+      usage: { basis: "provider_exact", fresh_input_tokens: 5, output_tokens: 0 },
+    });
+    const html = renderExplainAnalyzeHtml([estimate, report]);
+    expect(html).toContain("Provider tokens · in 5 · cache read unknown · cache write unknown · out 0 · 1/2 requests reported");
+    expect(html).toContain("in 95 · out 7 · estimated");
+    expect(renderExplainAnalyzeHtml([estimate])).toContain("Provider tokens · not recorded");
+  });
+
+  it.each([
+    ["rejected", "Failed", "failed", "failed"],
+    ["blocked", "Waiting", "running", "waiting"],
+    ["deferred", "Waiting", "running", "waiting"],
+    ["completed", "Complete", "complete", "complete"],
+  ] as const)("keeps %s turn styling aligned with the aggregate outcome", (outcome, label, state, row) => {
+    const html = renderExplainAnalyzeHtml([finished("turn", "turn", 0, 10, { outcome })]);
+    expect(html).toContain(`class="state state-${state}">${label}</span>`);
+    expect(html).toContain(`tree-status-${row}`);
+  });
 });

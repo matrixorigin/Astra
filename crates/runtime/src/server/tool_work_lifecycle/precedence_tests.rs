@@ -67,6 +67,7 @@ fn invocation<'a>(run_id: &'a str, call_id: &'a str) -> ToolInvocationMetadata<'
         expected_control_epoch: None,
         command_timeout_cap_ms: None,
         delegation_model_admission: None,
+        executor_permission_mode: None,
     }
 }
 
@@ -1066,6 +1067,7 @@ async fn delayed_cancel_terminal_cut_recovers_across_both_commit_windows() {
                     expected_control_epoch: Some(-1),
                     command_timeout_cap_ms: None,
                     delegation_model_admission: None,
+                    executor_permission_mode: None,
                 },
             )
             .await;
@@ -1143,6 +1145,7 @@ async fn delayed_cancel_terminal_cut_recovers_across_both_commit_windows() {
                     expected_control_epoch: Some(7),
                     command_timeout_cap_ms: None,
                     delegation_model_admission: None,
+                    executor_permission_mode: None,
                 },
             )
             .await;

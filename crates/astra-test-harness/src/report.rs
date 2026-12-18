@@ -763,6 +763,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
         sum_dur / 1000 / 60,
         sum_dur / 1000 % 60,
     ));
+    s.push_str("tools and tools/pass count observed requests. See execution details for executed, suppressed and deferred calls.\n");
     s.push_str("child-provider-usage coverage: not certified; whole-child cost unknown\n\n");
     for run in &report.runs {
         let marker = match run.status {
@@ -781,7 +782,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
             run.case_name,
             run.model,
             run.outcome.exit_code,
-            run.outcome.tool_calls_count,
+            run.outcome.observed_tool_calls(),
             run.outcome.duration_ms,
             run.outcome.turn_rounds,
         ));
@@ -825,7 +826,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 step.duration_ms,
                 step.outcome.prompt_tokens,
                 step.outcome.completion_tokens,
-                step.outcome.tool_calls_count,
+                step.outcome.observed_tool_calls(),
             ));
             if run.session.is_none()
                 && let Some(journal) = run.step_journal(&step.outcome)
@@ -1067,7 +1068,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 e.pass_tokens += tok;
                 e.pass_dur_ms += r.outcome.duration_ms;
                 e.pass_turns += r.outcome.turn_rounds as u64;
-                e.pass_tools += r.outcome.tool_calls_count as u64;
+                e.pass_tools += u64::from(r.outcome.observed_tool_calls());
             }
         }
         s.push_str("=== model comparison ===\n");
@@ -1403,6 +1404,7 @@ mod tests {
             turn_rounds: 0,
             cache_hits: 0,
             total_tool_calls: 0,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,
@@ -2916,7 +2918,7 @@ mod tests {
         use crate::case::Capability::*;
         // gpt-4: pass easy(d1), fail hard(d4) — when passes: 500ms, 150tok, 2 turns
         // qwen:  pass both — easy: 300ms 120tok 1 turn; hard: 2000ms 1900tok 5 turns
-        let r = SuiteReport {
+        let mut r = SuiteReport {
             runs: vec![
                 mk_run_full(
                     "easy",
@@ -2973,6 +2975,9 @@ mod tests {
             ],
             ..Default::default()
         };
+        // Step events cover five calls. The terminal envelope observed three.
+        // Both views describe the same run, so do not sum them.
+        r.runs[0].outcome.total_tool_calls = 5;
         let out = render_text(&r, false);
 
         assert!(
@@ -2982,6 +2987,14 @@ mod tests {
         assert!(
             out.contains("qwen") && out.contains("gpt-4"),
             "both models:\n{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("case=easy model=gpt-4") && line.contains("tools=5 "))
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("gpt-4: pass=") && line.contains("tools/pass=5.0"))
         );
         // Must show pass rate (not just weighted %)
         assert!(out.contains("pass="), "must show raw pass count:\n{out}");

@@ -10,7 +10,7 @@
 //! the handle through runtime-owned artifact APIs.
 
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -55,10 +55,6 @@ fn safe_filename_stem(tool_call_id: &str) -> String {
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Tool results larger than this (in chars) are persisted to disk.
-/// Default 30 000 chars ≈ ~7 500 tokens.
-pub const PERSIST_THRESHOLD_CHARS: usize = 30_000;
-
 /// Maximum new tool-result artifact body, including any storage envelope.
 pub const TOOL_RESULT_ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -96,15 +92,6 @@ pub const TOOL_RESULT_RUN_ID_FIELD: &str = "_astra_tool_result_run_id";
 pub const TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD: &str = "_astra_tool_result_artifact";
 
 pub const TOOL_RESULT_TOOL_NAME_FIELD: &str = "_tool_name";
-
-/// Default payload size for one model-requested artifact window.
-pub const DEFAULT_TOOL_RESULT_WINDOW_BYTES: usize = 8 * 1024;
-
-/// Largest payload size accepted for one model-requested artifact window.
-///
-/// This is a transport-window bound, not a cap on the result itself: callers
-/// can continue from `next_offset` until the complete durable result is read.
-pub const MAX_TOOL_RESULT_WINDOW_BYTES: usize = 64 * 1024;
 
 /// A UTF-8-safe byte window over one persisted tool result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -964,59 +951,22 @@ pub fn parse_tool_result_artifact_projection(content: &str) -> Option<&str> {
     None
 }
 
-fn read_persisted_result_window_at_path(
-    file_path: &Path,
+fn decode_result_window(
+    bytes: &[u8],
+    total_bytes: usize,
     offset: usize,
     max_bytes: usize,
-) -> Result<Option<PersistedToolResultWindow>, String> {
-    if max_bytes == 0 || max_bytes > MAX_TOOL_RESULT_WINDOW_BYTES {
-        return Err(format!(
-            "max_bytes must be between 1 and {MAX_TOOL_RESULT_WINDOW_BYTES}"
-        ));
-    }
-    let total_bytes = match std::fs::metadata(file_path) {
-        Ok(metadata) => usize::try_from(metadata.len())
-            .map_err(|_| "persisted result is too large for this runtime".to_string())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("failed to inspect persisted result: {error}")),
-    };
-    if offset > total_bytes {
-        return Err(format!(
-            "offset {offset} is past the end of this {total_bytes}-byte tool result"
-        ));
-    }
+) -> Result<PersistedToolResultWindow, String> {
     if offset == total_bytes {
-        return Ok(Some(PersistedToolResultWindow {
+        return Ok(PersistedToolResultWindow {
             content: String::new(),
             offset,
             next_offset: offset,
             total_bytes,
-        }));
+        });
     }
 
-    let mut file = std::fs::File::open(file_path)
-        .map_err(|error| format!("failed to open persisted result: {error}"))?;
-
-    // Models occasionally retain an offset copied from a bounded preview
-    // instead of the previous window's `next_offset`.  Treat that as a
-    // recoverable cursor defect, not as a tool failure: seek back to the
-    // beginning of the scalar containing the requested byte.  Flooring is
-    // deliberate — it may repeat a few bytes, but it can never silently lose
-    // evidence.  The returned `next_offset` is a canonical cursor for the
-    // next request.
-    let offset = floor_persisted_utf8_boundary(&mut file, offset)?;
-    file.seek(SeekFrom::Start(offset as u64))
-        .map_err(|error| format!("failed to seek persisted result: {error}"))?;
-
-    // Read a few extra bytes so a UTF-8 scalar straddling `max_bytes` can
-    // still make forward progress without returning malformed text.
-    let available = total_bytes.saturating_sub(offset);
-    let read_len = available.min(max_bytes.saturating_add(3));
-    let mut bytes = vec![0_u8; read_len];
-    file.read_exact(&mut bytes)
-        .map_err(|error| format!("failed to read persisted result: {error}"))?;
-
-    let budget = available.min(max_bytes);
+    let budget = bytes.len().min(max_bytes);
     let mut consumed = match std::str::from_utf8(&bytes[..budget]) {
         Ok(_) => budget,
         Err(error) if error.error_len().is_some() => {
@@ -1041,12 +991,12 @@ fn read_persisted_result_window_at_path(
         .map_err(|error| format!("persisted result is not valid UTF-8: {error}"))?
         .to_string();
 
-    Ok(Some(PersistedToolResultWindow {
+    Ok(PersistedToolResultWindow {
         content,
         offset,
         next_offset: offset.saturating_add(consumed),
         total_bytes,
-    }))
+    })
 }
 
 fn read_verified_persisted_result_window(
@@ -1054,6 +1004,7 @@ fn read_verified_persisted_result_window(
     descriptor: &astra_services::session_journal::ToolResultArtifactDescriptor,
     offset: usize,
     max_bytes: usize,
+    find: Option<&str>,
 ) -> Result<Option<PersistedToolResultWindow>, String> {
     if !valid_artifact_descriptor(descriptor) {
         return Err("tool-result artifact handle has an invalid immutable descriptor".to_string());
@@ -1066,7 +1017,9 @@ fn read_verified_persisted_result_window(
     );
     let metadata = match std::fs::symlink_metadata(&file_path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err("tool-result artifact was not found in the active session".into());
+        }
         Err(error) => return Err(format!("failed to inspect persisted result: {error}")),
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -1076,54 +1029,77 @@ fn read_verified_persisted_result_window(
         return Err("persisted tool-result byte length does not match its handle".to_string());
     }
 
+    let total =
+        usize::try_from(descriptor.byte_len).map_err(|_| "persisted result is too large")?;
+    if offset > total {
+        return Err(format!(
+            "offset {offset} is past the end of this {total}-byte tool result"
+        ));
+    }
     let mut file = std::fs::File::open(&file_path)
         .map_err(|error| format!("failed to open persisted result: {error}"))?;
+    // Search during the existing integrity pass. Retain only a possible
+    // cross-chunk prefix and never return a hit or miss before verification.
+    let finder = find.map(memchr::memmem::Finder::new);
+    // Keep a three-byte lookbehind for arbitrary UTF-8 offsets. The bytes
+    // returned below come from the hash pass, never from a second file read.
+    let mut start = find.is_none().then_some(offset.saturating_sub(3));
+    let mut window = Vec::with_capacity(total.min(max_bytes + 6));
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
+    let mut consumed = 0;
+    let mut carry = 0;
+    while consumed < total {
+        let count = (total - consumed).min(buffer.len() - carry);
+        let end = carry + count;
+        file.read_exact(&mut buffer[carry..end])
             .map_err(|error| format!("failed to verify persisted result: {error}"))?;
-        if read == 0 {
-            break;
+        digest.update(&buffer[carry..end]);
+        let base = consumed - carry;
+        consumed += count;
+        if let Some(finder) = &finder
+            && start.is_none()
+            && consumed > offset
+        {
+            let from = offset.saturating_sub(base);
+            start = finder.find(&buffer[from..end]).map(|pos| base + from + pos);
+            if start.is_none() {
+                carry = (finder.needle().len() - 1).min(end - from);
+                buffer.copy_within(end - carry..end, 0);
+            }
         }
-        digest.update(&buffer[..read]);
+        if let Some(pos) = start {
+            let from = pos.saturating_sub(base);
+            let len = (max_bytes + 6 - window.len()).min(end.saturating_sub(from));
+            if len > 0 {
+                window.extend_from_slice(&buffer[from..from + len]);
+            }
+            carry = 0;
+        }
     }
     if format!("{:x}", digest.finalize()) != descriptor.content_sha256 {
         return Err("persisted tool-result digest does not match its handle".to_string());
     }
-    read_persisted_result_window_at_path(&file_path, offset, max_bytes)
+    let Some(pos) = start else {
+        return Ok(None);
+    };
+    // Floor a copied mid-scalar cursor, so continuation can repeat a few
+    // bytes but never silently skip evidence.
+    let mut skip = offset.saturating_sub(pos);
+    while skip > 0 && window.get(skip).is_some_and(|b| b & 0xc0 == 0x80) {
+        skip -= 1;
+    }
+    decode_result_window(&window[skip..], total, pos + skip, max_bytes).map(Some)
 }
 
-/// Return the greatest UTF-8 boundary at or before `offset` without loading
-/// the whole artifact.  A UTF-8 scalar is at most four bytes, so at most three
-/// one-byte probes are required.  The caller has already checked that
-/// `offset <= total_bytes`.
-fn floor_persisted_utf8_boundary(file: &mut std::fs::File, offset: usize) -> Result<usize, String> {
-    if offset == 0 {
-        return Ok(0);
-    }
-
-    let mut candidate = offset;
-    for _ in 0..3 {
-        file.seek(SeekFrom::Start(candidate as u64))
-            .map_err(|error| format!("failed to inspect UTF-8 boundary: {error}"))?;
-        let mut byte = [0_u8; 1];
-        file.read_exact(&mut byte)
-            .map_err(|error| format!("failed to inspect UTF-8 boundary: {error}"))?;
-        if byte[0] & 0b1100_0000 != 0b1000_0000 {
-            return Ok(candidate);
-        }
-        candidate = candidate.saturating_sub(1);
-        if candidate == 0 {
-            return Ok(0);
-        }
-    }
-
-    // A valid UTF-8 scalar cannot have more than three continuation bytes.
-    // Returning the conservative floor lets the normal UTF-8 validation below
-    // produce the authoritative corruption error if the artifact is invalid.
-    Ok(candidate)
+pub fn artifact_find(args: &Value) -> Result<Option<&str>, String> {
+    args.get("find")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+                .ok_or_else(|| "find requires a literal of 1–256 bytes".to_string())
+        })
+        .transpose()
 }
 
 /// Resolve the model-facing artifact fields accepted by `introspect`.
@@ -1153,25 +1129,27 @@ pub fn resolve_session_tool_result_artifact_request(
         }
         Err(error) => return Some(Err(error)),
     };
-    let offset = match args.get("offset") {
-        Some(value) => match value.as_u64().and_then(|value| usize::try_from(value).ok()) {
-            Some(offset) => offset,
-            None => return Some(Err("offset must be a non-negative integer".to_string())),
-        },
-        None => 0,
+    let (offset, max_bytes) =
+        match astra_services::session_artifact_store::artifact_window_arguments(args) {
+            Ok(window) => window,
+            Err(error) => return Some(Err(error)),
+        };
+    let find = match artifact_find(args) {
+        Ok(find) => find,
+        Err(error) => return Some(Err(error)),
     };
-    let max_bytes = match args.get("max_bytes") {
-        Some(value) => match value.as_u64().and_then(|value| usize::try_from(value).ok()) {
-            Some(max_bytes) => max_bytes,
-            None => return Some(Err("max_bytes must be a positive integer".to_string())),
-        },
-        None => DEFAULT_TOOL_RESULT_WINDOW_BYTES,
+    // Keep literal lookups focused. Sequential recovery amortizes the
+    // full digest pass over a larger page without changing other artifacts.
+    let max_bytes = match (args.get("max_bytes"), find) {
+        (Some(_), _) => max_bytes,
+        (None, Some(_)) => 2048,
+        (None, None) => 32 * 1024,
     };
 
-    Some(read_verified_persisted_result_window(session_dir, &descriptor, offset, max_bytes).and_then(
+    Some(read_verified_persisted_result_window(session_dir, &descriptor, offset, max_bytes, find).map(
         |window| {
             let Some(window) = window else {
-                return Err("tool-result artifact was not found in the active session".to_string());
+                return format!("No literal match in this tool-result artifact from byte {offset}.");
             };
             // Keep the caller's reference: old durable inline handles may not
             // have a compact manifest, and reading must not manufacture one.
@@ -1189,7 +1167,7 @@ pub fn resolve_session_tool_result_artifact_request(
             } else {
                 "Document: runtime guidance\n"
             };
-            Ok(format!(
+            format!(
                 "<tool-result-window>\n\
                  {document_label}\
                  Artifact handle: {handle}\n\
@@ -1198,7 +1176,7 @@ pub fn resolve_session_tool_result_artifact_request(
                  {continuation}\n\
                  </tool-result-window>",
                 window.offset, window.next_offset, window.total_bytes, window.content,
-            ))
+            )
         },
     ))
 }
@@ -1255,8 +1233,24 @@ fn build_replacement(
     preview_override: Option<&str>,
 ) -> String {
     let total_chars = persisted_content.chars().count();
+    let byte_limit = super::sanitize::model_result_byte_budget(tool_name);
+    // A call ID is also retained in the typed descriptor. An unusually long
+    // display ID must not crowd out the verified handle or the preview.
+    let tool_call_id = if byte_limit.is_some_and(|limit| tool_call_id.len() > limit / 2) {
+        "[see artifact descriptor]"
+    } else {
+        tool_call_id
+    };
     let default_preview;
-    let preview = if let Some(preview) = preview_override {
+    let preview = if let Some(limit) = byte_limit {
+        let available =
+            astra_tools::shell_ops::shell_preview_budget(limit).saturating_sub(tool_call_id.len());
+        default_preview = astra_tools::shell_ops::bounded_shell_output(
+            preview_override.unwrap_or(persisted_content),
+            available,
+        );
+        &default_preview
+    } else if let Some(preview) = preview_override {
         preview
     } else {
         default_preview = model_preview(tool_name, persisted_content, TOOL_RESULT_PREVIEW_CHARS);
@@ -1265,7 +1259,8 @@ fn build_replacement(
 
     // Try to cut at a newline for cleaner preview
     let preview = if let Some(nl_pos) = preview.rfind('\n') {
-        if preview_override.is_none()
+        if byte_limit.is_none()
+            && preview_override.is_none()
             && tool_name != "task_output"
             && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2
         {
@@ -1439,7 +1434,7 @@ mod tests {
     #[test]
     fn large_result_persisted_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let content = "x".repeat(PERSIST_THRESHOLD_CHARS + 100);
+        let content = format!("BEGIN{}END", "x".repeat(32 * 1024));
         let persisted = persist_tool_result_with_descriptor(
             dir.path(),
             "run-large",
@@ -1481,9 +1476,13 @@ mod tests {
                 .unwrap(),
             content
         );
-        assert!(
-            replacement.chars().count()
-                <= astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS
+        assert!(replacement.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        assert!(replacement.contains("BEGIN") && replacement.contains("END"));
+        assert!(replacement.contains("[output truncated]"));
+        assert_eq!(
+            super::super::sanitize::truncate_tool_result_for_model("bash", replacement),
+            *replacement,
+            "the model projection must preserve the complete recovery handle and preview"
         );
     }
 
@@ -1599,6 +1598,7 @@ mod tests {
                 &guidance.descriptor,
                 offset,
                 257,
+                None,
             )
             .unwrap()
             .unwrap();
@@ -1611,16 +1611,19 @@ mod tests {
         }
         assert_eq!(recovered, full_guidance);
         assert!(
-            read_verified_persisted_result_window(other_owner.path(), &guidance.descriptor, 0, 257)
-                .unwrap()
-                .is_none()
+            read_verified_persisted_result_window(
+                other_owner.path(),
+                &guidance.descriptor,
+                0,
+                257,
+                None
+            )
+            .is_err()
         );
         let mut wrong_run = guidance.descriptor.clone();
         wrong_run.run_id = "another-run".into();
         assert!(
-            read_verified_persisted_result_window(dir.path(), &wrong_run, 0, 257)
-                .unwrap()
-                .is_none()
+            read_verified_persisted_result_window(dir.path(), &wrong_run, 0, 257, None).is_err()
         );
         assert!(matches!(
             persist_tool_document_with_descriptor(
@@ -1928,7 +1931,7 @@ mod tests {
     #[test]
     fn persisted_result_storage_does_not_assume_reader_authority() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let content = "bounded evidence\n".repeat(PERSIST_THRESHOLD_CHARS);
+        let content = "bounded evidence\n".repeat(2 * TOOL_RESULT_PREVIEW_CHARS);
         let stored = persist_tool_result_with_descriptor(
             dir.path(),
             "run-reader-authority",
@@ -1966,7 +1969,7 @@ mod tests {
     fn task_output_preview_keeps_control_fields_before_long_logs() {
         let result = serde_json::json!({
             "task_id": "build", "title": "long job ".repeat(TOOL_RESULT_PREVIEW_CHARS),
-            "output": format!("LOG_HEAD{}LOG_TAIL", "x".repeat(PERSIST_THRESHOLD_CHARS)),
+            "output": format!("LOG_HEAD{}LOG_TAIL", "x".repeat(2 * TOOL_RESULT_PREVIEW_CHARS)),
             "status": "running", "terminal": false, "output_revision": 771, "wait_result": "output"
         });
         let replacement = persist_tool_result_with_descriptor(
@@ -1996,7 +1999,7 @@ mod tests {
 
         let content = format!(
             "page head\n{}\npage tail marker",
-            "body ".repeat(PERSIST_THRESHOLD_CHARS)
+            "body ".repeat(2 * TOOL_RESULT_PREVIEW_CHARS)
         );
         let value = serde_json::json!({
             "url": "https://example.test/news",
@@ -2038,10 +2041,7 @@ mod tests {
             "results": rows
         })
         .to_string();
-        assert!(
-            content.chars().count() > PERSIST_THRESHOLD_CHARS,
-            "test setup must cross persistence threshold"
-        );
+        assert!(content.len() > TOOL_RESULT_PREVIEW_CHARS);
 
         let persisted = persist_tool_result_with_descriptor(
             &dir,
@@ -2370,6 +2370,68 @@ mod tests {
     }
 
     #[test]
+    fn artifact_default_window_delivers_a_medium_result_in_one_verified_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "line 01\n".repeat(4096);
+        let persisted =
+            persist_tool_result_with_descriptor(dir.path(), "run", "call", "bash", &content)
+                .unwrap();
+        let handle = session_tool_result_artifact_uri_for_descriptor(&persisted.descriptor);
+        let read = |args| {
+            resolve_session_tool_result_artifact_request(dir.path(), &args)
+                .unwrap()
+                .unwrap()
+        };
+        let page = read(serde_json::json!({"artifact":handle}));
+        assert!(
+            page.contains(&content) && page.contains("Complete."),
+            "received {} bytes",
+            page.len()
+        );
+        let small = read(serde_json::json!({"artifact":handle,"max_bytes":64}));
+        assert!(small.contains("offset=64, max_bytes=64"));
+    }
+
+    #[test]
+    fn artifact_find_verifies_cross_chunk_literals_and_respects_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = 64 * 1024 - 2;
+        let content = format!("{}中文.*tail", "x".repeat(start));
+        let persisted =
+            persist_tool_result_with_descriptor(dir.path(), "run", "call", "bash", &content)
+                .unwrap();
+        let handle = session_tool_result_artifact_uri_for_descriptor(&persisted.descriptor);
+        let search = |offset, find: &str| {
+            resolve_session_tool_result_artifact_request(
+                dir.path(),
+                &serde_json::json!({"artifact":handle,"find":find,"offset":offset,"max_bytes":8}),
+            )
+            .unwrap()
+        };
+        let hit = search(start, "中文.*").unwrap();
+        assert!(
+            hit.contains("中文.*") && hit.contains(&format!("offset={}", start + 8)),
+            "{hit}"
+        );
+        assert!(
+            search(start + 3, "中文.*")
+                .unwrap()
+                .contains("No literal match")
+        );
+        assert!(search(0, "中文.+").unwrap().contains("No literal match"));
+        assert!(search(0, " ").is_err());
+        assert!(search(0, &"中".repeat(86)).is_err());
+        std::fs::write(
+            run_scoped_result_path(dir.path(), "run", "call"),
+            content.replace("tail", "edit"),
+        )
+        .unwrap();
+        for needle in ["中文.*", "absent"] {
+            assert!(search(0, needle).unwrap_err().contains("digest"));
+        }
+    }
+
+    #[test]
     fn artifact_windows_round_trip_unicode_without_exposing_paths() {
         let dir = tempfile::tempdir().unwrap();
         let content = "前缀😀\n".repeat(128);
@@ -2385,10 +2447,15 @@ mod tests {
         let mut offset = 0;
         let mut recovered = String::new();
         while offset < content.len() {
-            let window =
-                read_verified_persisted_result_window(dir.path(), &persisted.descriptor, offset, 7)
-                    .unwrap()
-                    .expect("persisted result exists");
+            let window = read_verified_persisted_result_window(
+                dir.path(),
+                &persisted.descriptor,
+                offset,
+                7,
+                None,
+            )
+            .unwrap()
+            .expect("persisted result exists");
             assert!(window.next_offset > offset, "window must make progress");
             assert!(content.is_char_boundary(window.offset));
             assert!(content.is_char_boundary(window.next_offset));
@@ -2428,7 +2495,7 @@ mod tests {
         )
         .unwrap();
         let window =
-            read_verified_persisted_result_window(owner.path(), &persisted.descriptor, 1, 32)
+            read_verified_persisted_result_window(owner.path(), &persisted.descriptor, 1, 32, None)
                 .expect("a stale cursor should be normalized")
                 .expect("persisted result exists");
         assert_eq!(
@@ -2465,7 +2532,7 @@ mod tests {
             byte_len: content.len() as u64,
             content_sha256: format!("{:x}", Sha256::digest(content)),
         };
-        let error = read_verified_persisted_result_window(dir.path(), &descriptor, 0, 64)
+        let error = read_verified_persisted_result_window(dir.path(), &descriptor, 0, 64, None)
             .expect_err("corrupt artifact must not yield partial evidence");
         assert!(error.contains("not valid UTF-8"), "{error}");
     }
@@ -2473,7 +2540,7 @@ mod tests {
     #[test]
     fn sanitizes_tool_call_id_for_filesystem() {
         let dir = tempfile::tempdir().unwrap();
-        let content = "z".repeat(PERSIST_THRESHOLD_CHARS + 10);
+        let content = "z".repeat(TOOL_RESULT_PREVIEW_CHARS + 10);
         let call_id = "call/../../etc/passwd";
         let persisted = persist_tool_result_with_descriptor(
             dir.path(),

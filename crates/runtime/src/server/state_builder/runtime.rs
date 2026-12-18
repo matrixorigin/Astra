@@ -196,12 +196,16 @@ async fn initialize_resource_governor(
     Ok(std::sync::Arc::new(resource_governor))
 }
 
-pub(super) fn default_agent_profile_registry() -> astra_services::AgentProfileRegistry {
+pub(in crate::server) fn default_agent_profile_registry() -> astra_services::AgentProfileRegistry {
     use astra_services::coordination::{AgentProfile, AgentTier};
 
     let mut profile_registry = astra_services::AgentProfileRegistry::new();
 
-    let mut orch = AgentProfile::new("orchestrator", "Orchestrator", AgentTier::Orchestrator);
+    let mut orch = AgentProfile::new(
+        crate::server::delegation::ROOT_DELEGATION_PROFILE_ID,
+        "Orchestrator",
+        AgentTier::Orchestrator,
+    );
     orch.delegate_to = vec!["coder".into(), "reviewer".into(), "writer".into()];
     orch.system_prompt = Some(
         "You are the orchestrator agent. Coordinate sub-agents to complete complex tasks."

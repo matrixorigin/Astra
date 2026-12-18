@@ -366,10 +366,12 @@ async fn memory_proxy_call_for_user(
     .await
     .map_err(map_memoria_forward_error)?;
     let strict_validation_scope = match strict_recall_scope.as_ref() {
-        Some(scope) => Some(
+        Some(scope) => Some((
             astra_memoria::MemoryScope::new(authority.owner(), &scope.session_id)
                 .map_err(|error| error_response(StatusCode::INTERNAL_SERVER_ERROR, error))?,
-        ),
+            body["subject_id"].as_str().map(str::to_owned),
+            body["memory_types"].as_array().cloned().unwrap_or_default(),
+        )),
         None => None,
     };
     let body = apply_memory_proxy_identity(body, user_id, endpoint)
@@ -449,19 +451,23 @@ async fn memory_proxy_call_for_user(
         return Ok(Json(receipt));
     }
 
-    if let Some(scope) = strict_validation_scope.as_ref() {
-        if let Err(error) = astra_memoria::validate_strict_recall_payload(&response, scope) {
+    if let Some((scope, subject, types)) = strict_validation_scope.as_ref() {
+        let validate_page = |page: &Value| {
+            let rows = astra_memoria::validate_strict_recall_payload(page, scope)?;
+            astra_memoria::validate_recall_result_filters(rows, subject.as_deref(), types)
+        };
+        if let Err(error) = validate_page(&response) {
             tracing::error!(
                 target: "astra_runtime::auth",
                 user_id = %scope.user_id,
                 session_id = %scope.session_id,
                 endpoint,
                 error = %error,
-                "Memoria returned content outside the authenticated session scope"
+                "Memoria recall failed scope or filter validation"
             );
             return Err(error_response(
                 StatusCode::BAD_GATEWAY,
-                "memory backend violated the requested session scope",
+                "Memory service did not confirm the requested session or filters. No results were selected.",
             ));
         }
 
@@ -481,15 +487,13 @@ async fn memory_proxy_call_for_user(
                 Ok((status, working)) => {
                     if require_completed_memory_read(status, &working).is_err() {
                         astra_memoria::note_strict_recall_working_unavailable(&mut response);
-                    } else if let Err(error) =
-                        astra_memoria::validate_strict_recall_payload(&working, scope)
-                    {
+                    } else if let Err(error) = validate_page(&working) {
                         tracing::error!(
                             target: "astra_runtime::auth",
                             user_id = %scope.user_id,
                             session_id = %scope.session_id,
                             error = %error,
-                            "Memoria working-memory reconciliation violated session scope"
+                            "Memoria working-memory reconciliation failed scope or filter validation"
                         );
                         astra_memoria::note_strict_recall_working_unavailable(&mut response);
                     } else {
@@ -1763,7 +1767,6 @@ mod tests {
             "items": [
                 {"memory_id": "existing", "memory_type": "working", "content":"existing", "user_id": "user-3", "session_id": "session-7"},
                 {"memory_id": "working-1", "memory_type": "working", "content":"first", "user_id": "user-3", "session_id": "session-7"},
-                {"memory_id": "not-working", "memory_type": "episodic", "user_id": "user-3", "session_id": "session-7"},
                 {"memory_id": "working-2", "memory_type": "working", "content":"second", "user_id": "user-3", "session_id": "session-7"}
             ]
         });

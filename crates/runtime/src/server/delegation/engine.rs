@@ -49,8 +49,8 @@ use astra_services::coordination::{
     agent_result_status_to_subrun_state, aggregate_results, delegation_result_status_kind,
 };
 use astra_services::runs::{
-    DurableRunStatusKind, RequestedTurnInteractionMode, durable_run_status_is_terminal,
-    durable_run_status_kind, durable_run_status_to_subrun_state,
+    DurableRunStatusKind, ExecutionDeadlineAuthority, RequestedTurnInteractionMode,
+    durable_run_status_is_terminal, durable_run_status_kind, durable_run_status_to_subrun_state,
 };
 
 pub use astra_core::SubRunState;
@@ -65,6 +65,7 @@ use crate::orchestration::spawner::{
     SpawnRunResult, SpawnedAgentState, project_subrun_status_to_spawn,
 };
 use crate::server::run::engine::{RunEngine, RunExecutionAuthority};
+use crate::server::runtime_mcp::RuntimeMcpBundle;
 use astra_messaging::router::AgentMailboxRouter;
 use astra_messaging::router::MailboxLifetime;
 use astra_prompts::coordination_prompts;
@@ -167,58 +168,48 @@ fn apply_model_slot_constraint(
     thinking: &mut astra_turn_core::thinking_config::ThinkingConfig,
     parent: Option<&astra_turn_core::orchestration_spawn_tool::ParentModelReasoning>,
     slot: &astra_turn_types::DelegationModelSlotConstraint,
-) {
-    if let Some(selection) = &slot.model_selection {
-        execution_profile.model_selection = Some(selection.clone());
+) -> Result<(), String> {
+    use astra_turn_types::{ModelSelection, ModelSelector, RequestedModelPolicy};
+
+    let selection = match &slot.requested_model_policy {
+        Some(RequestedModelPolicy::Fixed {
+            selector: ModelSelector::OfferingId { offering_id },
+        }) => {
+            if slot
+                .model_selection
+                .as_ref()
+                .is_some_and(|selection| selection.offering_id != *offering_id)
+            {
+                return Err("fixed delegated model policy disagrees with its Offering".into());
+            }
+            Some(ModelSelection {
+                offering_id: offering_id.clone(),
+            })
+        }
+        Some(RequestedModelPolicy::Fixed { .. }) if slot.model_selection.is_none() => {
+            return Err("fixed delegated model policy needs an authorized Offering".into());
+        }
+        _ => slot.model_selection.clone(),
+    };
+    if let Some(selection) = selection {
         *thinking = astra_turn_core::orchestration_spawn_tool::resolve_child_thinking(
             None,
-            Some(selection),
+            Some(&selection),
             parent,
         );
+        execution_profile.model_selection = Some(selection);
     }
     if let Some(reasoning) = &slot.reasoning {
         *thinking = reasoning.into();
     }
-}
-
-fn inherited_model_slot_constraint(
-    request_constraints: &RequestConstraints,
-) -> Result<Option<astra_turn_types::DelegationModelSlotConstraint>, String> {
-    let astra_turn_types::DelegationIntentRequirements::Requirements {
-        source,
-        requirements,
-    } = &request_constraints.delegated_model_requirements
-    else {
-        return Ok(None);
-    };
-    if requirements
-        .iter()
-        .any(|requirement| requirement.task_scope_quote.is_some())
-    {
-        return Err(
-            "scoped delegated model requirements require canonical slot admission before child execution"
-                .into(),
-        );
-    }
-    let projected = astra_turn_types::DelegationIntentRequirements::Requirements {
-        source: source.clone(),
-        requirements: requirements.clone(),
-    };
-    let slot_briefs =
-        [astra_services::delegation_model_requirement::DelegationSlotBrief::default()];
-    let (slots, _) =
-        astra_services::delegation_model_requirement::bind_delegation_requirements_to_slots(
-            &projected,
-            None,
-            &slot_briefs,
-        )?;
-    Ok(slots.into_iter().next())
+    Ok(())
 }
 
 fn planned_child_execution(
     profile: &AgentProfile,
     parent: Option<&astra_turn_core::orchestration_spawn_tool::ParentModelReasoning>,
     inherited_constraints: &RequestConstraints,
+    slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
     inherited_metadata: Option<&serde_json::Value>,
 ) -> Result<
     (
@@ -232,17 +223,14 @@ fn planned_child_execution(
 > {
     let (mut execution_profile, mut thinking, mut request_constraints, metadata) =
         profile_child_execution(profile, parent, inherited_constraints, inherited_metadata)?;
-    let slot = inherited_model_slot_constraint(inherited_constraints)?;
     let child_requirements = inherited_constraints
         .delegated_model_requirements
         .for_child_descendants()
         .map_err(str::to_string)?;
 
-    let requested_model_policy = slot
-        .as_ref()
-        .and_then(|slot| slot.requested_model_policy.clone());
-    if let Some(slot) = slot.as_ref() {
-        apply_model_slot_constraint(&mut execution_profile, &mut thinking, parent, slot);
+    let requested_model_policy = slot.and_then(|slot| slot.requested_model_policy.clone());
+    if let Some(slot) = slot {
+        apply_model_slot_constraint(&mut execution_profile, &mut thinking, parent, slot)?;
     }
     request_constraints.delegated_model_requirements = child_requirements;
     Ok((
@@ -296,7 +284,7 @@ fn child_runtime_id(profile_id: &str, run_id: &str) -> String {
 }
 
 #[derive(Debug)]
-enum SubRunModelPreparationError {
+pub(crate) enum SubRunModelPreparationError {
     Executor(String),
     Cancelled,
     TimedOut,
@@ -347,27 +335,11 @@ const FANOUT_CANCELLATION_DRAIN_TIMEOUT: std::time::Duration =
 const SUBRUN_MODEL_ADMISSION_TIMEOUT: std::time::Duration =
     astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT;
 
-fn delegation_deadline(timeout_sec: u64) -> Result<Option<tokio::time::Instant>, String> {
-    if timeout_sec == 0 {
-        return Ok(None);
-    }
-    // The real ExecutionDeadlineAuthority is admitted first by each caller.
-    // This paired Tokio guard intentionally follows Tokio's clock so paused
-    // orchestration tests remain deterministic; checked_add prevents a large
-    // duration from turning the scheduler guard into an overflow panic.
-    tokio::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(timeout_sec))
-        .map(Some)
-        .ok_or_else(|| "execution deadline exceeds Tokio clock range".to_string())
-}
-
-/// Admit the child execution budget once, using the real monotonic clock that
-/// backs [`astra_services::runs::ExecutionDeadlineAuthority`]. Tokio's deadline
-/// scheduler's virtual-time-friendly orchestration guard; it is not a source
-/// from which a child authority may be reconstructed after admission waits.
+/// Admit the child execution budget once. The scheduler and durable child use
+/// that same cutoff after admission waits.
 fn execution_deadline_authority(
     timeout_sec: u64,
-) -> Result<Option<astra_services::runs::ExecutionDeadlineAuthority>, String> {
+) -> Result<Option<ExecutionDeadlineAuthority>, String> {
     if timeout_sec == 0 {
         return Ok(None);
     }
@@ -377,7 +349,7 @@ fn execution_deadline_authority(
         .as_millis();
     let now_unix_ms = u64::try_from(now_unix_ms)
         .map_err(|_| "execution deadline clock exceeds supported range".to_string())?;
-    astra_services::runs::ExecutionDeadlineAuthority::from_budget_at(
+    ExecutionDeadlineAuthority::from_budget_at(
         astra_services::runs::ExecutionTimeBudget {
             remaining_seconds: timeout_sec,
         },
@@ -386,14 +358,10 @@ fn execution_deadline_authority(
     .map(Some)
 }
 
-fn model_admission_timeout(deadline: Option<tokio::time::Instant>) -> std::time::Duration {
-    deadline
-        .map(|deadline| {
-            deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .min(SUBRUN_MODEL_ADMISSION_TIMEOUT)
-        })
-        .unwrap_or(SUBRUN_MODEL_ADMISSION_TIMEOUT)
+fn orchestration_deadline(
+    authority: Option<ExecutionDeadlineAuthority>,
+) -> Option<tokio::time::Instant> {
+    authority.map(|authority| tokio::time::Instant::from_std(authority.monotonic_deadline()))
 }
 
 /// Bound the total time spent reconciling missing children through the
@@ -406,6 +374,31 @@ const DELEGATION_RECONCILIATION_TIMEOUT: std::time::Duration = std::time::Durati
 enum SubRunOperationStop {
     Cancelled,
     DeadlineExceeded,
+}
+
+impl From<SubRunOperationStop> for SubRunModelPreparationError {
+    fn from(stop: SubRunOperationStop) -> Self {
+        match stop {
+            SubRunOperationStop::Cancelled => Self::Cancelled,
+            SubRunOperationStop::DeadlineExceeded => Self::TimedOut,
+        }
+    }
+}
+
+pub(crate) async fn await_subrun_model_admission<T>(
+    future: impl std::future::Future<Output = Result<T, String>>,
+    deadline: Option<tokio::time::Instant>,
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<T, SubRunModelPreparationError> {
+    let now = tokio::time::Instant::now();
+    let catalog_deadline = now + SUBRUN_MODEL_ADMISSION_TIMEOUT;
+    let deadline = deadline.map_or(catalog_deadline, |cutoff| cutoff.min(catalog_deadline));
+    if deadline <= now {
+        return Err(SubRunModelPreparationError::TimedOut);
+    }
+    await_subrun_operation(future, Some(deadline), cancel_token)
+        .await?
+        .map_err(SubRunModelPreparationError::from)
 }
 
 /// Bound a child-owned operation by the parent's absolute deadline and
@@ -1110,14 +1103,18 @@ async fn reconcile_agent_result_with_durable_authority(
 }
 
 fn normalize_context_allowlist_entry(entry: &str, key: &str) -> Result<String, String> {
-    let normalized = entry.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        Err(format!(
-            "context[{key}] must not contain empty or whitespace-only strings"
-        ))
-    } else {
-        Ok(normalized)
-    }
+    use crate::server::delegation::{
+        REQUEST_ALLOWED_TOOLS_CONTEXT_KEY, REQUEST_ENABLED_TOOLS_CONTEXT_KEY,
+    };
+
+    let normalized = match key {
+        REQUEST_ALLOWED_TOOLS_CONTEXT_KEY | REQUEST_ENABLED_TOOLS_CONTEXT_KEY => {
+            astra_turn_core::tool_allowlist::normalize_tool_name(entry)
+        }
+        _ => astra_text_utils::tool_name::normalize_ascii_tool_name(entry),
+    };
+    normalized
+        .ok_or_else(|| format!("context[{key}] must not contain empty or whitespace-only strings"))
 }
 
 fn parse_request_allowlist_from_context(
@@ -1194,6 +1191,10 @@ impl ExecutionOwnerGenerationSink {
             .send_replace(ExecutionOwnerGenerationPublication::Acquired(generation));
     }
 
+    pub(crate) fn owns_generation(&self, generation: u64) -> bool {
+        *self.state.borrow() == ExecutionOwnerGenerationPublication::Acquired(generation)
+    }
+
     pub fn guard(self: &Arc<Self>) -> ExecutionOwnerGenerationGuard {
         ExecutionOwnerGenerationGuard {
             sink: Arc::clone(self),
@@ -1249,8 +1250,36 @@ impl Drop for ExecutionOwnerGenerationGuard {
     }
 }
 
+fn child_permission_context(
+    inherited: Option<&crate::orchestration::InheritedPermissions>,
+    constraints: &RequestConstraints,
+) -> Option<crate::orchestration::PermissionSyncHandle> {
+    let mut inherited = inherited?.clone();
+    if let Some(tools) = constraints.allowed_tools.as_ref() {
+        inherited = inherited.constrain_allowed_tools(tools.iter().cloned());
+    }
+    Some(crate::orchestration::PermissionSyncContext::shared(
+        inherited,
+    ))
+}
+
+/// Process-local capability admission from the exact live parent generation.
+pub struct AdmittedParentCapabilities {
+    pub(crate) request_mcp: Option<Arc<RuntimeMcpBundle>>,
+    pub(crate) constraints: RequestConstraints,
+    pub(crate) inherited_permissions: crate::orchestration::InheritedPermissions,
+    pub(crate) model_slots: Vec<AdmittedPatternModelSlot>,
+}
+
+pub(crate) struct AdmittedPatternModelSlot {
+    pub(crate) constraint: astra_turn_types::DelegationModelSlotConstraint,
+    pub(crate) named_execution: Option<AdmittedModelExecution>,
+}
+
 /// Configuration for a sub-run spawned by delegation.
 pub struct SubRunConfig {
+    /// Run-local permissions. Server execution requires this admitted context.
+    pub(crate) permission_context: Option<crate::orchestration::PermissionSyncHandle>,
     /// Execution-owned delegation restriction retained through admission and recovery.
     pub delegation_authority: DelegationAuthority,
     /// Explicit ceiling for the first model round, including retries.
@@ -1291,6 +1320,9 @@ pub struct SubRunConfig {
     /// Short-lived execution material inherited from the admitted parent run.
     /// It is sideband state and is never serialized into delegation context.
     pub admitted_model_execution: Option<AdmittedModelExecution>,
+    /// Parent-admitted request MCP binding, including private transport state.
+    /// It travels with this invocation and never enters durable or prompt context.
+    pub(crate) request_mcp: Option<Arc<RuntimeMcpBundle>>,
     /// Exact child route prepared before the durable run was created.
     pub prepared_model: Option<PreparedSubRunModel>,
     /// Original requested policy, separate from the resolved Offering.
@@ -2369,6 +2401,35 @@ impl DelegationEngine {
     /// durable parent below; a caller-supplied value is never trusted.
     const PROVIDER_RUN_OWNER_CONTEXT_KEY: &'static str = "provider_run_owner";
 
+    async fn pattern_slot_briefs(
+        &self,
+        request: &DelegationRequest,
+    ) -> Result<Vec<astra_services::delegation_model_requirement::DelegationSlotBrief>, String>
+    {
+        use astra_services::delegation_model_requirement::DelegationSlotBrief;
+        let registry = self.registry.read().await;
+        let brief = |agent_id: &str, task: &str| {
+            let profile = registry.get(agent_id).ok_or_else(|| {
+                Self::missing_agent_profile_error("pattern admission", agent_id, &registry)
+            })?;
+            Ok(DelegationSlotBrief {
+                description: profile.name.clone(),
+                prompt: task.to_owned(),
+                ..Default::default()
+            })
+        };
+        match &request.pattern {
+            CoordinationPattern::FanOut { agent_ids, .. }
+            | CoordinationPattern::Sequential { agent_ids, .. } => agent_ids
+                .iter()
+                .map(|agent_id| brief(agent_id, &request.task))
+                .collect(),
+            CoordinationPattern::Fork {
+                agent_id, tasks, ..
+            } => tasks.iter().map(|task| brief(agent_id, task)).collect(),
+        }
+    }
+
     fn session_id_for(request: &DelegationRequest) -> String {
         request.session_id.clone()
     }
@@ -2386,25 +2447,14 @@ impl DelegationEngine {
         &self,
         requests: &[SubRunModelRequest],
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
-        timeout: std::time::Duration,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<Option<PreparedSubRunModel>>, SubRunModelPreparationError> {
-        if timeout.is_zero() {
-            return Err(SubRunModelPreparationError::TimedOut);
-        }
-        let admission = self.executor.prepare_model_batch(requests);
-        let prepared = tokio::select! {
-            biased;
-            _ = async {
-                if let Some(token) = cancel_token {
-                    token.cancelled().await;
-                }
-            }, if cancel_token.is_some() => {
-                return Err(SubRunModelPreparationError::Cancelled);
-            }
-            result = tokio::time::timeout(timeout, admission) => {
-                result.map_err(|_| SubRunModelPreparationError::TimedOut)??
-            }
-        };
+        let prepared = await_subrun_model_admission(
+            self.executor.prepare_model_batch(requests),
+            deadline,
+            cancel_token.map(Arc::as_ref),
+        )
+        .await?;
         if prepared.len() != requests.len() {
             return Err(format!(
                 "sub-run executor prepared {} model identities for {} child slots",
@@ -2491,6 +2541,7 @@ impl DelegationEngine {
         execution_metadata: Option<&serde_json::Value>,
         delegation_authority: &DelegationAuthority,
         thinking: &astra_turn_core::thinking_config::ThinkingConfig,
+        requested_model_policy: Option<&astra_turn_types::RequestedModelPolicy>,
         prepared_model: Option<&PreparedSubRunModel>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         execution_deadline: Option<tokio::time::Instant>,
@@ -2525,6 +2576,7 @@ impl DelegationEngine {
                         .cloned(),
                     delegation_authority: *delegation_authority,
                     child_runtime_id: Some(child_runtime_id(agent_id, run_id)),
+                    requested_model_policy: requested_model_policy.cloned(),
                     generation_controls: Some(crate::server::run::engine::RunGenerationControls {
                         thinking: thinking.clone(),
                         first_output_max_tokens: None,
@@ -2841,6 +2893,12 @@ impl DelegationEngine {
         request: &DelegationRequest,
         source_agent_id: &str,
     ) -> Result<(), String> {
+        if request
+            .context
+            .contains_key(astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY)
+        {
+            return Err("delegated model requirements are owned by the parent run".into());
+        }
         let reg = self.registry.read().await;
         reg.validate_delegation(request, source_agent_id)
     }
@@ -2905,9 +2963,10 @@ impl DelegationEngine {
         >,
         live_event_sink: Option<astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
-        if self.spawner.is_none() {
-            return Err("delegation execution requires its session-owned child supervisor".into());
-        }
+        let spawner = self
+            .spawner
+            .as_ref()
+            .ok_or("delegation execution requires its session-owned child supervisor")?;
         request
             .context
             .remove(crate::server::delegation::FORWARD_HEADERS_CONTEXT_KEY);
@@ -2936,18 +2995,6 @@ impl DelegationEngine {
                 crate::server::delegation::REQUEST_ALLOWED_SKILL_SOURCES_CONTEXT_KEY,
             )?,
         );
-        if let Some(value) = request
-            .context
-            .remove(astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY)
-        {
-            request_constraints.delegated_model_requirements = serde_json::from_value(value)
-                .map_err(|_| "delegated model handoff is malformed".to_string())?;
-            request_constraints
-                .delegated_model_requirements
-                .validate()
-                .map_err(str::to_string)?;
-        }
-
         let child_recursion_depth =
             astra_turn_core::agentic_recursion_guard::checked_child_recursion_depth_u32(
                 request.depth,
@@ -2975,6 +3022,43 @@ impl DelegationEngine {
             )?;
         parent_delegation_authority.require_delegation()?;
         self.validate(&request, source_agent_id).await?;
+        let timeout_sec = match &request.pattern {
+            CoordinationPattern::FanOut { timeout_sec, .. }
+            | CoordinationPattern::Sequential { timeout_sec, .. }
+            | CoordinationPattern::Fork { timeout_sec, .. } => *timeout_sec,
+        };
+        let first_execution_deadline = execution_deadline_authority(timeout_sec)?;
+        let deadline = orchestration_deadline(first_execution_deadline);
+        let parent_capabilities = match spawner.executor_for_admitted_child() {
+            Some(executor) => {
+                let slot_briefs = self.pattern_slot_briefs(&request).await?;
+                await_subrun_operation(
+                    executor.admitted_parent_capabilities(
+                        &parent_run,
+                        &request.delegation_id,
+                        &slot_briefs,
+                        deadline,
+                    ),
+                    deadline,
+                    cancel_token.as_deref(),
+                )
+                .await
+                .map_err(SubRunModelPreparationError::from)??
+            }
+            None => None,
+        };
+        let (request_mcp, model_slots, inherited_permissions) =
+            if let Some(admitted) = parent_capabilities {
+                request_constraints.restrict_to(admitted.constraints);
+                (
+                    admitted.request_mcp,
+                    admitted.model_slots,
+                    Some(admitted.inherited_permissions),
+                )
+            } else {
+                (None, Vec::new(), None)
+            };
+        let admitted_model_execution = admitted_model_execution.as_ref();
         // The parent lookup is already required for delegation admission. Use
         // its immutable start event as the provider-scope authority and pass
         // the result through the existing typed child context. This keeps
@@ -3063,20 +3147,23 @@ impl DelegationEngine {
             CoordinationPattern::FanOut {
                 agent_ids,
                 aggregation,
-                timeout_sec,
+                ..
             } => {
                 self.execute_fan_out(
                     &request,
                     agent_ids,
                     aggregation,
                     &forward_headers,
-                    admitted_model_execution.as_ref(),
+                    admitted_model_execution,
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
+                    &model_slots,
+                    request_mcp.as_ref(),
+                    inherited_permissions.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
-                    *timeout_sec,
+                    first_execution_deadline,
                     cancel_token.as_ref(),
                     live_event_sink.as_ref(),
                 )
@@ -3085,20 +3172,24 @@ impl DelegationEngine {
             CoordinationPattern::Sequential {
                 agent_ids,
                 stop_on_success,
-                timeout_sec,
+                ..
             } => {
                 self.execute_sequential(
                     &request,
                     agent_ids,
                     *stop_on_success,
                     &forward_headers,
-                    admitted_model_execution.as_ref(),
+                    admitted_model_execution,
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
+                    &model_slots,
+                    request_mcp.as_ref(),
+                    inherited_permissions.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
-                    *timeout_sec,
+                    timeout_sec,
+                    first_execution_deadline,
                     cancel_token.as_ref(),
                     live_event_sink.as_ref(),
                 )
@@ -3108,7 +3199,7 @@ impl DelegationEngine {
                 tasks,
                 agent_id,
                 aggregation,
-                timeout_sec,
+                ..
             } => {
                 self.execute_fork(
                     &request,
@@ -3116,13 +3207,16 @@ impl DelegationEngine {
                     agent_id,
                     aggregation,
                     &forward_headers,
-                    admitted_model_execution.as_ref(),
+                    admitted_model_execution,
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
+                    &model_slots,
+                    request_mcp.as_ref(),
+                    inherited_permissions.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
-                    *timeout_sec,
+                    first_execution_deadline,
                     cancel_token.as_ref(),
                     live_event_sink.as_ref(),
                 )
@@ -3513,23 +3607,19 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
+        model_slots: &[AdmittedPatternModelSlot],
+        request_mcp: Option<&Arc<RuntimeMcpBundle>>,
+        inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
         ),
         child_recursion_depth: u8,
         interaction_mode: RequestedTurnInteractionMode,
-        timeout_sec: u64,
+        admitted_execution_deadline: Option<ExecutionDeadlineAuthority>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
-        const MAX_FAN_OUT_AGENTS: usize = 32;
-        if agent_ids.len() > MAX_FAN_OUT_AGENTS {
-            return Err(format!(
-                "Fan-out request with {} agents exceeds limit of {MAX_FAN_OUT_AGENTS}",
-                agent_ids.len()
-            ));
-        }
         let spawner = self
             .spawner
             .as_ref()
@@ -3541,8 +3631,7 @@ impl DelegationEngine {
         );
         let cancel_on_drop = batch_cancel.as_ref().clone().drop_guard();
         let cancel_token = Some(&batch_cancel);
-        let admitted_execution_deadline = execution_deadline_authority(timeout_sec)?;
-        let execution_deadline = delegation_deadline(timeout_sec)?;
+        let execution_deadline = orchestration_deadline(admitted_execution_deadline);
         let reg = self.registry.read().await;
 
         // Compute aggregation strategy name for coordination prompts.
@@ -3555,7 +3644,8 @@ impl DelegationEngine {
         let session_id = Self::session_id_for(request);
         let child_plans = agent_ids
             .iter()
-            .map(|agent_id| {
+            .enumerate()
+            .map(|(index, agent_id)| {
                 let profile = reg.get(agent_id).cloned().ok_or_else(|| {
                     Self::missing_agent_profile_error("fanout spawn", agent_id, &reg)
                 })?;
@@ -3569,6 +3659,7 @@ impl DelegationEngine {
                     &profile,
                     parent_model_reasoning,
                     request_constraints,
+                    model_slots.get(index).map(|slot| &slot.constraint),
                     request.execution_metadata.as_ref(),
                 )?;
                 let delegation_chain = Self::delegation_chain_for_child(request, agent_id)?;
@@ -3590,24 +3681,27 @@ impl DelegationEngine {
         // or persist rows with a parent Offering that differs from execution.
         let model_requests = child_plans
             .iter()
-            .map(|(_, profile, thinking, _, _, _, _)| SubRunModelRequest {
-                user_id: request.user_id.clone(),
-                selection: profile.model_selection.clone(),
-                parent_model_reasoning: parent_model_reasoning.cloned(),
-                inherited_execution: admitted_model_execution.cloned(),
-                provider_scope_bound: request
-                    .context
-                    .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
-                thinking: thinking.clone(),
-                max_output_tokens: None,
-            })
+            .enumerate()
+            .map(
+                |(index, (_, profile, thinking, _, _, _, _))| SubRunModelRequest {
+                    user_id: request.user_id.clone(),
+                    selection: profile.model_selection.clone(),
+                    parent_model_reasoning: parent_model_reasoning.cloned(),
+                    inherited_execution: model_slots
+                        .get(index)
+                        .and_then(|slot| slot.named_execution.as_ref())
+                        .or(admitted_model_execution)
+                        .cloned(),
+                    provider_scope_bound: request
+                        .context
+                        .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
+                    thinking: thinking.clone(),
+                    max_output_tokens: None,
+                },
+            )
             .collect::<Vec<_>>();
         let prepared_models = self
-            .prepare_subrun_models(
-                &model_requests,
-                cancel_token,
-                model_admission_timeout(execution_deadline),
-            )
+            .prepare_subrun_models(&model_requests, cancel_token, execution_deadline)
             .await?;
 
         // Build configs + create runs only after the whole fixed fanout passed
@@ -3672,6 +3766,7 @@ impl DelegationEngine {
                     execution_metadata.as_ref(),
                     &delegation_authority,
                     &thinking,
+                    requested_model_policy.as_ref(),
                     prepared_model.as_ref(),
                     cancel_token,
                     execution_deadline,
@@ -3802,10 +3897,15 @@ impl DelegationEngine {
                 context: Self::child_task_context(request),
                 forward_headers: forward_headers.clone(),
                 admitted_model_execution: admitted_model_execution.cloned(),
+                request_mcp: request_mcp.cloned(),
                 prepared_model: prepared_model.clone(),
                 requested_model_policy,
                 thinking: thinking.clone(),
                 interaction_mode,
+                permission_context: child_permission_context(
+                    inherited_permissions,
+                    &slot_constraints,
+                ),
                 request_constraints: slot_constraints,
                 recursion_depth: child_recursion_depth,
                 pause_flag: Some(pause_flag),
@@ -3925,6 +4025,9 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
+        model_slots: &[AdmittedPatternModelSlot],
+        request_mcp: Option<&Arc<RuntimeMcpBundle>>,
+        inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -3932,6 +4035,7 @@ impl DelegationEngine {
         child_recursion_depth: u8,
         interaction_mode: RequestedTurnInteractionMode,
         timeout_sec: u64,
+        first_execution_deadline: Option<ExecutionDeadlineAuthority>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
@@ -3961,8 +4065,12 @@ impl DelegationEngine {
                     break;
                 }
             }
-            let stage_execution_deadline = execution_deadline_authority(timeout_sec)?;
-            let stage_deadline = delegation_deadline(timeout_sec)?;
+            let stage_execution_deadline = if stage_index == 0 {
+                first_execution_deadline
+            } else {
+                execution_deadline_authority(timeout_sec)?
+            };
+            let stage_deadline = orchestration_deadline(stage_execution_deadline);
 
             let sub_run_id = uuid::Uuid::new_v4().to_string();
             let session_id = Self::session_id_for(request);
@@ -3977,13 +4085,18 @@ impl DelegationEngine {
                     &profile,
                     parent_model_reasoning,
                     request_constraints,
+                    model_slots.get(stage_index).map(|slot| &slot.constraint),
                     request.execution_metadata.as_ref(),
                 )?;
             let model_request = SubRunModelRequest {
                 user_id: request.user_id.clone(),
                 selection: profile.model_selection.clone(),
                 parent_model_reasoning: parent_model_reasoning.cloned(),
-                inherited_execution: admitted_model_execution.cloned(),
+                inherited_execution: model_slots
+                    .get(stage_index)
+                    .and_then(|slot| slot.named_execution.as_ref())
+                    .or(admitted_model_execution)
+                    .cloned(),
                 provider_scope_bound: request
                     .context
                     .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
@@ -3991,11 +4104,7 @@ impl DelegationEngine {
                 max_output_tokens: None,
             };
             let prepared = self
-                .prepare_subrun_models(
-                    &[model_request],
-                    cancel_token,
-                    model_admission_timeout(stage_deadline),
-                )
+                .prepare_subrun_models(&[model_request], cancel_token, stage_deadline)
                 .await;
             let prepared_model = match prepared {
                 Ok(mut prepared) => prepared.pop().flatten(),
@@ -4064,6 +4173,7 @@ impl DelegationEngine {
                     execution_metadata.as_ref(),
                     &delegation_authority,
                     &thinking,
+                    requested_model_policy.as_ref(),
                     prepared_model.as_ref(),
                     cancel_token,
                     stage_deadline,
@@ -4228,10 +4338,15 @@ impl DelegationEngine {
                 context: Self::child_task_context(request),
                 forward_headers: forward_headers.clone(),
                 admitted_model_execution: admitted_model_execution.cloned(),
+                request_mcp: request_mcp.cloned(),
                 prepared_model: prepared_model.clone(),
                 requested_model_policy: requested_model_policy.clone(),
                 thinking: thinking.clone(),
                 interaction_mode,
+                permission_context: child_permission_context(
+                    inherited_permissions,
+                    &slot_constraints,
+                ),
                 request_constraints: slot_constraints.clone(),
                 recursion_depth: child_recursion_depth,
                 pause_flag: Some(pause_flag),
@@ -4304,13 +4419,16 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
+        model_slots: &[AdmittedPatternModelSlot],
+        request_mcp: Option<&Arc<RuntimeMcpBundle>>,
+        inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
         ),
         child_recursion_depth: u8,
         interaction_mode: RequestedTurnInteractionMode,
-        timeout_sec: u64,
+        admitted_execution_deadline: Option<ExecutionDeadlineAuthority>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
@@ -4335,12 +4453,17 @@ impl DelegationEngine {
             .get(agent_id)
             .cloned()
             .ok_or_else(|| Self::missing_agent_profile_error("fork spawn", agent_id, &reg))?;
-        let (profile, thinking, request_constraints, execution_metadata) = profile_child_execution(
-            &profile,
-            parent_model_reasoning,
-            request_constraints,
-            request.execution_metadata.as_ref(),
-        )?;
+        let fork_plans = (0..tasks.len())
+            .map(|index| {
+                planned_child_execution(
+                    &profile,
+                    parent_model_reasoning,
+                    request_constraints,
+                    model_slots.get(index).map(|slot| &slot.constraint),
+                    request.execution_metadata.as_ref(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let fork_delegation_chain = Self::delegation_chain_for_child(request, agent_id)?;
         let delegation_authority = DelegationAuthority::Forbidden;
         drop(reg);
@@ -4364,14 +4487,19 @@ impl DelegationEngine {
             Vec::new();
         let mut launch_failure = None;
         let mut unlaunched_fork_child: Option<(AgentResult, u64)> = None;
-        let admitted_execution_deadline = execution_deadline_authority(timeout_sec)?;
-        let execution_deadline = delegation_deadline(timeout_sec)?;
-        let fork_model_requests = (0..tasks.len())
-            .map(|_| SubRunModelRequest {
+        let execution_deadline = orchestration_deadline(admitted_execution_deadline);
+        let fork_model_requests = fork_plans
+            .iter()
+            .enumerate()
+            .map(|(index, (profile, thinking, _, _, _))| SubRunModelRequest {
                 user_id: request.user_id.clone(),
                 selection: profile.model_selection.clone(),
                 parent_model_reasoning: parent_model_reasoning.cloned(),
-                inherited_execution: admitted_model_execution.cloned(),
+                inherited_execution: model_slots
+                    .get(index)
+                    .and_then(|slot| slot.named_execution.as_ref())
+                    .or(admitted_model_execution)
+                    .cloned(),
                 provider_scope_bound: request
                     .context
                     .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
@@ -4380,14 +4508,27 @@ impl DelegationEngine {
             })
             .collect::<Vec<_>>();
         let prepared_models = self
-            .prepare_subrun_models(
-                &fork_model_requests,
-                cancel_token,
-                model_admission_timeout(execution_deadline),
-            )
+            .prepare_subrun_models(&fork_model_requests, cancel_token, execution_deadline)
             .await?;
 
-        for (i, (task, prepared_model)) in tasks.iter().zip(prepared_models).enumerate() {
+        for (
+            i,
+            (
+                (task, prepared_model),
+                (
+                    mut profile,
+                    thinking,
+                    request_constraints,
+                    requested_model_policy,
+                    execution_metadata,
+                ),
+            ),
+        ) in tasks
+            .iter()
+            .zip(prepared_models)
+            .zip(fork_plans)
+            .enumerate()
+        {
             if execution_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 launch_failure = Some(AgentResult {
                     agent_id: agent_id.to_string(),
@@ -4432,6 +4573,7 @@ impl DelegationEngine {
                     execution_metadata.as_ref(),
                     &delegation_authority,
                     &thinking,
+                    requested_model_policy.as_ref(),
                     prepared_model.as_ref(),
                     cancel_token,
                     execution_deadline,
@@ -4575,9 +4717,8 @@ impl DelegationEngine {
             );
             fork_context.insert("is_fork_child".to_string(), serde_json::json!(true));
 
-            let mut fork_profile = profile.clone();
-            fork_profile.can_delegate = false;
-            fork_profile.max_delegation_depth = 0;
+            profile.can_delegate = false;
+            profile.max_delegation_depth = 0;
 
             let inherited_prefix = prepared_model.as_ref().and_then(|model| {
                 self.resolve_inherited_prefix_for_delegate(
@@ -4592,9 +4733,9 @@ impl DelegationEngine {
                 max_output_tokens: None,
                 run_id: run_id.clone(),
                 parent_run_id: request.parent_run_id.clone(),
-                max_turns: fork_profile.max_turns,
-                initial_turns: fork_profile.initial_turns,
-                agent_profile: fork_profile,
+                max_turns: profile.max_turns,
+                initial_turns: profile.initial_turns,
+                agent_profile: profile,
                 task: fork_task,
                 session_id: session_id.clone(),
                 user_id: request.user_id.clone(),
@@ -4608,10 +4749,15 @@ impl DelegationEngine {
                 context: fork_context,
                 forward_headers: forward_headers.clone(),
                 admitted_model_execution: admitted_model_execution.cloned(),
+                request_mcp: request_mcp.cloned(),
                 prepared_model,
-                requested_model_policy: None,
+                requested_model_policy: requested_model_policy.clone(),
                 thinking: thinking.clone(),
                 interaction_mode,
+                permission_context: child_permission_context(
+                    inherited_permissions,
+                    &request_constraints,
+                ),
                 request_constraints: request_constraints.clone(),
                 recursion_depth: child_recursion_depth,
                 pause_flag: Some(pause_flag),
@@ -5404,6 +5550,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5780,6 +5927,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -6097,11 +6245,20 @@ mod tests {
         };
         let mut constraints = RequestConstraints::default();
         constraints.delegated_model_requirements = requirements.clone();
+        let (model_slots, _) =
+            astra_services::delegation_model_requirement::bind_delegation_requirements_to_slots(
+                &constraints.delegated_model_requirements,
+                None,
+                &[Default::default()],
+            )
+            .unwrap();
+        let model_slot = model_slots.first();
 
         let (profile, _, child_constraints, policy, _) = planned_child_execution(
             &AgentProfile::new("reviewer", "Reviewer", AgentTier::System),
             None,
             &constraints,
+            model_slot,
             None,
         )
         .unwrap();

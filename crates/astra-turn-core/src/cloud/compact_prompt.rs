@@ -11,12 +11,12 @@ use astra_text_utils::str_preview::truncate_str;
 /// System prompt used when asking the LLM to summarize conversation history.
 pub const COMPACT_SYSTEM_PROMPT: &str = "Write a concise handoff for the model continuing this task. Return only the structured summary.\n\n\
 <summary>\n\
-### Primary Request\nThe user's original task/goal in 1-2 sentences.\n\n\
+### Primary Request\nKeep the current goal, explicit exclusions and commitments still in force. Copy protected paths exactly.\n\n\
 ### Key Technical Concepts\nDomain knowledge, architecture decisions, constraints discovered.\n\n\
 ### Files & Code Modified\nFile paths and what changed. Preserve observed symbols, values, signatures, errors, and brief code excerpts needed to continue. One bullet per file.\n\n\
 ### Problem Solving\nVerified findings, decisions and supporting evidence. Include the revision or scope checked when known.\n\n\
 ### Errors & Fixes\nErrors encountered and how they were resolved (or still open).\n\n\
-### All User Messages\nEvery user intent/instruction, preserving their exact meaning.\n\n\
+### All User Messages\nEvery user intent/instruction, preserving their exact meaning. Distinguish verified effects, failures and outstanding checks.\n\n\
 ### Pending Tasks\nOpen questions, blockers and outstanding checks.\n\n\
 ### Current Work\nExact files being edited right now. Relevant code snippets. Immediate focus area.\n\n\
 ### Current State\nWhat changed since the previous summary and the next useful step.\n\
@@ -115,11 +115,11 @@ pub fn render_messages_for_summary(messages: &[serde_json::Value]) -> String {
     out
 }
 
-fn truncate_preserving_edges(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+pub fn truncate_preserving_edges(s: &str, max_chars: usize) -> String {
+    if s.chars().nth(max_chars).is_none() {
         return s.to_string();
     }
-    const MARKER: &str = "\n...[middle omitted for compaction]...\n";
+    const MARKER: &str = "\n...[middle omitted]...\n";
     let marker_chars = MARKER.chars().count();
     let keep_chars = max_chars.saturating_sub(marker_chars);
     if keep_chars < 8 {
@@ -424,7 +424,7 @@ mod tests {
             rendered.contains(tail),
             "tail constraints must survive compaction rendering: {rendered}"
         );
-        assert!(rendered.contains("[middle omitted for compaction]"));
+        assert!(rendered.contains("[middle omitted]"));
     }
 
     #[test]

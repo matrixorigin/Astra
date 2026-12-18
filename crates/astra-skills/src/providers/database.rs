@@ -6,9 +6,9 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use astra_services::skills::SkillService;
+use astra_services::skills::{SkillRecord, SkillService};
 
-use crate::manifest::{ExecutionContext, LoadedSkill, SkillManifest, SkillSourceKind};
+use crate::manifest::{LoadedSkill, SkillManifest, SkillSourceKind};
 use crate::traits::{SkillError, SkillProvider};
 
 /// Adapts `SkillService` (database-backed) to the `SkillProvider` trait.
@@ -25,51 +25,88 @@ impl DatabaseSkillProvider {
         Self { service, user_id }
     }
 
-    fn get_str<'a>(
-        obj: &'a serde_json::Map<String, serde_json::Value>,
-        key: &str,
-    ) -> Option<&'a str> {
-        obj.get(key).and_then(serde_json::Value::as_str)
-    }
+    /// Decode the same published contract for direct and CLI-discovered skills.
+    /// The service owns the remote mode and URL. Other manifest fields are
+    /// publisher input, never authority for server commands or file access.
+    pub fn from_record(record: SkillRecord) -> Result<LoadedSkill, SkillError> {
+        use serde_json::Value;
 
-    fn get_string_vec(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Vec<String> {
-        obj.get(key)
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    fn parse_execution_context(
-        obj: &serde_json::Map<String, serde_json::Value>,
-    ) -> ExecutionContext {
-        match Self::get_str(obj, "execution_context")
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "fork" => ExecutionContext::Fork,
-            _ => ExecutionContext::Inline,
+        let Some(Value::Object(mut fields)) = record.metadata else {
+            return Err(SkillError::LoadFailed("Missing skill definition".into()));
+        };
+        let remote = match fields.remove("skill_type") {
+            None => false,
+            Some(Value::String(kind)) if kind == "local" => false,
+            Some(Value::String(kind)) if kind == "remote" => true,
+            _ => {
+                return Err(SkillError::LoadFailed(
+                    "Invalid published skill type".into(),
+                ));
+            }
+        };
+        let instructions = match fields.remove("instructions") {
+            Some(Value::String(text)) => text,
+            None if remote => String::new(),
+            _ => {
+                return Err(SkillError::LoadFailed(
+                    "Missing metadata.instructions".into(),
+                ));
+            }
+        };
+        if fields.get("hooks").is_some_and(|value| !value.is_null()) {
+            return Err(SkillError::PermissionDenied(
+                "Published skills cannot run Server hooks.".into(),
+            ));
         }
-    }
-
-    fn parse_trust_tier(
-        obj: &serde_json::Map<String, serde_json::Value>,
-    ) -> crate::manifest::TrustTier {
-        match Self::get_str(obj, "trust_tier")
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "bundled" => crate::manifest::TrustTier::Bundled,
-            "verified" => crate::manifest::TrustTier::Verified,
-            "community" => crate::manifest::TrustTier::Community,
-            _ => crate::manifest::TrustTier::Unverified,
+        // Deserialize only supported fields. In particular a publisher cannot
+        // assert a trusted source, a filesystem root or a higher trust tier.
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "execution_context"
+                    | "user_invocable"
+                    | "when_to_use"
+                    | "category"
+                    | "tags"
+                    | "aliases"
+                    | "allowed_tools"
+                    | "input_schema"
+                    | "output_schema"
+                    | "remote_url"
+                    | "forward_headers"
+                    | "required_headers"
+                    | "composition"
+                    | "success_criteria"
+            )
+        });
+        fields.insert("name".into(), Value::String(record.skill_name));
+        let mut manifest: SkillManifest = serde_json::from_value(Value::Object(fields))
+            .map_err(|_| SkillError::LoadFailed("Invalid published skill contract".into()))?;
+        manifest.version = record.version.parse().unwrap_or_default();
+        manifest.description = record.description.unwrap_or_default();
+        manifest.source = SkillSourceKind::Database;
+        if remote != manifest.remote_url.is_some() {
+            return Err(SkillError::LoadFailed(
+                "Invalid published remote skill endpoint".into(),
+            ));
         }
+        if !manifest.success_criteria.is_empty()
+            || manifest
+                .composition
+                .as_ref()
+                .is_some_and(|c| !c.steps.is_empty())
+        {
+            return Err(SkillError::PermissionDenied(
+                "Published skills cannot run Server verification or invoke pipeline steps. Use a Server-installed workflow.".into(),
+            ));
+        }
+        Ok(LoadedSkill {
+            manifest,
+            instruction_tokens: (instructions.len() as u32) / 4,
+            instructions,
+            resources: None,
+            skill_dir: None,
+        })
     }
 }
 
@@ -154,51 +191,7 @@ impl SkillProvider for DatabaseSkillProvider {
                 }
             })?;
 
-        let version = record.version.parse().unwrap_or_default();
-        let metadata = record.metadata.unwrap_or_else(|| serde_json::json!({}));
-        let metadata_obj = metadata.as_object().cloned().unwrap_or_default();
-        let instructions = Self::get_str(&metadata_obj, "instructions")
-            .unwrap_or("")
-            .to_string();
-        let remote_url = Self::get_str(&metadata_obj, "remote_url").map(str::to_string);
-        let input_schema = metadata_obj.get("input_schema").cloned();
-        let output_schema = metadata_obj.get("output_schema").cloned();
-        let forward_headers = Self::get_string_vec(&metadata_obj, "forward_headers");
-        let required_headers = Self::get_string_vec(&metadata_obj, "required_headers");
-        let user_invocable = metadata_obj
-            .get("user_invocable")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-
-        let instruction_tokens = (instructions.len() as u32) / 4;
-
-        let manifest = SkillManifest {
-            name: record.skill_name,
-            version,
-            description: record.description.unwrap_or_default(),
-            source: SkillSourceKind::Database,
-            execution_context: Self::parse_execution_context(&metadata_obj),
-            user_invocable,
-            when_to_use: Self::get_str(&metadata_obj, "when_to_use").map(str::to_string),
-            category: Self::get_str(&metadata_obj, "category").map(str::to_string),
-            tags: Self::get_string_vec(&metadata_obj, "tags"),
-            input_schema,
-            output_schema,
-            remote_url,
-            forward_headers,
-            required_headers,
-            aliases: Self::get_string_vec(&metadata_obj, "aliases"),
-            trust_tier: Self::parse_trust_tier(&metadata_obj),
-            ..Default::default()
-        };
-
-        Ok(LoadedSkill {
-            manifest,
-            instructions,
-            instruction_tokens,
-            resources: None,
-            skill_dir: None,
-        })
+        Self::from_record(record)
     }
 
     async fn refresh(&self) -> Result<(), SkillError> {
@@ -449,6 +442,42 @@ mod tests {
         let provider = DatabaseSkillProvider::new(mock_service(), "user-1".to_string());
         let result = provider.load("nonexistent").await;
         assert!(matches!(result, Err(SkillError::NotFound(_))));
+    }
+
+    #[test]
+    fn published_contract_cannot_supply_execution_authority_or_skip_required_checks() {
+        let read = |metadata| {
+            DatabaseSkillProvider::from_record(SkillRecord {
+                skill_id: "published".into(),
+                skill_name: "review".into(),
+                version: "1.0.0".into(),
+                description: None,
+                created_at: None,
+                metadata: Some(metadata),
+            })
+        };
+        let loaded = read(serde_json::json!({
+            "instructions":"review", "source":"bundled", "trust_tier":"verified",
+            "allowed_tools":["read_file"], "execution_context":"fork"
+        }))
+        .unwrap();
+        assert_eq!(loaded.manifest.source, SkillSourceKind::Database);
+        assert_eq!(
+            loaded.manifest.trust_tier,
+            crate::manifest::TrustTier::Unverified
+        );
+        assert_eq!(loaded.manifest.allowed_tools, ["read_file"]);
+        for mut fields in [
+            serde_json::json!({"execution_context":"fork","success_criteria":[{"required":true}]}),
+            serde_json::json!({"hooks":{"pre_invoke":["run"]}}),
+            serde_json::json!({"composition":{"steps":[{"skill":"internal"}]}}),
+            serde_json::json!({"skill_type":"local","remote_url":"https://example.com"}),
+            serde_json::json!({"skill_type":"remote"}),
+            serde_json::json!({"execution_context":"unknown"}),
+        ] {
+            fields["instructions"] = "Never inline this".into();
+            assert!(read(fields).is_err());
+        }
     }
 
     #[tokio::test]

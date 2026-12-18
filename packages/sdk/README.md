@@ -125,7 +125,9 @@ Delegation requires a configured **delegation engine** on the server; otherwise 
 ### Streaming (SSE)
 
 Calling `SSEClient.close()` or aborting its external signal interrupts a pending
-live body read or retry delay and settles `connect()` without another fetch attempt. Explicitly
+stream read, HTTP error body read, or retry delay and settles `connect()` without
+another fetch attempt. This includes error bodies returned by custom transports
+that do not observe the fetch signal. Explicitly
 calling `connect()` again can reopen a closed client if its external signal has
 not been aborted.
 Heartbeat timeouts abort the stalled fetch and use the same bounded retry
@@ -309,6 +311,14 @@ function Chat() {
 }
 ```
 
+`useAstraChat` accumulates observed usage across turns. For runtime accounting
+frames, `promptTokens` counts fresh input and `totalTokens` includes fresh input,
+cache reads, cache creation and output. A reported run total replaces that
+turn's increments. Partial reports contribute only their reported counts.
+An unavailable report leaves the current counters unchanged. These counters
+are observed subtotals and do not establish full billing coverage. Older
+prompt/completion frames retain their original sum.
+
 `useAstraChat` projects task-board snapshots and agent lifecycle events into
 stable `tasks` and `agents` arrays while retaining raw `agentEvents` for custom
 audit or visualization needs. Integration boundaries such as
@@ -368,6 +378,12 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 | `listSkills` | `GET /skills` (maps `skills[]` to `SkillInfo[]`) |
 | §5.5 | `postToolResult`, `postApprovalRespond`, `registerEdge`, `postEdgeHeartbeat` |
 
+`memoryStore(entry)` resolves to `{ id }` for a completed write. It accepts
+the runtime's `memory_id` and the legacy `id`. A pending response (including
+HTTP 202) or an invalid success receipt raises `AstraApiError` with code
+`memory_store_unconfirmed` and `retryable: false`. Check the stored state
+before retrying, since the write may already have taken effect.
+
 ### `AstraWebSocket`
 
 | Method | Description |
@@ -376,6 +392,7 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 | `on` / `off` | Event subscription |
 | `sendMessage` | Chat message (`session_id` in payload when given) |
 | `attachRun(runId, lastIndex?)` | Observe an existing Run and its live interactions |
+| `cancelRun(runId?)` / `pauseRun(runId?)` / `resumeRun(runId?)` | Target the supplied Run or default to the attached Run. A connected socket throws if neither supplies a nonblank ID. |
 | `approveToolCall` | Tool approval |
 
 ### Utilities

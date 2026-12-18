@@ -22,6 +22,8 @@ enum Scenario {
     CancelEmptyRefresh,
     BadNonce,
     PrepareFailure,
+    SharedSessionPrepareFailure,
+    SharedSessionCancelLock,
     CancelPending,
     CancelInFlight,
     DeadlineInFlight,
@@ -56,12 +58,16 @@ async fn journey(scenario: Scenario) {
     let auth = home.path().join("auth");
     let store = NativeStore::with_directory(auth.clone());
     store.prepare_for_login().unwrap();
+    let shared = matches!(
+        scenario,
+        Scenario::SharedSessionPrepareFailure | Scenario::SharedSessionCancelLock
+    );
     store
         .publish(NativeSession {
             environment: environment_for(&previous_issuer),
             generation: String::new(),
-            subject: "previous-user".into(),
-            session_id: "old-session".into(),
+            subject: if shared { "new-user" } else { "previous-user" }.into(),
+            session_id: if shared { "new-session" } else { "old-session" }.into(),
             astra_user_id: "previous-astra".into(),
             moi_principal_id: "previous-moi".into(),
             catalog_user_id: "previous-catalog".into(),
@@ -160,7 +166,7 @@ async fn journey(scenario: Scenario) {
             }
             let nonce = if scenario == Scenario::BadNonce { "wrong-nonce" } else { &saved["nonce"] };
             let now = unix_now().unwrap();
-            let claims = serde_json::json!({"iss": token_issuer, "sub": "new-user", "aud": "astra-cli", "iat": now, "exp": now+300, "nonce": nonce});
+            let claims = serde_json::json!({"iss": token_issuer, "sub": "new-user", "sid": "new-session", "aud": "astra-cli", "iat": now, "exp": now+300, "nonce": nonce});
             let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
             header.kid = Some("synthetic".into());
             let response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -185,10 +191,10 @@ async fn journey(scenario: Scenario) {
     Mock::given(method("POST")).and(path("/auth/cli/bootstrap"))
         .and(header("authorization", "Bearer new-access"))
         .respond_with(move |_: &wiremock::Request| {
-            if scenario == Scenario::PrepareFailure {
+            if matches!(scenario, Scenario::PrepareFailure | Scenario::SharedSessionPrepareFailure) {
                 return ResponseTemplate::new(503).set_body_json(serde_json::json!({"code":"unavailable", "msg":"Synthetic preparation failure"}));
             }
-            if matches!(scenario, Scenario::CancelLock | Scenario::LockTimeout) {
+            if matches!(scenario, Scenario::CancelLock | Scenario::SharedSessionCancelLock | Scenario::LockTimeout) {
                 let lock = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).unwrap();
                 FileExt::try_lock_exclusive(&lock).unwrap();
                 *lock_for_bootstrap.lock().unwrap() = Some(lock);
@@ -337,6 +343,7 @@ async fn journey(scenario: Scenario) {
             | Scenario::CancelInFlight
             | Scenario::CancelEmptyRefresh
             | Scenario::CancelLock
+            | Scenario::SharedSessionCancelLock
     ) {
         let ready = if matches!(
             scenario,
@@ -380,6 +387,7 @@ async fn journey(scenario: Scenario) {
             );
         }
         let current = store.current().unwrap();
+        assert_eq!(store.login_details(&current), (Some(offline), None));
         assert_eq!(current.subject, "new-user");
         assert_eq!(current.session_id, "new-session");
         assert_eq!(current.moi_principal_id, "new-moi");
@@ -399,7 +407,7 @@ async fn journey(scenario: Scenario) {
                 "{output}"
             );
             assert!(revoked.lock().unwrap().is_empty());
-        } else if scenario == Scenario::CancelPending {
+        } else if scenario == Scenario::CancelPending || shared {
             assert!(revoked.lock().unwrap().is_empty());
         } else {
             assert_eq!(*revoked.lock().unwrap(), vec!["new-refresh"]);
@@ -410,7 +418,10 @@ async fn journey(scenario: Scenario) {
         if scenario == Scenario::LockTimeout {
             assert!(output.contains("Timed out waiting to publish"));
         }
-        if scenario == Scenario::CancelLock {
+        if matches!(
+            scenario,
+            Scenario::CancelLock | Scenario::SharedSessionCancelLock
+        ) {
             assert!(
                 output.contains("stopped before credential publication"),
                 "{output}"
@@ -473,4 +484,14 @@ async fn device_login_public_reports_interrupted_token_response() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_login_public_reports_empty_refresh_after_interrupt() {
     journey(Scenario::CancelEmptyRefresh).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_relogin_does_not_revoke_shared_session() {
+    journey(Scenario::SharedSessionPrepareFailure).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_publication_does_not_revoke_shared_session() {
+    journey(Scenario::SharedSessionCancelLock).await;
 }

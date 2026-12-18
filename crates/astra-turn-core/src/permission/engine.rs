@@ -1642,49 +1642,31 @@ fn execute_hard_deny_reason(tool_name: &str, args: &Value) -> Option<String> {
         return None;
     }
     let command = command_hint_from_args(args)?;
-    let lower = command.to_ascii_lowercase();
-    if crate::safety_middleware::absolute_dangerous_command_reason(command).is_some() {
+    let astra_sandbox::BashSafetyReport {
+        findings, risks, ..
+    } = astra_sandbox::bash_safety_findings(command);
+    if crate::safety_middleware::circuit_breaker(command, &findings, true).is_some() {
         return Some("Dangerous command refused".to_string());
     }
-    if lower.contains("shred ") || lower.contains("wipefs") {
-        return Some("Dangerous command refused: destructive disk/file wiping".to_string());
+    for risk in risks {
+        if let astra_sandbox::CommandRisk::DestructiveCommand(name) = risk {
+            match name.as_str() {
+                "shred" | "wipefs" => {
+                    return Some(
+                        "Dangerous command refused: destructive disk/file wiping".to_string(),
+                    );
+                }
+                "fdisk" | "sfdisk" | "parted" => {
+                    return Some("Dangerous command refused: low-level disk mutation".to_string());
+                }
+                _ => {}
+            }
+        }
     }
-    if ["fdisk", "parted "].iter().any(|p| lower.contains(p)) {
-        return Some("Dangerous command refused: low-level disk mutation".to_string());
-    }
-    if contains_pipe_to(&lower, "sh")
-        || contains_pipe_to(&lower, "bash")
-        || contains_pipe_to(&lower, "/bin/sh")
-        || contains_pipe_to(&lower, "/bin/bash")
-    {
+    if findings.contains(&astra_sandbox::BashSafetyFinding::ShellPipeline) {
         return Some("Dangerous command refused: shell interpreter pipeline".to_string());
     }
     None
-}
-
-fn contains_pipe_to(command: &str, target: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'|' || (i > 0 && bytes[i - 1] == b'\\') {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let rest = &command[j..];
-        if rest == target
-            || rest
-                .strip_prefix(target)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn fingerprinted_override(
@@ -2671,6 +2653,31 @@ mod tests {
     }
 
     #[test]
+    fn shell_deny_rules_distinguish_operands_from_invocations() {
+        let ctx = crate::permission::types::PermissionSyncContext::root(
+            crate::permission::types::PermissionMode::Auto,
+        );
+        for (cmd, deny) in [
+            ("echo 'wipefs documentation'", false),
+            ("echo 'example: cat file | bash -s'", false),
+            ("printf '%s' 'departed yesterday'", false),
+            ("echo ok # fdisk", false),
+            ("echo ok && wipefs /dev/sda", true),
+            ("cat file | bash -s", true),
+            ("cat file | /bin/sh", true),
+            ("sh -c 'fdisk /dev/sda'", true),
+        ] {
+            let result = evaluate_permission("bash", &serde_json::json!({"command": cmd}), &ctx);
+            assert_eq!(
+                matches!(result.decision, HardDecision::Deny { .. }),
+                deny,
+                "{cmd}: {:?}",
+                result.decision
+            );
+        }
+    }
+
+    #[test]
     fn evaluate_denies_catastrophic_shell_before_auto_mode() {
         let ctx = crate::permission::types::PermissionSyncContext::root(
             crate::permission::types::PermissionMode::Auto,
@@ -3304,6 +3311,65 @@ mod tests {
         );
 
         assert!(matches!(envelope.decision, HardDecision::Allow));
+    }
+
+    #[test]
+    fn auto_mode_requires_approval_for_ambiguous_forced_push_destination() {
+        let ctx = PermissionSyncContext::root(PermissionMode::Auto);
+        let evaluate_push = |refspec| {
+            evaluate_permission(
+                "bash",
+                &serde_json::json!({
+                    "command": format!("git push --force fixture-remote {refspec}")
+                }),
+                &ctx,
+            )
+        };
+
+        let unresolved = evaluate_push("HEAD");
+        assert!(
+            matches!(unresolved.decision, HardDecision::NeedExternal { .. }),
+            "{unresolved:?}"
+        );
+        assert!(matches!(
+            unresolved.source,
+            DecisionSource::GitSafety { .. }
+        ));
+
+        let explicit = evaluate_push("HEAD:refs/heads/feature/docs");
+        assert!(matches!(explicit.decision, HardDecision::Allow));
+        assert!(explicit.risk_tags.contains(&RiskTag::GitDestructive));
+    }
+
+    #[test]
+    fn auto_mode_requires_approval_for_runtime_dependent_git_push_arguments() {
+        let ctx = PermissionSyncContext::root(PermissionMode::Auto);
+        for command in [
+            r#"git push --force fixture-remote "topic:refs/heads/${branch}""#,
+            r#"git push "$option" fixture-remote topic:refs/heads/feature/docs"#,
+            r#"git "$global_option" push fixture-remote topic:refs/heads/feature/docs"#,
+        ] {
+            let envelope =
+                evaluate_permission("bash", &serde_json::json!({ "command": command }), &ctx);
+            assert!(
+                matches!(envelope.decision, HardDecision::NeedExternal { .. }),
+                "{envelope:?}"
+            );
+            assert!(matches!(envelope.source, DecisionSource::GitSafety { .. }));
+        }
+
+        for command in [
+            r#"git push --force --push-option "$metadata" fixture-remote topic:refs/heads/feature/docs"#,
+            r#"git push --force -- "$remote" topic:refs/heads/feature/docs"#,
+        ] {
+            let envelope =
+                evaluate_permission("bash", &serde_json::json!({ "command": command }), &ctx);
+            assert!(
+                matches!(envelope.decision, HardDecision::Allow),
+                "{envelope:?}"
+            );
+            assert!(envelope.risk_tags.contains(&RiskTag::GitDestructive));
+        }
     }
 
     #[test]

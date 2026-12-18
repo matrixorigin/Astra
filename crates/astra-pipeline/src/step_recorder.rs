@@ -931,6 +931,11 @@ impl StepRecorder {
         if let Some(budget) = budget.filter(|b| b.is_valid()) {
             payload["request_budget"] = serde_json::json!(budget);
         }
+        if let Some(delivery) = details.as_ref().and_then(|d| {
+            astra_core::error_kind::StreamDeliveryEvidence::from_value(&d["stream_delivery"])
+        }) {
+            payload["stream_delivery"] = serde_json::json!(delivery);
+        }
         if let Some(diagnostic) = details.as_ref().and_then(|d| {
             astra_core::error_kind::ProviderStreamDiagnostic::from_value(&d["provider_diagnostic"])
         }) {
@@ -1042,11 +1047,16 @@ impl StepRecorder {
         args_preview: Option<&str>,
     ) {
         let (sanitized_args_preview, redactions) = sanitize_args_preview_for_storage(args_preview);
-        let slot_idx = self.slot_counter;
-        self.slot_counter += 1;
+        // Admission and dispatch need not run in provider order. Use the same
+        // identity as terminal settlement, even when an earlier slot is pending.
+        let slot_idx = self
+            .find_slot_index_by_call_id(call_id)
+            .or_else(|| self.find_next_pending_slot_index())
+            .unwrap_or(self.slot_counter as usize);
+        self.slot_counter = self.slot_counter.max(slot_idx as u32 + 1);
 
         if let Some(ref mut step) = self.current_step
-            && let Some(slot) = step.execution.cursor.slots.get_mut(slot_idx as usize)
+            && let Some(slot) = step.execution.cursor.slots.get_mut(slot_idx)
         {
             slot.tool_name = tool_name.to_string();
             slot.call_id = call_id.to_string();
@@ -1449,9 +1459,7 @@ impl StepRecorder {
     }
 
     fn resolve_terminal_slot_index(&self, call_id: Option<&str>) -> usize {
-        if let Some(call_id) = call_id.filter(|value| !value.is_empty())
-            && let Some(idx) = self.find_slot_index_by_call_id(call_id)
-        {
+        if let Some(idx) = call_id.and_then(|id| self.find_slot_index_by_call_id(id)) {
             return idx;
         }
 
@@ -1469,6 +1477,9 @@ impl StepRecorder {
     }
 
     fn find_slot_index_by_call_id(&self, call_id: &str) -> Option<usize> {
+        if call_id.is_empty() {
+            return None;
+        }
         self.current_step.as_ref().and_then(|step| {
             step.execution
                 .cursor
@@ -2191,6 +2202,7 @@ mod tests {
             serde_json::json!({
                 "deadline": {"phase": "semantic_progress"},
                 "source": "responses",
+                "stream_delivery":"assistant_text",
                 "provider_diagnostic":{"code":"unrecognized", "error_type":"missing"},
                 "request_composition": {"conversation_items": 13, "system_bytes": "SECRET", "extra": "SECRET"},
                 "http_status": 200,
@@ -2244,6 +2256,7 @@ mod tests {
         assert_eq!(payload["latency_ms"], 41);
         assert_eq!(payload["request_budget"]["estimated_input_tokens"], 1200);
         assert_eq!(payload["request_budget"]["requested_output_tokens"], 500);
+        assert_eq!(payload["stream_delivery"], "assistant_text");
         assert_eq!(payload["provider_diagnostic"]["code"], "unrecognized");
         assert!(payload["qualified_usage"].is_null());
         assert!(payload.get("input_tokens").is_none());
@@ -3427,6 +3440,73 @@ mod tests {
         assert_eq!(
             started_count, 1,
             "begin_tool + complete_tool must produce exactly 1 Started, not 2"
+        );
+    }
+
+    #[test]
+    fn mixed_rejection_preserves_slots_for_out_of_order_same_name_completions() {
+        let mut rec = StepRecorder::new(TEST_USER_ID, "sess-mixed", "task-1");
+        rec.begin_turn(0);
+        rec.begin_act_with_slots(
+            ["first", "denied", "last"]
+                .map(|id| ExecutionSlotSpec {
+                    tool_name: "read_file".into(),
+                    call_id: id.into(),
+                    idempotency_key: None,
+                    args_preview: None,
+                })
+                .into(),
+        );
+        // A rejection may reach the terminal recorder before any explicit start.
+        rec.complete_tool_with_result_and_metadata(
+            "read_file",
+            "denied",
+            None,
+            true,
+            0,
+            false,
+            "denied",
+            None,
+            None,
+        );
+        rec.begin_tool("read_file", "first");
+        rec.begin_tool("read_file", "last");
+        for id in ["last", "first"] {
+            rec.complete_tool_with_result_and_metadata(
+                "read_file",
+                id,
+                None,
+                false,
+                1,
+                false,
+                id,
+                None,
+                None,
+            );
+        }
+        let events: Vec<_> = rec
+            .events()
+            .iter()
+            .filter_map(|event| {
+                let payload = event.payload.as_ref()?;
+                Some((
+                    payload["call_id"].as_str()?,
+                    payload["slot_index"].as_u64()?,
+                    &event.event_type,
+                ))
+            })
+            .collect();
+        use StepEventType::{ToolCallCompleted, ToolCallFailed, ToolCallStarted};
+        assert_eq!(
+            events,
+            [
+                ("denied", 1, &ToolCallStarted),
+                ("denied", 1, &ToolCallFailed),
+                ("first", 0, &ToolCallStarted),
+                ("last", 2, &ToolCallStarted),
+                ("last", 2, &ToolCallCompleted),
+                ("first", 0, &ToolCallCompleted),
+            ]
         );
     }
 

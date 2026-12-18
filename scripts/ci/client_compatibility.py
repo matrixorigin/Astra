@@ -350,26 +350,18 @@ class Provider:
                             owner.readback_verified = True
                 if mode == "tool" and desired_tool is not None:
                     names = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
-                    tool = desired_tool if desired_tool in names else None
+                    # The journeys exercise resident read, write and shell calls.
+                    # A selection never adds a missing tool to the native schema.
+                    if desired_tool not in names:
+                        owner.errors.append("tool_not_admitted")
+                        return mock.write_json(self, mock.HTTPStatus.BAD_REQUEST,
+                                               {"error": {"code": "fixture_tool_not_admitted"}})
+                    tool = desired_tool
                     arguments = {"path": owner.target}
                     if tool == "write_file":
                         arguments["content"] = owner.marker + "\n"
                     elif tool == "bash":
                         arguments = {"command": "printf '%s\\n' \"$ASTRA_COMPAT_EDGE_PROBE\""}
-                    search_id = "compat-search-" + desired_tool + "-" + str(case)
-                    with owner.lock:
-                        issued_search = (case, search_id) in owner.claimed
-                    search_result = (paired_tool_result(messages, search_id, "tool_search")
-                                     if issued_search else None)
-                    if not tool and "tool_search" in names and search_result is None:
-                        # Discover through the real admission owner, never inject a hidden tool.
-                        tool = "tool_search"
-                        arguments = {"query": "select:" + desired_tool}
-                        call_id = search_id
-                    if not tool:
-                        owner.errors.append("tool_not_admitted")
-                        return mock.write_json(self, mock.HTTPStatus.BAD_REQUEST,
-                                               {"error": {"code": "fixture_tool_not_admitted"}})
                     if not owner.claim(case, call_id):
                         return mock.write_json(self, mock.HTTPStatus.BAD_REQUEST,
                                                {"error": {"code": "fixture_duplicate_tool_inference"}})

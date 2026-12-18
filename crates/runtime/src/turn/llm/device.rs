@@ -848,12 +848,13 @@ pub(super) async fn collect_response(
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
     use astra_turn_types::runner_inference::{
-        RunnerInferenceProviderEvent, RunnerInferenceTransportStatus,
+        RunnerInferenceDeliveryEvidence, RunnerInferenceProviderEvent,
+        RunnerInferenceTransportStatus,
     };
 
     let model_name = route.model_name;
-    let has_responses_terminal = route.inference_protocol
-        == Some(LlmProviderProtocol::OpenAiResponses)
+    let is_responses = route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses);
+    let has_responses_terminal = is_responses
         && matches!(
             response.events.last(),
             Some(RunnerInferenceProviderEvent::Json(event))
@@ -897,6 +898,8 @@ pub(super) async fn collect_response(
             "Runner response is missing its provider terminal or EOF evidence",
         ));
     }
+    let has_stream_data = !chunks.is_empty() || response.transport.provider_bytes > 0;
+    let mut stream_evidence = json!({});
     let collected = if chunks.is_empty()
         && response.transport.status != RunnerInferenceTransportStatus::Complete
     {
@@ -910,12 +913,12 @@ pub(super) async fn collect_response(
         // bounded local budget so an expired invocation clock or late user
         // cancellation cannot erase provider facts that already exist.
         let decode_started = Instant::now();
-        let decoded = if route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses) {
+        let decoded = if is_responses {
             responses::collect_stream(
                 futures_util::stream::iter(chunks),
                 None,
                 &route,
-                false,
+                responses::StreamSource::RunnerEvents,
                 authorized_tool_names,
                 LlmCancel::None,
                 stream_callback,
@@ -947,6 +950,15 @@ pub(super) async fn collect_response(
                 // classification. The OpenAI-compatible decoder may reject a
                 // truncated event sequence, but its partial result remains
                 // useful evidence and must survive into the classified error.
+                if let StreamCollectError::Provider { error, .. } = &error
+                    && let Some(observed) = error
+                        .details_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                {
+                    // The finite custody buffer ending does not prove upstream EOF.
+                    copy_stream_evidence(&mut stream_evidence, &observed);
+                }
                 partial(error)
             }
             Err(error) => {
@@ -1054,6 +1066,21 @@ pub(super) async fn collect_response(
                 response.transport.status
             ),
         );
+        // Headers prove a response even if the first byte never arrived.
+        // Only body evidence can imply a buffered or interrupted frame.
+        if response.transport.http_error.is_none()
+            && (response.transport.delivery == RunnerInferenceDeliveryEvidence::ResponseHeaders
+                || has_stream_data
+                || saw_eof)
+        {
+            stream_evidence["provider_response_observed"] = true.into();
+            if is_responses && has_stream_data && stream_evidence.get("stream_delivery").is_none() {
+                stream_evidence["stream_delivery"] =
+                    json!(astra_core::error_kind::StreamDeliveryEvidence::UnverifiedFrame);
+                stream_evidence["stream_before_output"] = false.into();
+            }
+            error = error.with_details_json(stream_evidence.to_string());
+        }
         if let Some(evidence) = response.transport.http_error {
             error =
                 attach_provider_request_id(error, evidence.status, evidence.request_id.as_deref());
@@ -2361,6 +2388,163 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, astra_core::ErrorKind::ContractViolation);
     }
+    #[tokio::test]
+    async fn runner_stream_evidence_survives_terminal_projection_without_http_status() {
+        use RunnerInferenceDeliveryEvidence::{MayHaveDispatched, ResponseHeaders};
+        use RunnerInferenceTransportStatus::{Complete, Deadline, Protocol};
+        for (events, status, delivery, bytes) in [
+            (vec![], Deadline, MayHaveDispatched, 0),
+            (vec![], Deadline, ResponseHeaders, 0),
+            (vec![], Deadline, ResponseHeaders, 32),
+            (vec![], Protocol, ResponseHeaders, 32),
+            (
+                vec![RunnerInferenceProviderEvent::Eof],
+                Complete,
+                ResponseHeaders,
+                0,
+            ),
+        ] {
+            let mut input = response(events, status);
+            input.transport.provider_bytes = bytes;
+            input.transport.delivery = delivery;
+            input.transport.events_delivered = input.events.len() as u64;
+            let error = collect_response(
+                input,
+                route(),
+                Instant::now(),
+                &HashSet::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let mut details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap_or("{}")).unwrap();
+            let observed = delivery == ResponseHeaders;
+            assert_eq!(details["provider_response_observed"] == true, observed);
+            let block = if bytes == 0 {
+                "missing_recovery_evidence"
+            } else {
+                "output_or_uncertain_delivery"
+            };
+            if error.kind.allows_provider_recovery() {
+                details["recovery_block"] = json!(block);
+            }
+            let error = error.with_details_json(details.to_string());
+            let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
+            metadata.validate().unwrap();
+            let fields = metadata.wire_fields();
+            assert_eq!(
+                fields["source"],
+                if observed {
+                    "provider_response"
+                } else {
+                    "provider_recovery"
+                }
+            );
+            if bytes == 0 && status == Deadline {
+                assert!(!fields.contains_key("stream_delivery"));
+            } else {
+                assert_eq!(fields["stream_delivery"], "unverified_frame");
+            }
+            assert!(!fields.contains_key("provider_http_status"));
+            if status == Deadline {
+                assert_eq!(fields["recovery_block"], block);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_replay_cannot_prove_original_frame_boundaries() {
+        use RunnerInferenceTransportStatus::{Complete, Deadline};
+        use astra_core::sse_blocks::{SseBlankLineUtf8Buf, SseJsonEvent, validated_sse_event};
+
+        let reasoning =
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n";
+        for (raw, status, kind) in [
+            (
+                format!("{reasoning}data: {{\"type\":\"response.output_item.added\""),
+                Deadline,
+                astra_core::ErrorKind::ProviderDeadline,
+            ),
+            (
+                format!("event: response.output_text.delta\n{reasoning}"),
+                Complete,
+                astra_core::ErrorKind::StreamTransport,
+            ),
+        ] {
+            // Use the Runner's framing primitives. Both inputs retain exactly
+            // the same JSON, even though one also has a transport EOF.
+            let mut frames = SseBlankLineUtf8Buf::new();
+            let mut bytes = raw.as_bytes();
+            let block = frames.next_frame(&mut bytes, None).unwrap().unwrap();
+            let Some(SseJsonEvent::Data(event)) = validated_sse_event(&block).unwrap() else {
+                panic!("expected reasoning event");
+            };
+            assert!(frames.next_frame(&mut bytes, None).unwrap().is_none());
+            assert_eq!(frames.buffered_bytes() > 0, status == Deadline);
+            let mut events = vec![RunnerInferenceProviderEvent::Json(event)];
+            if status == Complete {
+                events.push(RunnerInferenceProviderEvent::Eof);
+            }
+            let error = collect_response(
+                response(events, status),
+                route(),
+                Instant::now(),
+                &HashSet::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind, kind);
+            let details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["partial_reasoning"], "thinking");
+            assert_eq!(details["stream_before_output"], false);
+            assert_eq!(details["stream_delivery"], "unverified_frame");
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_deadline_preserves_unfinished_tool_selection_after_reasoning() {
+        let input = response(
+            vec![
+                RunnerInferenceProviderEvent::Json(
+                    json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+                ),
+                RunnerInferenceProviderEvent::Json(
+                    json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","id":"item"}}),
+                ),
+            ],
+            RunnerInferenceTransportStatus::Deadline,
+        );
+        let error = collect_response(
+            input,
+            route(),
+            Instant::now(),
+            &HashSet::from(["lookup".into()]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, astra_core::ErrorKind::ProviderDeadline);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["partial_reasoning"], "thinking");
+        assert_eq!(details["tool_calls"], json!([]));
+        assert_eq!(details["stream_before_output"], false);
+        let fields = astra_services::models::ModelErrorMetadata::from_error(&error)
+            .unwrap()
+            .wire_fields();
+        assert_eq!(fields["stream_delivery"], "tool_selection");
+        assert!(!fields.contains_key("stream_failure_reason"));
+        assert!(!fields.contains_key("provider_http_status"));
+    }
+
     #[tokio::test]
     async fn provider_eof_without_response_completed_is_not_success() {
         let input = response(

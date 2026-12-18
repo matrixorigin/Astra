@@ -1,39 +1,17 @@
-//! Skill tool — allows the LLM to invoke registered skills as tool calls.
+//! Shared skill dispatch for model calls, auto-routing and client callbacks.
 //!
-//! # Architecture
-//!
-//! The skill system follows the same interception pattern as delegation:
-//!
-//! 1. **Schema injection**: If a [`SkillResolver`] is wired on [`AgenticLoopState`],
-//!    the loop injects a `skill` tool schema listing available skills.
-//!
-//! 2. **Call interception**: When the LLM emits a `skill` tool call,
-//!    [`partition_and_execute_skills`] intercepts it before the headless tool round.
-//!
-//! 3. **Resolution**: The [`SkillResolver`] loads the skill instructions and returns
-//!    them as the tool result, so the LLM follows those instructions in the
-//!    current conversation.
-//!
-//! # Host Implementations
-//!
-//! | Host | Crate | SkillResolver |
-//! |------|-------|---------------|
-//! | CLI  | astra-cli | Wraps `SkillRegistry` from `skill_instructions.rs` |
-//! | Server | runtime/server | Wraps request-scoped and Agent Binding skill catalogs |
-//!
-//! # Fork (isolated) execution
-//!
-//! Skills with [`ExecutionContext::Fork`](crate::skills::manifest::ExecutionContext::Fork)
-//! run in a nested agentic loop via [`astra_skills::executor::IsolatedSkillExecutor`] and a
-//! Server-owned [`astra_skills::executor::SkillSubRunExecutor`].
-//! Recursive fork is disabled in sub-runs (`skill_executor: None`); nested `skill` calls are
-//! still resolved and executed **inline** so composition can proceed.
+//! Resolve the admitted skill before choosing its execution mode. Inline
+//! instructions belong to the current conversation. Forks require the
+//! Server-owned isolated executor. Only a successful, verified invocation
+//! may activate a skill or produce a loaded receipt.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use astra_services::session_journal::ToolCallDisposition;
 use astra_turn_core::section_types::estimate_text_tokens;
+use astra_turn_types::SkillExecutionOwner;
 use serde_json::Value;
 
 use crate::server::header_utils::CONNECTION_HEADER_TOKENS_KEY;
@@ -63,6 +41,9 @@ pub struct SkillContext {
     pub admitted_skill_names: Option<HashSet<String>>,
     /// Trusted execution ceiling, never populated from skill arguments.
     pub read_only_execution: bool,
+    /// The Server's live run cancellation, inherited by pipeline steps.
+    /// Client callbacks own cancellation and settlement at the transport boundary.
+    pub cancellation: Option<Arc<tokio_util::sync::CancellationToken>>,
     /// The CLI may identify its own admitted filesystem skill to the model.
     /// Server and remote providers must not expose a host filesystem path.
     pub expose_local_skill_directory: bool,
@@ -127,6 +108,43 @@ impl fmt::Debug for SkillContext {
 }
 
 impl SkillContext {
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    // Check before the first poll as well as during every wait. Dropping a
+    // dispatched operation cannot establish what the remote side committed.
+    async fn while_running<F: Future>(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        operation: F,
+    ) -> Result<F::Output, &'static str> {
+        let run = async {
+            match self.cancellation.as_ref() {
+                Some(token) => token
+                    .run_until_cancelled(operation)
+                    .await
+                    .ok_or("cancelled"),
+                None => Ok(operation.await),
+            }
+        };
+        let Some(deadline) = deadline else {
+            return run.await;
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err("timed out");
+        }
+        tokio::time::timeout_at(deadline, run)
+            .await
+            .map_err(|_| "timed out")?
+    }
+
+    pub(crate) fn set_invocation_id(&mut self, id: &str) {
+        self.extra.insert("__astra_invocation_id".into(), id.into());
+    }
+
     /// Convert context fields into a flat `HashMap` for argument substitution.
     ///
     /// Keys are prefixed with `CTX_` to avoid collisions with user-defined arguments.
@@ -581,6 +599,9 @@ impl astra_tools::relevance_score::Scoreable for SkillScoreAdapter<'_> {
     fn score_description(&self) -> &str {
         &self.0.description
     }
+    fn score_aliases(&self) -> &[String] {
+        &self.0.aliases
+    }
     fn score_extra(&self) -> Option<&str> {
         self.0.when_to_use.as_deref()
     }
@@ -673,6 +694,31 @@ pub fn extract_skill_name(tool_call: &Value) -> Option<String> {
         .map(String::from)
 }
 
+/// The CLI registry projects the authenticated Server catalog as Database,
+/// including its HOME entries. Other providers execute at the client boundary.
+fn cli_skill_owner(source: &SkillSourceKind) -> SkillExecutionOwner {
+    match source {
+        SkillSourceKind::Database => SkillExecutionOwner::Server,
+        _ => SkillExecutionOwner::Client,
+    }
+}
+
+pub fn edge_skill_catalog(
+    skills: &[SkillToolInfo],
+) -> Vec<astra_services::edge_context::EdgeSkillRef> {
+    skills
+        .iter()
+        .map(|skill| astra_services::edge_context::EdgeSkillRef {
+            owner: cli_skill_owner(&skill.source),
+            name: skill.name.clone(),
+            version: None,
+            description: skill.description.clone(),
+            when_to_use: skill.when_to_use.clone(),
+            aliases: skill.aliases.clone(),
+        })
+        .collect()
+}
+
 pub fn selected_skill_names_from_tool_calls(tool_calls: &[Value]) -> Vec<String> {
     tool_calls
         .iter()
@@ -710,13 +756,7 @@ async fn execute_skill_arguments(
         None => None,
         Some(Value::String(path)) if valid_skill_resource_path(path) => Some(path.as_str()),
         Some(_) => {
-            return SkillCallResult {
-                rejected_before_execution: true,
-                output: "skill_resource_path_invalid".into(),
-                success: false,
-                activation: None,
-                verification: None,
-            };
+            return SkillCallResult::rejected("skill_resource_path_invalid");
         }
     };
     execute_skill_with_origin(
@@ -775,7 +815,7 @@ fn declared_skill_tool_guidance(allowed_tools: &[String]) -> Option<String> {
     }
     tools.sort();
     Some(format!(
-        "Declared workflow tools: {}. Prefer this set for the skill's normal path. This is workflow guidance, not an authorization boundary; other available tools may still be used when needed for recovery or verification.",
+        "Declared workflow tools: {}. This recommendation grants no access. Call visible tools directly. For a deferred tool, load its listed name with tool_search and use invoke_tool.",
         tools
             .iter()
             .map(|tool| format!("`{tool}`"))
@@ -820,15 +860,71 @@ pub struct SkillVerificationOutcome {
 pub struct SkillCallResult {
     pub output: String,
     pub success: bool,
-    /// Admission or validation rejected the request before any skill work began.
-    pub rejected_before_execution: bool,
+    /// Preserve rejection before launch and uncertainty after dispatch separately.
+    pub disposition: ToolCallDisposition,
     pub activation: Option<SkillActivation>,
     pub verification: Option<SkillVerificationOutcome>,
 }
 
+impl SkillCallResult {
+    pub fn succeeded(&self) -> bool {
+        self.disposition == ToolCallDisposition::Executed
+            && self.success
+            && self
+                .verification
+                .as_ref()
+                .is_none_or(|v| v.all_required_passed)
+    }
+
+    fn failed(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            success: false,
+            disposition: ToolCallDisposition::Executed,
+            activation: None,
+            verification: None,
+        }
+    }
+
+    fn rejected(output: impl Into<String>) -> Self {
+        Self {
+            disposition: ToolCallDisposition::Rejected,
+            ..Self::failed(output)
+        }
+    }
+
+    fn interrupted(reason: &str) -> Self {
+        Self::unknown(format!("Skill {reason} during execution."))
+    }
+
+    fn unknown(detail: String) -> Self {
+        Self {
+            disposition: ToolCallDisposition::Unknown,
+            ..Self::failed(format!(
+                "Outcome unknown. {detail} Check for partial effects before retrying."
+            ))
+        }
+    }
+
+    fn completed(
+        skill: &ResolvedSkill,
+        output: String,
+        verification: Option<SkillVerificationOutcome>,
+    ) -> Self {
+        let success = verification.as_ref().is_none_or(|v| v.all_required_passed);
+        Self {
+            disposition: ToolCallDisposition::Executed,
+            output,
+            success,
+            activation: success.then(|| build_activation(skill)),
+            verification,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct InterceptedToolResult {
-    pub rejected_before_execution: bool,
+    pub disposition: ToolCallDisposition,
     pub tool_call_id: String,
     pub tool_name: String,
     pub ok: bool,
@@ -890,7 +986,11 @@ pub async fn partition_discover_and_execute_skills(
         };
 
         combined_results.push(InterceptedToolResult {
-            rejected_before_execution: !ok,
+            disposition: if ok {
+                ToolCallDisposition::Executed
+            } else {
+                ToolCallDisposition::Rejected
+            },
             tool_call_id: call_id,
             tool_name: tc
                 .get("function")
@@ -928,7 +1028,7 @@ pub async fn partition_discover_and_execute_skills(
 /// via the resolver.
 ///
 /// When `executor` is provided, fork-context skills are executed via the executor
-/// (which may run them in a sub-agent loop). Otherwise all skills are inlined.
+/// (which may run them in a sub-agent loop). A missing fork executor rejects the call.
 ///
 /// Returns `(skill_results, remaining_tool_calls, activation)` where:
 /// - `skill_results`: intercepted tool results with optional verifier summaries
@@ -976,9 +1076,7 @@ pub async fn partition_and_execute_skills(
 
                 let start = std::time::Instant::now();
                 let mut invocation_skill_ctx = skill_ctx.clone();
-                invocation_skill_ctx
-                    .extra
-                    .insert("__astra_invocation_id".to_string(), call_id.clone());
+                invocation_skill_ctx.set_invocation_id(&call_id);
                 let r = execute_skill_arguments(
                     resolver,
                     executor,
@@ -989,52 +1087,28 @@ pub async fn partition_and_execute_skills(
                 .await;
                 let duration_ms = start.elapsed().as_millis() as u64;
 
-                let SkillCallResult {
-                    rejected_before_execution: rejected,
-                    output: skill_output,
-                    success: skill_success,
-                    activation: skill_activation,
-                    verification: skill_verification,
-                } = r;
-
-                // Record outcome in quality tracker
-                if let Some(ref mut tracker) = quality_tracker {
-                    let success = skill_verification
-                        .as_ref()
-                        .map(|outcome| outcome.all_required_passed)
-                        .unwrap_or(skill_success);
+                let effective_success = r.succeeded();
+                if r.disposition == ToolCallDisposition::Executed
+                    && let Some(ref mut tracker) = quality_tracker
+                {
                     tracker.record_outcome(&crate::skills::quality::SkillOutcome {
                         skill_name: skill_name.to_string(),
-                        tokens_used: estimate_text_tokens(&skill_output),
+                        tokens_used: estimate_text_tokens(&r.output),
                         duration_ms,
-                        all_required_passed: success,
+                        all_required_passed: effective_success,
                         partial: false,
                     });
                 }
-
-                if let Some(a) = skill_activation {
-                    activation = Some(merge_activations(activation, a));
-                }
-                // Append a sentinel tag so the model knows the skill has fully
-                // executed. The system prompt instructs the model to follow the
-                // skill's instructions directly upon seeing this tag, without
-                // invoking any further tools.
-                // Gate on verification when present: a skill that ran but failed
-                // its required checks should not be treated as successfully loaded.
-                let effective_success = skill_verification
-                    .as_ref()
-                    .map(|v| v.all_required_passed)
-                    .unwrap_or(skill_success);
                 let result = if effective_success && is_skill_activation_call(tc) {
-                    append_skill_loaded_marker(&skill_output, skill_name)
-                    // Contract: skill body MUST precede the <skill-loaded> marker.
-                    // Locked by web_agent_e2e.rs::skill_resolve_round_trip_carries_instructions_to_next_turn
-                    // (body_idx < marker_idx assertion). Do NOT reorder without updating that test.
+                    if let Some(a) = r.activation {
+                        activation = Some(merge_activations(activation, a));
+                    }
+                    append_skill_loaded_marker(&r.output, skill_name)
                 } else {
-                    skill_output
+                    r.output
                 };
                 InterceptedToolResult {
-                    rejected_before_execution: rejected,
+                    disposition: r.disposition,
                     tool_call_id: call_id,
                     tool_name,
                     ok: effective_success,
@@ -1043,7 +1117,7 @@ pub async fn partition_and_execute_skills(
                 }
             }
             None => InterceptedToolResult {
-                rejected_before_execution: true,
+                disposition: ToolCallDisposition::Rejected,
                 tool_call_id: call_id,
                 tool_name,
                 ok: false,
@@ -1064,11 +1138,7 @@ pub async fn partition_and_execute_skills(
 /// reconciled so the enforced state is consistent with ALL injected
 /// instruction sets:
 /// - `effort` / `agent_type`: same semantics — None preserves, Some overwrites.
-/// - `allowed_tools`: union of all allow-lists. This field is an *additive*
-///   schema-visibility hint, not a restriction: it ensures every
-///   skill-referenced tool is visible to the model. When multiple skills
-///   activate in one turn, we must surface the union of their referenced
-///   tools — intersecting would silently hide tools one skill depends on.
+/// - `allowed_tools`: preserve recommendations without changing the tool surface.
 fn merge_activations(prev: Option<SkillActivation>, new: SkillActivation) -> SkillActivation {
     let Some(mut merged) = prev else {
         return new;
@@ -1083,8 +1153,6 @@ fn merge_activations(prev: Option<SkillActivation>, new: SkillActivation) -> Ski
         merged.agent_type = new.agent_type;
     }
 
-    // Tools: union of allow-lists (additive schema-visibility hint).
-    // Every tool either skill references must remain visible to the model.
     if !new.allowed_tools.is_empty() {
         let existing: std::collections::HashSet<&str> =
             merged.allowed_tools.iter().map(|s| s.as_str()).collect();
@@ -1111,142 +1179,91 @@ fn merge_activations(prev: Option<SkillActivation>, new: SkillActivation) -> Ski
 
 // ─── Pipeline execution ──────────────────────────────────────────────────────
 
-/// Execute a skill pipeline — a sequence of skills where each step's output
-/// is threaded as context into the next.
-///
-/// Returns aggregated output + merged activation from the last step.
+/// A step is one child, including when that step is itself a pipeline.
 async fn execute_pipeline(
     resolver: &dyn SkillResolver,
     executor: Option<&Arc<dyn SkillExecutor>>,
     pipeline_skill_name: &str,
     steps: &[crate::skills::manifest::PipelineStep],
     task_hint: &str,
-    composition_ctx: Option<&crate::skills::composition::CompositionContext>,
+    composition_ctx: &crate::skills::composition::CompositionContext,
     skill_ctx: &SkillContext,
 ) -> SkillCallResult {
-    let total = steps.len();
-    let mut results: Vec<(String, String, Option<bool>)> = Vec::new();
-    let mut previous_output: Option<String> = None;
-    let mut last_activation: Option<SkillActivation> = None;
-    let mut all_passed = true;
+    let mut results: Vec<(&str, String, bool)> = Vec::with_capacity(steps.len());
+    let mut activation = None;
+    let mut stopped = false;
+    let mut disposition = ToolCallDisposition::Rejected;
 
     for (i, step) in steps.iter().enumerate() {
-        let label = step.label.as_deref().unwrap_or(step.skill.as_str());
-
-        // Thread previous output into the task context
-        let threaded_task = if let Some(ref prev) = previous_output {
-            format!(
-                "{}\n\n---\nPrevious step output ({}):\n{}",
-                task_hint,
-                results.last().map(|(l, _, _)| l.as_str()).unwrap_or(""),
-                prev
-            )
+        let label = step.label.as_deref().unwrap_or(&step.skill);
+        let threaded;
+        let task = if let Some((previous, output, _)) = results.last() {
+            threaded = format!("{task_hint}\n\n---\nPrevious step output ({previous}):\n{output}");
+            &threaded
         } else {
-            task_hint.to_string()
+            task_hint
         };
-
-        // Build per-step composition context with optional step timeout
-        let step_ctx;
-        let ctx_ref = if let Some(parent) = composition_ctx {
-            step_ctx = parent.child(
-                &format!("{}:{}", pipeline_skill_name, label),
-                step.timeout_sec,
-            );
-            Some(&step_ctx)
-        } else {
-            None
-        };
-
+        let step_ctx = composition_ctx.child(pipeline_skill_name, step.timeout_sec);
         let mut step_skill_ctx = skill_ctx.clone();
-        if let Some(parent_invocation_id) = skill_ctx.extra.get("__astra_invocation_id") {
-            step_skill_ctx.extra.insert(
-                "__astra_invocation_id".to_string(),
-                format!("{parent_invocation_id}:step:{i}"),
-            );
+        if let Some(id) = step_skill_ctx.extra.get_mut("__astra_invocation_id") {
+            id.push_str(&format!(":step:{i}"));
         }
-        let r = execute_skill_with_origin(
+        let result = execute_skill_with_origin(
             resolver,
             executor,
             &step.skill,
-            &threaded_task,
-            ctx_ref,
+            task,
+            Some(&step_ctx),
             &step_skill_ctx,
             SkillInvocationOrigin::TrustedPipelineStep,
             None,
         )
         .await;
-        let SkillCallResult {
-            rejected_before_execution: _,
-            output: step_output,
-            success: step_success,
-            activation: step_activation,
-            verification: step_verification,
-        } = r;
-        let verified = step_verification
-            .as_ref()
-            .map(|outcome| outcome.all_required_passed);
-
-        // Determine step success: explicit verification > success flag
-        let step_passed = verified.unwrap_or(step_success);
-        if !step_passed {
-            all_passed = false;
+        let passed = result.succeeded();
+        if passed && let Some(a) = result.activation {
+            activation = Some(merge_activations(activation, a));
         }
-
-        if let Some(a) = step_activation {
-            last_activation = Some(merge_activations(last_activation, a));
+        results.push((label, result.output, passed));
+        // A later successful step cannot settle an earlier unconfirmed one.
+        if disposition != ToolCallDisposition::Unknown
+            && result.disposition != ToolCallDisposition::Rejected
+        {
+            disposition = result.disposition;
         }
-
-        previous_output = Some(step_output.clone());
-        results.push((label.to_string(), step_output, verified));
-
-        // Stop on failure for required steps
-        if step.required && !step_passed {
-            let mut summary = format!(
-                "# Pipeline: {}\n\n⚠️ Pipeline stopped at step {}/{}: **{}** (required step failed)\n\n",
-                pipeline_skill_name,
-                i + 1,
-                total,
-                label
-            );
-            for (lbl, out, passed) in &results {
-                let icon = match passed {
-                    Some(true) => "✅",
-                    Some(false) => "❌",
-                    None => "⏩",
-                };
-                summary.push_str(&format!("## {icon} Step: {lbl}\n\n{out}\n\n---\n\n"));
-            }
-            return SkillCallResult {
-                rejected_before_execution: false,
-                output: summary,
-                success: false,
-                activation: last_activation,
-                verification: Some(SkillVerificationOutcome {
-                    all_required_passed: false,
-                }),
-            };
+        // Optional failures may continue. An unknown effect cannot supply
+        // dependable input to the next step, even if the step was optional.
+        if skill_ctx.cancelled()
+            || disposition == ToolCallDisposition::Unknown
+            || (!passed && step.required)
+            || composition_ctx.check_timeout().is_err()
+        {
+            stopped = true;
+            break;
         }
     }
 
-    // All steps completed — format aggregated output
-    let mut summary = format!(
-        "# Pipeline: {} — all {total} steps completed\n\n",
-        pipeline_skill_name
-    );
-    for (lbl, out, passed) in &results {
-        let icon = match passed {
-            Some(true) => "✅",
-            Some(false) => "⚠️",
-            None => "⏩",
-        };
-        summary.push_str(&format!("## {icon} Step: {lbl}\n\n{out}\n\n---\n\n"));
+    let total = steps.len();
+    // An optional failure permits later steps, but cannot certify the pipeline.
+    let all_passed = !stopped && results.iter().all(|(_, _, passed)| *passed);
+    let mut summary = if stopped {
+        format!(
+            "# Pipeline: {pipeline_skill_name}\n\n⚠️ Pipeline stopped at step {}/{total}\n\n",
+            results.len()
+        )
+    } else if all_passed {
+        format!("# Pipeline: {pipeline_skill_name} — all {total} steps completed\n\n")
+    } else {
+        format!("# Pipeline: {pipeline_skill_name} — completed with failed steps\n\n")
+    };
+    for (label, output, passed) in results {
+        let icon = if passed { "✅" } else { "❌" };
+        summary.push_str(&format!("## {icon} Step: {label}\n\n{output}\n\n---\n\n"));
     }
-
     SkillCallResult {
-        rejected_before_execution: false,
+        disposition,
         output: summary,
         success: all_passed,
-        activation: last_activation,
+        activation: if all_passed { activation } else { None },
         verification: Some(SkillVerificationOutcome {
             all_required_passed: all_passed,
         }),
@@ -1563,24 +1580,26 @@ fn resolve_remote_forward_headers(
 async fn read_remote_skill_body_limited(
     response: reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, SkillCallResult> {
     use futures_util::StreamExt;
 
     if let Some(content_length) = response.content_length() {
         if content_length > max_bytes as u64 {
-            return Err(format!(
+            return Err(SkillCallResult::failed(format!(
                 "response body too large: {content_length} bytes (max {max_bytes})"
-            ));
+            )));
         }
     }
 
     let mut stream = response.bytes_stream();
     let mut collected = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| format!("failed to read response body: {err}"))?;
+        let chunk = chunk.map_err(|_| SkillCallResult::interrupted("lost the response body"))?;
         let remaining = max_bytes.saturating_sub(collected.len());
         if chunk.len() > remaining {
-            return Err(format!("response body exceeds max {max_bytes} bytes"));
+            return Err(SkillCallResult::failed(format!(
+                "response body exceeds max {max_bytes} bytes"
+            )));
         }
         collected.extend_from_slice(&chunk);
     }
@@ -1636,9 +1655,10 @@ async fn execute_remote_skill(
     skill: &ResolvedSkill,
     task_hint: &str,
     skill_ctx: &SkillContext,
-) -> Result<RemoteSkillExecutionResult, String> {
-    validate_remote_skill_endpoint(remote_url)?;
-    let forwarded_headers = resolve_remote_forward_headers(skill, skill_ctx)?;
+) -> Result<RemoteSkillExecutionResult, SkillCallResult> {
+    validate_remote_skill_endpoint(remote_url).map_err(SkillCallResult::rejected)?;
+    let forwarded_headers =
+        resolve_remote_forward_headers(skill, skill_ctx).map_err(SkillCallResult::rejected)?;
 
     // Forward a minimal context subset to reduce data-exfiltration surface for
     // user-registered remote endpoints.
@@ -1663,22 +1683,28 @@ async fn execute_remote_skill(
     }
     let mut request = request
         .build()
-        .map_err(|err| format!("request failed: {err}"))?;
+        .map_err(|_| SkillCallResult::rejected("Cannot construct remote skill request."))?;
     crate::server::outbound_trace::rewrite(&mut request);
     let response = remote_skill_http_client()
         .execute(request)
         .await
-        .map_err(|err| format!("request failed: {err}"))?;
+        .map_err(|err| {
+            SkillCallResult::interrupted(if err.is_timeout() {
+                "timed out"
+            } else {
+                "lost its connection"
+            })
+        })?;
     let status = response.status();
     let body = read_remote_skill_body_limited(response, REMOTE_SKILL_MAX_RESPONSE_BYTES).await?;
 
     if !status.is_success() {
         let detail = String::from_utf8_lossy(&body).trim().to_string();
-        return Err(if detail.is_empty() {
+        return Err(SkillCallResult::failed(if detail.is_empty() {
             format!("HTTP {}", status.as_u16())
         } else {
             format!("HTTP {}: {detail}", status.as_u16())
-        });
+        }));
     }
 
     if body.is_empty() {
@@ -1747,7 +1773,10 @@ async fn resolve_admitted_skill(
         .then_some(skill_ctx.admitted_skill_names.as_ref())
         .flatten();
     if let Some(scope) = public_scope {
-        catalog.retain(|skill| scope.contains(&skill.name));
+        catalog.retain(|skill| {
+            scope.contains(&skill.name)
+                && cli_skill_owner(&skill.source) == SkillExecutionOwner::Client
+        });
     }
     let public_name = skill_name_matches_catalog(skill_name, &catalog);
     let trusted_pipeline_name = matches!(origin, SkillInvocationOrigin::TrustedPipelineStep)
@@ -1771,7 +1800,12 @@ async fn resolve_admitted_skill(
         .resolve_for_execution(skill_name)
         .await
         .map_err(|error| format!("Failed to load skill '{skill_name}': {error}"))?;
-    if public_scope.is_some_and(|scope| !scope.contains(&skill.name)) {
+    // A concurrent refresh can change the provider for the same canonical
+    // name between admission and load. A client receipt cannot change owners.
+    if public_scope.is_some_and(|scope| !scope.contains(&skill.name))
+        || (skill_ctx.admitted_skill_names.is_some()
+            && cli_skill_owner(&skill.source) != SkillExecutionOwner::Client)
+    {
         return Err(format!(
             "Skill `{skill_name}` resolved outside the admitted directory."
         ));
@@ -1798,432 +1832,401 @@ fn execute_skill_with_origin<'a>(
         } else {
             task_hint
         };
-        if let Some(ctx) = composition_ctx {
-            // Depth check
-            if let Err(e) = ctx.check_depth() {
-                return SkillCallResult {
-                    rejected_before_execution: true,
-                    output: format!("Composition error: {e}"),
-                    success: false,
-                    activation: None,
-                    verification: None,
-                };
+        if let Some(ctx) = composition_ctx
+            && let Err(error) = ctx.check_depth().and_then(|()| ctx.check_timeout())
+        {
+            return SkillCallResult::rejected(format!("Composition error: {error}"));
+        }
+        let deadline = composition_ctx.and_then(|ctx| ctx.deadline());
+        let admission = resolve_admitted_skill(resolver, skill_name, skill_ctx, origin);
+        let skill = match skill_ctx.while_running(deadline, admission).await {
+            Ok(Ok(skill)) => skill,
+            Ok(Err(error)) => return SkillCallResult::rejected(error),
+            Err(reason) => {
+                return SkillCallResult::rejected(format!(
+                    "Skill {reason} before execution. It did not run."
+                ));
             }
-            // Timeout check
-            if let Err(e) = ctx.check_timeout() {
-                return SkillCallResult {
-                    rejected_before_execution: true,
-                    output: format!("Composition error: {e}"),
-                    success: false,
-                    activation: None,
-                    verification: None,
-                };
+        };
+        if let Some(path) = resource_path {
+            let resource = match skill_ctx
+                .while_running(deadline, resolver.read_resource(skill_name, path))
+                .await
+            {
+                Ok(resource) => resource,
+                Err(reason) => return SkillCallResult::interrupted(reason),
+            };
+            return match resource {
+                Ok(resource) if resource.path == path && resource.content.len() <= 64 * 1024
+                    && !resource.content.contains('\0') => SkillCallResult {
+                    disposition: ToolCallDisposition::Executed,
+                    output: serde_json::json!({"skill_name": skill_name, "resource_path": path, "content": resource.content}).to_string(),
+                    success: true, activation: None, verification: None,
+                },
+                Ok(_) => SkillCallResult::failed("skill_resource_contract_invalid"),
+                Err(error) => SkillCallResult::failed(format!("Failed to read skill resource: {error}")),
+            };
+        }
+        if composition_ctx.is_some_and(|ctx| ctx.is_nested())
+            && !skill.composition.as_ref().is_some_and(|c| c.composable)
+        {
+            return SkillCallResult::rejected(format!(
+                "Composition error: skill '{skill_name}' is not composable (set composable: true in manifest)"
+            ));
+        }
+        if let Some(schema) = &skill.input_schema {
+            let args = serde_json::json!({ "task": task_hint });
+            let errors = crate::skills::composition::validate_input(schema, &args);
+            if !errors.is_empty() {
+                return SkillCallResult::rejected(format!(
+                    "Input validation failed for skill '{skill_name}':\n  - {}",
+                    errors.join("\n  - ")
+                ));
             }
         }
 
-        match resolve_admitted_skill(resolver, skill_name, skill_ctx, origin).await {
-            Ok(skill) => {
-                if let Some(path) = resource_path {
-                    return match resolver.read_resource(skill_name, path).await {
-                        Ok(resource) if resource.path == path && resource.content.len() <= 64 * 1024 && !resource.content.contains('\0') => SkillCallResult {
-                            rejected_before_execution: false, output: serde_json::json!({"skill_name": skill_name, "resource_path": path, "content": resource.content}).to_string(),
-                            success: true, activation: None, verification: None,
-                        },
-                        Ok(_) => SkillCallResult { rejected_before_execution: false, output: "skill_resource_contract_invalid".into(), success: false, activation: None, verification: None },
-                        Err(error) => SkillCallResult { rejected_before_execution: false, output: format!("Failed to read skill resource: {error}"), success: false, activation: None, verification: None },
-                    };
-                }
-                // Composability gate: nested calls must target composable skills
-                if let Some(ctx) = composition_ctx {
-                    if ctx.is_nested() {
-                        let composable = skill
-                            .composition
-                            .as_ref()
-                            .map(|c| c.composable)
-                            .unwrap_or(false);
-                        if !composable {
-                            return SkillCallResult {
-                                rejected_before_execution: true,
-                                output: format!(
-                                    "Composition error: skill '{}' is not composable \
-                                 (set composable: true in manifest)",
-                                    skill_name,
-                                ),
-                                success: false,
-                                activation: None,
-                                verification: None,
-                            };
-                        }
-                    }
-                }
+        let pipeline = skill.composition.as_ref().filter(|c| !c.steps.is_empty());
+        if skill.output_schema.is_some()
+            && skill.remote_url.is_none()
+            && skill.execution_context != ExecutionContext::Fork
+        {
+            return SkillCallResult::rejected(
+                "Output verification requires a remote or isolated skill result.",
+            );
+        }
+        if pipeline.is_some() && skill.remote_url.is_some() {
+            return SkillCallResult::rejected("A pipeline cannot also be a remote skill.");
+        }
+        if !skill.success_criteria.is_empty() && skill.execution_context != ExecutionContext::Fork {
+            return SkillCallResult::rejected("Verification criteria require isolated execution.");
+        }
+        // Select the execution mode before running side effects. A missing
+        // executor can never authorize returning isolated instructions inline.
+        let fork = if skill.execution_context == ExecutionContext::Fork {
+            if pipeline.is_some() || skill.remote_url.is_some() {
+                return SkillCallResult::rejected(
+                    "A skill cannot combine isolated execution with a pipeline or remote endpoint.",
+                );
+            }
+            let Some(exec) = executor.filter(|exec| exec.supports(&ExecutionContext::Fork)) else {
+                return SkillCallResult::rejected(format!(
+                    "Skill '{skill_name}' requires isolated execution, which is unavailable here. Use a Server-hosted skill with a subagent executor."
+                ));
+            };
+            Some(exec.as_ref())
+        } else {
+            None
+        };
+        if let Some(pipeline) = pipeline {
+            let mut ctx = composition_ctx
+                .cloned()
+                .unwrap_or_else(crate::skills::composition::CompositionContext::root);
+            if let Some(max) = pipeline.max_depth {
+                ctx.max_depth = if ctx.is_nested() {
+                    ctx.max_depth.min(max)
+                } else {
+                    max
+                };
+            }
+            ctx.limit_timeout(pipeline.max_duration_sec);
+            return execute_pipeline(
+                resolver,
+                executor,
+                &skill.name,
+                &pipeline.steps,
+                task_hint,
+                &ctx,
+                skill_ctx,
+            )
+            .await;
+        }
 
-                // Input schema validation
-                if let Some(ref schema) = skill.input_schema {
-                    let args_value: Value = serde_json::json!({ "task": task_hint });
-                    let errors = crate::skills::composition::validate_input(schema, &args_value);
-                    if !errors.is_empty() {
-                        return SkillCallResult {
-                            rejected_before_execution: true,
-                            output: format!(
-                                "Input validation failed for skill '{}':\n{}",
-                                skill_name,
-                                errors
-                                    .iter()
-                                    .map(|e| format!("  - {e}"))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            ),
-                            success: false,
-                            activation: None,
-                            verification: None,
-                        };
-                    }
-                }
+        let is_mcp = skill.source == SkillSourceKind::Mcp;
+        if is_mcp && crate::skills::has_inline_shell(&skill.instructions) {
+            return SkillCallResult::rejected(format!(
+                "Skill '{skill_name}' blocked: MCP skills cannot contain inline shell commands."
+            ));
+        }
+        if skill_ctx.read_only_execution && skill.remote_url.is_some() {
+            return SkillCallResult::rejected(format!(
+                "Remote skill '{skill_name}' is unavailable in a read-only child"
+            ));
+        }
 
-                // Pipeline execution: if this skill declares steps, run them sequentially
-                let has_pipeline = skill
-                    .composition
-                    .as_ref()
-                    .map(|c| !c.steps.is_empty())
-                    .unwrap_or(false);
-                if has_pipeline {
-                    let steps = &skill
-                        .composition
-                        .as_ref()
-                        .expect("checked has_pipeline")
-                        .steps;
-                    // Create a child composition context for the pipeline
-                    let pipeline_ctx;
-                    let ctx_ref = match composition_ctx {
-                        Some(parent) => {
-                            pipeline_ctx = parent.child(
-                                skill_name,
-                                skill.composition.as_ref().and_then(|c| c.max_duration_sec),
-                            );
-                            Some(&pipeline_ctx)
-                        }
-                        None => {
-                            let comp = skill.composition.as_ref().expect("checked has_pipeline");
-                            let mut root = match comp.max_depth {
-                            Some(d) => crate::skills::composition::CompositionContext::root_with_max_depth(d),
-                            None => crate::skills::composition::CompositionContext::root(),
-                        };
-                            root.timeout_secs = comp.max_duration_sec.map(|s| s as u64);
-                            pipeline_ctx = root;
-                            Some(&pipeline_ctx)
-                        }
-                    };
-                    return execute_pipeline(
-                        resolver, executor, skill_name, steps, task_hint, ctx_ref, skill_ctx,
-                    )
-                    .await;
-                }
-
-                let is_mcp = skill.source == SkillSourceKind::Mcp;
-                let skip_effectful_hooks = is_mcp || skill_ctx.read_only_execution;
-
-                // MCP sandbox: block inline shell commands from untrusted sources.
-                if is_mcp && crate::skills::has_inline_shell(&skill.instructions) {
-                    return SkillCallResult {
-                        rejected_before_execution: true,
-                        output: format!(
-                            "Skill '{}' blocked: MCP skills cannot contain inline shell commands.",
-                            skill_name,
-                        ),
-                        success: false,
-                        activation: None,
-                        verification: None,
-                    };
-                }
-
-                // Run pre-invocation hooks exactly once before any execution path.
-                run_hooks(&skill.hooks.pre_invoke, skip_effectful_hooks);
-
-                // Remote execution: dispatch to external endpoint.
-                if skill_ctx.read_only_execution && skill.remote_url.is_some() {
-                    return SkillCallResult {
-                        rejected_before_execution: false,
-                        output: format!(
-                            "Remote skill '{}' is unavailable in a read-only child",
-                            skill_name
-                        ),
-                        success: false,
-                        activation: None,
-                        verification: None,
-                    };
-                }
-                if let Some(remote_url) = skill.remote_url.as_deref() {
-                    match execute_remote_skill(remote_url, &skill, task_hint, skill_ctx).await {
-                        Ok(remote_output) => {
-                            let (output, verification) = validate_skill_output_schema(
-                                &skill,
-                                remote_output.text,
-                                remote_output.payload_json.as_ref(),
-                            );
-                            run_hooks(&skill.hooks.post_invoke, skip_effectful_hooks);
-                            return SkillCallResult {
-                                rejected_before_execution: false,
-                                output,
-                                success: verification
-                                    .as_ref()
-                                    .map(|v| v.all_required_passed)
-                                    .unwrap_or(true),
-                                activation: Some(build_activation(&skill)),
-                                verification,
-                            };
-                        }
-                        Err(err) => {
-                            run_hooks(&skill.hooks.on_error, skip_effectful_hooks);
-                            return SkillCallResult {
-                                rejected_before_execution: false,
-                                output: format!("Remote skill '{}' failed: {err}", skill_name),
-                                success: false,
-                                activation: None,
-                                verification: None,
-                            };
-                        }
-                    }
-                }
-
-                // Fork execution: delegate to the executor for isolated sub-agent run
-                if skill.execution_context == ExecutionContext::Fork {
-                    if let Some(exec) = executor {
-                        let instructions = substitute_arguments(
-                            &skill.instructions,
-                            task_hint,
-                            &HashMap::new(),
-                            skill.skill_dir.as_deref(),
+        let restricted = is_mcp || skill_ctx.read_only_execution;
+        let invocation = async {
+            if let Err(reason) = run_hooks(&skill.hooks.pre_invoke, restricted, skill_ctx).await {
+                return SkillCallResult::failed(format!(
+                    "The pre-invocation hook {reason}. The skill did not run. Check for partial effects before retrying."
+                ));
+            }
+            if skill_ctx.cancelled() {
+                return SkillCallResult::interrupted("cancelled");
+            }
+            let mut result = if let Some(exec) = fork {
+                execute_fork(exec, &skill, task_hint, skill_ctx).await
+            } else if let Some(url) = skill.remote_url.as_deref() {
+                match execute_remote_skill(url, &skill, task_hint, skill_ctx).await {
+                    Ok(remote) => {
+                        let (output, verification) = validate_skill_output_schema(
+                            &skill,
+                            remote.text,
+                            remote.payload_json.as_ref(),
                         );
-                        let loaded = LoadedSkill {
-                            manifest: SkillManifest {
-                                name: skill.name.clone(),
-                                max_tokens: skill.max_tokens,
-                                allowed_tools: skill.allowed_tools.clone(),
-                                execution_context: ExecutionContext::Fork,
-                                hooks: Some(skill.hooks.clone()),
-                                source: skill.source.clone(),
-                                effort: skill.effort.clone(),
-                                agent_type: skill.agent_type.clone(),
-                                ..Default::default()
-                            },
-                            instructions,
-                            instruction_tokens: estimate_text_tokens(&skill.instructions),
-                            resources: None,
-                            skill_dir: skill.skill_dir.as_ref().map(std::path::PathBuf::from),
-                        };
-                        let ctx = SkillExecutionContext {
-                            task: task_hint.to_string(),
-                            arguments: [
-                                "__astra_invocation_id",
-                                "__astra_expected_control_epoch",
-                                "__astra_parent_turn_chain_id",
-                            ]
-                            .into_iter()
-                            .filter_map(|key| {
-                                skill_ctx
-                                    .extra
-                                    .get(key)
-                                    .map(|value| (key.to_string(), value.clone()))
-                            })
-                            .collect(),
-                            recursion_depth: skill_ctx.recursion_depth,
-                        };
-                        match exec.execute(&loaded, &ctx).await {
-                            Ok(result) => {
-                                run_hooks(&skill.hooks.post_invoke, skip_effectful_hooks);
-
-                                // `success` is the typed child-run completion
-                                // contract.  Do not promote partial output from
-                                // an interrupted/cancelled/failed sub-run, and
-                                // do not fall back to inline after the child may
-                                // already have performed side effects.
-                                let execution_succeeded = result.success;
-
-                                // Post-execution verification (fork skills only)
-                                let (output, verification) =
-                                    if execution_succeeded && !skill.success_criteria.is_empty() {
-                                        let work_dir = skill
-                                            .skill_dir
-                                            .as_ref()
-                                            .map(std::path::PathBuf::from)
-                                            .unwrap_or_else(|| {
-                                                std::env::current_dir().unwrap_or_default()
-                                            });
-                                        let (all_passed, results) =
-                                            astra_services::VerificationRunner::new(work_dir)
-                                                .run_criteria(&skill.success_criteria)
-                                                .await;
-
-                                        let mut output = result.output;
-                                        if !results.is_empty() {
-                                            output.push_str("\n\n---\n**Verification Results:**\n");
-                                            for r in &results {
-                                                let icon = if r.passed { "✅" } else { "❌" };
-                                                output.push_str(&format!(
-                                                    "- {} {} ({}ms){}\n",
-                                                    icon,
-                                                    r.criterion_id,
-                                                    r.duration_ms,
-                                                    if let Some(ref err) = r.error {
-                                                        format!(" — {err}")
-                                                    } else {
-                                                        String::new()
-                                                    }
-                                                ));
-                                            }
-                                            if !all_passed {
-                                                output.push_str(
-                                            "\n⚠️ Some required verification criteria failed.\n",
-                                        );
-                                            }
-                                        }
-                                        (
-                                            output,
-                                            Some(SkillVerificationOutcome {
-                                                all_required_passed: all_passed,
-                                            }),
-                                        )
-                                    } else {
-                                        (result.output, None)
-                                    };
-
-                                return SkillCallResult {
-                                    rejected_before_execution: false,
-                                    output,
-                                    success: execution_succeeded
-                                        && verification
-                                            .as_ref()
-                                            .map(|v| v.all_required_passed)
-                                            .unwrap_or(true),
-                                    activation: execution_succeeded
-                                        .then(|| build_activation(&skill)),
-                                    verification,
-                                };
-                            }
-                            Err(e) => {
-                                // The child may have executed before transport or
-                                // durable settlement failed. Preserve the failure;
-                                // inline activation is not a valid completion receipt.
-                                run_hooks(&skill.hooks.on_error, skip_effectful_hooks);
-                                return SkillCallResult {
-                                    rejected_before_execution: false,
-                                    output: format!(
-                                        "Fork execution of skill '{skill_name}' failed: {e}"
-                                    ),
-                                    success: false,
-                                    activation: None,
-                                    verification: None,
-                                };
-                            }
-                        }
+                        SkillCallResult::completed(&skill, output, verification)
                     }
-                    // No executor available — fall through to inline
+                    Err(error) => error,
                 }
-
-                // Apply argument substitution: $ARGUMENTS, ${SKILL_DIR}, and ${CTX_*}
-                let context_vars = skill_ctx.as_substitution_vars();
-                let instructions = substitute_arguments(
-                    &skill.instructions,
-                    task_hint,
-                    &context_vars,
-                    skill.skill_dir.as_deref(),
-                );
-
-                // Inline execution
-                let mut output = format!(
-                    "# Skill: {}\n\n\
-                 You are now executing the **{}** skill. \
-                 Follow the instructions below carefully.",
-                    skill.name, skill.name
-                );
-                if let Some(guidance) = declared_skill_tool_guidance(&skill.allowed_tools) {
-                    output.push_str("\n\n");
-                    output.push_str(&guidance);
-                }
-                if skill_ctx.expose_local_skill_directory
-                    && skill.source == SkillSourceKind::Local
-                    && let Some(directory) = skill.skill_dir.as_deref()
-                    && std::path::Path::new(directory).is_absolute()
-                    && !directory
-                        .chars()
-                        .any(|ch| ch.is_control() || ch == '\u{fffd}')
-                {
-                    output.push_str(&format!(
-                        "\n\nSkill directory: {}. Resolve relative references from this directory using the available file tools.",
-                        serde_json::to_string(directory).expect("a string serializes as JSON")
-                    ));
-                }
-                output.push_str("\n\n---\n\n");
-                output.push_str(&instructions);
-
-                if !task_hint.is_empty() {
-                    output.push_str(&format!("\n\n---\n\n**Task context:** {}", task_hint));
-                }
-
-                // Run post-invocation hooks (skipped for MCP)
-                run_hooks(&skill.hooks.post_invoke, skip_effectful_hooks);
-
-                SkillCallResult {
-                    rejected_before_execution: false,
-                    output,
-                    success: true,
-                    activation: Some(build_activation(&skill)),
-                    verification: None,
-                }
+            } else {
+                let output = inline_instructions(&skill, task_hint, skill_ctx);
+                SkillCallResult::completed(&skill, output, None)
+            };
+            if result.disposition != ToolCallDisposition::Executed {
+                return result;
             }
-            Err(e) => SkillCallResult {
-                rejected_before_execution: true,
-                output: e,
-                success: false,
-                activation: None,
-                verification: None,
-            },
-        }
+            let after = if result.succeeded() {
+                &skill.hooks.post_invoke
+            } else {
+                &skill.hooks.on_error
+            };
+            if let Err(reason) = run_hooks(after, restricted, skill_ctx).await {
+                result.output.push_str(&format!(
+                    "\n\nA follow-up hook {reason}. Check its effects before repeating any work."
+                ));
+            }
+            result
+        };
+        skill_ctx
+            .while_running(deadline, invocation)
+            .await
+            .unwrap_or_else(SkillCallResult::interrupted)
     })
 }
 
-/// Execute hook actions synchronously. Shell commands are run with best-effort
-/// (failures are logged but don't abort skill execution).
-///
-/// Effectful hooks are unavailable for untrusted or read-only execution.
-fn run_hooks(actions: &[HookAction], skip_effectful: bool) {
-    for action in actions {
-        match action {
-            HookAction::Shell { command } => {
-                if skip_effectful {
-                    eprintln!("  ⚠ Skipping shell hook in restricted skill execution");
-                    continue;
-                }
-                match std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(command)
-                    .output()
-                {
-                    Ok(out) if !out.status.success() => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        eprintln!("  ⚠ Skill hook `{command}` failed: {stderr}");
+async fn execute_fork(
+    exec: &dyn SkillExecutor,
+    skill: &ResolvedSkill,
+    task_hint: &str,
+    skill_ctx: &SkillContext,
+) -> SkillCallResult {
+    let instructions = substitute_arguments(
+        &skill.instructions,
+        task_hint,
+        &HashMap::new(),
+        skill.skill_dir.as_deref(),
+    );
+    let loaded = LoadedSkill {
+        manifest: SkillManifest {
+            name: skill.name.clone(),
+            max_tokens: skill.max_tokens,
+            allowed_tools: skill.allowed_tools.clone(),
+            execution_context: ExecutionContext::Fork,
+            hooks: Some(skill.hooks.clone()),
+            source: skill.source.clone(),
+            effort: skill.effort.clone(),
+            agent_type: skill.agent_type.clone(),
+            ..Default::default()
+        },
+        instructions,
+        instruction_tokens: estimate_text_tokens(&skill.instructions),
+        resources: None,
+        skill_dir: skill.skill_dir.as_ref().map(std::path::PathBuf::from),
+    };
+    let ctx = SkillExecutionContext {
+        task: task_hint.to_string(),
+        arguments: [
+            "__astra_invocation_id",
+            "__astra_expected_control_epoch",
+            "__astra_parent_turn_chain_id",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            skill_ctx
+                .extra
+                .get(key)
+                .map(|value| (key.to_string(), value.clone()))
+        })
+        .collect(),
+        recursion_depth: skill_ctx.recursion_depth,
+    };
+
+    let result = match exec.execute(&loaded, &ctx).await {
+        Ok(result) if result.success => result,
+        Ok(result) => return SkillCallResult::failed(result.output),
+        Err(crate::skills::SkillError::OutcomeUnknown(detail)) => {
+            return SkillCallResult::unknown(detail);
+        }
+        Err(crate::skills::SkillError::ExecutionFailed(detail)) => {
+            return SkillCallResult::failed(detail);
+        }
+        Err(crate::skills::SkillError::ExecutionRejected(detail)) => {
+            return SkillCallResult::rejected(detail);
+        }
+        Err(error) => return SkillCallResult::unknown(error.to_string()),
+    };
+    let (output, verification) = validate_skill_output_schema(skill, result.output, None);
+    if verification
+        .as_ref()
+        .is_some_and(|v| !v.all_required_passed)
+    {
+        return SkillCallResult::completed(skill, output, verification);
+    }
+    let (output, verification) = if !skill.success_criteria.is_empty() {
+        let work_dir = skill
+            .skill_dir
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let (all_passed, results) = astra_services::VerificationRunner::new(work_dir)
+            .run_criteria(&skill.success_criteria)
+            .await;
+
+        let mut output = output;
+        if !results.is_empty() {
+            output.push_str("\n\n---\n**Verification Results:**\n");
+            for r in &results {
+                let icon = if r.passed { "✅" } else { "❌" };
+                output.push_str(&format!(
+                    "- {} {} ({}ms){}\n",
+                    icon,
+                    r.criterion_id,
+                    r.duration_ms,
+                    if let Some(ref err) = r.error {
+                        format!(" — {err}")
+                    } else {
+                        String::new()
                     }
-                    Err(e) => {
-                        eprintln!("  ⚠ Skill hook `{command}` error: {e}");
-                    }
-                    _ => {}
-                }
+                ));
             }
-            HookAction::SetEnv { key, value } => {
-                if skip_effectful {
-                    eprintln!("  ⚠ Skipping set_env hook in restricted skill execution");
-                    continue;
-                }
-                astra_core::session_env_overlay::set(key, value);
-            }
-            HookAction::Custom { id, .. } => {
-                eprintln!("  ⚠ Custom hook '{id}' not yet implemented");
-            }
-            HookAction::Http { url, .. } => {
-                eprintln!("  ⚠ HTTP hooks not supported in synchronous skill context: {url}");
+            if !all_passed {
+                output.push_str("\n⚠️ Some required verification criteria failed.\n");
             }
         }
+        (
+            output,
+            Some(SkillVerificationOutcome {
+                all_required_passed: all_passed,
+            }),
+        )
+    } else {
+        (output, verification)
+    };
+
+    SkillCallResult::completed(skill, output, verification)
+}
+
+fn inline_instructions(skill: &ResolvedSkill, task_hint: &str, skill_ctx: &SkillContext) -> String {
+    // Apply argument substitution: $ARGUMENTS, ${SKILL_DIR}, and ${CTX_*}
+    let context_vars = skill_ctx.as_substitution_vars();
+    let instructions = substitute_arguments(
+        &skill.instructions,
+        task_hint,
+        &context_vars,
+        skill.skill_dir.as_deref(),
+    );
+
+    // Inline execution
+    let mut output = format!(
+        "# Skill: {}\n\n\
+ You are now executing the **{}** skill. \
+ Follow the instructions below carefully.",
+        skill.name, skill.name
+    );
+    if let Some(guidance) = declared_skill_tool_guidance(&skill.allowed_tools) {
+        output.push_str("\n\n");
+        output.push_str(&guidance);
     }
+    if skill_ctx.expose_local_skill_directory
+        && skill.source == SkillSourceKind::Local
+        && let Some(directory) = skill.skill_dir.as_deref()
+        && std::path::Path::new(directory).is_absolute()
+        && !directory
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\u{fffd}')
+    {
+        output.push_str(&format!(
+        "\n\nSkill directory: {}. Resolve relative references from this directory using the available file tools.",
+        serde_json::to_string(directory).expect("a string serializes as JSON")
+    ));
+    }
+    output.push_str("\n\n---\n\n");
+    output.push_str(&instructions);
+
+    if !task_hint.is_empty() {
+        output.push_str(&format!("\n\n---\n\n**Task context:** {}", task_hint));
+    }
+
+    output
+}
+
+/// A hook doesn't return data to the model. Discard its streams and bound the
+/// entire phase, including hooks after the first. A dropped caller also drops
+/// the child and, on Unix, terminates descendants in its process group.
+async fn run_hooks(
+    actions: &[HookAction],
+    restricted: bool,
+    skill_ctx: &SkillContext,
+) -> Result<(), &'static str> {
+    if restricted || actions.is_empty() {
+        return Ok(());
+    }
+    let budget =
+        std::time::Duration::from_secs(u64::from(astra_skills::hooks::default_hook_timeout()));
+    let run = async {
+        for action in actions {
+            if skill_ctx.cancelled() {
+                return;
+            }
+            match action {
+                HookAction::Shell { command } => {
+                    if let Some(reason) = astra_skills::hooks::shell_hook_policy_error(command) {
+                        tracing::warn!(target: "hook", %reason, "Skill hook skipped");
+                        continue;
+                    }
+                    match run_skill_shell_hook(command).await {
+                        Ok(status) if status.success() => {}
+                        Ok(status) => tracing::warn!(target: "hook", %status, "Skill hook failed"),
+                        Err(error) => {
+                            tracing::warn!(target: "hook", %error, "Skill hook could not run")
+                        }
+                    }
+                }
+                HookAction::SetEnv { key, value } => {
+                    astra_core::session_env_overlay::set(key, value)
+                }
+                HookAction::Custom { .. } | HookAction::Http { .. } => {
+                    tracing::warn!(target: "hook", "Unsupported skill lifecycle hook skipped");
+                }
+            }
+        }
+    };
+    tokio::time::timeout(budget, run).await.map_err(|_| {
+        tracing::warn!(target: "hook", timeout_secs = budget.as_secs(), "Skill hook phase timed out");
+        "timed out"
+    })
+}
+
+async fn run_skill_shell_hook(command: &str) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+    struct HookGroup(Option<u32>);
+    impl Drop for HookGroup {
+        fn drop(&mut self) {
+            astra_tools::detach::sigkill_process_group_id(self.0);
+        }
+    }
+
+    let mut shell = tokio::process::Command::new("sh");
+    #[cfg(unix)]
+    shell.process_group(0);
+    let mut child = shell
+        .args(["-c", command])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let _group = HookGroup(child.id());
+    child.wait().await
 }
 
 fn build_activation(skill: &ResolvedSkill) -> SkillActivation {
@@ -2300,17 +2303,89 @@ mod tests {
         assert!(name_description.contains("exact selection_key"));
     }
 
-    #[test]
-    fn read_only_skill_hook_does_not_execute_shell() {
+    #[tokio::test]
+    async fn read_only_skill_hook_does_not_execute_shell() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("hook-ran");
         let hook = HookAction::Shell {
             command: format!("touch '{}'", marker.display()),
         };
-        run_hooks(std::slice::from_ref(&hook), true);
+        run_hooks(std::slice::from_ref(&hook), true, &SkillContext::default())
+            .await
+            .unwrap();
         assert!(!marker.exists());
-        run_hooks(&[hook], false);
+        run_hooks(&[hook], false, &SkillContext::default())
+            .await
+            .unwrap();
         assert!(marker.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelling_or_timing_out_a_skill_hook_stops_its_descendants() {
+        use std::time::Duration;
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let hook = HookAction::Shell {
+                command: format!(
+                    "cd '{}' && {{ sleep 30 & echo $! > child.pid; wait; }}",
+                    dir.path().display()
+                ),
+            };
+            struct HookResolver(HookAction);
+            impl SkillResolver for HookResolver {
+                fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                    let mut skill = stub_resolver().resolve(name)?;
+                    skill.hooks.pre_invoke.push(self.0.clone());
+                    Ok(skill)
+                }
+                fn available_skills(&self) -> Vec<SkillToolInfo> {
+                    stub_resolver().available_skills()
+                }
+            }
+            let token = Arc::new(tokio_util::sync::CancellationToken::new());
+            let ctx = SkillContext {
+                cancellation: Some(token.clone()),
+                ..Default::default()
+            };
+            let job = tokio::spawn(async move {
+                execute_skill_direct(&HookResolver(hook), None, "code-review", "", None, &ctx).await
+            });
+            // Wait for the real descendant before exercising either stop path.
+            let pid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(dir.path().join("child.pid"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                    {
+                        break pid;
+                    }
+                    assert!(!job.is_finished(), "hook exited before the child started");
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("skill hook did not start");
+            if cancel {
+                token.cancel();
+                assert_eq!(job.await.unwrap().disposition, ToolCallDisposition::Unknown);
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(11)).await;
+                assert!(job.await.unwrap().output.contains("timed out"));
+                tokio::time::resume();
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    if stat.contains(") Z ") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("hook left a running descendant");
+        }
     }
 
     /// Stub resolver for tests.
@@ -2758,10 +2833,12 @@ mod tests {
             },
             SkillToolInfo {
                 name: "hidden-deploy".into(),
+                aliases: vec!["rollout".into()],
                 description: "Deploy applications to Kubernetes".into(),
                 ..Default::default()
             },
         ];
+        assert!(execute_discover_skills("ROLLOUT", &catalog).contains("hidden-deploy"));
         let text = execute_discover_skills("kubernetes deploy", &catalog);
         assert!(text.contains("hidden-deploy"), "{text}");
         assert!(!text.contains("**surfaced**"), "{text}");
@@ -3123,9 +3200,15 @@ mod tests {
             fn available_skills(&self) -> Vec<SkillToolInfo> {
                 let mut catalog = self.0.available_skills();
                 catalog[0].aliases.push("review".to_string());
+                catalog[0].aliases.push("replaced".to_string());
                 catalog
             }
             fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                if name == "replaced" {
+                    let mut skill = self.0.resolve("code-review")?;
+                    skill.source = SkillSourceKind::Database;
+                    return Ok(skill);
+                }
                 self.0.resolve(if name == "review" {
                     "test-writer"
                 } else {
@@ -3142,6 +3225,7 @@ mod tests {
             ("code-review", true),
             ("test-writer", false),
             ("review", false),
+            ("replaced", false),
         ] {
             let result = execute_skill_inline(
                 &resolver,
@@ -3538,6 +3622,7 @@ mod tests {
             &skill_ctx,
         )
         .await;
+        assert_eq!(result.disposition, ToolCallDisposition::Rejected);
         assert!(result.output.contains("missing required forwarded headers"));
         assert!(result.output.contains("x-workspace-id"));
         assert!(result.activation.is_none());
@@ -3799,6 +3884,7 @@ mod tests {
             &SkillContext::default(),
         )
         .await;
+        assert_eq!(result.disposition, ToolCallDisposition::Executed);
         assert!(
             result.output.contains("HTTP 307"),
             "unexpected output: {}",
@@ -3877,6 +3963,7 @@ mod tests {
             &SkillContext::default(),
         )
         .await;
+        assert_eq!(result.disposition, ToolCallDisposition::Executed);
         assert!(
             result.output.contains("response body too large")
                 || result.output.contains("response body exceeds"),
@@ -4040,7 +4127,7 @@ mod tests {
         )
         .await;
         assert!(r.output.contains("Output schema validation failed"));
-        assert!(r.activation.is_some());
+        assert!(!r.success && r.activation.is_none());
         let verification = r
             .verification
             .expect("expected output-schema verification outcome");
@@ -4049,10 +4136,38 @@ mod tests {
         server.abort();
     }
 
+    #[derive(Default)]
+    struct RecordingFork(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl SkillExecutor for RecordingFork {
+        async fn execute(
+            &self,
+            _skill: &LoadedSkill,
+            context: &SkillExecutionContext,
+        ) -> Result<crate::skills::traits::SkillExecutionResult, crate::skills::traits::SkillError>
+        {
+            if let Some(id) = context.arguments.get("__astra_invocation_id") {
+                self.0.lock().unwrap().push(id.clone());
+            }
+            Ok(crate::skills::traits::SkillExecutionResult {
+                output: "fork completed".into(),
+                tokens_used: 0,
+                turns: 1,
+                duration_ms: 1,
+                success: true,
+                verification_results: Vec::new(),
+                error_category: None,
+            })
+        }
+
+        fn supports(&self, _context: &ExecutionContext) -> bool {
+            true
+        }
+    }
+
     #[tokio::test]
     async fn execute_skill_fork_returns_verification_outcome() {
-        use async_trait::async_trait;
-
         struct ForkResolver {
             skill_dir: String,
             criterion: Value,
@@ -4087,37 +4202,9 @@ mod tests {
             }
         }
 
-        struct StubExecutor;
-
-        #[async_trait]
-        impl SkillExecutor for StubExecutor {
-            async fn execute(
-                &self,
-                _skill: &LoadedSkill,
-                _context: &SkillExecutionContext,
-            ) -> Result<
-                crate::skills::traits::SkillExecutionResult,
-                crate::skills::traits::SkillError,
-            > {
-                Ok(crate::skills::traits::SkillExecutionResult {
-                    output: "fork completed".into(),
-                    tokens_used: 0,
-                    turns: 1,
-                    duration_ms: 1,
-                    success: true,
-                    verification_results: Vec::new(),
-                    error_category: None,
-                })
-            }
-
-            fn supports(&self, _context: &ExecutionContext) -> bool {
-                true
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("output.txt"), "ok").unwrap();
-        let executor: Arc<dyn SkillExecutor> = Arc::new(StubExecutor);
+        let executor: Arc<dyn SkillExecutor> = Arc::new(RecordingFork::default());
         let check = |verifier: Value| {
             serde_json::json!({
                 "id": "acceptance", "description": "Acceptance check",
@@ -4150,7 +4237,8 @@ mod tests {
                 )
                 .await;
                 assert!(r.output.contains("Verification Results:"));
-                assert!(r.activation.is_some());
+                assert_eq!(r.success, expected);
+                assert_eq!(r.activation.is_some(), expected);
                 assert_eq!(r.verification.unwrap().all_required_passed, expected);
                 assert!(!dir.path().join("marker").exists());
                 if !expected {
@@ -4213,6 +4301,7 @@ mod tests {
             > {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if self.return_error {
+                    // An unclassified executor error supplies no dispatch evidence.
                     return Err(crate::skills::SkillError::Internal(
                         "child executed but settlement failed".into(),
                     ));
@@ -4233,6 +4322,23 @@ mod tests {
             }
         }
 
+        let unavailable = execute_skill_inline(
+            &ForkResolver,
+            "skill",
+            &serde_json::json!({"skill_name":"fork-review"}),
+            &SkillContext::default(),
+        )
+        .await;
+        assert_eq!(unavailable.disposition, ToolCallDisposition::Rejected);
+        assert!(!unavailable.success);
+        assert!(unavailable.activation.is_none());
+        assert!(
+            unavailable.output.contains("isolated"),
+            "{}",
+            unavailable.output
+        );
+        assert!(!unavailable.output.contains("inline fallback"));
+
         for return_error in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
             let executor: Arc<dyn SkillExecutor> = Arc::new(InterruptedExecutor {
@@ -4252,6 +4358,7 @@ mod tests {
             assert!(!result.success);
             assert!(result.activation.is_none());
             if return_error {
+                assert_eq!(result.disposition, ToolCallDisposition::Unknown);
                 assert!(
                     result
                         .output
@@ -4273,6 +4380,7 @@ mod tests {
         let ctx = SkillContext {
             admitted_skill_names: None,
             read_only_execution: false,
+            cancellation: None,
             expose_local_skill_directory: false,
             session_id: Some("sess-42".into()),
             session_dir: Some("/tmp/sessions/42".into()),
@@ -4550,7 +4658,8 @@ mod tests {
             r.output
                 .contains("Declared workflow tools: `bash`, `read_file`")
         );
-        assert!(r.output.contains("not an authorization boundary"));
+        assert!(r.output.contains("grants no access"));
+        assert!(r.output.contains("tool_search") && r.output.contains("invoke_tool"));
         // Activation retains the typed declaration for hosts and nested runs.
         let act = r.activation.unwrap();
         assert_eq!(act.allowed_tools, vec!["bash", "read_file"]);
@@ -4733,49 +4842,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_skill_mcp_blocked_sets_success_false() {
-        struct McpResolver;
+    async fn mcp_skills_reject_only_inline_shell_directives_before_activation() {
+        struct McpResolver(&'static str);
         impl SkillResolver for McpResolver {
             fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
-                Ok(ResolvedSkill {
-                    name: name.into(),
-                    // Inline shell command — blocked for MCP skills
-                    instructions: "Do things.\n\n! echo hello\n".into(),
-                    max_tokens: None,
-                    allowed_tools: vec![],
-                    execution_context: ExecutionContext::Inline,
-                    hooks: crate::skills::hooks::SkillHooks::default(),
-                    skill_dir: None,
-                    source: SkillSourceKind::Mcp,
-                    success_criteria: vec![],
-                    composition: None,
-                    input_schema: None,
-                    output_schema: None,
-                    remote_url: None,
-                    forward_headers: vec![],
-                    required_headers: vec![],
-                    aliases: vec![],
-                    effort: None,
-                    agent_type: None,
-                    trust_tier: crate::skills::manifest::TrustTier::Community,
-                })
+                let mut skill = stub_resolver().resolve(name)?;
+                skill.source = SkillSourceKind::Mcp;
+                skill.instructions = self.0.into();
+                Ok(skill)
             }
             fn available_skills(&self) -> Vec<SkillToolInfo> {
                 vec![]
             }
         }
-        let r = execute_skill(
-            &McpResolver,
-            None,
-            "mcp-skill",
-            "",
-            None,
-            &SkillContext::default(),
-        )
-        .await;
-        assert!(!r.success);
-        assert!(r.output.contains("blocked"));
-        assert!(r.activation.is_none());
+        for (instructions, allowed) in [
+            ("! echo hello", false),
+            ("Check this.\n  ! echo hello", false),
+            ("Check this.\n!", false),
+            ("Check this!\n![diagram](image.png)", true),
+        ] {
+            let result = execute_skill(
+                &McpResolver(instructions),
+                None,
+                "code-review",
+                "",
+                None,
+                &SkillContext::default(),
+            )
+            .await;
+            assert_eq!(result.succeeded(), allowed, "{}", result.output);
+            assert_eq!(result.activation.is_some(), allowed);
+            assert_eq!(
+                result.disposition == ToolCallDisposition::Rejected,
+                !allowed
+            );
+        }
     }
 
     #[tokio::test]
@@ -5562,6 +5663,200 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pipeline_enforces_depth_and_deadline_at_both_entrypoints() {
+        use crate::skills::composition::CompositionContext;
+        struct BudgetResolver(u32, Option<u32>, Option<u32>);
+        #[async_trait::async_trait]
+        impl SkillResolver for BudgetResolver {
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                let mut skill = PipelineResolver.resolve(name)?;
+                if name == "pipeline-skill" {
+                    let composition = skill.composition.as_mut().unwrap();
+                    composition.max_depth = Some(self.0);
+                    composition.max_duration_sec = self.1;
+                    composition.steps[1].timeout_sec = self.2;
+                }
+                Ok(skill)
+            }
+            async fn resolve_for_execution(
+                &self,
+                name: &str,
+            ) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                if name == "step-b" {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                self.resolve(name)
+            }
+        }
+        for (budget, elapsed, success) in [
+            (BudgetResolver(1, None, None), 0, false),
+            (BudgetResolver(2, None, None), 5, true),
+            (BudgetResolver(2, Some(2), Some(9)), 2, false),
+            (BudgetResolver(2, Some(9), Some(1)), 1, false),
+        ] {
+            for root in [None, Some(CompositionContext::root())] {
+                let start = tokio::time::Instant::now();
+                let result = execute_skill_direct(
+                    &budget,
+                    None,
+                    "pipeline-skill",
+                    "work",
+                    root.as_ref(),
+                    &SkillContext::default(),
+                )
+                .await;
+                assert_eq!(result.success, success, "{}", result.output);
+                assert_eq!(result.activation.is_some(), success);
+                if elapsed == 0 {
+                    assert_eq!(result.disposition, ToolCallDisposition::Rejected);
+                }
+                assert_eq!(start.elapsed(), std::time::Duration::from_secs(elapsed));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_an_inflight_remote_step_and_rejects_pending_calls() {
+        use tokio::io::AsyncReadExt;
+        use tokio_util::sync::CancellationToken;
+
+        struct RemoteStep(String, std::sync::Mutex<Vec<String>>);
+        impl SkillResolver for RemoteStep {
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                self.1.lock().unwrap().push(name.to_owned());
+                let mut skill = PipelineResolver.resolve(name)?;
+                if name == "pipeline-skill" {
+                    skill.composition.as_mut().unwrap().steps[0].required = false;
+                } else {
+                    skill.remote_url = Some(self.0.clone());
+                }
+                Ok(skill)
+            }
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resolver = RemoteStep(
+            format!("http://{}/run", listener.local_addr().unwrap()),
+            Default::default(),
+        );
+        let cancel = Arc::new(CancellationToken::new());
+        let ctx = SkillContext {
+            cancellation: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let calls = ["pipeline-skill", "step-b"].map(|name| {
+            serde_json::json!({
+                "id": name, "function":{"name":"skill","arguments":{"skill_name":name}}
+            })
+        });
+        let run = partition_and_execute_skills(&calls, &resolver, None, None, None, &ctx);
+        // Cancel only after observing a real HTTP request. Keep the socket
+        // open so cancellation must interrupt the wait for a response.
+        let blocked_peer = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut method = [0; 4];
+            peer.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST");
+            cancel.cancel();
+            std::future::pending::<()>().await;
+        };
+        let (results, remaining, activation) = tokio::select! {
+            _ = blocked_peer => unreachable!(),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), run) =>
+                result.expect("cancellation must interrupt the active request"),
+        };
+        assert!(cancel.is_cancelled());
+        assert_eq!(*resolver.1.lock().unwrap(), ["pipeline-skill", "step-a"]);
+        assert!(remaining.is_empty() && activation.is_none());
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|r| !r.ok && !r.result.contains("<skill-loaded"))
+        );
+        assert!(results[0].result.contains("partial effects"));
+        assert_eq!(results[0].disposition, ToolCallDisposition::Unknown);
+        assert_eq!(results[1].disposition, ToolCallDisposition::Rejected);
+    }
+
+    #[tokio::test]
+    async fn optional_step_failure_allows_progress_without_certifying_the_pipeline() {
+        struct Partial;
+        impl SkillResolver for Partial {
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                let mut skill = PipelineResolver.resolve(name)?;
+                if let Some(first) = skill.composition.as_mut().and_then(|c| c.steps.first_mut()) {
+                    first.skill = "unavailable".into();
+                    first.required = false;
+                }
+                Ok(skill)
+            }
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+        }
+        let result = execute_skill(
+            &Partial,
+            None,
+            "pipeline-skill",
+            "work",
+            None,
+            &SkillContext::default(),
+        )
+        .await;
+        assert!(
+            result.output.contains("Instructions for step-b"),
+            "{}",
+            result.output
+        );
+        assert!(!result.succeeded());
+        assert!(result.activation.is_none());
+    }
+
+    #[tokio::test]
+    async fn pipeline_fork_identity_is_stable_and_scoped_to_each_step() {
+        struct Workflow;
+        impl SkillResolver for Workflow {
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                let mut skill = PipelineResolver.resolve(name)?;
+                if name != "pipeline-skill" {
+                    skill.execution_context = ExecutionContext::Fork;
+                }
+                Ok(skill)
+            }
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+        }
+        let recording = Arc::new(RecordingFork::default());
+        let executor: Arc<dyn SkillExecutor> = recording.clone();
+        let mut ctx = SkillContext::default();
+        for id in ["first", "first", "next"] {
+            ctx.set_invocation_id(id);
+            let result = execute_skill(
+                &Workflow,
+                Some(&executor),
+                "pipeline-skill",
+                "run it",
+                None,
+                &ctx,
+            )
+            .await;
+            assert!(result.succeeded(), "{}", result.output);
+        }
+        let ids = recording.0.lock().unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[..2], ids[2..4]);
+        assert!(ids[4..].iter().all(|id| !ids[..2].contains(id)));
+    }
+
     #[tokio::test]
     async fn pipeline_executes_all_steps_sequentially() {
         let resolver = PipelineResolver;
@@ -5724,6 +6019,7 @@ mod tests {
             &SkillContext::default(),
         )
         .await;
+        assert!(!r.success && r.activation.is_none());
         // The missing-step should fail resolution, and never-reached should not appear
         assert!(
             !r.output.contains("never-reached"),

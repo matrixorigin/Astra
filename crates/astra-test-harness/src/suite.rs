@@ -727,7 +727,9 @@ impl<'a> SuiteRunner<'a> {
             && !case.steps.is_empty()
             && root_session_is_valid
             && root_terminal_allows_follow_up
-            && let Some(ref session_id) = outcome.session_id
+            && let Some(session_id) = attempts
+                .first()
+                .and_then(|root| root.outcome.session_id.as_ref())
         {
             for (idx, step) in case.steps.iter().enumerate() {
                 let step_case = Case {
@@ -916,11 +918,9 @@ impl<'a> SuiteRunner<'a> {
                 outcome.cached_input_tokens += step_outcome.cached_input_tokens;
                 outcome.cache_creation_tokens += step_outcome.cache_creation_tokens;
                 outcome.duration_ms += step_outcome.duration_ms;
-                outcome.tool_calls_count += step_outcome.tool_calls_count;
+                outcome.merge_tool_counts(&step_outcome);
                 outcome.tools_used.extend(step_outcome.tools_used);
                 outcome.turn_rounds += step_outcome.turn_rounds;
-                outcome.total_tool_calls += step_outcome.total_tool_calls;
-                outcome.cache_hits += step_outcome.cache_hits;
                 // Accumulate text across turns so global criteria
                 // (text_contains, judger) see ALL steps, not just the
                 // last one. Previous behavior silently dropped earlier
@@ -960,7 +960,7 @@ impl<'a> SuiteRunner<'a> {
         {
             let has_first_attempt_evidence = outcome.session_id.is_some()
                 || outcome.run_id.is_some()
-                || outcome.tool_calls_count > 0
+                || outcome.observed_tool_calls() > 0
                 || outcome.turn_rounds > 0;
             if has_first_attempt_evidence {
                 lifecycle_errors.push(
@@ -1093,7 +1093,7 @@ impl<'a> SuiteRunner<'a> {
             && (self.session_mode.should_load(case)
                 || case.cleanup_memory_records
                 || requires_session_capture(&criteria)
-                || (outcome.tool_calls_count > 0
+                || (outcome.observed_tool_calls() > 0
                     && crate::criteria::requires_judger_evidence(&criteria)))
         {
             session = if let Some(session_id) = outcome.session_id.as_deref() {
@@ -2457,6 +2457,7 @@ mod tests {
             turn_rounds: 1,
             cache_hits: 0,
             total_tool_calls: tools.len() as u32,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,
@@ -3993,8 +3994,12 @@ mod tests {
     #[tokio::test]
     async fn multi_turn_steps_tracked_in_report() {
         let exec = FakeExecutor::new();
-        exec.seed("mt", "m", outcome_ok("m", "step0-text", &["Read"]));
-        exec.seed("mt__step0", "m", outcome_ok("m", "step1-text", &["Write"]));
+        let mut root = outcome_ok("m", "step0-text", &["Read"]);
+        (root.tool_calls_count, root.total_tool_calls) = (3, 5);
+        let mut follow_up = outcome_ok("m", "step1-text", &["Write"]);
+        (follow_up.tool_calls_count, follow_up.total_tool_calls) = (5, 3);
+        exec.seed("mt", "m", root);
+        exec.seed("mt__step0", "m", follow_up);
 
         let judger = FixedJudger { score: 1.0 };
         let loader = NoopSessionLoader;
@@ -4012,7 +4017,10 @@ mod tests {
             run_id: String::new(),
             cancel_flag: None,
         };
-        let mut case = case_with("mt", vec![]);
+        let mut case = case_with(
+            "mt",
+            vec![Criterion::ToolsCountBetween { min: 10, max: 10 }],
+        );
         case.steps = vec![crate::case::CaseStep {
             prompt: "follow up".into(),
             criteria: vec![],
@@ -4024,6 +4032,23 @@ mod tests {
         assert_eq!(report.runs[0].steps.len(), 1);
         assert_eq!(report.runs[0].steps[0].step_index, 0);
         assert_eq!(report.runs[0].steps[0].prompt, "follow up");
+        let run = &report.runs[0];
+        assert_eq!(run.attempts[0].outcome.tool_calls_count, 3);
+        assert_eq!(run.steps[0].outcome.tool_calls_count, 5);
+        assert_eq!(run.outcome.tool_calls_count, 8, "terminal reports");
+        assert_eq!(run.outcome.total_tool_calls, 8, "cache denominator");
+        assert_eq!(run.outcome.observed_tool_calls(), 10);
+        let restored: RunOutcome =
+            serde_json::from_value(serde_json::to_value(&run.outcome).unwrap()).unwrap();
+        assert_eq!(restored.observed_tool_calls(), 10);
+        assert!(run.criteria[0].passed);
+        assert!(run.criteria[0].detail.contains("terminal=8, step_events=8"));
+        let text = crate::report::render(&report, crate::report::Format::Text, true);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("case=mt ") && line.contains("tools=10 ")),
+            "{text}"
+        );
         // Text accumulates across turns (not last-step-wins).
         let merged = &report.runs[0].outcome.text;
         assert!(

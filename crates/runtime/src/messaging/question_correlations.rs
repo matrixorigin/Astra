@@ -1,16 +1,18 @@
-//! Bounded advisory question identities. This owner never decides whether a run waits or finishes.
+//! Bounded question and reply identities. This owner never decides whether a run waits or finishes.
 
 use astra_messaging::{AgentAddress, AgentMessage, MessagePayload};
 pub use astra_turn_types::{
     MAX_QUESTION_CORRELATIONS, QuestionCorrelation, QuestionCorrelationsSnapshotV1,
 };
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct CorrelationState {
     owner_run_id: Option<String>,
     pending: VecDeque<QuestionCorrelation>,
+    // Live-run attempts only. No message bodies or model-supplied IDs retained.
+    answers: VecDeque<([u8; 32], Arc<str>)>,
 }
 
 #[derive(Default)]
@@ -19,6 +21,51 @@ pub struct QuestionCorrelations {
 }
 
 impl QuestionCorrelations {
+    /// Claim the resolved exchange before handing the envelope to transport.
+    /// The caller holds the message ID across await, pinning in-flight entries
+    /// without holding the lock. Cancellation leaves delivery uncertain.
+    pub(crate) fn reserve_answer(
+        &self,
+        run_id: &str,
+        message: &AgentMessage,
+        request_id: &str,
+    ) -> Result<Arc<str>, String> {
+        use sha2::{Digest, Sha256};
+        let identity = serde_json::to_vec(&(run_id, &message.from, &message.to, request_id))
+            .expect("message addresses and IDs serialize");
+        let key: [u8; 32] = Sha256::digest(identity).into();
+        let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
+        if let Some((_, prior)) = state.answers.iter().find(|(id, _)| *id == key) {
+            tracing::info!(target: "astra::messaging", prior_message_id = %prior,
+                "duplicate reply suppressed before transport");
+            return Err(format!(
+                "An answer was already attempted for this request (message_id={prior}). Check its receipt. Do not resend. For a correction, send a text follow-up with the same request_id."
+            ));
+        }
+        if state.answers.len() == MAX_QUESTION_CORRELATIONS {
+            let Some(index) = state
+                .answers
+                .iter()
+                .position(|(_, id)| Arc::strong_count(id) == 1)
+            else {
+                return Err(
+                    "All answer slots are in flight. Wait for an earlier send to finish.".into(),
+                );
+            };
+            state.answers.remove(index);
+        }
+        let id: Arc<str> = Arc::from(message.id.as_str());
+        state.answers.push_back((key, id.clone()));
+        Ok(id)
+    }
+
+    pub(crate) fn reject_answer(&self, id: &Arc<str>) {
+        let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
+        state
+            .answers
+            .retain(|(_, attempt)| !Arc::ptr_eq(attempt, id));
+    }
+
     pub fn reserve(
         &self,
         owner_run_id: &str,
@@ -184,6 +231,30 @@ mod tests {
                 data: None,
             },
         )
+    }
+
+    #[test]
+    fn active_answer_survives_eviction_and_does_not_block_other_exchanges() {
+        let replies = QuestionCorrelations::default();
+        let sender = AgentAddress::new("session", "parent");
+        let answer = response(sender.clone(), "q");
+        let active = replies.reserve_answer("run", &answer, "q").unwrap();
+        let mut other = response(sender.clone(), "q");
+        other.to = MessageTarget::Direct {
+            address: AgentAddress::new("other", "worker"),
+        };
+        replies.reserve_answer("run", &other, "q").unwrap();
+        replies.reserve_answer("next-run", &answer, "q").unwrap();
+        for i in 0..MAX_QUESTION_CORRELATIONS {
+            let id = format!("q-{i}");
+            replies
+                .reserve_answer("run", &response(sender.clone(), &id), &id)
+                .unwrap();
+        }
+        assert!(replies.reserve_answer("run", &answer, "q").is_err());
+        // Losing the sender future is not a definite rejection.
+        drop(active);
+        assert!(replies.reserve_answer("run", &answer, "q").is_err());
     }
 
     #[test]

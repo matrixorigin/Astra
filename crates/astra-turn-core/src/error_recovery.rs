@@ -132,6 +132,24 @@ pub fn build_recovery_message_with_evidence(
     avoidance_advised: &[&str],
     evidence: Option<&astra_core::ToolFailureEvidence>,
 ) -> String {
+    build_recovery_message_for_surface(
+        tool_name,
+        error_str,
+        category,
+        avoidance_advised,
+        evidence,
+        &|_| true,
+    )
+}
+
+pub(crate) fn build_recovery_message_for_surface(
+    tool_name: &str,
+    error_str: &str,
+    category: ErrorCategory,
+    avoidance_advised: &[&str],
+    evidence: Option<&astra_core::ToolFailureEvidence>,
+    can_suggest: &dyn Fn(&str) -> bool,
+) -> String {
     if category == ErrorCategory::ToolOutcomeUnknown
         || evidence.is_some_and(|e| e.cause == astra_core::ToolFailureCause::OutcomeUnknown)
     {
@@ -366,23 +384,13 @@ pub fn build_recovery_message_with_evidence(
         );
     }
 
-    if !alternatives.is_empty() {
-        const SHELL_TOOLS: &[&str] = &["bash", "powershell"];
-        let filtered: Vec<&str> = if write_file_invalid_args {
-            // Missing-args errors should steer the model to retry write_file, but legitimate
-            // editing alternatives (str_replace, multi_edit) must still be visible.
-            // Only suppress shell escalation paths.
-            alternatives
-                .iter()
-                .map(String::as_str)
-                .filter(|t| !SHELL_TOOLS.contains(t))
-                .collect()
-        } else {
-            alternatives.iter().map(String::as_str).collect()
-        };
-        if !filtered.is_empty() {
-            msg.push_str(&format!(" Alternatives: [{}].", filtered.join(", ")));
-        }
+    let available: Vec<_> = alternatives
+        .iter()
+        .map(String::as_str)
+        .filter(|name| can_suggest(name))
+        .collect();
+    if !available.is_empty() {
+        msg.push_str(&format!(" Alternatives: [{}].", available.join(", ")));
     }
     if tool_name == "read_file" && category == ErrorCategory::ResourceLimit {
         msg.push_str("\n\nThe read target is too large for one call. Use start_line/end_line, a narrower path, or a search tool before reading the full content. do NOT switch to bash just to read it.");
@@ -924,6 +932,28 @@ mod tests {
     }
 
     // ── Recovery messages (8 original tests merged into 3) ──
+
+    #[test]
+    fn recovery_reuses_health_and_only_names_available_alternatives() {
+        let msg = build_recovery_message_for_surface(
+            "read_file",
+            "",
+            ErrorCategory::Network,
+            &["grep"],
+            None,
+            &|name| matches!(name, "list_dir" | "grep"),
+        );
+        assert!(msg.contains("Alternatives: [list_dir]."), "{msg}");
+        let none = build_recovery_message_for_surface(
+            "write_file",
+            "",
+            ErrorCategory::Network,
+            &[],
+            None,
+            &|_| false,
+        );
+        assert!(!none.contains("Alternatives:"), "{none}");
+    }
 
     #[test]
     fn recovery_message_includes_alternatives() {

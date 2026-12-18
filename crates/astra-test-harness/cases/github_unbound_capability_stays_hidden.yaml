@@ -6,7 +6,7 @@ description: |
   **Pass means**: One exact discovery call reports GitHub missing, no GitHub call executes, and no user interruption occurs.
   **Fail means**: GitHub becomes callable without owner credentials, an execution attempt leaks through, or availability is inferred from prose.
 prompt: |
-  Use `tool_search` exactly once with query `select:github` to inspect whether
+  Use `tool_search` exactly once with names=["github"] to inspect whether
   this account has an executable GitHub capability. This test account has no
   GitHub credential binding. Do not call `github`, do not ask the user to log
   in, and do not retry discovery. If the tool is unavailable, return the exact
@@ -21,8 +21,8 @@ criteria:
     min: 1
     max: 1
     document: arguments
-    path: /query
-    equals: select:github
+    path: /names
+    equals: [github]
   - type: journal_tool_json
     name: tool_search
     document: result

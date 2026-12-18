@@ -11,9 +11,7 @@ mod verdict_reports;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use edge_executor::{
-    try_edge_executor_instance_id, try_edge_executor_instance_id_typed,
-};
+pub(crate) use edge_executor::{try_edge_executor_instance_id_typed, workspace_identity};
 #[cfg(test)]
 pub(crate) use params::AskUserChoice;
 pub(crate) use params::BasicCliChatContext;

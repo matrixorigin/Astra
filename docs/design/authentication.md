@@ -211,8 +211,7 @@ retain the previous identity-pinned Edge heartbeat. On completion, the workbench
 stops and joins it before rebinding local execution. Login completion registers
 the current checkout with the new identity before reporting chat readiness,
 then starts its heartbeat; registration failure is reported explicitly and does
-not complete runtime initialization. Existing transports retain their old generation
-binding; they cannot silently adopt another account. Authentication
+not complete runtime initialization. Existing transports retain their owner binding; they cannot silently adopt another account. Authentication
 changes are refused while local shell tasks or registered agent work are running
 or awaiting settlement. The active-work owner is checked before discovery and
 again before browser retirement, so a cancelled or same-account login cannot
@@ -524,12 +523,53 @@ to ten seconds, and distinguishes pre-rename failure from visible publication
 whose directory durability is unconfirmed. Callers join the writer after
 cancellation, revoke new credentials only on definite pre-commit failure, and
 attempt old-session revocation for both durable and visible-but-unconfirmed
-publication. Filesystem operations themselves cannot be forcibly interrupted;
+publication unless the new authorization shares the issuer, subject and
+session ID. A failed or cancelled login also avoids revocation if the
+nonce-verified ID token or prepared product identity proves that the grant
+shares the saved issuer session. A discarded rotation protects a newer
+login sharing that session, including during signing-key rollover.
+Filesystem operations themselves cannot be forcibly interrupted;
 no caller timeout may leave a detached writer behind. This publication contract
 is shared by browser and device login; there is no device-only auth.json writer.
 Optional workspace selection uses the same bounded publication owner after login.
-Refresh sends the one-time token only after its pending intent is durably synced;
-a visible replacement with unconfirmed directory durability is never revoked.
+Refresh sends the token only after its pending intent is durably synced.
+If saving the intent fails after it becomes visible and the request has not been
+sent, the refresh owner attempts to clear the intent under the same lock and
+login generation. A proven connection failure follows the same recovery path.
+A lost response can leave the outcome unknown. Only the rotation owner may
+retry, at most once per invocation and only after a live, redirect-free
+discovery read with the `astra_cli_refresh_policy=1` query. The issuer and
+token endpoint must match the saved environment and the response must
+explicitly set `astra_cli_refresh_token_reusable` to true. Never infer this
+from offline access or the access token lifetime. Rejection and invalid
+identity are terminal. An explicit negative reuse decision retires the
+attempt marker while preserving the pending fence. Both the current caller
+and subsequent status checks then require sign-in. A transient failure
+during recovery leaves intent for the next operation. Missing policy leaves
+the outcome unknown, without replaying a token or treating the session as
+expired. Graceful process exit allows detached settlement up to 20 seconds.
+
+Private login metadata tracks the uninterrupted owner lineage, the negotiated
+offline grant and the last confirmed refresh. An independent per-environment
+attempt marker identifies a pending generation that can be checked for
+recovery after restart. For a transient response with a valid `Retry-After`,
+the marker also records the absolute deadline. Other processes check it
+under the rotation lock before any discovery or exchange and return without
+sleeping. Expiry still requires a fresh policy check. Neither file contains
+token material. Both are optional so older readers still understand the
+unchanged v1 credential file.
+Missing or mismatched metadata cannot enable recovery. Diagnostics are
+never consulted for authorization.
+
+Before recording pending intent, the refresh owner obtains usable RS256
+verification keys. A failed lookup leaves the saved grant untouched. Up to
+three GET attempts share a 15-second budget. If the returned token references
+a new key ID, the owner retries the read-only lookup for that specific key
+within the same per-lookup budget. It never repeats the token exchange or
+publishes an unverified replacement, and attempts to revoke the replacement
+if verification fails. A visible replacement with unconfirmed directory
+durability is never revoked. Polling an unresolved refresh does not append to
+the private refresh diagnostic file.
 
 ## CLI in-flight credential ownership
 
@@ -550,8 +590,11 @@ wakes the physical SSE reader so exact-run cleanup can begin; it does not
 cancel the parent/user token.
 
 Confirmed refresh rotations within that binding remain usable. Changing the
-ambient default profile does not change an in-flight owner. Logout, account or
-native generation changes, and unrecognized credential replacement fail closed;
+ambient default profile does not change an in-flight owner. Only Astra native bindings
+can follow a replacement login with the same uninterrupted lineage, full
+product identity, environment and matching workspace/role. Device leases
+and explicitly pinned helper commands require the exact generation.
+Logout, account changes and unrecognized replacements fail closed;
 an environment bearer cannot borrow a stored profile's refresh authority.
 The legacy credential profile also binds a login to a local generation: login
 creates a new value, refresh preserves it, and logout removes it. Processes

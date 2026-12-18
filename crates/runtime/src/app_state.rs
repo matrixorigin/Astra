@@ -663,7 +663,9 @@ impl AppState {
     /// Services retain cloneable pool handles, so callers should invoke this
     /// only after stopping request processing. Matrix ingestion and audit
     /// workers are drained before their shared pool is closed.
-    pub async fn close_database_pools(&self) {
+    /// A timeout leaves admission closed and reports an incomplete drain.
+    /// The owner can await close again after the last checkout returns.
+    pub async fn close_database_pools(&self) -> std::io::Result<()> {
         // Provider settlement ownership is process-scoped so a detached
         // reconciliation job can outlive the request that admitted it. Drain
         // those jobs while the database pool is still usable; otherwise a
@@ -682,12 +684,30 @@ impl AppState {
         if let Some(runtime) = self.matrix_cloud_runtime.as_ref() {
             runtime.shutdown_ingestion_and_wait().await;
         }
-        if let Some(pool) = self.shared_pool.as_ref() {
-            pool.close().await;
-        }
-        for pool in &self.auxiliary_pools {
-            pool.close().await;
-        }
+        // Signal every pool before waiting for any one pool's checkouts.
+        // A slow return must not leave control-plane admission open.
+        let pools = self
+            .shared_pool
+            .iter()
+            .map(|pool| ("shared", pool))
+            .chain(self.auxiliary_pools.iter().map(|pool| ("auxiliary", pool)));
+        futures_util::future::join_all(pools.map(|(role, pool)| async move {
+            tokio::time::timeout(Duration::from_secs(10), pool.close())
+                .await
+                .map_err(|_| {
+                    let stats = pool.stats();
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "{role} database pool did not close within 10s (size={}, idle={}, capacity={})",
+                            stats.size, stats.num_idle, stats.max_connections
+                        ),
+                    )
+                })
+        }))
+        .await
+        .into_iter()
+        .collect()
     }
 
     /// Begin graceful Run shutdown and drain tasks before removing durable
@@ -1151,6 +1171,37 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("smaller --limit"), "{error}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ASTRA_TEST_DB_IT=1 and the configured MatrixOne test instance"]
+    async fn database_shutdown_closes_control_admission_while_shared_checkout_is_held() {
+        assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+        let mut settings = MatrixOneSettings::from_env();
+        settings.db_pool_max_connections = 1;
+        settings.db_pool_min_connections = 0;
+        let shared = SharedPool::new(&settings).await.unwrap();
+        let control = SharedPool::new(&settings).await.unwrap();
+        let held = shared.get().acquire().await.unwrap();
+        let state = AppState::new(ServiceInfo::default(), Arc::new(AlwaysHealthy))
+            .with_shared_pool(shared.clone())
+            .with_auxiliary_pools(vec![control.clone()]);
+        tokio::time::pause();
+        let shutdown = state.close_database_pools();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(shared.get().is_closed());
+        assert!(control.get().is_closed());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let error = shutdown.await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("shared database pool"));
+        assert_eq!(shared.stats().size, 1);
+        tokio::time::resume();
+        drop(held);
+        state.close_database_pools().await.unwrap();
+        assert_eq!(shared.stats().size, 0);
+        assert_eq!(control.stats().size, 0);
     }
 
     #[tokio::test]

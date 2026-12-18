@@ -36,6 +36,13 @@ keeps these bounded facts alongside its own failure classification.
 These facts describe the observed response, not its cause; an HTTP 200 does not
 prove a streaming response completed. Arbitrary provider messages and response
 bodies are not part of this diagnostic contract.
+
+A verified provider policy decision carries the same reason into the
+interruption record and CLI journal. Review the request or contact the
+provider before retrying. The recovery block separately explains why
+automatic replay stopped. An unknown provider event retains generic
+guidance without inferring a policy decision from free text.
+
 If the event channel closes, or the owner's terminal publication grace expires,
 the SSE adapter emits an existing error frame with code
 `stream_observation_interrupted`, kind `stream_transport` and
@@ -86,6 +93,11 @@ false for a supported zero with complete coverage, and null when unknown.
 Numeric fields remain known observed subtotals; qualified usage and its coverage
 identify missing buckets or calls. This changes reporting, not provider prompts,
 cache keys, or cacheable prefixes.
+
+A cache miss with no established cause produces a single cache diagnostic
+with the reported token counts. Cache creation alone cannot establish a
+prompt change or an inaccurate input estimate. The trace retains the actual
+usage and context estimates for comparison.
 
 ## Status model
 
@@ -675,6 +687,23 @@ sequence. Deleting an intermediate Session removes its live head and execution
 authority while existing fork records and pins retain history needed by prepared
 or active descendants. Bounded bottom-up cleanup releases those records and
 node-local payloads after the last dependent descendant is removed.
+
+## Local journal write failures
+
+Session and step-event writers hold an exclusive file lock across each JSONL
+append. If a short write is followed by an error such as a full disk, the
+writer rolls back the failed batch under the lock and syncs the repair.
+This lets a buffered writer retry the batch without duplicating records.
+Canonical compare-and-set writes preserve complete records for exact commit
+verification and remove only the unfinished record. A failed durability
+fence does not authorize truncation.
+
+After freeing space, use `astra --resume <session-id>` to continue from the
+last verified conversation. Check for tool effects before repeating an
+interrupted request. If cleanup could not be confirmed or an older journal
+already contains malformed data, preserve the original files for inspection.
+Session writers refuse to append onto an unterminated tail, and local resume
+still requires a complete privacy-boundary check.
 
 ## One-shot local content privacy
 

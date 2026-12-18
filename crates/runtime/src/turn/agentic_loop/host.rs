@@ -702,6 +702,10 @@ pub trait AgenticLoopHost: Send {
         Ok(false)
     }
 
+    /// Observe a canonical request held back by the shared runtime. It will
+    /// receive a pre-resolved terminal receipt and must never reach a dispatcher.
+    fn on_held_tool_admission(&mut self, _round_index: u32, _call: &Value) {}
+
     /// Publish and route tool calls only after the runtime has admitted them
     /// into the canonical execution shape. Implementations must not inspect
     /// the provider's raw tool-call JSON for execution side effects.
@@ -753,7 +757,13 @@ pub trait AgenticLoopHost: Send {
 
     /// Observe a bounded recovery reserved by the shared owner, before the
     /// next provider wait. This is progress evidence, never retry authority.
-    fn on_provider_recovery(&mut self, _state: &AgenticLoopState, _reason: astra_core::ErrorKind) {}
+    fn on_provider_recovery(
+        &mut self,
+        _state: &AgenticLoopState,
+        _reason: astra_core::ErrorKind,
+        _delay: std::time::Duration,
+    ) {
+    }
 
     /// Asynchronous hosts publish admission at the background task's boundary.
     fn owns_semantic_admission_timing(&self) -> bool {
@@ -1012,7 +1022,7 @@ pub trait AgenticLoopHost: Send {
     ///
     /// The validator uses this to differentiate "unknown tool" denials
     /// (truly hallucinated names) from "not yet activated" denials
-    /// (deferred but reachable via `tool_search(query="select:NAME")`).
+    /// (deferred but reachable via `tool_search(names=["NAME"])`).
     /// Default: empty — hosts that don't render a deferred manifest get
     /// the legacy "Unknown tool" copy on every miss.
     ///
@@ -1483,6 +1493,12 @@ fn recent_provider_failures(
                 error_kind: kind.as_str().into(),
                 failure_stage: stage.into(),
                 stream_reason: reason.map(str::to_owned),
+                stream_delivery: astra_core::error_kind::StreamDeliveryEvidence::from_value(
+                    &payload["stream_delivery"],
+                ),
+                provider_diagnostic: astra_core::error_kind::ProviderStreamDiagnostic::from_value(
+                    &payload["provider_diagnostic"],
+                ),
                 provider_request_id: payload
                     .get("provider_request_id")
                     .and_then(Value::as_str)
@@ -1935,7 +1951,10 @@ impl SkillExecutionState {
         let Some(name) = crate::turn::skill_tool::extract_skill_name(call) else {
             return;
         };
-        if !catalog.iter().any(|skill| skill.matches_selector(&name)) {
+        if !catalog
+            .iter()
+            .any(|skill| skill.accepts_client_invocation(&name))
+        {
             return;
         }
         let execution_topology = result
@@ -3941,6 +3960,8 @@ pub struct AgenticLoopState {
     /// Whether the latest physical sample may still floor context pressure.
     /// Canonical replacement invalidates this fact without changing paid usage.
     pub(crate) prompt_measurement_current: bool,
+    /// Only upward threshold crossings emit a new pressure warning.
+    pub(crate) last_preparation_pressure: f64,
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
     pub consecutive_context_window_errors: u32,
 
@@ -4213,6 +4234,7 @@ impl AgenticLoopState {
             last_composite_snapshot: None,
             last_measured_prompt_tokens: None,
             prompt_measurement_current: false,
+            last_preparation_pressure: 0.0,
             consecutive_context_window_errors: 0,
             manual_compaction_requested: false,
             compaction_effectiveness: Default::default(),
@@ -11473,6 +11495,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl crate::turn::skill_tool::SkillResolver for StubSkillResolver {
         fn resolve(
             &self,
@@ -11508,6 +11531,17 @@ pub(crate) mod tests {
                 .ok_or_else(|| {
                     crate::skills::SkillError::NotFound(format!("unknown skill: {name}"))
                 })
+        }
+
+        async fn read_resource(
+            &self,
+            name: &str,
+            path: &str,
+        ) -> Result<astra_skills::traits::SkillResource, crate::skills::SkillError> {
+            Ok(astra_skills::traits::SkillResource {
+                path: path.to_owned(),
+                content: self.resolve(name)?.instructions,
+            })
         }
 
         fn available_skills(&self) -> Vec<crate::turn::skill_tool::SkillToolInfo> {
@@ -12608,6 +12642,7 @@ pub(crate) mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "test-skill".into(),
                 aliases: Vec::new(),
             });
@@ -12723,6 +12758,7 @@ pub(crate) mod tests {
                     .skills
                     .client_pipeline_skills
                     .push(astra_turn_types::SkillCatalogIdentity {
+                        owner: astra_turn_types::SkillExecutionOwner::Client,
                         name: "test-skill".into(),
                         aliases: Vec::new(),
                     });
@@ -13072,6 +13108,7 @@ pub(crate) mod tests {
                     .skills
                     .client_pipeline_skills
                     .push(astra_turn_types::SkillCatalogIdentity {
+                        owner: astra_turn_types::SkillExecutionOwner::Client,
                         name: "test-skill".into(),
                         aliases: Vec::new(),
                     });
@@ -14074,6 +14111,7 @@ pub(crate) mod tests {
             text_result("Done after spill.", 40_000, 500, None),
         ]);
         host.history_artifact_enabled = true;
+        host.summary_error = Some("Invalid summary request.");
         let mut state = make_state();
         state.max_turn_input_tokens = 80_000;
         state.current_session_id = Some(session_id.clone());
@@ -14102,6 +14140,12 @@ pub(crate) mod tests {
             .find(|event| event.kind == CompactionKind::ReactiveBudget)
             .unwrap();
         assert!(reactive.tokens_freed > 0);
+        assert!(
+            reactive
+                .summary
+                .contains("No model summary: Invalid summary request.")
+        );
+        assert!(reactive.summary.contains("history_artifact"));
         assert!(
             super::super::lifecycle::estimate_context_pressure_for_state(&state).0
                 < CompactionTier::pre_turn_trigger(80_000)
@@ -14803,8 +14847,19 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 "invocation",
                 0,
             );
-            let error = astra_core::ClassifiedError::new(kind, "private error")
-                .with_details_json(serde_json::json!({"stream_failure_reason": reason, "request_id":"req_0123456789abcdef", "partial_reasoning":"private reasoning"}).to_string());
+            let diagnostic = if turn == 1 {
+                serde_json::json!({"code":"unrecognized","error_type":"missing","fingerprint":1234567})
+            } else {
+                serde_json::json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}})
+            };
+            let error = astra_core::ClassifiedError::new(kind, "private error").with_details_json(
+                serde_json::json!({
+                    "stream_failure_reason": reason, "request_id":"req_0123456789abcdef",
+                    "partial_reasoning":"private reasoning","stream_delivery":"unverified_event",
+                    "provider_diagnostic":diagnostic
+                })
+                .to_string(),
+            );
             state.step_recorder.fail_llm_round(
                 "model",
                 astra_turn_types::InferencePurpose::PrimaryAgent,
@@ -14887,6 +14942,8 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         assert!(report.contains("invalid_sse_frame_json_eof"));
         assert!(report.contains("provider_incomplete_event"));
+        assert!(report.contains("unverified_event") && report.contains("1234567"));
+        assert!(report.contains("cyber_policy") && report.contains("invalid_request_error"));
         assert!(report.contains("req_0123456789abcdef"));
         assert!(!report.contains("private reasoning"));
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(
@@ -14896,6 +14953,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
         assert!(local_reflect.contains("provider_http_status=200"));
+        assert!(local_reflect.contains("unverified_event") && local_reflect.contains("1234567"));
         assert!(!local_reflect.contains("private reasoning"));
         assert!(recent_provider_failures(&state.step_recorder, Some("another-run")).is_empty());
     }
@@ -15143,6 +15201,143 @@ print(json.dumps({'context': 'user said: ' + msg}))
     }
 
     #[tokio::test]
+    async fn client_skill_activation_defers_siblings_before_edge_dispatch_in_either_order() {
+        for reverse in [false, true] {
+            let mut turn = skill_plus_tools_result(
+                "activate",
+                r#"{"skill_name":"fixture"}"#,
+                &[("read", "read_file"), ("write", "write_file")],
+                100,
+                50,
+            );
+            let calls = &mut turn.response.accum.tool_calls;
+            calls[2]["function"]["arguments"] =
+                json!(r#"{"path":"example.txt","content":"deferred"}"#);
+            if reverse {
+                calls.reverse();
+            }
+            let mut host = MockHost::new(vec![turn, text_result("Done.", 100, 10, None)])
+                .with_valid_tools(&["skill", "read_file", "write_file"])
+                .with_admission_hook();
+            let mut state = make_state();
+            state
+                .skills
+                .client_pipeline_skills
+                .push(astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
+                    name: "fixture".into(),
+                    aliases: vec![],
+                });
+            state
+                .messages
+                .push(json!({"role":"user","content":"Use fixture"}));
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            let sent = &host.admitted_tool_call_batches[0];
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0]["id"], "activate");
+            for id in ["read", "write"] {
+                let replies = host.executed_messages[1]
+                    .iter()
+                    .filter(|msg| msg["tool_call_id"] == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(replies.len(), 1);
+                assert!(
+                    replies[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("did not run")
+                );
+                assert!(state.stall.tool_call_records.iter().any(|record| {
+                    record.tool_call_id.as_deref() == Some(id)
+                        && record.effective_disposition()
+                            == astra_services::session_journal::ToolCallDisposition::Suppressed
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_resource_delivers_a_recoverable_middle_or_explicit_failure() {
+        use astra_services::SessionArtifactStore;
+        use astra_turn_core::tool_result_storage::tool_result_artifact_descriptor;
+
+        for durable in [true, false] {
+            let session = format!("skill-resource-{}", uuid::Uuid::new_v4());
+            let mut state = make_state();
+            state.current_session_id = Some(session.clone());
+            state.owner_user_id = Some("test-user".into());
+            state.current_run_id = durable.then(|| "skill-resource-run".into());
+            state
+                .messages
+                .push(json!({"role":"user","content":"Read the guide."}));
+            let mut resolver = StubSkillResolver::new();
+            resolver.skills[0].2 = format!(
+                "{}MIDDLE_EVIDENCE{}",
+                "a".repeat(30_000),
+                "z".repeat(30_000)
+            );
+            state.skills.resolver = Some(Arc::new(resolver));
+            let first = skill_plus_tools_result(
+                "guide",
+                r#"{"skill_name":"test-skill","resource_path":"guide.md"}"#,
+                &[],
+                100,
+                50,
+            );
+            let mut host = MockHost::new(vec![first, text_result("Done.", 20, 10, None)]);
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            let message = host.executed_messages[1]
+                .iter()
+                .find(|m| m["tool_call_id"] == "guide")
+                .unwrap();
+            let body = message["content"].as_str().unwrap();
+            assert!(body.len() < 1024);
+            let envelope: Value = serde_json::from_str(body).unwrap();
+            let record = &state.stall.tool_call_records[0];
+            assert!(record.was_executed());
+            if !durable {
+                assert!(envelope["error"].is_string() && !record.ok);
+                assert_eq!(record.execution_ok, Some(true));
+                assert!(record.result_artifact.is_none());
+                continue;
+            }
+            assert!(record.ok && record.result_artifact.is_some());
+            assert_eq!(
+                tool_result_artifact_descriptor(message),
+                record.result_artifact
+            );
+            let owner = astra_services::OwnerScope::user("test-user").unwrap();
+            let dir = astra_services::local_session_artifact_store()
+                .session_dir_for_owner(&owner, &session)
+                .unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                workspace.path().to_owned(),
+                "test-user".into(),
+                session,
+                None,
+                None,
+            );
+            let window = executor
+                .execute_with_metadata(
+                    "introspect",
+                    &json!({"artifact":envelope["artifact"], "offset":29500,"max_bytes":1024}),
+                )
+                .await;
+            assert!(
+                !window.is_error && window.output.contains("MIDDLE_EVIDENCE"),
+                "{}",
+                window.output
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn skill_with_substantial_output_defers_sibling_calls() {
         use crate::server::runtime_tool_executor::RuntimeToolExecutor;
         use crate::server::tool_execution_binding::{ExecutorBinding, WorkspaceBinding};
@@ -15271,11 +15466,9 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 } else {
                     "write_file"
                 };
-                assert_eq!(
-                    content,
-                    format!(
-                        "Deferred: skill was invoked in this turn. Read the skill instructions above, then decide whether to call `{tool}` again."
-                    )
+                assert!(
+                    content.contains(&format!("`{tool}` did not run")),
+                    "{content}"
                 );
                 let records: Vec<_> = state
                     .stall

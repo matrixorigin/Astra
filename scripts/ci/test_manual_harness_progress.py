@@ -65,6 +65,13 @@ def write_events(root, data, tail=b""):
 
 
 class ManualHarnessProgressTests(unittest.TestCase):
+    def test_reportable_runtime_errors_survive_diagnostic_validation(self):
+        # The SDK contract test checks this vocabulary against Rust ErrorKind.
+        tags = SCRIPT.parents[2] / "packages/sdk/src/explain-analyze-error-kinds.json"
+        for kind in json.loads(tags.read_text()):
+            with self.subTest(kind=kind):
+                h.safe_execution_diagnostic({**execution_diagnostic(), "error_kind": kind})
+
     def test_successful_case_with_efficiency_warning_is_visible_without_regrading(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

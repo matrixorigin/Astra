@@ -19,7 +19,7 @@ use super::super::agentic::headless_round::{
     run_agentic_headless_tool_round,
 };
 use super::super::agentic::tool_interception::{
-    PreparedToolRound, try_prepare_intercepted_tool_round,
+    PreparedToolRound, skill_only_dispatch, try_prepare_intercepted_tool_round,
 };
 use super::super::headless_tool_pipeline::CANONICAL_WORK_TASK_BOARD_UPDATE_FIELD;
 use super::execution_phase::{
@@ -1665,16 +1665,17 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
 
         let host_generated = admission.is_host_generated();
         let mut admitted_tool_calls = admission.admitted;
-        let mut admitted_logical_calls = admitted_tool_calls
-            .iter()
-            .map(|call| call.logical_target_call().clone())
-            .collect::<Vec<_>>();
+        let skill_dispatch =
+            skill_only_dispatch(host, state.current_round_index, &admitted_tool_calls);
         let mut admitted_tool_call_control = super::host::AdmittedToolCallControl::Continue;
         let mut delegation_model_admissions = std::collections::HashMap::new();
         let mut concurrent_edge_batches = std::collections::HashMap::new();
-        if !admitted_logical_calls.is_empty() {
+        if !admitted_tool_calls.is_empty() {
             let delivered = host
-                .handle_admitted_tool_invocations(state, &admitted_tool_calls)
+                .handle_admitted_tool_invocations(
+                    state,
+                    skill_dispatch.as_deref().unwrap_or(&admitted_tool_calls),
+                )
                 .await;
             admitted_tool_call_control = delivered.control;
             delegation_model_admissions = delivered.delegation_model_admissions;
@@ -1689,11 +1690,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                     call.provider_call_id()
                         .is_none_or(|id| !rejected_ids.contains(id))
                 });
-                admitted_logical_calls.retain(|call| {
-                    call.get("id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|id| !rejected_ids.contains(id))
-                });
                 admission
                     .rejected
                     .extend(delivered.pre_execution_rejections);
@@ -1706,8 +1702,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
 
         // Rejection is still a model attempt. Omitting this lane produces an
         // empty signature and lets repeated frozen refusals renew the budget.
-        let attempted_logical_calls = admitted_logical_calls
+        let attempted_logical_calls = admitted_tool_calls
             .iter()
+            .map(|call| call.logical_target_call())
             .chain(
                 admission
                     .rejected
@@ -1733,6 +1730,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // phase, so policy-rejected requests appeared in the transcript but were
         // absent from llm_round/run-event projections.
         let PreparedToolRound {
+            preparation_calls,
             physical_tool_calls,
             logical_tool_calls,
             deferred_activations_by_call_id,
@@ -1744,7 +1742,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &turn_result,
             edge_tool_round,
             &admitted_tool_calls,
-            &admitted_logical_calls,
+            skill_dispatch.is_some(),
             admission.rejected,
         )
         .await?;
@@ -1761,7 +1759,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 .to_string(),
         );
         }
-        publish_live_snapshot_for_observation_calls(host, state, all_tool_calls);
+        publish_live_snapshot_for_observation_calls(host, state, &preparation_calls);
         let active_server_rollback_boundary =
             state.runtime_tool_executor.as_deref().and_then(|executor| {
                 open_server_rollback_boundary(
@@ -1769,10 +1767,11 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                     executor,
                     session_turn_number(state),
                     turn_index as u32,
-                    all_tool_calls,
+                    &preparation_calls,
                 )
             });
 
+        drop(preparation_calls);
         let errors_before_round = state.turn_guard.errors.total_errors;
         let errors_by_cat_before = state.turn_guard.errors.errors_by_category.clone();
 
@@ -2794,7 +2793,7 @@ mod tests {
                     "type": "function",
                     "function": {
                         "name": "tool_search",
-                        "arguments": "{\"query\":\"select:web_fetch\"}"
+                        "arguments": "{\"names\":[\"web_fetch\"]}"
                     }
                 }]
             }),
@@ -2804,8 +2803,7 @@ mod tests {
                 "content": json!({
                     "mode": "select",
                     "status": "completed",
-                    "query": "select:web_fetch",
-                    "requested": ["web_fetch"],
+                    "names":["web_fetch"],
                     "resolved": ["web_fetch"],
                     "matches": [{"name": "web_fetch", "schema_digest": digest}],
                     "missing": []
@@ -2841,6 +2839,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });
@@ -2982,6 +2981,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });
@@ -3031,6 +3031,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });
@@ -3077,6 +3078,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "parallel-review".into(),
                 aliases: Vec::new(),
             });

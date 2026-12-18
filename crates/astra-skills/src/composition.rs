@@ -6,7 +6,8 @@
 //! and optionally validate outputs against `output_schema` post-execution.
 
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Maximum nesting depth for composed skill calls.
 pub const MAX_COMPOSITION_DEPTH: u32 = 3;
@@ -61,23 +62,31 @@ impl CompositionContext {
     ///
     /// Inherits the parent's timeout budget (minus elapsed time) and increments depth.
     pub fn child(&self, parent_name: &str, child_timeout_secs: Option<u32>) -> Self {
-        let remaining = self.remaining_timeout();
-        // Take the minimum of: parent's remaining budget, child's declared timeout
-        let effective_timeout = match (remaining, child_timeout_secs) {
-            (Some(parent_rem), Some(child_max)) => Some(parent_rem.as_secs().min(child_max as u64)),
-            (Some(parent_rem), None) => Some(parent_rem.as_secs()),
-            (None, Some(child_max)) => Some(child_max as u64),
-            (None, None) => None,
-        };
+        let mut child = self.clone();
+        child.depth += 1;
+        child.parent_skill = Some(parent_name.to_string());
+        child.limit_timeout(child_timeout_secs);
+        child
+    }
 
-        Self {
-            depth: self.depth + 1,
-            max_depth: self.max_depth,
-            parent_skill: Some(parent_name.to_string()),
-            side_effects: self.side_effects.clone(),
-            start_time: Instant::now(),
-            timeout_secs: effective_timeout,
+    /// A nested step may shorten its budget, but cannot reset an inherited
+    /// deadline. Keep the original start instant to preserve subsecond time.
+    pub fn limit_timeout(&mut self, seconds: Option<u32>) {
+        if let Some(limit) = seconds.map(u64::from) {
+            let now = Instant::now();
+            if self
+                .deadline()
+                .is_none_or(|deadline| now + Duration::from_secs(limit) < deadline)
+            {
+                self.start_time = now;
+                self.timeout_secs = Some(limit);
+            }
         }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.timeout_secs
+            .map(|limit| self.start_time + Duration::from_secs(limit))
     }
 
     /// Check if the current depth is within the allowed limit.
@@ -104,18 +113,6 @@ impl CompositionContext {
             }
         }
         Ok(())
-    }
-
-    /// Get the remaining timeout as a Duration (for tokio::time::timeout).
-    pub fn remaining_timeout(&self) -> Option<Duration> {
-        self.timeout_secs.map(|limit| {
-            let elapsed = self.start_time.elapsed().as_secs();
-            if elapsed >= limit {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(limit - elapsed)
-            }
-        })
     }
 
     /// Whether we are in a nested skill context (depth > 0).

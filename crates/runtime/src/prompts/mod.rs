@@ -92,16 +92,12 @@ mod tests {
         );
     }
 
-    /// Discovery Before Access guidance prevents LLMs from guessing file paths.
     #[test]
-    fn prompt_includes_discovery_before_access() {
+    fn planning_distinguishes_supplied_entries_from_unknown_paths() {
         let sections = system::static_sections_for_test(None);
-        assert!(
-            sections
-                .planning_protocol
-                .text
-                .contains("Discover unknown paths before reading")
-        );
+        let planning = &sections.planning_protocol.text;
+        assert!(planning.contains("Use known paths, commands and supplied instructions directly"));
+        assert!(planning.contains("Discover unknown paths before reading"));
     }
 
     // ── Token estimation & context budget tests ──

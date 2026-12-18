@@ -110,12 +110,12 @@ monolithic diff. If only K of N are available, label the review partial before
 findings.
 
 If the user requests parallel reviews or multiple reviewers, start one fixed-size
-parallel reviewer group immediately after the status/stat/name map. On Astra, use
-the skill-exposed `agent_fanout` directly; do not spend a discovery round searching
-for it and do not replace the group with multiple independent `agent` calls. On
-another host, use its canonical parallel delegation capability or disclose that the
-capability is unavailable. The parent coordinates coverage and validates results;
-it must not perform a duplicate broad review while the reviewers are running.
+parallel reviewer group immediately after the status/stat/name map. On Astra,
+call `agent_fanout` directly when visible. If deferred, load it once with
+`tool_search({"names":["agent_fanout"]})` and call it through `invoke_tool`.
+On another host, use its canonical parallel delegation capability. If unavailable,
+disclose the limitation. The parent coordinates coverage and validates results.
+Avoid duplicate broad review while the reviewers are running.
 Read-only reviewers may share immutable source. Use separate worktrees only when a
 reviewer may mutate files or reviewers need different refs.
 

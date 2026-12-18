@@ -337,7 +337,7 @@ async fn prepare_remote_request(
         if !skills.is_empty() {
             host.inject_tool_schema(astra_tools::schemas::skill_tool_schema());
             host.inject_tool_schema(astra_tools::schemas::discover_skills_tool_schema());
-            let edge_skills = skills.iter().map(|skill| json!({"name":skill.name,"version":null,"description":skill.description,"when_to_use":skill.when_to_use,"aliases":skill.aliases})).collect::<Vec<_>>();
+            let edge_skills = astra_runtime::turn::skill_tool::edge_skill_catalog(&skills);
             state.skills.listing_message = astra_runtime::prompts::build_skill_listing_section_with_context_window_and_caps(&skills,
                 (state.max_turn_input_tokens > 0).then_some(state.max_turn_input_tokens.saturating_mul(10).div_ceil(8).min(u64::from(u32::MAX)) as u32),
                 host.capabilities.has(astra_turn_core::capability::Capability::AgentSpawner))
@@ -445,7 +445,7 @@ pub(super) async fn consume_remote_turn(
                         },
                     ))
                 } else {
-                    astra_turn_core::interruption::interruption_from_error_kind(error.kind)
+                    astra_turn_core::interruption::interruption_from_error(error)
                 };
                 if let Some((kind, action)) = interruption {
                     let mut interruption = InterruptionRecord::new(
@@ -604,7 +604,9 @@ async fn consume_remote_turn_inner(
     // The local notification owner retains these facts across auth/session
     // retries. Durable guidance and its acknowledgements stay on the Server.
     if let Some(control) = state.run_control.as_ref() {
-        let content = control.runtime_notifications_for_request().join("\n\n");
+        let content = control
+            .runtime_notifications_for_request(&host.executor.background_tasks)
+            .join("\n\n");
         state.push_volatile(VolatileKind::RuntimeInputBoundary, content);
     }
     let mut turn = host.fetch_remote_turn(state).await?;

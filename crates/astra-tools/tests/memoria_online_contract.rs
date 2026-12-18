@@ -58,6 +58,21 @@ async fn missing_identity_is_actionable_without_poisoning_live_memory_service_he
         .to_string();
 
     let outcome: Result<(), String> = async {
+        let recalled = gateway
+            .call(
+                "recall",
+                &json!({"user_id": owner, "query": content, "memory_type": "semantic"}),
+            )
+            .await;
+        let page = parse_response("recall stored note", &recalled)?;
+        let rows = astra_memoria::strict_recall_entries(&page)?;
+        if !rows
+            .iter()
+            .any(|row| row["memory_id"] == memory_id && row["memory_type"] == "semantic")
+        {
+            return Err("typed recall missed the freshly stored note".into());
+        }
+
         for attempt in 1..=2 {
             let missing_id = format!("astra-online-missing-{nonce}-{attempt}");
             let raw = gateway

@@ -105,6 +105,8 @@ async fn callback_through_pipeline(
         .execute_tools_batch(vec![ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
+            executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "mcp-session".into(),
             run_id: "mcp-run".into(),
             turn_chain_id: "mcp-chain".into(),

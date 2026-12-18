@@ -45,6 +45,53 @@ test.each(['GET', 'POST'] as const)('bounds a %s whose response headers never ar
   }
 });
 
+test.each(['close', 'abort', 'GET', 'POST'])(
+  '%s releases the header wait even when the transport ignores its signal',
+  async mode => {
+    vi.useFakeTimers();
+    let respond!: (response: Response) => void;
+    const stalled = new Promise<Response>(resolve => { respond = resolve; });
+    const transport = vi.fn()
+      .mockReturnValueOnce(stalled)
+      .mockImplementation(async () => new Response('data: [DONE]\n\n'));
+    const external = new AbortController();
+    const events: StreamEvent[] = [];
+    const client = new SSEClient({
+      url: 'https://example.test/stream', transport, signal: external.signal,
+      method: mode === 'POST' ? 'POST' : 'GET',
+      heartbeatTimeoutMs: 100, retryDelayMs: 10, maxRetries: 1,
+      onEvent: event => events.push(event),
+    });
+    const settled = vi.fn();
+    const pending = client.connect().then(settled);
+    try {
+      if (mode === 'close') client.close();
+      if (mode === 'abort') external.abort();
+      await vi.advanceTimersByTimeAsync(mode === 'GET' || mode === 'POST' ? 110 : 0);
+      expect(settled).toHaveBeenCalledOnce();
+      expect(transport).toHaveBeenCalledTimes(mode === 'GET' ? 2 : 1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const cancel = vi.fn();
+      respond(new Response(new ReadableStream({ cancel })));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      if (mode === 'GET' || mode === 'POST') {
+        expect(events).toMatchObject([{
+          type: 'error', code: 'stream_observation_interrupted', retryable: mode === 'GET',
+          message: expect.stringContaining('waiting for response headers'),
+        }]);
+      } else {
+        expect(events).toEqual([]);
+      }
+    } finally {
+      client.close();
+      respond(new Response(null));
+      await pending;
+    }
+  },
+);
+
 test('a stalled HTTP error body retains the status and does not retry a rejection', async () => {
   vi.useFakeTimers();
   const transport = vi.fn(async (_url: string, { signal }: RequestInit) =>
@@ -63,6 +110,94 @@ test('a stalled HTTP error body retains the status and does not retry a rejectio
   })]);
   expect(transport).toHaveBeenCalledTimes(1);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each(['close', 'abort', 'heartbeat'])(
+  '%s settles a stalled HTTP error read even when the transport ignores cancellation',
+  async mode => {
+    vi.useFakeTimers();
+    const [body, other] = new ReadableStream<Uint8Array>().tee();
+    const external = new AbortController();
+    const events: StreamEvent[] = [];
+    const transport = vi.fn(async () => new Response(body, { status: 401 }));
+    const client = new SSEClient({
+      url: 'https://example.test/stream', transport, signal: external.signal,
+      heartbeatTimeoutMs: 100, onEvent: event => events.push(event),
+      decodeHttpError: mode === 'abort'
+        ? async response => ({ type: 'error', message: await response.text() })
+        : undefined,
+    });
+    const settled = vi.fn();
+    const pending = client.connect().then(settled);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(body.locked).toBe(true);
+      if (mode === 'close') client.close();
+      if (mode === 'abort') external.abort();
+      await vi.advanceTimersByTimeAsync(mode === 'heartbeat' ? 100 : 0);
+      expect(settled).toHaveBeenCalledOnce();
+      expect(body.locked).toBe(false);
+      expect(transport).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+      if (mode === 'heartbeat') {
+        expect(events).toMatchObject([{
+          type: 'error', http_status: 401, retryable: false,
+          message: expect.stringContaining('reading the HTTP error response'),
+        }]);
+      } else {
+        expect(events).toEqual([]);
+      }
+      await pending;
+    } finally {
+      client.close();
+      void other.cancel();
+    }
+  },
+);
+
+test('the HTTP error decoder receives the transport response metadata and body', async () => {
+  const response = new Response('Denied', {
+    status: 403, statusText: 'Forbidden', headers: { 'x-request-id': 'req-1' },
+  });
+  Object.defineProperties(response, {
+    url: { value: 'https://example.test/final' },
+    redirected: { value: true },
+    type: { value: 'basic' },
+  });
+  const events: StreamEvent[] = [];
+  const client = new SSEClient({
+    url: 'https://example.test/stream', transport: async () => response,
+    decodeHttpError: async error => ({
+      type: 'error', http_status: error.status,
+      message: [error.url, error.redirected, error.type, error.statusText,
+        error.headers.get('x-request-id'), await error.text()].join(' '),
+    }),
+    onEvent: event => events.push(event),
+  });
+  await client.connect();
+  expect(events).toEqual([{
+    type: 'error', http_status: 403,
+    message: 'https://example.test/final true basic Forbidden req-1 Denied',
+  }]);
+});
+
+test.each(['return', 'throw'])('a decoder can %s without consuming the error body', async mode => {
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({ cancel });
+  const events: StreamEvent[] = [];
+  const client = new SSEClient({
+    url: 'https://example.test/stream',
+    transport: async () => new Response(body, { status: 403 }),
+    decodeHttpError: async response => {
+      if (mode === 'throw') throw new Error('decode failed');
+      return { type: 'error', http_status: response.status, message: 'Denied' };
+    },
+    onEvent: event => events.push(event),
+  });
+  await client.connect();
+  expect(events).toMatchObject([{ type: 'error', http_status: 403 }]);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(body.locked).toBe(false);
 });
 
 test('valid event envelopes extend the idle budget while JSON noise does not', async () => {

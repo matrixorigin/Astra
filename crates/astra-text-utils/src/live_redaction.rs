@@ -53,6 +53,7 @@ fn matcher() -> Option<&'static Matcher> {
         .as_ref()
 }
 
+#[derive(Clone)]
 struct OpenPem {
     start: u64,
     kind: String,
@@ -65,8 +66,8 @@ pub struct LiveRedactedSnapshot {
     pub total_lines: u64,
 }
 
-/// Bounded command output. A long stream keeps a safely redacted tail when
-/// there is no other way to retrieve it; short streams need no live scanner.
+/// Short streams stay inline. On overflow, combine the prefix with a safe
+/// tail from the task capture or a local scanner when there is no capture.
 pub struct OutputPreview {
     limit: usize,
     retain_tail: bool,
@@ -101,7 +102,6 @@ impl OutputPreview {
                 let mut tail = LiveRedactor::default();
                 tail.append(&self.prefix);
                 tail.append(&bytes[keep..]);
-                self.prefix.clear();
                 self.tail = Some(tail);
             }
         }
@@ -110,18 +110,51 @@ impl OutputPreview {
     /// Incomplete input has no trustworthy EOF boundary. Project it with the
     /// streaming rules so useful partial lines survive without exposing a
     /// credential that may continue beyond the captured prefix.
-    pub fn finish(mut self, incomplete: bool) -> (Vec<u8>, bool, bool) {
-        if let Some(mut tail) = self.tail {
+    pub fn finish(self, incomplete: bool) -> (Vec<u8>, bool, bool) {
+        self.finish_with_capture(incomplete, || None)
+    }
+
+    /// Reuse the capture's scanner only on overflow. Resolve EOF on a private
+    /// copy so live readers never observe a synthetic newline.
+    pub fn finish_with_capture(
+        mut self,
+        incomplete: bool,
+        capture: impl FnOnce() -> Option<LiveRedactor>,
+    ) -> (Vec<u8>, bool, bool) {
+        if self.truncated
+            && let Some(mut tail) = self.tail.or_else(capture)
+        {
             // Natural EOF resolves incomplete URL/token candidates. Interrupted
             // streams have no such boundary and must stay conservative.
             if !incomplete {
                 tail.append(b"\n");
             }
-            let mut text = tail.snapshot().text;
+            let snapshot = tail.snapshot();
+            let mut text = snapshot.text;
+            let rolled = snapshot.total_bytes > text.len() as u64;
             if !incomplete && text.ends_with('\n') {
                 text.pop();
             }
-            return (text.into_bytes(), self.truncated, false);
+            if rolled {
+                // The prefix ends at an arbitrary byte, never at a proven EOF.
+                let prefix = &self.prefix[..self.prefix.len().min(TAIL_BYTES / 2)];
+                let prefix = String::from_utf8_lossy(&prefix[..complete_utf8_prefix(prefix)]);
+                if let Ok((safe, _)) = redact_credentials_for_display_streaming(&prefix, usize::MAX)
+                {
+                    const GAP: &str = "\n...\n";
+                    let (head, _) = crate::credential_redaction::bounded_redacted_ends(
+                        &safe,
+                        usize::MAX,
+                        TAIL_BYTES,
+                    );
+                    if !head.is_empty() {
+                        let start = safe_tail_start(&text, TAIL_BYTES - head.len() - GAP.len());
+                        text = format!("{head}{GAP}{}", &text[start..]);
+                    }
+                }
+            }
+            let non_utf8 = tail.decoding_loss || !tail.utf8_pending.is_empty();
+            return (text.into_bytes(), true, non_utf8);
         }
         let non_utf8 = std::str::from_utf8(&self.prefix).is_err();
         if self.truncated || incomplete {
@@ -142,11 +175,12 @@ impl OutputPreview {
 }
 
 /// Task-local redaction state; it owns neither the process nor its lifecycle.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LiveRedactor {
     committed_output: Option<String>,
     tail: VecDeque<u8>,
     utf8_pending: Vec<u8>,
+    decoding_loss: bool,
     pending: Vec<u8>,
     pending_start: u64,
     position: u64,
@@ -193,17 +227,21 @@ impl LiveRedactor {
             // see those same bytes. Keep a split code point until its next
             // write rather than treating its partial bytes as delimiters.
             if self.utf8_pending.is_empty() {
-                let end = complete_utf8_prefix(chunk);
-                self.append_chunk(String::from_utf8_lossy(&chunk[..end]).as_bytes());
-                self.utf8_pending.extend_from_slice(&chunk[end..]);
+                self.decode_chunk(chunk);
             } else {
                 let mut input = std::mem::take(&mut self.utf8_pending);
                 input.extend_from_slice(chunk);
-                let end = complete_utf8_prefix(&input);
-                self.append_chunk(String::from_utf8_lossy(&input[..end]).as_bytes());
-                self.utf8_pending.extend_from_slice(&input[end..]);
+                self.decode_chunk(&input);
             }
         }
+    }
+
+    fn decode_chunk(&mut self, input: &[u8]) {
+        let end = complete_utf8_prefix(input);
+        let decoded = String::from_utf8_lossy(&input[..end]);
+        self.decoding_loss |= matches!(decoded, std::borrow::Cow::Owned(_));
+        self.append_chunk(decoded.as_bytes());
+        self.utf8_pending.extend_from_slice(&input[end..]);
     }
 
     fn append_chunk(&mut self, bytes: &[u8]) {
@@ -552,15 +590,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decoding_loss_tracks_raw_bytes_even_outside_the_preview() {
+        for captured in [false, true] {
+            for invalid in [false, true] {
+                let mut preview = OutputPreview::new(1024, !captured);
+                let mut capture = captured.then(LiveRedactor::default);
+                let padding = vec![b' '; TAIL_BYTES + 1];
+                for bytes in [
+                    &padding[..],
+                    if invalid { b"\xff" } else { b"x" },
+                    &padding,
+                    if invalid { b"e" } else { b"\xef" },
+                    if invalid { b"nd" } else { b"\xbf\xbd" },
+                ] {
+                    preview.append(bytes);
+                    if let Some(tail) = &mut capture {
+                        tail.append(bytes);
+                    }
+                }
+                let (output, truncated, loss) = preview.finish_with_capture(false, || capture);
+                let ending = if invalid { "end" } else { "\u{fffd}" };
+                assert!(truncated && output.ends_with(ending.as_bytes()));
+                assert_eq!(loss, invalid);
+            }
+        }
+    }
+
+    #[test]
     fn bounded_output_retains_safe_tail_and_resolves_natural_eof() {
         for incomplete in [false, true] {
             let mut preview = OutputPreview::new(16, true);
             preview.append(b"header\npassword=");
-            preview.append(b"example-secret\nOpen http://127.0.0.1:3000");
+            preview.append(b"example-secret\n");
+            preview.append(&vec![b' '; TAIL_BYTES * 2]);
+            preview.append(b"\nend password=tail-secret\nOpen http://127.0.0.1:3000");
             let (output, truncated, _) = preview.finish(incomplete);
             let output = String::from_utf8(output).unwrap();
             assert!(truncated, "{output}");
-            assert!(!output.contains("example-secret"), "{output}");
+            assert!(output.starts_with("header") && output.contains("end password="));
+            assert!(output.len() <= TAIL_BYTES);
+            assert!(!output.contains("secret"));
             assert_eq!(output.contains("127.0.0.1:3000"), !incomplete, "{output}");
         }
     }

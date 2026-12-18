@@ -5,7 +5,7 @@ description: |
   required prefix and silently running from a fresh task. This checks the current
   unsupported boundary; it does not prove parent-prefix inheritance is implemented.
 prompt: |
-  First select the canonical agent contract with tool_search(query="select:agent").
+  First select the canonical agent contract with tool_search(names=["agent"]).
   Invoke it exactly once through invoke_tool(name="agent", arguments=...) with:
     action: "spawn"
     description: "Probe required parent context"
@@ -25,8 +25,8 @@ criteria:
     min: 1
     max: 1
     document: arguments
-    path: /query
-    equals: select:agent
+    path: /names
+    equals: [agent]
   - type: journal_tool_json
     name: tool_search
     document: result

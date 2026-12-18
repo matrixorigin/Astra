@@ -86,6 +86,11 @@ separate old failures from current work without another registry. After a
 turn ends, later background results are shown to the user and carried into the
 next user input without automatically starting another model turn. Results that
 arrive while a turn is active remain available at its next model boundary.
+A terminal shell observation returned by `task_output` carries the same
+lifecycle revision as the local task registry, independently of output bytes.
+Once delivery is acknowledged, the TUI still displays the event but does not
+send its preview again, even if it was queued before the acknowledgement.
+A missing handle or a wait timeout is not a delivery acknowledgement.
 
 `task_output` returns a structured observation with separate task status,
 terminal flag, output and available execution facts. An observation can

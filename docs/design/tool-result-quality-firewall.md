@@ -95,10 +95,18 @@ retains image descriptions and web links without embedding inline data URLs.
 
 ## Source failures and observation evidence
 
-The Bash executor reports the observed shell status and captured output. A
+The Bash executor reports the observed shell status and captured output.
+Risk warnings describe possible effects. Only a pre-execution rejection can
+say the command did not run. With a warning or mixed stdout and stderr, show
+the observed exit code even on success. A zero aggregate status does not
+prove every operation succeeded. Keep stderr visible alongside stdout. A
 nonzero aggregate status cannot prove which command in a script ran, whether a
 search had no matches, or why a pipeline stopped. In particular, status 141 can
 be associated with an early pipe close, but a later command may not have run.
+A shell can also use status 127 for an unavailable command. These hints use
+spare inline space, including alongside large previews. For confirmed Bash
+failures the journal summary prefers the process owner's nonzero exit over
+text in a wrapper or command output. An unknown outcome stays unknown.
 Dedicated search tools may report an empty result using their own backend's
 documented status contract. Timeouts and cancellations come from the process
 owner rather than guesses based on command text or output. An observed nonzero
@@ -107,6 +115,11 @@ session error pressure. Model context uses current tool results and typed
 diagnostics instead of ranking tools by a score derived from past calls.
 An observed exit outside a recognized validation remains an observation in
 turn evaluation. It does not certify a check or clear an earlier failure.
+For explicit checks, a successful tail cannot prove the preceding steps
+succeeded if a builtin could have changed `errexit` or `pipefail`. This
+also applies to commands with assignments or redirections. A child shell
+must have a resolvable script for its exit to verify the checks inside it.
+Dynamic arguments after a literal script do not make the script ambiguous.
 Scripts can inspect `ToolCallError.exit_code` for a known command exit. The field
 is absent (`None` in Python) for timeouts and unknown outcomes.
 
@@ -142,3 +155,23 @@ a user's objective is complete. Failed attempts remain diagnostic evidence for
 the model. Run lifecycle, explicit caller verification, canonical Work
 settlement and genuinely unknown effects retain their own authority; the
 evaluator emits no blanket incomplete-answer notice from error history.
+
+
+## Shell evidence
+
+A successful shell exit can hide an earlier failure in a sequence, fallback,
+or background job, including in a literal nested shell script. For example,
+`false & wait` exits successfully without reporting the failed child's status.
+In `echo "$(false)"`, the status belongs to `echo`. A standalone assignment
+such as `result=$(false)` propagates the substitution's status. A straight-line
+sequence with a recognized leading `set -e` can supply positive evidence if it
+does not override that setting or mask a failure through control flow.
+The check follows the command past environment assignments. For example,
+`CI=1 set +e` disables exit-on-error just as `set +e` does.
+Keep the process receipt intact and annotate the model view when the status
+is ambiguous. An inconclusive result cannot settle an earlier failed operation.
+A completed search with zero matches resolves an earlier unknown outcome for
+the same tool and arguments. It cannot establish that a verification check passed.
+A known nonzero exit for a read-only probe can be useful evidence. A failed
+mutation still needs attention. No automatic replay or extra model call is
+required by this distinction.

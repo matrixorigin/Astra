@@ -2037,6 +2037,177 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_rejection_keeps_provider_slots_and_executes_only_admitted_calls_once() {
+        use crate::turn::agentic::headless_round::{
+            HeadlessToolRoundCtx, run_agentic_headless_tool_round,
+        };
+        use crate::turn::agentic::tool_interception::{
+            admit_tool_calls, try_prepare_intercepted_tool_round,
+        };
+        use crate::turn::agentic_loop::host::{
+            HostTurnResult, RejectedToolCall, tests::make_state,
+        };
+        use astra_pipeline::step_protocol::{SlotState, StepEventType};
+
+        for rejected_index in 0..3 {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut h = PipelineHarness::new();
+            h.session_id = format!("mixed-rejection-{rejected_index}");
+            h.valid_tool_names.insert("read_file".into());
+            let executor = server_executor_for_test_workspace(workspace.path(), &h.session_id);
+            let calls: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|id| {
+                    std::fs::write(workspace.path().join(id), format!("contents-{id}")).unwrap();
+                    json!({"id":id, "type":"function", "function":{
+                        "name":"read_file", "arguments":json!({"path":id}).to_string()
+                    }})
+                })
+                .collect();
+            let mut admission = admit_tool_calls(&calls, None);
+            let denied = admission.admitted.remove(rejected_index);
+            let mut state = make_state();
+            state.step_recorder.begin_turn(0);
+            let turn = HostTurnResult {
+                accum: astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum {
+                    has_tool_calls: true,
+                    tool_calls: calls.clone(),
+                    ..Default::default()
+                },
+                ttft_ms: None,
+                error_kind: None,
+            };
+            let prepared = try_prepare_intercepted_tool_round(
+                &mut state,
+                &turn,
+                vec![],
+                &admission.admitted,
+                false,
+                vec![RejectedToolCall {
+                    invocation: denied,
+                    result: json!({"error":"policy denied"}).to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+            h.step_recorder = state.step_recorder;
+            h.tool_call_records = state.stall.tool_call_records;
+            let outcome = Box::pin(run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+                turn_index: 0,
+                session_turn: 1,
+                quiet: true,
+                api: &h.api,
+                token: "",
+                current_user_id: Some("test-user"),
+                current_session_id: Some(&h.session_id),
+                current_run_id: Some(&h.run_id),
+                current_turn_chain_id: Some(&h.turn_chain_id),
+                durable_dispatch_admission: None,
+                delegation_model_admissions: None,
+                physical_tool_calls: &prepared.physical_tool_calls,
+                logical_tool_calls: &prepared.logical_tool_calls,
+                deferred_activations_by_call_id: &prepared.deferred_activations_by_call_id,
+                runtime_control_calls_by_id: &prepared.runtime_control_calls_by_id,
+                edge_tool_round: &prepared.edge_tool_round,
+                assistant_content: "",
+                reasoning_content: "",
+                reasoning_signature: "",
+                provider_continuation: None,
+                canonical_result_budget: 100_000,
+                round_records_start: 0,
+                messages: &mut h.messages,
+                tool_results: &mut h.tool_results,
+                valid_tool_names: &h.valid_tool_names,
+                deferred_tool_names: &h.deferred_tool_names,
+                restricted_tools: &mut h.restricted_tools,
+                turn_guard: &mut h.turn_guard,
+                step_recorder: &mut h.step_recorder,
+                idempotency_cache: &mut h.idempotency_cache,
+                semantic_dedup: &mut h.semantic_dedup,
+                call_counts: &mut h.call_counts,
+                max_identical_calls: 2,
+                max_tools_per_turn: 15,
+                max_consecutive_empty_name: 3,
+                tool_call_records: &mut h.tool_call_records,
+                tool_event_hooks: &h.tool_event_hooks,
+                client_skill_execution: None,
+                term: &mut h.term,
+                mailbox: None,
+                permission_context: h.permission_context.as_ref(),
+                progress_emitter: None,
+                pre_resolved_results: &prepared.pre_resolved_results,
+                runtime_tool_executor: Some(&executor),
+                turn_start: None,
+                llm_round: 0,
+                plan_mode_active: false,
+            }))
+            .await;
+            assert_eq!(outcome.action_admission_error, None);
+            let events = tool_trace_events(&h);
+            assert_eq!(events.len(), 6);
+            assert_eq!(h.tool_call_records.len(), 3);
+            assert_eq!(h.call_counts.len(), 2);
+            assert!(h.call_counts.values().all(|count| *count == 1));
+            let slots = &h
+                .step_recorder
+                .current_step()
+                .unwrap()
+                .execution
+                .cursor
+                .slots;
+            for (idx, call) in calls.iter().enumerate() {
+                let id = call["id"].as_str().unwrap();
+                let denied = idx == rejected_index;
+                let records: Vec<_> = h
+                    .tool_call_records
+                    .iter()
+                    .filter(|r| r.tool_call_id.as_deref() == Some(id))
+                    .collect();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].was_executed(), !denied);
+                if !denied {
+                    assert!(
+                        records[0]
+                            .result_full
+                            .as_deref()
+                            .unwrap()
+                            .contains(&format!("contents-{id}"))
+                    );
+                }
+                assert_eq!(slots[idx].call_id, id);
+                assert_eq!(
+                    slots[idx].state,
+                    if denied {
+                        SlotState::Failed
+                    } else {
+                        SlotState::Completed
+                    }
+                );
+                let pair: Vec<_> = events
+                    .iter()
+                    .filter_map(|(kind, payload)| {
+                        let payload = payload.as_ref()?;
+                        (payload["call_id"] == id)
+                            .then_some((kind, payload["slot_index"].as_u64()?))
+                    })
+                    .collect();
+                let terminal = if denied {
+                    StepEventType::ToolCallFailed
+                } else {
+                    StepEventType::ToolCallCompleted
+                };
+                assert_eq!(
+                    pair,
+                    [
+                        (&StepEventType::ToolCallStarted, idx as u64),
+                        (&terminal, idx as u64)
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_batch_records_tool_starts_before_terminal_events() {
         let journal = tempfile::tempdir().unwrap();
         let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
@@ -3563,68 +3734,144 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
-        let selected = astra_tools::tool_search::tool_search_result(
-            &astra_tools::schemas::all_tool_schemas(),
-            &json!({"query":"select:agent,agent_fanout"}),
-        );
-        assert!(!selected.is_error);
-        assert!(
-            selected.output.len() > astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS
-        );
-        for (metadata, expected_names) in [
-            (selected.metadata.clone(), vec!["agent", "agent_fanout"]),
-            (None, vec![]),
+    async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
+        for (command, masked) in [
+            ("bash -lc 'false; echo done'", true),
+            ("set -e; build; check", false),
+            ("false; echo done", true),
+            (r#"echo "$(cargo test)""#, true),
+            ("result=$(cargo test)", false),
+            ("false || echo done", true),
+            ("false\necho done", true),
+            ("true && echo 'done; ok'", false),
+            ("echo done;\n", false),
         ] {
             let mut harness = PipelineHarness::new();
-            harness.messages.push(json!({
-                "role":"assistant",
-                "tool_calls":[{"id":"call-search","function":{
-                    "name":"tool_search","arguments":"{\"query\":\"select:agent,agent_fanout\"}"
-                }}]
-            }));
+            let args = json!({"command":command});
+            harness.valid_tool_names.insert("bash".into());
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.output = "done".into();
             let mut pipeline = harness.pipeline();
-            pipeline
-                .record_execution(ExecutedExecution {
-                    execution: HeadlessResolvedExecution {
-                        id: "call-search".into(),
-                        name: "tool_search".into(),
-                        args: json!({"query":"select:agent,agent_fanout"}),
-                        result_str: selected.output.clone(),
-                        tool_result_fields: metadata,
-                        authoritative_is_error: Some(false),
-                        pending_runtime_completion: None,
-                        accepted_send: None,
-                        confirmed_invocation: None,
-                        edge_duration_ms: 0,
-                        is_edge_tool: false,
-                        edge_result_missing: false,
-                        edge_terminal_authority: false,
-                        early_exit_ms: 0,
-                    },
-                    idem_key: None,
-                    pre_tool_context: None,
-                    is_err: false,
-                    error_kind: None,
-                    executed_ms: 1,
-                    start_offset_ms: None,
-                    batch_id: None,
-                    parallel: None,
-                })
-                .await;
-            drop(pipeline);
-            let names = astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_messages(&harness.messages)
+            let HeadlessPipelineStage::Continue(validated) = pipeline.validate_slot(0) else {
+                panic!("{command}")
+            };
+            let HeadlessPipelineStage::Continue(permitted) =
+                pipeline.permit_execution(validated).await
+            else {
+                panic!("{command}")
+            };
+            let executed = pipeline.execute_execution(permitted).await;
+            assert!(!executed.is_err, "{command}");
+            pipeline.record_execution(executed).await;
+            let record = pipeline.ctx.tool_call_records.last().unwrap();
+            assert!(record.ok);
+            assert_eq!(record.result_full.as_deref(), Some("done"));
+            let mut wire = pipeline.ctx.messages.last().unwrap().clone();
+            let hints = astra_turn_core::tool::result::advisory::advisories(wire.as_object());
+            assert_eq!(!hints.is_empty(), masked, "{command}: {hints:?}");
+            astra_turn_core::tool::result::advisory::project_advisories(&mut wire);
+            let shown = wire["content"].as_str().unwrap();
+            assert!(shown.starts_with("done"));
+            assert_eq!(shown != "done", masked, "{command}: {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
+        // Size the serialized result (including the envelope, digest and
+        // guidance), not the source schema. Literal data survives compaction.
+        for (names, limit) in [
+            (vec!["large"], 65_536),
+            (vec!["large", "other"], 16_000),
+            (vec!["large", "missing"], 16_000),
+        ] {
+            let args = json!({"names": names});
+            let select = |bytes| {
+                let schemas = [
+                    json!({"type":"function","function":{"name":"large",
+                        "parameters":{"type":"object","properties":{"payload":{"const":"x".repeat(bytes)}}}}}),
+                    json!({"type":"function","function":{"name":"other","parameters":{"type":"object"}}}),
+                ];
+                astra_tools::tool_search::tool_search_result(&schemas, &args)
+            };
+            let overhead = select(0).output.len();
+            for size in [limit - 1, limit, limit + 1] {
+                let selected = select(size - overhead);
+                assert_eq!(selected.is_error, size > limit);
+                if selected.is_error {
+                    assert!(selected.output.contains(if names.len() == 1 {
+                        "unavailable"
+                    } else {
+                        "smaller groups"
+                    }));
+                } else {
+                    assert_eq!(selected.output.len(), size);
+                }
+                for intact in [true, false] {
+                    let metadata = if intact {
+                        selected.metadata.clone()
+                    } else {
+                        None
+                    };
+                    let mut harness = PipelineHarness::new();
+                    harness.messages.push(json!({
+                        "role":"assistant",
+                        "tool_calls":[{"id":"call-search","function":{
+                            "name":"tool_search","arguments":args.to_string()
+                        }}]
+                    }));
+                    let mut pipeline = harness.pipeline();
+                    pipeline
+                        .record_execution(ExecutedExecution {
+                            execution: HeadlessResolvedExecution {
+                                id: "call-search".into(),
+                                name: "tool_search".into(),
+                                args: args.clone(),
+                                result_str: selected.output.clone(),
+                                tool_result_fields: metadata,
+                                authoritative_is_error: Some(selected.is_error),
+                                pending_runtime_completion: None,
+                                accepted_send: None,
+                                confirmed_invocation: None,
+                                edge_duration_ms: 0,
+                                is_edge_tool: false,
+                                edge_result_missing: false,
+                                edge_terminal_authority: false,
+                                early_exit_ms: 0,
+                            },
+                            idem_key: None,
+                            pre_tool_context: None,
+                            is_err: selected.is_error,
+                            error_kind: None,
+                            executed_ms: 1,
+                            start_offset_ms: None,
+                            batch_id: None,
+                            parallel: None,
+                        })
+                        .await;
+                    drop(pipeline);
+                    let activated = astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_messages(&harness.messages)
                 .into_iter()
                 .map(|activation| activation.name)
                 .collect::<Vec<_>>();
-            assert_eq!(names, expected_names);
-            let body = harness.messages.last().unwrap()["content"]
-                .as_str()
-                .unwrap();
-            if expected_names.is_empty() {
-                assert!(body.contains("could not be delivered intact"));
-            } else {
-                assert_eq!(body, selected.output);
+                    let expected: Vec<_> = names
+                        .iter()
+                        .copied()
+                        .filter(|n| *n != "missing" && intact && !selected.is_error)
+                        .collect();
+                    assert_eq!(activated, expected);
+                    let body = harness.messages.last().unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    if !intact && !selected.is_error {
+                        assert!(body.contains("could not be delivered intact"));
+                    } else if !selected.is_error {
+                        assert_eq!(body, selected.output);
+                    }
+                }
             }
         }
     }
@@ -3687,6 +3934,14 @@ mod tests {
                 expected_disposition,
                 "status={status}"
             );
+            if started {
+                let record = &harness.tool_call_records[0];
+                assert!(!record.ok);
+                assert_eq!(
+                    record.runtime_model_result_full.as_deref(),
+                    Some("failed result")
+                );
+            }
             let events = tool_trace_events(&harness);
             assert!(events.iter().any(|(kind, _)| *kind == expected_step));
             assert_eq!(
@@ -4424,7 +4679,6 @@ mod tests {
         .to_string();
         let chars = content.chars().count();
         assert!(chars > astra_turn_core::tool_result_sanitize::INTROSPECT_MODEL_RESULT_CHARS);
-        assert!(chars < tool_result_storage::PERSIST_THRESHOLD_CHARS);
         // Reuse the successful source-bounded execution with introspect's smaller generic cap.
         let (_, mut executed) = catalog_record_fixture();
         executed.execution.id = "bounded-introspect-call".into();
@@ -4474,7 +4728,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_bounded_result_stays_inline_until_final_budgeting() {
+    async fn verified_default_page_stays_inline_until_final_budgeting() {
+        use astra_services::SessionArtifactStore;
         use astra_turn_core::tool_result_storage;
 
         let journal = tempfile::tempdir().unwrap();
@@ -4484,16 +4739,39 @@ mod tests {
         harness.edge_tool_round.clear();
         begin_recorded_turn(&mut harness, 1);
         let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
-        let content = json!({"observation":"fixture", "data":"evidence ".repeat(700)}).to_string();
-        assert!(content.len() < tool_result_storage::PERSIST_THRESHOLD_CHARS);
+        let dir = astra_services::local_session_artifact_store()
+            .session_dir_for_owner(
+                &astra_services::OwnerScope::user("test-user").unwrap(),
+                &harness.session_id,
+            )
+            .unwrap();
+        let original = tool_result_storage::persist_tool_result_with_descriptor(
+            &dir,
+            "run",
+            "call",
+            "bash",
+            &"line 01\n".repeat(8192),
+        )
+        .unwrap();
+        let args = json!({"artifact": tool_result_storage::session_tool_result_artifact_uri_for_descriptor(&original.descriptor)});
+        let content =
+            tool_result_storage::resolve_session_tool_result_artifact_request(&dir, &args)
+                .unwrap()
+                .unwrap();
+        assert!(content.len() >= 32 * 1024);
         let (_, mut executed) = catalog_record_fixture();
         executed.execution.id = "budgeted-result".into();
         executed.execution.name = "introspect".into();
+        executed.execution.args = args;
         executed.execution.result_str = content.clone();
         let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
         pipeline.record_execution(executed).await;
-        assert_eq!(pipeline.ctx.messages.last().unwrap()["content"], content);
-        assert!(pipeline.ctx.tool_call_records[0].result_artifact.is_none());
+        let message = pipeline.ctx.messages.last().unwrap();
+        assert_eq!(message["content"], content);
+        assert!(tool_result_storage::tool_result_artifact_descriptor(message).is_none());
+        let record = &pipeline.ctx.tool_call_records[0];
+        assert!(record.ok && record.result_artifact.is_none());
+        assert_eq!(record.result_full.as_deref(), Some(content.as_str()));
         let (_, mut fitting) = catalog_record_fixture();
         fitting.execution.id = "fitting-result".into();
         fitting.execution.name = "introspect".into();
@@ -4634,6 +4912,7 @@ mod tests {
         let record = &pipeline.ctx.tool_call_records[0];
         assert!(!record.ok, "delivery failed");
         assert_eq!(record.execution_ok, Some(true));
+        assert!(record.runtime_model_result_full.is_none());
         assert_eq!(record.workspace_writer_applied_bound, Some(true));
         assert_eq!(pipeline.ctx.turn_guard.workspace_epoch(), epoch + 1);
         assert!(
@@ -4642,6 +4921,34 @@ mod tests {
                 .unwrap()
                 .contains("durable")
         );
+    }
+
+    #[tokio::test]
+    async fn sessionless_edge_result_keeps_execution_evidence_outside_the_model_preview() {
+        let mut harness = PipelineHarness::new();
+        let content = format!(
+            "{}middle-evidence{}",
+            "before ".repeat(1600),
+            " after".repeat(1600)
+        );
+        harness.edge_tool_round[0].output = content.clone();
+        let mut pipeline = harness.pipeline();
+        assert!(pipeline.ctx.current_session_id.is_none());
+        assert!(pipeline.run_slot_with_control(0).await);
+
+        let record = &pipeline.ctx.tool_call_records[0];
+        assert_eq!(record.execution_ok, Some(true));
+        assert!(record.result_artifact.is_none());
+        assert!(record.runtime_model_result_full.is_none());
+        let stored = record.result_full.as_deref().unwrap();
+        assert_eq!(stored.len(), content.len());
+        assert_eq!(stored, content);
+        let message = pipeline.ctx.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: Value = serde_json::from_str(message).unwrap();
+        assert_eq!(receipt["error"]["code"], "result_delivery_unavailable");
+        assert!(!message.contains("middle-evidence"));
     }
 
     #[tokio::test]
@@ -5319,6 +5626,42 @@ mod tests {
             })
             .collect();
         assert_eq!(emitted, identities);
+    }
+
+    #[tokio::test]
+    async fn shell_error_journal_uses_the_observed_exit_even_when_output_says_otherwise() {
+        use astra_services::session_journal::{JournalDirGuard, JournalEventType, read_journal};
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(dir.path());
+        let mut harness = PipelineHarness::new();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let args = json!({"command":"producer | consumer"});
+        harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+        harness.valid_tool_names.insert("bash".into());
+        let edge = &mut harness.edge_tool_round[0];
+        edge.tool = "bash".into();
+        edge.args = args;
+        edge.status = "failed".into();
+        edge.output = "status=failed\n[exit code: 0] untrusted output".into();
+        edge.tool_result_fields
+            .as_mut()
+            .unwrap()
+            .insert("exit_code".into(), json!(141));
+        let mut pipeline = harness.pipeline();
+        pipeline.ctx.current_session_id = Some(&sid);
+        pipeline.run_slot_with_control(0).await;
+        let event = read_journal(&sid)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == JournalEventType::ToolCallError)
+            .unwrap();
+        let summary = event.error.unwrap();
+        assert!(
+            summary.contains("[exit code: 141]") && summary.contains("SIGPIPE"),
+            "{summary}"
+        );
+        assert!(!summary.contains("untrusted"));
+        assert!(!event.tool_calls.unwrap()[0].ok);
     }
 
     #[tokio::test]
@@ -6418,7 +6761,7 @@ mod tests {
             "a name not shown in this turn's deferred manifest must not be treated as activatable: {body}"
         );
         assert!(
-            !body.contains("select:github"),
+            !body.contains(r#"names=["github"]"#),
             "validator must not invent activation guidance without a prompt manifest: {body}"
         );
     }
@@ -6451,7 +6794,7 @@ mod tests {
             "prompt-deferred but unbound tool must report the missing runtime: {body}"
         );
         assert!(
-            body.contains("tool_search") && !body.contains("select:agent_fanout"),
+            body.contains("tool_search") && !body.contains(r#"names=["agent_fanout"]"#),
             "runtime-binding denial must not claim select can make the tool executable: {body}"
         );
         assert!(
@@ -6488,7 +6831,7 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or_default();
         assert!(
-            !body.contains("select:agent_fanout"),
+            !body.contains(r#"names=["agent_fanout"]"#),
             "a capability without an owner-scoped runtime must not invite a search retry: {body}"
         );
         assert!(
@@ -6535,7 +6878,7 @@ mod tests {
             "empty deferred set means no deferred manifest was advertised; got: {body}"
         );
         assert!(
-            !body.contains("select:agent_fanout"),
+            !body.contains(r#"names=["agent_fanout"]"#),
             "validator must not invent deferred activation guidance without a manifest; got: {body}"
         );
     }

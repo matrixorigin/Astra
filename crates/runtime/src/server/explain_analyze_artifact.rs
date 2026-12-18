@@ -1355,7 +1355,8 @@ fn render_exact_run_projection(
     max_bytes: usize,
 ) -> Result<String, String> {
     let run = &observation.run;
-    let (events, omitted_events) = bounded_exact_run_events(observation)?;
+    let (events, omitted_events, observed_issues) =
+        bounded_exact_run_events(observation, max_bytes)?;
 
     let projection = json!({
         "schema_version": 1,
@@ -1388,7 +1389,8 @@ fn render_exact_run_projection(
         "omitted_event_count": omitted_events,
         "observed_event_count": run.events.len(),
         "total_event_count": observation.total_event_count,
-        "note": "This is the exact bounded durable run projection. A full Explain Analyze artifact is only created when the run requests Explain.",
+        "tool_event_coverage": {"observed": observed_issues, "retained": tool_issue_counts(&events)},
+        "note": "Bounded event counts, not unique calls or full-run totals. Ledger unresolved tracks missing terminals, not failures. Tool success does not verify the observed process or user goal. Missing evidence is unknown.",
     });
 
     let format_json = args
@@ -1408,30 +1410,132 @@ fn render_exact_run_projection(
     Ok(format!("{prefix}{body}{suffix}"))
 }
 
+// Only a successful task_output receipt can describe another process. Never
+// interpret arbitrary tool output, a log line, or a truncated preview as one.
+fn observed_shell_task(receipt: &Value) -> Option<Value> {
+    if receipt["tool"] != "task_output"
+        || receipt["success"] != true
+        || receipt["result_truncated"] == true
+    {
+        return None;
+    }
+    let decoded: Value;
+    let task = match &receipt["result"] {
+        Value::String(text) => {
+            decoded = serde_json::from_str(text).ok()?;
+            &decoded
+        }
+        task => task,
+    };
+    let task_id = task["task_id"].as_str()?.trim();
+    if task["ok"] != true || task["kind"] != "shell" || task_id.is_empty() || task_id.len() > 256 {
+        return None;
+    }
+    let terminal = task["terminal"].as_bool()?;
+    let status = astra_core::work_unit::WorkUnitStatus::parse(task["status"].as_str()?)?;
+    if status.is_terminal() != terminal {
+        return None;
+    }
+    let mut observed = json!({"task_id": task_id, "status": status.as_str(), "terminal": terminal});
+    if terminal {
+        let execution = &task["execution"];
+        if astra_tools::execution_outcome::outcome_is_unknown(execution.as_object()) {
+            observed["execution_fact"] = "unknown".into();
+        } else if let Some(code) = execution["exit_code"].as_i64() {
+            observed["exit_code"] = code.into();
+        }
+    }
+    Some(observed)
+}
+
+fn tool_issue_key(event: &Value) -> Option<&str> {
+    if event["type"] != "tool_call_end" {
+        return None;
+    }
+    match event["call_outcome"].as_str()? {
+        kind @ ("failed" | "rejected" | "unknown") => Some(kind),
+        "succeeded" if event["observed_task"]["status"] == "failed" => Some("observed_task_failed"),
+        "succeeded" if event["observed_task"]["status"] == "unavailable" => {
+            Some("observed_task_unavailable")
+        }
+        _ => None,
+    }
+}
+
+fn tool_issue_counts(events: &[Value]) -> Value {
+    let mut counts = json!({
+        "failed": 0, "rejected": 0, "unknown": 0,
+        "observed_task_failed": 0, "observed_task_unavailable": 0,
+    });
+    for key in events.iter().filter_map(tool_issue_key) {
+        counts[key] = (counts[key].as_u64().unwrap_or_default() + 1).into();
+    }
+    counts
+}
+
 fn exact_run_event_priority(event: &Value) -> u8 {
-    match astra_services::runs::extract_event_type(event).as_str() {
+    match event["type"].as_str().unwrap_or_default() {
         "run_finished" | "run_error" | "run_cancelled" | "run_interrupted" | "run_paused"
-        | "run_waiting" | "turn_complete" | "turn_done" => 2,
-        "run_created" | "run_started" | "tool_call_start" | "tool_result" | "tool_call_end" => 1,
+        | "run_waiting" | "turn_complete" | "turn_done" => 5,
+        "tool_call_end" if tool_issue_key(event).is_some() => 4,
+        "tool_call_end"
+            if event["observed_task"]["terminal"] == true
+                || event["after_same_tool_issue"] == true =>
+        {
+            3
+        }
+        "tool_call_end" => 2,
+        "run_created" | "run_started" | "tool_call_start" => 1,
         _ => 0,
     }
 }
 
 fn bounded_exact_run_events(
     observation: &astra_services::runs::DurableRunObservation,
-) -> Result<(Vec<Value>, u64), String> {
+    max_bytes: usize,
+) -> Result<(Vec<Value>, u64, Value), String> {
     const MAX_EVENTS: usize = 256;
     const MAX_EVENT_BYTES: usize = 48 * 1024;
     // One deliverable must not consume the whole execution-evidence budget.
     const MAX_SINGLE_EVENT_BYTES: usize = MAX_EVENT_BYTES / 4;
 
-    let projected = observation
+    let mut projected = observation
         .run
         .events
         .iter()
         .map(project_exact_run_observation_event)
         .filter(|event| !event.is_null())
         .collect::<Vec<_>>();
+    // Preserve the next success as context, not proof of a retry or resolution:
+    // a different operation can use the same tool.
+    let under_pressure =
+        !astra_turn_types::json_serialized_fits(&projected, max_bytes.min(MAX_EVENT_BYTES) as u64)
+            .map_err(|error| format!("measure exact run event projection: {error}"))?;
+    let mut tools_with_issues = std::collections::HashSet::new();
+    for event in &mut projected {
+        if event["type"] != "tool_call_end" {
+            continue;
+        }
+        if let Some(tool) = event["tool"].as_str().filter(|name| !name.is_empty()) {
+            if tool_issue_key(event).is_some() {
+                tools_with_issues.insert(tool.to_owned());
+            } else if event["call_outcome"] == "succeeded" && tools_with_issues.remove(tool) {
+                event["after_same_tool_issue"] = true.into();
+            }
+        }
+        if under_pressure {
+            // Diagnostic windows need call identities and causes before routing
+            // payloads or logs. Only shorten the already client-safe result.
+            if let Some(receipt) = event.as_object_mut() {
+                receipt.remove("executor");
+                receipt.remove("workspace");
+            }
+            if let Some(text) = event["result"].as_str().filter(|text| text.len() > 384) {
+                event["result"] = text[..text.floor_char_boundary(384)].into();
+                event["result_truncated"] = true.into();
+            }
+        }
+    }
     let observed = projected.len();
     // Allocate the bounded evidence budget to final lifecycle events first,
     // then the newest ordinary events. The final list is sorted again so the
@@ -1467,7 +1571,7 @@ fn bounded_exact_run_events(
     let omitted = observation
         .total_event_count
         .saturating_sub(events.len() as u64);
-    Ok((events, omitted))
+    Ok((events, omitted, tool_issue_counts(&projected)))
 }
 
 fn project_exact_run_observation_event(event: &Value) -> Value {
@@ -1488,10 +1592,44 @@ fn project_exact_run_observation_event(event: &Value) -> Value {
             "tool": projected["tool"],
         }),
         Some("tool_call_end") => {
-            let mut receipt = projected.as_object().unwrap().clone();
+            let outcome = if projected.get("executed") == Some(&Value::Null)
+                || matches!(
+                    projected["status"].as_str(),
+                    Some("unknown" | "delivery_unknown")
+                ) {
+                Some("unknown")
+            } else if projected["status"] == "skipped"
+                || matches!(
+                    projected["disposition"].as_str(),
+                    Some("suppressed" | "deferred")
+                )
+            {
+                Some("skipped")
+            } else if projected["disposition"] == "rejected"
+                || projected["status"] == "rejected"
+                || (projected["executed"] == false && projected["success"] == false)
+            {
+                Some("rejected")
+            } else if projected["success"] == false || projected["status"] == "failed" {
+                Some("failed")
+            } else if projected["success"] == true {
+                Some("succeeded")
+            } else {
+                None
+            };
+            let task = observed_shell_task(&projected);
+            let Value::Object(mut receipt) = projected else {
+                unreachable!()
+            };
             receipt.remove("arguments");
             receipt.remove("args");
             receipt.insert("arguments_omitted".into(), Value::Bool(true));
+            if let Some(outcome) = outcome {
+                receipt.insert("call_outcome".into(), outcome.into());
+            }
+            if let Some(task) = task {
+                receipt.insert("observed_task".into(), task);
+            }
             return Value::Object(receipt);
         }
         _ => return projected,
@@ -1547,7 +1685,11 @@ fn render_bounded_exact_run_json(
             .min_by_key(|(_, event)| exact_run_event_priority(event))
             .map(|(index, _)| index)
             .unwrap_or(0);
-        events.remove(remove_at);
+        let removed = events.remove(remove_at);
+        if let Some(key) = tool_issue_key(&removed) {
+            let count = &mut projection["tool_event_coverage"]["retained"][key];
+            *count = count.as_u64().unwrap_or_default().saturating_sub(1).into();
+        }
         projection["omitted_event_count"] = projection["omitted_event_count"]
             .as_u64()
             .unwrap_or_default()
@@ -2347,6 +2489,124 @@ pub(crate) mod tests {
                 assert!(denied.is_error, "{denied:?}");
             }
         }
+    }
+
+    #[test]
+    fn exact_run_skipped_siblings_are_not_rejections() {
+        for disposition in ["suppressed", "deferred"] {
+            let event = project_exact_run_observation_event(&json!({
+                "type":"tool_call_end", "call_id":"sibling", "tool":"read_file",
+                "status":"skipped", "success":false, "executed":false,
+                "disposition":disposition, "terminal_event_type":format!("tool_call_{disposition}")
+            }));
+            assert_eq!(event["call_outcome"], "skipped");
+            assert_eq!(tool_issue_key(&event), None);
+        }
+    }
+
+    #[test]
+    fn exact_run_budget_keeps_call_failures_separate_from_observed_task_failures() {
+        let mut run = crate::orchestration::spawner::tests::durable_run("run", 0, "completed");
+        let shell = |status: &str, terminal: bool| {
+            json!({
+                "ok": true, "kind": "shell", "task_id": "job", "terminal": terminal,
+                "status": status, "output": "log".repeat(400),
+                "execution": terminal.then(|| json!({"execution_fact":"executed", "exit_code":100})),
+            })
+            .to_string()
+        };
+        run.events = vec![
+            json!({"event_type":"tool_result", "data":{
+                "name":"str_replace", "tool_call_id":"edit", "success":false, "executed":false,
+                "output":format!("ambiguous match: {}", "界".repeat(400)),
+            }}),
+            json!({"type":"tool_call_end", "tool":"bash", "call_id":"build", "success":false,
+                "executed":true, "result":"nonzero exit", "arguments":{"command":"not-for-display"}}),
+            json!({"type":"tool_call_end", "tool":"bash", "call_id":"lost", "success":false,
+                "executed":null, "result":"connection lost"}),
+            json!({"type":"tool_call_end", "tool":"task_output", "call_id":"wait", "success":true,
+                "result":shell("running", false)}),
+            json!({"type":"tool_call_end", "tool":"task_output", "call_id":"read", "success":true,
+                "result":shell("failed", true)}),
+            json!({"type":"tool_call_end", "tool":"bash", "call_id":"recheck", "success":true,
+                "result":"passed"}),
+        ];
+        run.events.extend((0..210).map(|index| {
+            json!({
+                "type":"tool_call_end", "tool":"read_file", "call_id":format!("noise-{index}"),
+                "result":shell("failed", true), "success":true,
+            })
+        }));
+        run.events
+            .push(json!({"type":"run_finished", "status":"completed"}));
+        let mut observation = astra_services::runs::DurableRunObservation {
+            run,
+            total_event_count: 300,
+        };
+        let render = |observation: &astra_services::runs::DurableRunObservation| {
+            let encoded = render_exact_run_projection(
+                observation,
+                &json!({"format":"json"}),
+                DEFAULT_WINDOW_BYTES,
+            )
+            .unwrap();
+            assert!(encoded.len() <= DEFAULT_WINDOW_BYTES);
+            assert!(!encoded.contains("not-for-display"));
+            serde_json::from_str::<Value>(&encoded).unwrap()
+        };
+        let result = render(&observation);
+        let events = result["events"].as_array().unwrap();
+        assert_eq!(
+            events.len() as u64 + result["omitted_event_count"].as_u64().unwrap(),
+            300
+        );
+        assert_eq!(events.last().unwrap()["type"], "run_finished");
+        assert_eq!(events[0]["call_id"], "edit");
+        assert!(
+            events[0]["result"]
+                .as_str()
+                .unwrap()
+                .starts_with("ambiguous match")
+        );
+        assert_eq!(events[0]["result_truncated"], true);
+        assert_eq!(events[1]["call_id"], "build");
+        assert_eq!(events[2]["call_outcome"], "unknown");
+        let read = events
+            .iter()
+            .find(|event| event["call_id"] == "read")
+            .unwrap();
+        assert_eq!(read["call_outcome"], "succeeded");
+        assert_eq!(read["observed_task"]["status"], "failed");
+        assert_eq!(read["observed_task"]["exit_code"], 100);
+        let unknown = observed_shell_task(&json!({
+            "tool":"task_output", "success":true, "result":{
+                "ok":true, "kind":"shell", "task_id":"job", "terminal":true, "status":"failed",
+                "execution":{"execution_fact":"unknown", "exit_code":100}
+            }
+        }))
+        .unwrap();
+        assert_eq!(unknown["execution_fact"], "unknown");
+        assert!(unknown.get("exit_code").is_none());
+        assert!(events.iter().any(|event| event["call_id"] == "recheck"));
+        let coverage = &result["tool_event_coverage"];
+        assert_eq!(
+            coverage["observed"],
+            json!({"failed":1,"rejected":1,"unknown":1,
+            "observed_task_failed":1,"observed_task_unavailable":0})
+        );
+        assert_eq!(coverage["retained"], coverage["observed"]);
+
+        for event in &mut observation.run.events {
+            if event["tool"] == "read_file" {
+                event["success"] = false.into();
+            }
+        }
+        let reduced = render(&observation);
+        let coverage = &reduced["tool_event_coverage"];
+        assert_eq!(coverage["observed"]["failed"], 211);
+        let retained = reduced["events"].as_array().unwrap();
+        assert_eq!(coverage["retained"], tool_issue_counts(retained));
+        assert!(coverage["retained"]["failed"].as_u64().unwrap() < 211);
     }
 
     #[tokio::test]

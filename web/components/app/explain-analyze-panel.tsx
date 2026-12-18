@@ -152,8 +152,8 @@ export function ExplainAnalyzePanel({
       }),
     );
   }, [clockPulse, latestElapsedByClockDomain, closedClockDomains]);
-  const reportedAttempts = completedAttempts.filter((node) => node.usage !== undefined);
-  const lanes = summarizeTokenLanes(observedAttempts);
+  const reportedAttempts = completedAttempts.filter((node) => node.usage && node.usage.basis !== "runtime_estimated");
+  const lanes = summarizeTokenLanes(reportedAttempts, observedAttempts.length);
   const hasConflict = graph.conflictedNodeIds.length > 0;
   const hasGap = degraded || hasConflict || graph.integrity === "unknown";
   const terminalTurn = [...turnNodes].reverse().find((node) => node.terminalObserved);
@@ -1115,7 +1115,7 @@ function groupByClockDomain(nodes: readonly ExplainAnalyzeNodeV1[]) {
   return [...groups.entries()];
 }
 
-function summarizeTokenLanes(nodes: readonly ExplainAnalyzeNodeV1[]) {
+function summarizeTokenLanes(nodes: readonly ExplainAnalyzeNodeV1[], observed: number) {
   return TOKEN_LANES.map(([label, key]) => {
     const values = nodes.map((node) => node.usage?.[key]);
     const total = values.reduce<number>((sum, lane) => sum + (lane ?? 0), 0);
@@ -1123,7 +1123,7 @@ function summarizeTokenLanes(nodes: readonly ExplainAnalyzeNodeV1[]) {
     const value = reported > 0
       ? Number.isSafeInteger(total) ? total.toLocaleString() : "Exceeds precise range"
       : null;
-    return { label, value, reported, observed: nodes.length };
+    return { label, value, reported, observed };
   });
 }
 

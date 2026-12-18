@@ -130,7 +130,7 @@ fn sanitize_then_compress_for_500k_payload_fits_max() {
             "read_file",
             astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
         ),
-        ("bash", MAX_TOOL_RESULT_CHARS),
+        ("grep", MAX_TOOL_RESULT_CHARS),
     ] {
         let sanitized = tool_result_content_for_model(tool, &raw);
         assert!(
@@ -139,6 +139,26 @@ fn sanitize_then_compress_for_500k_payload_fits_max() {
         );
         let compressed = compress_with_default_budget(tool, &sanitized);
         assert!(compressed.chars().count() <= sanitized.chars().count());
+    }
+}
+
+#[test]
+fn shell_projection_preserves_fitting_output_and_bounds_utf8_in_bytes() {
+    use astra_core::runtime_limits::SHELL_INLINE_BYTES;
+
+    let exact = "🦀".repeat(SHELL_INLINE_BYTES / 4);
+    for tool in ["bash", "powershell"] {
+        assert_eq!(tool_result_content_for_model(tool, &exact), exact);
+        for body in ["A".repeat(500_000), "测".repeat(16_000)] {
+            let output = tool_result_content_for_model(tool, &format!("HEAD{body}TAIL"));
+            assert!(
+                output.len() <= SHELL_INLINE_BYTES,
+                "{tool} exceeded byte budget"
+            );
+            assert!(output.starts_with("HEAD") && output.ends_with("TAIL"));
+            assert!(output.contains("[output truncated]"));
+            assert_eq!(tool_result_content_for_model(tool, &output), output);
+        }
     }
 }
 

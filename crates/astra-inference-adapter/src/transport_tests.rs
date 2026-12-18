@@ -400,6 +400,82 @@ async fn preflight_cancel_and_expiry_open_no_request() {
 }
 
 #[tokio::test]
+async fn typed_stream_checks_effective_event_name_before_runner_delivery() {
+    let tool = json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","id":"item"}});
+    let completed = json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}});
+    for (fields, event, expected) in [
+        (
+            "event: response.reasoning_summary_text.delta",
+            &tool,
+            ExecutionStatus::Protocol,
+        ),
+        (
+            "event: response.output_item.added",
+            &tool,
+            ExecutionStatus::Complete,
+        ),
+        (
+            "event: response.completed\nevent: response.completed",
+            &completed,
+            ExecutionStatus::Complete,
+        ),
+        (
+            "event: other\r\nevent:response.completed",
+            &completed,
+            ExecutionStatus::Complete,
+        ),
+        (
+            "event: response.completed\nevent: other",
+            &completed,
+            ExecutionStatus::Protocol,
+        ),
+        ("event: other\nevent", &completed, ExecutionStatus::Complete),
+        ("event: message", &completed, ExecutionStatus::Complete),
+        (
+            "event: message\nevent: other",
+            &completed,
+            ExecutionStatus::Protocol,
+        ),
+    ] {
+        let body = format!("{fields}\ndata: {event}\n\n");
+        let provider = Provider::start(Router::new().route(
+            "/",
+            post(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        ))
+        .await;
+        let transport = transport();
+        let (events, mut receiver) = mpsc::channel(4);
+        let terminal = transport
+            .execute(
+                request(&transport, &provider.endpoint),
+                ResponseMode::SseUntil(astra_core::model_wire::responses::is_terminal_event),
+                ExecutionLimits::default(),
+                Instant::now() + Duration::from_secs(5),
+                &CancellationToken::new(),
+                &events,
+            )
+            .await;
+        assert_eq!(terminal.status, expected);
+        assert!(terminal.provider_bytes > 0);
+        if expected == ExecutionStatus::Complete {
+            assert!(
+                matches!(receiver.try_recv(), Ok(ProviderEvent::Json(value)) if &value == event)
+            );
+            if event == &tool {
+                assert!(matches!(receiver.try_recv(), Ok(ProviderEvent::Eof)));
+            }
+            assert!(receiver.try_recv().is_err());
+        } else {
+            assert_eq!(terminal.events_delivered, 0);
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_tail_and_total_limit_keep_prior_events() {
     for (body, limits, expected) in [
         (

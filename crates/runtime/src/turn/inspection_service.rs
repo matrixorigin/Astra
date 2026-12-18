@@ -146,9 +146,9 @@ pub fn local_reflect_from_snapshot(
                 ));
                 if let Some(eligible) = prompt_cache_stable_prefix_tokens(snapshot) {
                     lines.push(format!(
-                        "prompt_cache_stable_prefix_tokens={} read_over_stable_prefix={:.2}",
+                        "prompt_cache_stable_prefix_tokens={} read_over_stable_prefix={} (last request vs estimated prefix)",
                         eligible,
-                        frame.cache_read_vs_eligible_ratio().unwrap_or_default(),
+                        frame.cache_read_vs_eligible_ratio().map_or_else(|| "unknown".into(), |ratio| format!("{ratio:.2}")),
                     ));
                 }
                 if let Some(usage) = frame.run_usage {
@@ -412,6 +412,21 @@ mod tests {
         assert!(summary.contains("execution_topology: server_only"));
         assert!(summary.contains("test_alert"));
         assert!(summary.contains("circuit_breaker: monitoring"));
+    }
+
+    #[test]
+    fn absent_request_usage_is_not_a_zero_prefix_ratio() {
+        let mut frame = sample_frame(3, 3, 7);
+        frame.request_usage = None;
+        let snapshot = IntrospectSnapshot {
+            runtime_feedback: Some(frame),
+            ..Default::default()
+        };
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session, 20);
+        assert!(
+            summary.contains("read_over_stable_prefix=unknown"),
+            "{summary}"
+        );
     }
 
     #[test]

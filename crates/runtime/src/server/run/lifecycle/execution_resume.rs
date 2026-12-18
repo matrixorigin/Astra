@@ -575,6 +575,18 @@ impl AgenticRunLifecycleService {
                 &constraints,
             )
             .await?;
+        runtime
+            .bind_server_skill_references(
+                self.skill_service.as_ref(),
+                &run.user_id,
+                &constraints,
+                handoff
+                    .client_pipeline_skills
+                    .iter()
+                    .filter(|entry| entry.owner == astra_turn_types::SkillExecutionOwner::Server)
+                    .map(|entry| entry.name.as_str()),
+            )
+            .await;
         // Reuse the original authenticated checkpoint facts, never model-visible
         // schemas. Existing dispatch admission rechecks the live registration.
         runtime.bind_edge_discovery(handoff.authenticated_edge_discovery.clone())?;
@@ -758,6 +770,10 @@ impl AgenticRunLifecycleService {
             .await
             .map_err(invalid_resume)?;
         let runtime_context = ServerSpawnRuntimeContext {
+            permission_context: state
+                .permission_context
+                .clone()
+                .ok_or_else(|| invalid_resume("resumed run has no permission context"))?,
             tool_executor: Arc::new(Default::default()),
             model_catalog_reader: catalog,
             parent_run_id: run.run_id.clone(),
@@ -776,6 +792,7 @@ impl AgenticRunLifecycleService {
             admitted_model_execution: Some(execution),
             interaction_mode,
             edge_tools: Arc::new(handoff.edge_provider_tool_schemas.clone()),
+            mcp_bundle: runtime.mcp_bundle.clone(),
             request_constraints: constraints.clone(),
             execution_contract: Some((
                 bindings.clone(),

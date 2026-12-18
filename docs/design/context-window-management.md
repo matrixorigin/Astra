@@ -23,9 +23,19 @@ provider. Request body byte limits remain independent.
 
 History reduction uses the same message token estimator as request preparation.
 Reserve the actual system, schema, framing and retrieved memory costs once.
-After a response, context pressure and the introspection budget use the last
-physical request's input, including cache reads and writes. Missing input usage
-falls back to the labeled wire estimate. The run total never measures occupancy.
+Automatic preparation uses the larger of the local estimate and the latest
+applicable physical request input (including cache reads and writes). A history
+rewrite invalidates that measurement for pressure, not for accounting. The run
+total never measures occupancy. A pressure warning marks an upward crossing
+of a warning or reduction threshold, not a reduction. Cache creation alone is
+not a cache break; the cache diagnostics owner compares request prefixes, not
+parent session turn numbers.
+
+For Responses auxiliary requests, prefer declared low effort, then explicitly
+supported suppression. Without an effort inventory, preserve the model default.
+This does not rewrite the user's reasoning choice. When a failed summary is
+followed by a reduction, the reduction notice includes a bounded reason, never
+the provider body. A history artifact is a recovery source, not a model summary.
 
 Request preparation can omit superseded controls without changing stored
 history. Its observations remain available in structured diagnostics. The CLI
@@ -434,8 +444,9 @@ their owners. A positive compression-trigger flag is evidence of a trigger,
 not a reconstruction of the rewrite. Session marker lists identify turns with
 recorded markers; they do not count all compactions or prove absence.
 
-For a known context-history handle, `introspect(artifact=…, find=…)` starts
-the bounded page at the first case-sensitive literal match in the public JSON
-transcript at or after the UTF-8 byte offset. The literal is limited to 256
-bytes. A miss applies only to that artifact. Follow the returned offset without
-`find` to continue reading. This uses the same authorized transcript as paging.
+For a known context-history or tool-result handle, `introspect(artifact=…, find=…)`
+starts a bounded page at the first case-sensitive literal match at or after the
+byte offset. The literal is limited to 256 UTF-8 bytes. Search uses the same
+authorized content as paging. Tool results are searched during digest verification.
+A miss applies only to that artifact. Continue with the returned offset and omit
+`find`. Explain artifacts support paging only.

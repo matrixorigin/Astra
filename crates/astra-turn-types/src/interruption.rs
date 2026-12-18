@@ -879,6 +879,37 @@ pub struct CompactionResumeContext {
     pub last_was_insufficient: bool,
 }
 
+/// The recovery block explains why replay stopped, separately from the
+/// provider's decision. Only use validated fields in public instructions.
+#[must_use]
+pub fn provider_policy_guidance(details: &serde_json::Value) -> Option<String> {
+    let message = astra_core::error_kind::ProviderStreamDiagnostic::from_value(
+        &details["provider_diagnostic"],
+    )?
+    .policy_message()?;
+    Some(format!(
+        "{message} Review the request or ask the provider to investigate before retrying."
+    ))
+}
+
+#[must_use]
+pub fn interruption_from_error(
+    error: &astra_core::ClassifiedError,
+) -> Option<(InterruptionKind, ResumeAction)> {
+    let (kind, action) = interruption_from_error_kind(error.kind)?;
+    if kind == InterruptionKind::ProviderFailure
+        && let Some(description) = error
+            .details_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .as_ref()
+            .and_then(provider_policy_guidance)
+    {
+        return Some((kind, ResumeAction::RequiresIntervention { description }));
+    }
+    Some((kind, action))
+}
+
 /// Map an [`ErrorKind`] to an [`InterruptionKind`] and [`ResumeAction`].
 #[must_use]
 pub fn interruption_from_error_kind(

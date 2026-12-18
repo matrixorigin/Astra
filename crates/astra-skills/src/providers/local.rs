@@ -4,7 +4,9 @@
 //! file. Agent Skills-compatible paths are discovered automatically.
 
 use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::RwLock;
 
 use crate::loader;
 use crate::manifest::{LoadedSkill, SkillManifest, SkillSourceKind};
@@ -14,6 +16,9 @@ use crate::traits::{SkillError, SkillProvider};
 pub struct LocalSkillProvider {
     /// Directories to scan for skills.
     search_paths: Vec<PathBuf>,
+    // Bind the selected manifest to its original root and file. Never turn
+    // model input into a path or scan other roots when a selected file moves.
+    files: RwLock<HashMap<String, (usize, PathBuf)>>,
 }
 
 impl LocalSkillProvider {
@@ -23,9 +28,7 @@ impl LocalSkillProvider {
     /// `.claude/skills/`) plus user-level HOME paths. Use this for standalone CLI
     /// execution, where project-local skills are part of the local workspace.
     pub fn standard() -> Self {
-        Self {
-            search_paths: loader::skill_search_paths(),
-        }
+        Self::with_paths(loader::skill_search_paths())
     }
 
     /// Create with walk-up search paths anchored at an explicit project root.
@@ -36,9 +39,7 @@ impl LocalSkillProvider {
     /// monorepo while the session workspace is a nested repository); anchoring
     /// at the explicit root keeps that workspace's project skills visible.
     pub fn with_project_root(project_root: &std::path::Path) -> Self {
-        Self {
-            search_paths: loader::skill_search_paths_from_root(project_root),
-        }
+        Self::with_paths(loader::skill_search_paths_from_root(project_root))
     }
 
     /// Create with only user-level HOME search paths.
@@ -48,17 +49,20 @@ impl LocalSkillProvider {
     /// a server launched from a repository cannot accidentally expose that
     /// repository's project-local skills to every web user.
     pub fn home_global() -> Self {
-        Self {
-            search_paths: loader::home_skill_search_paths(),
-        }
+        Self::with_paths(loader::home_skill_search_paths())
     }
 
     /// Create with custom search paths.
     pub fn with_paths(paths: Vec<PathBuf>) -> Self {
         Self {
             search_paths: paths,
+            files: RwLock::default(),
         }
     }
+}
+
+fn index_error<T>(_: std::sync::PoisonError<T>) -> SkillError {
+    SkillError::Internal("local skill index lock poisoned".into())
 }
 
 #[async_trait]
@@ -67,84 +71,73 @@ impl SkillProvider for LocalSkillProvider {
         SkillSourceKind::Local
     }
 
+    fn for_discovery(&self) -> Option<std::sync::Arc<dyn SkillProvider>> {
+        Some(std::sync::Arc::new(Self::with_paths(
+            self.search_paths.clone(),
+        )))
+    }
+
     async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError> {
         let mut manifests = Vec::new();
-        let mut seen_names = std::collections::HashSet::new();
-        let mut seen_paths = std::collections::HashSet::new();
+        let mut files = HashMap::new();
+        let mut seen_paths = HashSet::new();
 
-        for search_dir in &self.search_paths {
-            if !search_dir.exists() {
-                continue;
-            }
-
-            let found = loader::discover_skills_in_dir(search_dir);
-            for (name, skill_md_path) in found {
-                if seen_names.contains(&name) {
-                    continue; // Earlier paths have higher priority
-                }
-
-                // Resolve symlinks to prevent duplicate loading of the same
-                // physical skill directory via different symlink paths.
-                let canonical = skill_md_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| skill_md_path.clone());
+        for (index, root) in self.search_paths.iter().enumerate() {
+            let mut candidates = loader::discover_skills_in_dir(root);
+            candidates.sort_unstable();
+            for (_, path) in candidates {
+                // Different search roots may refer to the same physical file.
+                let Ok(canonical) = path.canonicalize() else {
+                    continue;
+                };
                 if !seen_paths.insert(canonical) {
                     continue;
                 }
-
-                match loader::load_skill_from_path_confined(&skill_md_path, search_dir) {
-                    Ok(loaded) => {
-                        seen_names.insert(name);
-                        manifests.push(loaded.manifest);
+                match loader::load_skill_from_path_confined(&path, root) {
+                    Ok(skill) => {
+                        let name = skill.manifest.name.to_ascii_lowercase();
+                        if let std::collections::hash_map::Entry::Vacant(slot) = files.entry(name) {
+                            slot.insert((index, path));
+                            manifests.push(skill.manifest);
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("  ⚠ Failed to parse {}: {}", skill_md_path.display(), e);
-                    }
+                    Err(e) => eprintln!("  ⚠ Failed to parse {}: {}", path.display(), e),
                 }
             }
         }
-
+        // Register aliases last so they cannot shadow canonical names.
+        for manifest in &manifests {
+            let file = files[&manifest.name.to_ascii_lowercase()].clone();
+            for alias in &manifest.aliases {
+                if !alias.trim().is_empty() {
+                    files
+                        .entry(alias.trim().to_ascii_lowercase())
+                        .or_insert_with(|| file.clone());
+                }
+            }
+        }
+        *self.files.write().map_err(index_error)? = files;
         Ok(manifests)
     }
 
     async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
-        for search_dir in &self.search_paths {
-            let skill_md = search_dir.join(name).join("SKILL.md");
-            if skill_md.exists() {
-                let mut loaded = loader::load_skill_from_path_confined(&skill_md, search_dir)?;
-                loaded.manifest.source = SkillSourceKind::Local;
-                return Ok(loaded);
-            }
+        // Direct provider callers may load before discovery. Registry loads
+        // already have an index and only open the chosen file.
+        if self.files.read().map_err(index_error)?.is_empty() {
+            self.discover().await?;
         }
-
-        // Directory name often uses snake_case (`review_changes`) while SKILL.md frontmatter
-        // uses kebab-case (`review-changes`). Direct path join misses; resolve by scanning.
-        for search_dir in &self.search_paths {
-            if !search_dir.exists() {
-                continue;
-            }
-            let found = loader::discover_skills_in_dir(search_dir);
-            for (_dir_name, skill_md_path) in found {
-                let mut loaded =
-                    match loader::load_skill_from_path_confined(&skill_md_path, search_dir) {
-                        Ok(l) => l,
-                        Err(_) => continue,
-                    };
-                if loaded.manifest.name == name || loaded.manifest.aliases.iter().any(|a| a == name)
-                {
-                    loaded.manifest.source = SkillSourceKind::Local;
-                    return Ok(loaded);
-                }
-            }
-        }
-
-        Err(SkillError::NotFound(format!(
-            "local skill not found: {name}"
-        )))
+        let (index, path) = self
+            .files
+            .read()
+            .map_err(index_error)?
+            .get(&name.trim().to_ascii_lowercase())
+            .cloned()
+            .ok_or_else(|| SkillError::NotFound(format!("local skill not found: {name}")))?;
+        loader::load_skill_from_path_confined(&path, &self.search_paths[index])
     }
 
     async fn refresh(&self) -> Result<(), SkillError> {
-        // Filesystem provider re-scans on next discover() call; nothing to cache-bust.
+        self.files.write().map_err(index_error)?.clear();
         Ok(())
     }
 }
@@ -234,7 +227,7 @@ mod tests {
         );
 
         let provider = LocalSkillProvider::with_paths(vec![dir.path().to_path_buf()]);
-        let loaded = provider.load("review-changes").await.unwrap();
+        let loaded = provider.load("REVIEW-CHANGES").await.unwrap();
         assert_eq!(loaded.manifest.name, "canonical");
     }
 
@@ -245,7 +238,7 @@ mod tests {
 
         create_test_skill(
             high.path(),
-            "shared",
+            "project_copy",
             "---\nname: shared\ndescription: High priority\n---\nHigh.",
         );
         create_test_skill(
@@ -262,6 +255,34 @@ mod tests {
         let manifests = provider.discover().await.unwrap();
         assert_eq!(manifests.len(), 1);
         assert_eq!(manifests[0].description, "High priority");
+        assert_eq!(
+            provider.load("shared").await.unwrap().instructions.trim(),
+            "High."
+        );
+    }
+
+    #[tokio::test]
+    async fn load_stays_bound_to_the_discovered_file_until_refresh() {
+        let dir = TempDir::new().unwrap();
+        for (folder, text) in [("shared", "Second"), ("first", "First")] {
+            create_test_skill(
+                dir.path(),
+                folder,
+                &format!("---\nname: shared\ndescription: {text}\n---\n{text}"),
+            );
+        }
+        let provider = LocalSkillProvider::with_paths(vec![dir.path().into()]);
+        let manifests = provider.discover().await.unwrap();
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(manifests[0].description, "First");
+        assert_eq!(provider.load("shared").await.unwrap().instructions, "First");
+        std::fs::remove_file(dir.path().join("first/SKILL.md")).unwrap();
+        assert!(provider.load("shared").await.is_err());
+        provider.refresh().await.unwrap();
+        assert_eq!(
+            provider.load("shared").await.unwrap().instructions,
+            "Second"
+        );
     }
 
     #[tokio::test]
@@ -320,7 +341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_changes_skill_exposes_fixed_fanout_for_parallel_reviews() {
+    async fn review_changes_skill_recommends_fixed_fanout_for_parallel_reviews() {
         let repo_skills = astra_core::test_paths::workspace_path(".agent/skills")
             .canonicalize()
             .expect("repo skills dir should resolve in workspace tests");
@@ -332,7 +353,7 @@ mod tests {
                 .allowed_tools
                 .iter()
                 .any(|tool| tool == "agent_fanout"),
-            "review-changes must expose fixed fanout without a discovery round"
+            "review-changes recommends the fixed fanout workflow"
         );
         assert!(
             !loaded
@@ -340,7 +361,7 @@ mod tests {
                 .allowed_tools
                 .iter()
                 .any(|tool| tool == "agent"),
-            "review-changes must not expose a competing per-agent lifecycle"
+            "review-changes should not recommend a competing per-agent lifecycle"
         );
     }
 

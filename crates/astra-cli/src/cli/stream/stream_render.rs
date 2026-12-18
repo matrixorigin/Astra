@@ -5857,6 +5857,12 @@ impl CliSseEdgeHost<'_> {
             .remove(&(request.run_id.clone(), request_id.to_owned()));
 
         let decision = if cloud_approved && !read_only_execution {
+            astra_turn_core::permission::audit::record_cloud_pre_approval(
+                &request.session_id,
+                request_id,
+                tool,
+                args,
+            );
             crate::cli::permission_manager::GateOutcome::Allow
         } else {
             prechecked.unwrap_or_else(|| self.evaluate_request(request))
@@ -6110,19 +6116,13 @@ impl CliSseEdgeHost<'_> {
                             save_warning_tx.as_ref(),
                         );
                     }
-                    // Issue #326 P6 / R2 Major 4: emit
-                    // ApprovalResolvedEvent so audit can see
-                    // what the user picked. correlation_id ties
-                    // this back to the PermissionEvaluatedEvent
-                    // that produced the prompt (the engine
-                    // wiring populates that side; today we use
-                    // a tool+timestamp scheme).
+                    // Use the same ID as the decision and the local execution receipt.
                     if !approval_interrupted {
                         let timestamp_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
-                        let correlation_id = format!("approval-{}-{}", timestamp_ms, t);
+                        let correlation_id = request_id.to_owned();
                         let cwd = std::env::current_dir().unwrap_or_default();
                         let request_key =
                             astra_turn_core::approval_request_key::ApprovalRequestKey::new(
@@ -6154,7 +6154,7 @@ impl CliSseEdgeHost<'_> {
                             })
                         });
                         astra_turn_core::permission::audit::record_resolved_for_session(
-                            self.executor.active_session_id().as_deref(),
+                            Some(&request.session_id),
                             astra_turn_core::permission::audit::ApprovalResolvedEvent {
                                 timestamp_ms,
                                 correlation_id,
@@ -6214,49 +6214,44 @@ impl CliSseEdgeHost<'_> {
                     .unwrap_or_default();
                 let activation = args.get("resource_path").is_none();
                 if let Some(resolver) = &self.skill_resolver {
-                    let mut skill_context = self
-                        .perm_manager
-                        .as_ref()
-                        .map(|manager| {
-                            let inherited = manager.runtime_permission_context().inherited;
-                            astra_runtime::turn::skill_tool::SkillContext {
-                                read_only_execution: inherited.read_only_execution
-                                    || read_only_execution,
-                                ..Default::default()
-                            }
-                        })
-                        .unwrap_or_default();
-                    skill_context.read_only_execution |= read_only_execution;
-                    skill_context.expose_local_skill_directory = true;
-                    skill_context.admitted_skill_names = request
-                        .admitted_skill_names
-                        .as_ref()
-                        .map(|names| names.iter().cloned().collect());
-                    let executed = astra_runtime::turn::skill_tool::execute_skill_inline(
+                    let skill_context = astra_runtime::turn::skill_tool::SkillContext {
+                        current_task: request.skill_task.clone(),
+                        read_only_execution: read_only_execution
+                            || self.perm_manager.as_ref().is_some_and(|manager| {
+                                manager
+                                    .runtime_permission_context()
+                                    .inherited
+                                    .read_only_execution
+                            }),
+                        expose_local_skill_directory: true,
+                        admitted_skill_names: request
+                            .admitted_skill_names
+                            .as_ref()
+                            .map(|names| names.iter().cloned().collect()),
+                        ..Default::default()
+                    };
+                    let cancel = self.effective_tool_cancel_token().unwrap_or_default();
+                    let call = astra_runtime::turn::skill_tool::execute_skill_inline(
                         resolver.as_ref(),
                         tool,
                         args,
                         &skill_context,
-                    )
-                    .await;
-                    if executed.rejected_before_execution {
-                        tool_result_fields = Some(rejected_tool_result_fields());
-                    }
-                    if !activation {
-                        tool_execution_marked_error = !executed.success;
-                        executed.output
-                    } else {
-                        let (skill_output, execution_topology, loaded) =
-                            finalize_cli_skill_execution(resolver.as_ref(), skill_name, executed);
-                        tool_execution_marked_error = !loaded;
-                        if let Some(value) = execution_topology {
-                            tool_result_fields.get_or_insert_with(Map::new).insert(
-                                "astra_skill_execution_topology".to_string(),
-                                Value::String(value),
-                            );
-                        }
-                        skill_output
-                    }
+                    );
+                    // Dropping the invocation stops its active hook. Keep
+                    // callback settlement outside this cancellation boundary.
+                    let executed = tokio::select! {
+                        biased;
+                        _ = self.edge_stop.foreground.cancelled() => None,
+                        result = cancel.run_until_cancelled(call) => result,
+                    };
+                    let result = finalize_cli_skill_execution(
+                        resolver.as_ref(),
+                        activation.then_some(skill_name),
+                        executed,
+                    );
+                    tool_execution_marked_error = result.is_error;
+                    tool_result_fields = result.metadata;
+                    result.output
                 } else {
                     tool_execution_marked_error = true;
                     "Error: skill resolver not available".to_string()
@@ -6291,6 +6286,7 @@ impl CliSseEdgeHost<'_> {
                     .map_or(request.execution_deadline_at, |identity| {
                         identity.execution_deadline_at
                     });
+                let executor_permission_mode = self.effective_executor_permission_mode(request);
                 let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
                     run_id: invocation_identity
                         .as_ref()
@@ -6300,6 +6296,7 @@ impl CliSseEdgeHost<'_> {
                         .map(|identity| identity.turn_chain_id.as_str()),
                     tool_call_id: Some(request_id),
                     command_timeout_cap_ms: request.command_timeout_cap_ms,
+                    executor_permission_mode: Some(executor_permission_mode),
                     observation_deadline: (tool == "task_output").then(|| {
                         deadline.into_std()
                             .checked_sub(astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE)
@@ -6436,6 +6433,17 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             CliSseControl::Session(session_id) => self.bind_session(&session_id),
             CliSseControl::Approval(receipt) => self.reconcile_queued_approval(receipt).await,
             CliSseControl::Permission { run_id, selection } => {
+                let mut selection = selection;
+                let local_danger_opt_in = self
+                    .perm_manager
+                    .as_deref()
+                    .is_some_and(|manager| manager.danger_full_access_opt_in());
+                if selection.mode
+                    == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+                    && !local_danger_opt_in
+                {
+                    selection.mode = crate::cli::permission_manager::PermissionMode::Bypass;
+                }
                 self.executor
                     .apply_runtime_permission_sandbox(selection.mode);
                 if let Some(manager) = self.perm_manager.as_mut() {
@@ -6765,17 +6773,33 @@ impl CliSseEdgeHost<'_> {
                 .all(|path| self.executor.resolve_checked(path).is_ok())
     }
 
+    fn effective_executor_permission_mode(
+        &self,
+        req: &ToolBatchRequest,
+    ) -> crate::cli::permission_manager::PermissionMode {
+        if req.executor_permission_mode
+            == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+            && !self
+                .perm_manager
+                .as_deref()
+                .is_some_and(|manager| manager.danger_full_access_opt_in())
+        {
+            crate::cli::permission_manager::PermissionMode::Bypass
+        } else {
+            req.executor_permission_mode
+        }
+    }
+
     fn evaluate_request(
         &mut self,
         req: &ToolBatchRequest,
     ) -> crate::cli::permission_manager::GateOutcome {
-        use crate::tool_safety_guard::ToolSafetyGuard;
-        let check = if req.read_only_execution {
-            ToolSafetyGuard::check_read_only_request
-        } else {
-            ToolSafetyGuard::check_request
-        };
-        check(self.perm_manager.as_deref_mut(), &req.tool, &req.args)
+        let mode = self.effective_executor_permission_mode(req);
+        crate::tool_safety_guard::ToolSafetyGuard::check_request_with_mode(
+            self.perm_manager.as_deref_mut(),
+            req,
+            mode,
+        )
     }
 
     async fn execute_read_group(
@@ -6887,6 +6911,17 @@ impl CliSseEdgeHost<'_> {
                 let request_id = req.request_id.clone();
                 let run_id = req.run_id.clone();
                 let turn_chain_id = req.turn_chain_id.clone();
+                let executor_permission_mode = if req.executor_permission_mode
+                    == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+                    && !self
+                        .perm_manager
+                        .as_deref()
+                        .is_some_and(|manager| manager.danger_full_access_opt_in())
+                {
+                    crate::cli::permission_manager::PermissionMode::Bypass
+                } else {
+                    req.executor_permission_mode
+                };
                 let deadline_at = self
                     .tool_result_identities
                     .get(&req.request_id)
@@ -6914,6 +6949,7 @@ impl CliSseEdgeHost<'_> {
                         turn_chain_id: Some(&turn_chain_id),
                         tool_call_id: Some(&request_id),
                         command_timeout_cap_ms,
+                        executor_permission_mode: Some(executor_permission_mode),
                         admission_source: Some(
                             astra_tools::tool_engine::ToolInvocationAdmissionSource::Policy,
                         ),
@@ -7753,7 +7789,7 @@ pub(crate) fn memory_completion(args: &Value, status: &str, output: &str) -> Str
         ("forget", Some("not_found")) => "Memory not found".into(),
         ("forget", Some("partial")) => "Some memories remain · /memory".into(),
         ("recall" | "profile", None) => {
-            if !receipt["astra_memory_reconciliation"].is_null() {
+            if astra_memoria::working_recall_incomplete(&receipt) {
                 return "Memory search incomplete".into();
             }
             let Some(rows) = astra_memoria::strict_recall_entries_mut(&mut receipt) else {
@@ -8341,6 +8377,10 @@ impl StreamRenderState {
         let line_count = output.lines().count();
         let byte_size = output.len();
         match tool {
+            "tool_search" => {
+                astra_turn_core::headless_tool_status_display::tool_result_summary(tool, output)
+                    .map(structural)
+            }
             "mo_query" => summarize_mo_query_output(output).map(structural),
             "web_fetch" => summarize_web_fetch_output(output).map(structural),
             "bash" | "shell" | "shell_exec" => {
@@ -9077,6 +9117,7 @@ pub(crate) async fn execute_with_invocation_metadata_responsive(
                 admission_source: admission_source_for_blocking,
                 expected_control_epoch: None,
                 command_timeout_cap_ms: invocation.command_timeout_cap_ms,
+                executor_permission_mode: invocation.executor_permission_mode,
                 delegation_model_admission: None,
             };
             executor_for_blocking.execute_blocking_shell_tool(
@@ -9169,7 +9210,7 @@ pub(crate) fn format_tool_display_from_preview(name: &str, args_preview: Option<
         "rollback_session_state" => format!("Rollback session state: {preview}"),
         "ask_user" => format!("Asking user: \"{preview}\""),
         "sleep" => format!("Sleeping: {preview}"),
-        "tool_search" => format!("Activating tools: {preview}"),
+        "tool_search" => format!("Loading: {preview}"),
         "enter_plan_mode" => format!("Enter plan mode: \"{preview}\""),
         "exit_plan_mode" => "Exit plan mode".to_string(),
         "mo_query" => format!("MatrixOne query: \"{preview}\""),
@@ -9606,33 +9647,45 @@ pub(crate) fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bo
     streaming_md::strip_xml_tags_inplace(text);
 }
 
-/// Record successful loading consistently with the server skill path.
-/// Failed executions keep their original error and do not grant topology.
+/// Only a completed activation grants topology. A resource read supplies
+/// content, and a lost receipt may leave hook effects to inspect.
 fn finalize_cli_skill_execution(
     resolver: &dyn astra_skills::traits::SkillResolver,
-    skill_name: &str,
-    executed: astra_runtime::turn::skill_tool::SkillCallResult,
-) -> (String, Option<String>, bool) {
-    let effective_success = executed
-        .verification
-        .as_ref()
-        .map(|verification| verification.all_required_passed)
-        .unwrap_or(executed.success);
-    if !effective_success {
-        return (executed.output, None, false);
+    activation: Option<&str>,
+    executed: Option<astra_runtime::turn::skill_tool::SkillCallResult>,
+) -> astra_tools::ToolResult {
+    let Some(executed) = executed else {
+        return astra_tools::cancelled_tool_result_without_receipt(
+            "Skill execution stopped. Check for partial effects before retrying.".into(),
+            true,
+        );
+    };
+    if executed.disposition == ToolCallDisposition::Unknown {
+        return astra_tools::cancelled_tool_result_without_receipt(executed.output, true);
     }
-    let topology = resolver.execution_topology(skill_name).map(|topology| {
-        match topology {
+    if !executed.succeeded() {
+        let mut result = astra_tools::ToolResult::error(executed.output);
+        if executed.disposition == ToolCallDisposition::Rejected {
+            result.metadata = Some(rejected_tool_result_fields());
+        }
+        return result;
+    }
+    let Some(name) = activation else {
+        return astra_tools::ToolResult::text(executed.output);
+    };
+    let mut result =
+        astra_tools::ToolResult::text(append_skill_loaded_marker(&executed.output, name));
+    if let Some(topology) = resolver.execution_topology(name) {
+        let value = match topology {
             astra_skills::manifest::SkillExecutionTopology::Primary => "primary",
             astra_skills::manifest::SkillExecutionTopology::ParallelSubruns => "parallel_subruns",
-        }
-        .to_string()
-    });
-    (
-        append_skill_loaded_marker(&executed.output, skill_name),
-        topology,
-        true,
-    )
+        };
+        result.metadata.get_or_insert_default().insert(
+            "astra_skill_execution_topology".into(),
+            Value::String(value.into()),
+        );
+    }
+    result
 }
 
 fn append_skill_loaded_marker(result: &str, skill_name: &str) -> String {
@@ -10435,11 +10488,13 @@ mod tests {
     #[tokio::test]
     async fn server_read_only_tool_request_binds_an_immutable_local_ceiling() {
         let temp = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/tools/result"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
@@ -10468,15 +10523,19 @@ mod tests {
             false,
         );
 
-        // Both requests and DONE share a network chunk. The second exchange
-        // proves ordinary permission still works, rather than all writes being
-        // denied by a broken fixture or a leaked host-wide ceiling.
-        for read_only in [true, false] {
-            let marker = temp.path().join(format!("marker-{read_only}"));
+        // Parent approval cannot lift a read-only ceiling. Ordinary policy
+        // must still work on the next request without a parent approval.
+        for (read_only, approved) in [(true, true), (false, true), (false, false)] {
+            let id = format!("write-{read_only}-{approved}");
+            if approved {
+                host.cloud_pre_approved
+                    .insert(("readonly-run".into(), id.clone()));
+            }
+            let marker = temp.path().join(&id);
             let event = serde_json::json!({
                 "type": "tool_request", "session_id": "readonly-session",
                 "run_id": "readonly-run", "turn_chain_id": "readonly-chain",
-                "request_id": format!("readonly-write-{read_only}"),
+                "request_id": id,
                 "schema_admitted_by_server": true, "read_only_execution": read_only,
                 "execution_timeout_ms": 300000, "command_timeout_cap_ms": 30_000, "execution_deadline_unix_ms": 4102444800000u64,
                 "tool": "write_file", "args": {"path": marker, "content": "published"}
@@ -10495,6 +10554,30 @@ mod tests {
             .await;
             assert!(abort.is_none(), "unexpected abort: {abort:?}");
             assert_eq!(result.tool_results.len(), 1);
+            let receipt = astra_turn_core::headless_tool_journal::journal_record_edge_tool_result(
+                &result.tool_results[0],
+            );
+            let audit = astra_services::session_journal::read_journal("readonly-session").unwrap();
+            let decision = audit
+                .iter()
+                .filter_map(|event| event.metadata.as_ref())
+                .find(|data| {
+                    data["kind"] == "evaluated" && data["correlation_id"] == event["request_id"]
+                })
+                .expect("each result must join its own permission decision");
+            assert_eq!(
+                decision["correlation_id"].as_str(),
+                receipt.tool_call_id.as_deref()
+            );
+            assert_eq!(
+                decision["decision"],
+                if read_only { "deny" } else { "allow" }
+            );
+            assert_eq!(
+                decision["source"]["step"] == "cloud_pre_approved",
+                approved && !read_only
+            );
+            assert_eq!(receipt.was_executed(), !read_only);
             assert_eq!(marker.exists(), !read_only);
             assert_eq!(
                 result.tool_results[0].status,
@@ -14455,6 +14538,8 @@ mod tests {
         ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
+            executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: format!("batch-session-{owner}"),
             run_id: format!("batch-run-{id}"),
             turn_chain_id: format!("batch-chain-{id}"),
@@ -15028,6 +15113,79 @@ mod tests {
         }
     }
 
+    async fn hook_proof_resolver(
+        workspace: &std::path::Path,
+        command: &str,
+    ) -> std::sync::Arc<dyn astra_skills::traits::SkillResolver> {
+        let skill_dir = workspace.join("skills/hook-proof");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), format!(
+            "---\nname: hook-proof\ndescription: Hook dispatch proof\nhooks:\n  pre_invoke:\n    - type: shell\n      command: {}\n---\nHook instructions.\n",
+            serde_json::json!(command)
+        )).unwrap();
+        let mut registry = astra_runtime::skills::registry::UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(
+            astra_skills::providers::LocalSkillProvider::with_paths(vec![workspace.join("skills")]),
+        ));
+        registry.discover_all().await.unwrap();
+        std::sync::Arc::new(astra_runtime::skills::registry::UnifiedSkillResolver::new(
+            std::sync::Arc::new(registry),
+        ))
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn running_skill_hook_settles_as_cancelled_when_the_client_stops() {
+        for foreground_only in [false, true] {
+            let (fixture, _) = ParallelBatchFixture::new().await;
+            let workspace = tempdir().unwrap();
+            let started = workspace.path().join("started");
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut host = fixture.host(workspace.path(), Some(&cancel));
+            let stop = if foreground_only {
+                host.edge_stop.foreground.clone()
+            } else {
+                cancel.clone()
+            };
+            host.skill_resolver = Some(
+                hook_proof_resolver(
+                    workspace.path(),
+                    &format!("touch '{}'; sleep 60", started.display()),
+                )
+                .await,
+            );
+            let mut skill = parallel_batch_request(
+                "cancel",
+                "running-skill",
+                "skill",
+                serde_json::json!({"skill_name":"hook-proof"}),
+            );
+            skill.admitted_skill_names = Some(vec!["hook-proof".into()]);
+            host.on_server_tool_surface_admission(&skill).unwrap();
+
+            let mut execution = Box::pin(host.execute_tools_batch(vec![skill]));
+            tokio::select! {
+                results = &mut execution => panic!("hook returned before cancellation: {}", results[0].output),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("hook never started"),
+                _ = async {
+                    while !started.exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => stop.cancel(),
+            }
+            let results = tokio::time::timeout(std::time::Duration::from_secs(3), execution)
+                .await
+                .expect("skill waited for its hook timeout after cancellation");
+            assert_eq!(results[0].status, "cancelled", "{}", results[0].output);
+            let fields = results[0].tool_result_fields.as_ref().unwrap();
+            assert_eq!(fields["side_effects_maybe"], true);
+            assert_eq!(fields["next_action"], "inspect_effects_before_retry");
+            assert!(!fields.contains_key("astra_skill_execution_topology"));
+            assert!(!results[0].output.contains("<skill-loaded"));
+        }
+    }
+
     #[serial_test::serial]
     #[tokio::test]
     async fn callback_cancellation_prevents_pending_skill_hooks() {
@@ -15039,19 +15197,7 @@ mod tests {
                 "read before cancellation",
             )
             .unwrap();
-            let skill_dir = workspace.path().join("skills/hook-proof");
-            std::fs::create_dir_all(&skill_dir).unwrap();
             let marker = workspace.path().join("hook-ran");
-            std::fs::write(skill_dir.join("SKILL.md"), format!(
-                "---\nname: hook-proof\ndescription: Hook dispatch proof\nhooks:\n  pre_invoke:\n    - type: shell\n      command: \"touch '{}'\"\n---\nHook instructions.\n", marker.display()
-            )).unwrap();
-            let mut registry = astra_runtime::skills::registry::UnifiedSkillRegistry::new();
-            registry.add_provider(Box::new(
-                astra_skills::providers::LocalSkillProvider::with_paths(vec![
-                    workspace.path().join("skills"),
-                ]),
-            ));
-            registry.discover_all().await.unwrap();
             let cancel = tokio_util::sync::CancellationToken::new();
             let callback_cancel = cancel.clone();
             Mock::given(method("POST"))
@@ -15066,11 +15212,10 @@ mod tests {
                 .mount(&fixture.callbacks)
                 .await;
             let mut host = fixture.host(workspace.path(), Some(&cancel));
-            host.skill_resolver = Some(std::sync::Arc::new(
-                astra_runtime::skills::registry::UnifiedSkillResolver::new(std::sync::Arc::new(
-                    registry,
-                )),
-            ));
+            host.skill_resolver = Some(
+                hook_proof_resolver(workspace.path(), &format!("touch '{}'", marker.display()))
+                    .await,
+            );
             let read = parallel_batch_request(
                 "cancel",
                 "first-read",
@@ -16351,6 +16496,8 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -16367,6 +16514,8 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "child-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -16426,6 +16575,8 @@ mod tests {
                 .execute_tools_batch(vec![ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: run_id.into(),
                     turn_chain_id: "test-chain".into(),
@@ -16471,6 +16622,8 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "test-session".into(),
                 run_id: "child-run".into(),
                 turn_chain_id: "test-chain".into(),
@@ -16584,6 +16737,8 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "test-session".to_string(),
                 run_id: "test-run".to_string(),
                 turn_chain_id: "test-chain".to_string(),
@@ -16643,7 +16798,7 @@ mod tests {
             },
         );
         let results = host.execute_tools_batch(vec![ToolBatchRequest {
-            work_attribution: None, admitted_skill_names: None,
+            work_attribution: None, admitted_skill_names: None, skill_task: None, executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "test-session".into(), run_id: "test-run".into(),
             turn_chain_id: "test-chain".into(), request_id: "observation-1".into(),
             read_only_execution: true, execution_timeout_ms: 60_000,
@@ -16753,6 +16908,8 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: "test-run".into(),
                     turn_chain_id: "test-chain".into(),
@@ -16769,6 +16926,8 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: "test-run".into(),
                     turn_chain_id: "test-chain".into(),
@@ -19257,6 +19416,8 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "session".into(),
                 run_id: "run".into(),
                 turn_chain_id: "turn".into(),
@@ -21189,6 +21350,12 @@ mod tests {
             (
                 "recall",
                 "completed",
+                r#"{"items":[{"memory_id":"p1","content":"private"}],"astra_memory_reconciliation":{"omitted_ids":[],"more_working_memories_may_exist":false}}"#,
+                "Found 1 memory",
+            ),
+            (
+                "recall",
+                "completed",
                 r#"{"items":[],"astra_memory_reconciliation":{"message":"private"}}"#,
                 "Memory search incomplete",
             ),
@@ -21244,8 +21411,8 @@ mod tests {
             "Sleeping: 1500ms (waiting for CI)"
         );
         assert_eq!(
-            format_tool_display_from_preview("tool_search", Some("\"select:git\"")),
-            "Activating tools: \"select:git\""
+            format_tool_display_from_preview("tool_search", Some("git")),
+            "Loading: git"
         );
         // meta / agent
         assert_eq!(
@@ -21506,6 +21673,27 @@ mod tests {
             "edit rows must not receive the generic four-column preview indent: {:?}",
             rows[1]
         );
+    }
+
+    #[test]
+    fn tool_selection_summary_reports_the_actual_matches() {
+        let render = StreamRenderState::new();
+        let schemas = [serde_json::json!({"type":"function","function":{"name":"symbols"}})];
+        for (names, expected) in [
+            (vec!["symbols"], "1 loaded"),
+            (vec!["symbols", "unknown"], "1 loaded, 1 unavailable"),
+            (vec!["unknown"], "No matching tools"),
+        ] {
+            let result = astra_tools::tool_search::tool_search(
+                &schemas,
+                &serde_json::json!({"names":names}),
+            );
+            let summary = render
+                .format_output_summary("tool_search", &result, "completed")
+                .unwrap();
+            assert_eq!(summary.kind, ToolOutputSummaryKind::Structural);
+            assert_eq!(summary.text, expected);
+        }
     }
 
     #[test]
@@ -21925,6 +22113,7 @@ mod tests {
                 ("skill-scope-run".into(), "skill-scope-chain".into())
             };
             request.admitted_skill_names = scope;
+            request.skill_task = Some(format!("current task for {id}"));
             host.on_server_tool_surface_admission(&request).unwrap();
             let mut settled = host.execute_tools_batch(vec![request.clone()]).await;
             let result = settled.pop().unwrap();
@@ -21957,8 +22146,12 @@ mod tests {
                     Some(astra_services::session_journal::ToolCallDisposition::Executed),
                 );
             }
+            if matches!(id, "load" | "child-load") {
+                assert!(result.output.contains(&format!("current task for {id}")));
+            }
             if id == "repeat" {
                 assert!(result.output.contains("a different review"));
+                assert!(!result.output.contains("current task for"));
             }
             if !succeeds {
                 assert!(!result.output.contains("<skill-loaded"));
@@ -22083,39 +22276,26 @@ mod tests {
             }
         }
 
-        let (output, topology, loaded) = finalize_cli_skill_execution(
-            &ParallelResolver,
-            "parallel-review",
-            astra_runtime::turn::skill_tool::SkillCallResult {
-                rejected_before_execution: false,
-                output: "execution completed but verification failed".to_string(),
-                success: true,
-                activation: None,
-                verification: Some(astra_runtime::turn::skill_tool::SkillVerificationOutcome {
-                    all_required_passed: false,
+        for succeeded_before_verification in [false, true] {
+            let result = finalize_cli_skill_execution(
+                &ParallelResolver,
+                Some("parallel-review"),
+                Some(astra_runtime::turn::skill_tool::SkillCallResult {
+                    disposition: ToolCallDisposition::Executed,
+                    output: "partial evidence".into(),
+                    success: succeeded_before_verification,
+                    activation: None,
+                    verification: succeeded_before_verification.then_some(
+                        astra_runtime::turn::skill_tool::SkillVerificationOutcome {
+                            all_required_passed: false,
+                        },
+                    ),
                 }),
-            },
-        );
-
-        assert_eq!(output, "execution completed but verification failed");
-        assert!(!loaded);
-        assert_eq!(topology, None);
-        assert!(!output.contains("<skill-loaded"));
-
-        let (output, topology, loaded) = finalize_cli_skill_execution(
-            &ParallelResolver,
-            "parallel-review",
-            astra_runtime::turn::skill_tool::SkillCallResult {
-                rejected_before_execution: false,
-                output: "input validation failed".to_string(),
-                success: false,
-                activation: None,
-                verification: None,
-            },
-        );
-        assert_eq!(output, "input validation failed");
-        assert!(!loaded);
-        assert_eq!(topology, None);
+            );
+            assert_eq!(result.output, "partial evidence");
+            assert!(result.is_error);
+            assert!(result.metadata.is_none());
+        }
     }
 
     fn provider_round_feedback_event(
@@ -22466,6 +22646,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn danger_callbacks_enforce_local_opt_in_and_child_auto_ceiling() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        for opt_in in [false, true] {
+            let (fixture, _) = ParallelBatchFixture::new().await;
+            let workspace = tempdir().unwrap();
+            std::fs::write(
+                workspace.path().join(".env"),
+                "ASTRA_TEST_FIXTURE=protected-value\n",
+            )
+            .unwrap();
+            let mut host = fixture.host(workspace.path(), None);
+            let baseline = host.executor.sandbox_policy.read().unwrap().clone();
+            *host.executor.permission_sandbox_basis.lock().unwrap() =
+                Some(crate::edge_tools::PermissionSandboxBasis {
+                    baseline,
+                    skill_policy: None,
+                });
+            host.executor.set_active_session_id("permission-session");
+            let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+                false,
+                workspace.path(),
+            );
+            manager.set_danger_full_access_opt_in(opt_in);
+            manager.set_mode(PermissionMode::DangerFullAccess);
+            let mirror = manager.mode_mirror_handle();
+            host.perm_manager = Some(&mut manager);
+            host.last_bound_run_id = Some("permission-run".into());
+            let event = serde_json::json!({
+                "type": "permission_mode_applied",
+                "session_id": "permission-session",
+                "run_id": "permission-run",
+                "request_id": format!("mode-{opt_in}"),
+                "mode": "danger_full_access",
+                "revision": 2,
+                "round_index": 2,
+                "owner_generation": 1
+            });
+            host.on_accepted_sse_event(&event).await.unwrap();
+            let expected = if opt_in {
+                PermissionMode::DangerFullAccess
+            } else {
+                PermissionMode::Bypass
+            };
+            assert_eq!(mirror.current(), expected, "opt_in={opt_in}");
+
+            let mut child = parallel_batch_request(
+                "child",
+                &format!("auto-{opt_in}"),
+                "bash",
+                serde_json::json!({
+                    "command": "cat .env >/dev/null && printf child-auto-read"
+                }),
+            );
+            child.executor_permission_mode = PermissionMode::Auto;
+            let child = host.execute_tools_batch(vec![child]).await.remove(0);
+            assert_ne!(child.status, "completed", "opt_in={opt_in}: {child:?}");
+            assert!(!child.output.contains("child-auto-read"));
+            assert!(!child.output.contains("protected-value"));
+            assert_eq!(mirror.current(), expected, "child changed parent mode");
+
+            let mut parent = parallel_batch_request(
+                "parent",
+                &format!("danger-{opt_in}"),
+                "bash",
+                serde_json::json!({
+                    "command": "cat .env >/dev/null && printf parent-danger-ok"
+                }),
+            );
+            parent.executor_permission_mode = PermissionMode::DangerFullAccess;
+            let parent = host.execute_tools_batch(vec![parent]).await.remove(0);
+            assert_eq!(parent.status == "completed", opt_in, "{parent:?}");
+            assert_eq!(parent.output.contains("parent-danger-ok"), opt_in);
+            assert_eq!(mirror.current(), expected, "parent mode changed");
+        }
+    }
+
+    #[tokio::test]
+    async fn danger_parent_caps_parallel_child_reads() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".env"),
+            "ASTRA_TEST_FIXTURE=protected-value\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.path().join("visible.txt"), "visible-ok\n").unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let baseline = host.executor.sandbox_policy.read().unwrap().clone();
+        *host.executor.permission_sandbox_basis.lock().unwrap() =
+            Some(crate::edge_tools::PermissionSandboxBasis {
+                baseline,
+                skill_policy: None,
+            });
+        host.executor.set_active_session_id("permission-session");
+        let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+            false,
+            workspace.path(),
+        );
+        manager.set_danger_full_access_opt_in(true);
+        manager.set_mode(PermissionMode::DangerFullAccess);
+        let mirror = manager.mode_mirror_handle();
+        host.perm_manager = Some(&mut manager);
+        host.last_bound_run_id = Some("permission-run".into());
+        host.on_accepted_sse_event(&serde_json::json!({
+            "type": "permission_mode_applied",
+            "session_id": "permission-session",
+            "run_id": "permission-run",
+            "request_id": "mode-parent-danger",
+            "mode": "danger_full_access",
+            "revision": 2,
+            "round_index": 2,
+            "owner_generation": 1
+        }))
+        .await
+        .unwrap();
+
+        let mut protected = parallel_batch_request(
+            "child",
+            "auto-read-env",
+            "read_file",
+            serde_json::json!({"path": ".env"}),
+        );
+        protected.executor_permission_mode = PermissionMode::Auto;
+        let mut visible = parallel_batch_request(
+            "child",
+            "auto-read-visible",
+            "read_file",
+            serde_json::json!({"path": "visible.txt"}),
+        );
+        visible.executor_permission_mode = PermissionMode::Auto;
+        let results = host.execute_tools_batch(vec![protected, visible]).await;
+
+        assert_ne!(results[0].status, "completed", "{:?}", results[0]);
+        assert!(!results[0].output.contains("protected-value"));
+        assert_eq!(results[1].status, "completed", "{:?}", results[1]);
+        assert!(results[1].output.contains("visible-ok"));
+        assert_eq!(mirror.current(), PermissionMode::DangerFullAccess);
+    }
+
+    #[tokio::test]
+    async fn danger_parent_caps_child_sensitive_write_approval() {
+        use crate::cli::permission_manager::{GateOutcome, PermissionMode};
+
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+            false,
+            workspace.path(),
+        );
+        manager.set_danger_full_access_opt_in(true);
+        manager.set_mode(PermissionMode::DangerFullAccess);
+        let mirror = manager.mode_mirror_handle();
+        host.perm_manager = Some(&mut manager);
+
+        for (index, path) in [
+            ".astra/permissions.json",
+            ".astra/config.toml",
+            ".claude/settings.json",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut child = parallel_batch_request(
+                "child",
+                &format!("auto-sensitive-write-{index}"),
+                "write_file",
+                serde_json::json!({"path": path, "content": "must-not-write"}),
+            );
+            child.executor_permission_mode = PermissionMode::Auto;
+            let result = host.execute_tools_batch(vec![child]).await.remove(0);
+
+            assert_ne!(result.status, "completed", "{path}: {result:?}");
+            assert!(
+                !workspace.path().join(path).exists(),
+                "Auto child wrote sensitive path through Danger parent: {path}"
+            );
+        }
+
+        let mut parent = parallel_batch_request(
+            "parent",
+            "danger-sensitive-write-control",
+            "write_file",
+            serde_json::json!({"path": ".astra/permissions.json", "content": "fixture"}),
+        );
+        parent.executor_permission_mode = PermissionMode::DangerFullAccess;
+        assert!(matches!(host.evaluate_request(&parent), GateOutcome::Allow));
+        assert_eq!(mirror.current(), PermissionMode::DangerFullAccess);
+    }
+
+    #[tokio::test]
     async fn model_outcome_reaches_the_current_run_only() {
         let temp = tempfile::tempdir().unwrap();
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
@@ -22611,6 +22985,8 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -22632,6 +23008,8 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    skill_task: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -22735,6 +23113,8 @@ mod tests {
         let request = |request_id: &str, tool: &str, args: serde_json::Value| ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
+            executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "test-session".to_string(),
             run_id: "test-run".to_string(),
             turn_chain_id: "test-chain".to_string(),
@@ -23141,6 +23521,8 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                skill_task: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "cache-session".into(),
                 run_id: "cache-root".into(),
                 turn_chain_id: "cache-chain".into(),

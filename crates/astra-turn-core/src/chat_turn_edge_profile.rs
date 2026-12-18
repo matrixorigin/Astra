@@ -11,6 +11,14 @@ use serde_json::{Map, Value, json};
 /// typo on either side is a compile error rather than a silent regression.
 pub const EDGE_PROFILE_KEY_SKILL_LISTING_TEXT: &str = "skill_listing_text";
 
+/// Explicit, request-local history projection for the memory command. Never
+/// infer the command from conversation content or grant a tool via this flag.
+pub const EDGE_PROFILE_KEY_MEMORY_ORGANIZATION: &str = "memory_organization";
+
+/// Client-supplied local Git subject for matching notes. Never a filesystem
+/// path or authorization boundary.
+pub const EDGE_PROFILE_KEY_MEMORY_PROJECT: &str = "memory_project";
+
 /// Protocol key for dynamic text supplied by external/session sources, such as
 /// external task snapshots or request-binding facts. Runtime-owned state,
 /// policy, guardrail, and telemetry signals must use
@@ -203,14 +211,14 @@ pub const EDGE_PROFILE_KEY_DEFERRED_TOOLS_CONTEXT_WINDOW: &str = "deferred_tools
 /// `<deferred-tools>` manifest. Pairs with
 /// [`EDGE_PROFILE_KEY_DEFERRED_TOOLS_TEXT`] (which is the rendered XML used
 /// for prompt assembly). The runtime reads the names from here so it can
-/// branch the validator denial copy and let `tool_search(select:NAME)`
+/// branch the validator denial copy and let `tool_search(names=["NAME"])`
 /// resolve deferred names without re-parsing the rendered XML.
 pub const EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES: &str = "deferred_tool_names";
 
 /// Protocol key carrying deferred tool names omitted from the rendered
 /// `<deferred-tools>` block because the manifest hit its model budget. This is
 /// observability metadata only: omitted names are not
-/// activatable through `tool_search(select:NAME)` until they are rendered in a
+/// activatable through `tool_search(names=["NAME"])` until they are rendered in a
 /// later manifest or found by keyword search.
 pub const EDGE_PROFILE_KEY_DEFERRED_TOOL_OMITTED_NAMES: &str = "deferred_tool_omitted_names";
 
@@ -326,15 +334,31 @@ pub fn edge_profile_runtime_volatile_injections(
         .collect()
 }
 
-/// `git rev-parse --abbrev-ref HEAD` for edge_profile (best-effort).
-pub fn read_git_branch_abbrev() -> Option<String> {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+/// Read branch and local memory subject in the same best-effort Git query.
+pub fn read_git_context(root: &std::path::Path) -> Option<(String, Option<String>)> {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--abbrev-ref",
+            "HEAD",
+        ])
         .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let mut lines = text.lines();
+    let common = lines.next()?;
+    let branch = lines.next()?;
+    if branch.is_empty() || lines.next().is_some() {
+        return None;
+    }
+    let subject = astra_tools::memoria::git_project_subject(common.as_ref());
+    Some((branch.to_owned(), subject))
 }
 
 /// Static `edge_profile` object before optional `active_skills` / skill context.
@@ -367,6 +391,57 @@ pub fn build_base_edge_profile_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_context_separates_same_named_repositories_and_shares_linked_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args([
+                    "-c",
+                    "user.name=Astra",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        for root in ["one/Juniper", "two/Juniper"] {
+            git(&["init", "-q", "-b", "topic", root]);
+            git(&["-C", root, "commit", "-q", "--allow-empty", "-m", "seed"]);
+        }
+        git(&[
+            "-C",
+            "one/Juniper",
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            "../../linked",
+        ]);
+        let context = |path: &str| {
+            let (branch, subject) = read_git_context(&dir.path().join(path)).unwrap();
+            (branch, subject.unwrap())
+        };
+        let (branch, subject) = context("one/Juniper");
+        assert_eq!(branch, "topic");
+        assert_eq!(subject, context("linked").1);
+        assert_ne!(subject, context("two/Juniper").1);
+        assert!(!subject.contains(['/', '\\']));
+        assert_eq!(
+            astra_tools::memoria::memory_project(&json!({"subject_id":subject})),
+            Some("Juniper")
+        );
+    }
 
     #[test]
     fn typed_instruction_is_separate_from_round_facts() {

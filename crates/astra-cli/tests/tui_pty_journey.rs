@@ -3639,6 +3639,59 @@ fn disable_tips_in_settings(astra: &mut PtyAstra, home: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_tool_failure_appears_once_in_the_live_and_settled_transcript() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use serde_json::json;
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_orchestration(MockScenario::AgentThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.resize(48, 100);
+    astra.paste_and_submit("Inspect the available tools.");
+    astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
+
+    for (id, tool, args) in [
+        ("select", "tool_search", json!({"names":["unknown"]})),
+        ("list", "list_dir", json!({"path":"."})),
+    ] {
+        mock.send_held_stream_event(json!({
+            "type": "tool_call_start", "call_id": id, "tool": tool,
+            "arguments":args.to_string(), "transport":"server_local", "run_id":"mock-run-agent-root"
+        }));
+    }
+    let failure = json!({
+        "type":"tool_call_end","call_id":"select","tool":"tool_search","status":"failed",
+        "transport":"server_local","run_id":"mock-run-agent-root","duration_ms":71,
+        "result":"No matching tool available"
+    });
+    mock.send_held_stream_event(failure.clone());
+    astra.wait_for("Failed Load tools", UI_TRANSITION_TIMEOUT);
+    mock.send_held_stream_event(failure);
+    mock.send_held_stream_event(json!({
+        "type":"tool_call_end","call_id":"list","tool":"list_dir","status":"ok",
+        "transport":"server_local","run_id":"mock-run-agent-root","duration_ms":90,"result":"src"
+    }));
+    mock.send_held_stream_event(json!({
+        "type":"text_delta", "content":"Batch settled.", "model_item_id":"model-after-tools"
+    }));
+    astra.wait_for("Batch settled.", UI_TRANSITION_TIMEOUT);
+    let live = astra.current_screen();
+    assert_eq!(live.matches("Failed Load tools").count(), 1, "{live}");
+    astra.resize(52, 112);
+    mock.release_held_response();
+    astra.wait_for(" total", UI_TRANSITION_TIMEOUT);
+    let screen = astra.current_screen();
+    assert_eq!(screen.matches("Failed Load tools").count(), 1, "{screen}");
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_reasoning_keeps_the_streamed_sentence_together_in_a_real_pty() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
 
@@ -4001,14 +4054,18 @@ async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
 
     astra.write(b"\x03"); // Ctrl+C stops this unadmitted turn.
     astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
-    astra.wait_for_screen("restored follow-up", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.lines().any(|line| line.contains("› follow-up"))
-    });
+    // The transcript can already contain "› follow-up" while the input
+    // restoration is queued. Wait for the bordered composer itself.
+    astra.wait_for("│› follow-up", UI_TRANSITION_TIMEOUT);
     assert!(mock.cancellation_requests().is_empty());
     astra.write(b"\r");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.received_requests().len() < 3 {
-        assert!(Instant::now() < deadline, "follow-up was not resent");
+        assert!(
+            Instant::now() < deadline,
+            "follow-up was not resent\n{}",
+            astra.screen_diagnostic()
+        );
         astra.receive(Duration::from_millis(25));
         tokio::task::yield_now().await;
     }
@@ -4853,6 +4910,68 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use astra_turn_core::context_assembly_trace::{MemoryInjection, SystemPromptBreakdown};
+    use serde_json::json;
+
+    let _journey = pty_journey_lock().lock().await;
+    let routes = axum::Router::new().route("/memory/expand/release-note",
+        axum::routing::get(|| async { axum::Json(json!({"memory_id":"release-note","memory_type":"semantic","content":"Current release decision"})) }));
+    let mock = MockLlmServer::start_with_held_orchestration_and_routes(
+        MockScenario::AgentThenComplete,
+        false,
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory context");
+    astra.wait_for("No prompt record", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("No prompt record", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Check the release notes.");
+    astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
+    let prompt = SystemPromptBreakdown {
+        memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
+        memory_admission_recorded: true,
+        repository_memories: vec![MemoryInjection {
+            memory_id: "release-note".into(),
+            memory_type: "semantic".into(),
+            content_preview: "Ship in pairs".into(),
+            tokens: 14,
+            relevance_score: 0.0,
+        }],
+        ..Default::default()
+    };
+    mock.send_held_stream_event(json!({
+        "type":"context_meta","run_id":"mock-run-agent-root",
+        "context_manifest_trace":{"request_identity":{
+            "request_id":"mock-run-agent-root","request_hash":"mock","round":1,"attempt":0
+        }},
+        "system_prompt_breakdown":prompt
+    }));
+    // Observe a subsequent event before releasing the terminal response.
+    mock.send_held_stream_event(json!({"type":"text_delta","content":" Review received."}));
+    astra.wait_for("Review received", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory context");
+    astra.wait_for("Ship in pairs", UI_TRANSITION_TIMEOUT);
+    assert!(astra.current_screen().contains("timed out"));
+    astra.write(b"\r");
+    astra.wait_for("/memory show -- release-note", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Current release decision", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests().len(), 1);
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
     let _journey = pty_journey_lock().lock().await;
     let mock =
@@ -4883,9 +5002,25 @@ async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
     wait_for_requests(&mut astra, 2);
     let requests = mock.received_requests();
     assert_eq!(requests.len(), 2);
+    let organization = &requests[1];
     assert_eq!(
-        requests[1]["message"],
-        astra_prompts::memory_types::organize_memory_prompt()
+        organization["message"],
+        astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST
+    );
+    assert_eq!(organization["allow_tools"], serde_json::json!(["memory"]));
+    assert_eq!(organization["allow_skills"], serde_json::json!([]));
+    assert_eq!(
+        organization["execution_policy"]["turn_intent"],
+        "fixed_default"
+    );
+    assert_eq!(
+        organization["context"]["edge_profile"]["memory_organization"],
+        true
+    );
+    assert!(
+        requests[0]["context"]["edge_profile"]
+            .get("memory_organization")
+            .is_none()
     );
     mock.release_held_response();
     astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {
@@ -5018,12 +5153,17 @@ async fn composer_arrows_edit_a_multiline_draft_before_history_recall() {
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Saved history entry");
     astra.wait_for("Received.", UI_TRANSITION_TIMEOUT);
+    // The composer placeholder is also visible while a turn is running.
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
 
     astra.write(b"\x1b[200~alpha ending\nbeta end\x1b[201~");
     astra.wait_for("beta end", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b[D\x1b[A\x1b[A\x1b[200~!\x1b[201~");
     astra.write(b"\x1b[B\x1b[B\x1b[D\x1b[200~?\x1b[201~");
+    astra.wait_for_screen("edited multiline draft", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("alpha e!nding") && screen.contains("beta en?d")
+    });
     astra.write(b"\r");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.received_requests().len() < 2 {

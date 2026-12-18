@@ -2444,7 +2444,7 @@ mod tests {
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "ok":true, "user_id":"onboarding-account", "edge_id":"registered-edge",
-                "edge_agent_id":crate::cli::chat_stream::try_edge_executor_instance_id().unwrap(),
+                "edge_agent_id":crate::cli::chat_stream::try_edge_executor_instance_id_typed().await.unwrap(),
                 "unresolved_request_ids":[], "replay_policy":"durable_result_reconciliation_required"
             })))
             .mount(&server)
@@ -2494,11 +2494,15 @@ mod tests {
         assert_eq!(body["worktree_path"], root.to_str().unwrap());
         assert_eq!(
             body["materialization_id"],
-            astra_runtime_env::load_or_create_materialization_id(&root).unwrap()
+            crate::cli::chat_stream::workspace_identity(&root)
+                .await
+                .unwrap()
         );
         assert_eq!(
             body["edge_agent_id"],
-            crate::cli::chat_stream::try_edge_executor_instance_id().unwrap()
+            crate::cli::chat_stream::try_edge_executor_instance_id_typed()
+                .await
+                .unwrap()
         );
         assert_eq!(
             registration.headers[astra_thin_client::ASTRA_EDGE_ID_HEADER],

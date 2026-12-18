@@ -1214,6 +1214,27 @@ mod tests {
     }
 
     #[test]
+    fn multi_turn_progress_separates_terminal_reports_from_observed_requests() {
+        let mut report = diagnostic_report();
+        report.outcome.tool_calls_count = 3;
+        report.outcome.total_tool_calls = 5;
+        report.outcome.merge_tool_counts(&RunOutcome {
+            tool_calls_count: 5,
+            total_tool_calls: 3,
+            ..RunOutcome::new("model")
+        });
+        report.criteria = fixture_evaluate(
+            &[Criterion::ToolsCountBetween { min: 0, max: 8 }],
+            &report.outcome,
+        );
+        let projected = row(&report).unwrap();
+        assert_eq!(projected["terminal_reported"]["tool_calls_count"], 8);
+        let check = &projected["criteria"][0];
+        assert_eq!(check["passed"], false);
+        assert_eq!(check["diagnostic"]["actual"], 10);
+    }
+
+    #[test]
     fn missing_cache_scope_evidence_is_explained_without_publishing_private_data() {
         let mut outcome = RunOutcome::new("private-sentinel");
         outcome.stderr = "private-sentinel".into();

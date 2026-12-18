@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use crate::cli::chat_stream::{try_edge_executor_instance_id, try_edge_executor_instance_id_typed};
+use crate::cli::chat_stream::{try_edge_executor_instance_id_typed, workspace_identity};
 use crate::cli::session::session_runtime::{attempt_token_refresh, current_access_token};
 use astra_thin_client::edge::edge_runtime_environment_capabilities;
 use astra_thin_client::{
@@ -264,33 +264,16 @@ pub async fn register_edge_once(api: &ThinClient, token: &str) -> Result<(), Thi
 
 pub(crate) enum RegistrationFailure {
     Configuration(String),
-    LocalState(ThinClientError),
-    /// A local workspace failure with a producer-owned code (for example
-    /// [`astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH`]). It is never
-    /// retryable and must reach each output boundary with its code intact.
-    Workspace {
-        code: &'static str,
-        message: String,
-    },
+    LocalState(astra_runtime_env::MaterializationIdError),
     Request(ThinClientError),
 }
 
 impl RegistrationFailure {
     fn into_thin_error(self) -> ThinClientError {
         match self {
-            Self::LocalState(error) | Self::Request(error) => error,
+            Self::Request(error) => error,
             Self::Configuration(error) => ThinClientError::InvalidInput(error),
-            Self::Workspace { message, .. } => ThinClientError::InvalidInput(message),
-        }
-    }
-
-    fn local_state(error: &astra_runtime_env::MaterializationIdError) -> Self {
-        match error.code() {
-            Some(code) => Self::Workspace {
-                code,
-                message: error.message().to_owned(),
-            },
-            None => Self::LocalState(ThinClientError::InvalidInput(error.message().to_owned())),
+            Self::LocalState(error) => ThinClientError::InvalidInput(error.into()),
         }
     }
 }
@@ -316,7 +299,10 @@ pub(crate) enum TurnRegistrationError {
 impl From<RegistrationFailure> for TurnRegistrationError {
     fn from(failure: RegistrationFailure) -> Self {
         match failure {
-            RegistrationFailure::Workspace { code, message } => Self::Workspace { code, message },
+            RegistrationFailure::LocalState(error) => Self::Workspace {
+                code: error.code(),
+                message: error.into(),
+            },
             other => Self::Other(other.into_thin_error()),
         }
     }
@@ -349,16 +335,16 @@ async fn register_edge_once_classified(
     if !edge_cloud_registry_enabled() {
         return Ok(());
     }
-    let transport_id =
-        try_edge_executor_instance_id_typed().map_err(RegistrationFailure::local_state)?;
+    let transport_id = try_edge_executor_instance_id_typed()
+        .await
+        .map_err(RegistrationFailure::LocalState)?;
     let mut body = EdgeRegisterRequest::new(transport_id);
     enrich_register_body(&mut body);
     if let Some(worktree_path) = body.worktree_path.as_deref() {
         body.materialization_id = Some(
-            astra_runtime_env::load_or_create_materialization_id_classified(Path::new(
-                worktree_path,
-            ))
-            .map_err(|error| RegistrationFailure::local_state(&error))?,
+            workspace_identity(Path::new(worktree_path))
+                .await
+                .map_err(RegistrationFailure::LocalState)?,
         );
     }
     attach_runtime_environment_capabilities(&mut body);
@@ -375,7 +361,8 @@ async fn send_heartbeat(
     if !edge_cloud_registry_enabled() {
         return Ok(None);
     }
-    let id = try_edge_executor_instance_id()
+    let id = try_edge_executor_instance_id_typed()
+        .await
         .map_err(|error| ThinClientError::InvalidInput(error.to_string()))?;
     let hb = EdgeHeartbeatRequest {
         edge_agent_id: id.to_string(),
@@ -567,7 +554,7 @@ fn login_registration_error(error: &RegistrationFailure) -> String {
             None,
             "Set ASTRA_NATIVE_COLLABORATORS to true/false or 1/0, then restart Astra.",
         ),
-        RegistrationFailure::LocalState(_) | RegistrationFailure::Workspace { .. } => (
+        RegistrationFailure::LocalState(_) => (
             "local_state",
             None,
             "Check that the workspace and local Astra state are writable, then retry /login or restart Astra before chatting.",
@@ -863,7 +850,7 @@ mod tests {
         use super::RegistrationFailure;
         use astra_thin_client::ThinClientError;
         let local = super::login_registration_error(&RegistrationFailure::LocalState(
-            ThinClientError::InvalidInput("private-path".into()),
+            String::from("private-path").into(),
         ));
         assert!(local.contains("writable"));
         assert!(!local.contains("private-path"));

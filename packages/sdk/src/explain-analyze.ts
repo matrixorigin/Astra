@@ -713,8 +713,8 @@ export function reduceExplainAnalyzeEvents(
         node.outcome !== value.outcome ||
         stableJson(node.usage ?? null) !== stableJson(value.usage ?? null) ||
         stableJson(node.context ?? null) !== stableJson(value.context ?? null) ||
-        stableJson(node.auxiliaryUsage ?? null) !== stableJson(value.auxiliary_usage ?? null) ||
-        stableJson(node.auxiliaryDetails ?? null) !== stableJson(value.auxiliary_details ?? null) ||
+        stableJson(canonicalAuxiliaryUsage(node.auxiliaryUsage)) !== stableJson(canonicalAuxiliaryUsage(value.auxiliary_usage)) ||
+        stableJson(canonicalAuxiliaryDetails(node.auxiliaryDetails)) !== stableJson(canonicalAuxiliaryDetails(value.auxiliary_details)) ||
         stableJson(node.decisionDetail ?? null) !== stableJson(value.decision_detail ?? null) ||
         stableJson(node.coverageGaps) !== stableJson(value.coverage_gaps ?? [])
       ) {
@@ -752,6 +752,8 @@ export function reduceExplainAnalyzeEvents(
     if (conflictedNodeIds.has(node.nodeId)) {
       node.conflicted = true;
       delete node.decisionDetail;
+      // As in the subtotal, never present the first conflicting usage as measured.
+      delete node.usage;
     }
     if (node.parentNodeId && !nodeById.has(node.parentNodeId)) {
       diagnostics.push({ code: "missing_parent", nodeId: node.nodeId, relatedNodeId: node.parentNodeId });
@@ -840,19 +842,24 @@ export function explainAnalyzeFactFingerprint(value: unknown): string | null {
   return validatedFactFingerprint(value);
 }
 
+// Rust omits default values on the wire. Normalize only these fields: an
+// absent snapshot must never become an observed empty snapshot.
+function canonicalAuxiliaryUsage(value: ExplainAnalyzeNodeV1["auxiliaryUsage"]) {
+  return value && { ...value, truncated: value.truncated ?? false };
+}
+
+function canonicalAuxiliaryDetails(value: ExplainAnalyzeNodeV1["auxiliaryDetails"]) {
+  return value && { ...value, calls: value.calls ?? [], truncated: value.truncated ?? false };
+}
+
 function validatedFactFingerprint(value: ExplainAnalyzeEventV1): string {
-  // The durable stream cursor belongs to transport, not to event identity.
-  // A replay adds `index`; the same fact must remain idempotent. Rust's typed
-  // wire decoder also canonicalizes an omitted dependency list to an empty
-  // array, so both spellings of that no-edge fact share one fingerprint.
+  // A replay adds a transport cursor but does not create a new execution fact.
   const canonicalFact: Record<string, unknown> = { ...value };
   delete canonicalFact.index;
-  if (
-    Array.isArray(canonicalFact.dependency_node_ids) &&
-    canonicalFact.dependency_node_ids.length === 0
-  ) {
-    delete canonicalFact.dependency_node_ids;
-  }
+  if (!value.dependency_node_ids?.length) delete canonicalFact.dependency_node_ids;
+  if (!value.coverage_gaps?.length) delete canonicalFact.coverage_gaps;
+  if (value.auxiliary_usage) canonicalFact.auxiliary_usage = canonicalAuxiliaryUsage(value.auxiliary_usage);
+  if (value.auxiliary_details) canonicalFact.auxiliary_details = canonicalAuxiliaryDetails(value.auxiliary_details);
   return stableJson(canonicalFact);
 }
 
@@ -941,7 +948,9 @@ export function renderExplainAnalyzeHtml(
   const providerAttempts = graph.nodes.filter(
     (node) => node.kind === "provider_attempt",
   );
-  const reportedAttempts = providerAttempts.filter((node) => node.terminalObserved && !node.conflicted && node.usage !== undefined);
+  const reportedAttempts = providerAttempts.filter((node) =>
+    node.terminalObserved && !node.conflicted && node.usage && node.usage.basis !== "runtime_estimated",
+  );
   const turnDurations = graph.nodes
     .filter((node) => node.kind === "turn" && node.terminalObserved)
     .map((node) => node.durationMs)
@@ -964,9 +973,6 @@ export function renderExplainAnalyzeHtml(
       ? `<aside class="warning" role="status"><span class="warning-icon" aria-hidden="true">!</span><span><strong>Some execution facts are missing or conflict.</strong><br>Refresh this run's saved event history to repair the graph.</span></aside>`
       : "";
   const concurrency = isDegraded ? null : explainAnalyzeMaxConcurrency(graph);
-  const status = activeTurn ? "waiting" : turnDurations.length > 0
-    ? (graph.nodes.find((node) => node.kind === "turn" && node.terminalObserved)?.outcome ?? "completed")
-    : "unavailable";
   const statusLabel = isDegraded ? "Incomplete" : activeTurn ? "Open at capture" : explainAnalyzeTurnOutcome(graph.nodes) ?? "Not recorded";
   const timedCount = graph.nodes.filter((node) => node.durationMs !== undefined).length;
   const tokenSummary = renderHtmlTokenSummary(tokenTotals, reportedAttempts.length, providerAttempts.length);
@@ -986,7 +992,8 @@ export function renderExplainAnalyzeHtml(
   const coverageSummary = graph.coverageGaps.length > 0
     ? `Not timed separately · ${graph.coverageGaps.map(explainAnalyzeCoverageGapLabel).join(" · ")}`
     : "";
-  const statusClass = isDegraded || statusLabel === "Mixed outcomes" ? "state-running" : status === "failed" || status === "interrupted" ? "state-failed" : status === "waiting" ? "state-running" : "state-complete";
+  const statusClass = statusLabel === "Complete" ? "state-complete"
+    : statusLabel === "Failed" || statusLabel === "Interrupted" ? "state-failed" : "state-running";
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>${title} · Explain Analyze</title><style>${EXPLAIN_ANALYZE_HTML_STYLE}</style></head><body><main class="shell"><div class="topline"><div class="brand"><span class="brand-mark" aria-hidden="true">A</span><span>ASTRA <b>/</b> Explain Analyze</span></div><div class="top-actions"><a href="#plain-text-tree">Copy</a><a href="#secondary-graph">Graph</a></div></div><header class="report-head"><div><p class="eyebrow">Explain Analyze</p><h1>${title}</h1><p class="subtitle">What ran, when it ran, and which measurements are available.</p></div><div class="report-result"><strong>${turnDuration === undefined ? "Not recorded" : escapeHtml(formatMs(turnDuration))}</strong><span class="state ${statusClass}">${escapeHtml(statusLabel)}</span></div></header><p class="report-facts">${escapeHtml(timingSummary)}</p><p class="report-facts">${escapeHtml(measuredOverlap)}</p>${coverageSummary ? `<p class="report-facts report-facts-warning">${escapeHtml(coverageSummary)}</p>` : ""}<p class="token-summary">${escapeHtml(tokenSummary)}</p>${explainAnalyzeAuxiliaryUsageLines(graph).length ? `<section class="panel"><h2>Auxiliary model usage</h2>${explainAnalyzeAuxiliaryUsageLines(graph).map(line => `<p>${escapeHtml(line)}</p>`).join("")}</section>` : ""}${auxiliaryDetails.length ? `<section class="panel"><h2>Auxiliary execution details</h2>${auxiliaryDetails.map(line => `<p>${escapeHtml(line)}</p>`).join("")}</section>` : ""}${waitSummary ? `<p class="wait-summary">${escapeHtml(waitSummary)}</p>` : ""}${warning}<section class="tree-panel" id="tree-view" aria-labelledby="tree-heading"><div class="tree-heading"><div><h2 id="tree-heading">Execution tree</h2><p>Recorded containment is shown with branches. Open a group to inspect its children.</p></div><span class="tree-search-hint">Find a stage with Ctrl/Cmd+F</span></div><div class="tree-actions"><a href="#plain-text-tree">Copy plain-text tree</a><span>Use Tab and Enter on groups to expand or collapse.</span></div><div class="text-tree">${tree || "<p class=\"empty\">No execution facts were captured.</p>"}</div></section><section class="copy-panel" id="plain-text-tree"><h2>Copy plain-text tree</h2><textarea readonly aria-label="Copyable plain-text execution tree" rows="${Math.max(4, Math.min(24, graph.nodes.length + clockDomains.length + 2))}">${escapeHtml(plainTree)}</textarea><p>Select the text and copy it; this report is a script-free snapshot.</p></section><section class="secondary-views" aria-label="Secondary Explain Analyze views"><details class="secondary-view" id="secondary-graph"><summary><span>Graph view</span><small>Explicit parent and dependency edges</small></summary><div class="graph-node-view">${nodeGraph}${graphDetails}</div></details><details class="secondary-view" id="secondary-timeline"><summary><span>Timeline view</span><small>Measured spans by clock domain</small></summary><div class="graph-scroll">${timeline || "<div class=\"empty\">No execution facts were captured.</div>"}</div></details></section><footer class="footer"><span>Amber intervals are measured waits. Tool I/O wait is shown only when separately recorded.</span><strong>Saved report · script-free snapshot</strong></footer></main></body></html>`;
 }
@@ -1291,7 +1298,7 @@ function nodeStatus(node: ExplainAnalyzeNodeV1): { label: string; className: str
   if (node.conflicted) return { label: "Conflicting facts", className: "conflicted" };
   if (!node.terminalObserved) return { label: "In progress", className: "running" };
   const outcome = node.outcome;
-  if (outcome === "failed" || outcome === "interrupted") {
+  if (outcome === "failed" || outcome === "interrupted" || outcome === "rejected") {
     return { label: humanOutcome(outcome), className: "failed" };
   }
   if (outcome === "waiting" || outcome === "blocked" || outcome === "deferred") {

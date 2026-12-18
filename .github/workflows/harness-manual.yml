@@ -173,6 +173,7 @@ jobs:
           BUILD_MODE: debug
           SKIP_BUILD: "1"
           API_START_TIMEOUT_SECONDS: "600"
+          ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS: "60"
         run: |
           make dev-deps-up dev-deps-wait
           make dev-api-start-debug
@@ -215,7 +216,11 @@ jobs:
               fi
             fi
             printf 'failure_stage=model-load\nexit_code=%s\nerror_code=%s\n' "$code" "$failure" >> "$GITHUB_OUTPUT"
-            echo "::error::Harness model setup failed at model-load ($failure, exit $code)."
+            if [[ "$failure" == model_probe_quota_exhausted ]]; then
+              echo "::error::Harness model setup failed at model-load ($failure, exit $code). Check the CI provider account's balance and billing limits before rerunning."
+            else
+              echo "::error::Harness model setup failed at model-load ($failure, exit $code)."
+            fi
             exit "$code"
           fi
 

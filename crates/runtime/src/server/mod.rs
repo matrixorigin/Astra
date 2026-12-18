@@ -371,7 +371,7 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
         edge_pool,
     )
     .await;
-    database_pool_owner.close_database_pools().await;
+    database_pool_owner.close_database_pools().await?;
     Ok(())
 }
 

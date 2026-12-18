@@ -405,6 +405,7 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 // entered without knowing the underlying CLI spelling.
 const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("list", "Browse saved memories"),
+    ("context", "See saved excerpts in the last prompt"),
     ("list --type", "Choose a type with Enter"),
     ("list --limit", "Page size (1–500)"),
     ("list --cursor", "Continue from a cursor"),
@@ -413,7 +414,7 @@ const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("show", "Read a memory by ID"),
     (
         "organize",
-        "Ask the model to save and update durable lessons from this chat",
+        "Compare recent decisions with saved notes and save changes",
     ),
     ("forget", "Delete a memory by ID"),
     ("health", "Counts and health"),
@@ -1448,6 +1449,7 @@ mod tests {
             memory_subcommands,
             vec![
                 "list",
+                "context",
                 "list --type",
                 "list --limit",
                 "list --cursor",

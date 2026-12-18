@@ -289,10 +289,10 @@ mod tests {
 
     /// The envelope reached transport custody, but its send acknowledgement
     /// was lost. Exercise the real send handler's delivery-unknown branch.
-    struct AmbiguousQuestionTransport(InProcessTransport);
+    struct LostAcknowledgementTransport(InProcessTransport, std::sync::atomic::AtomicBool);
 
     #[async_trait]
-    impl MessageTransport for AmbiguousQuestionTransport {
+    impl MessageTransport for LostAcknowledgementTransport {
         async fn register_with_capabilities(
             &self,
             address: AgentAddress,
@@ -323,9 +323,8 @@ mod tests {
             self.0.list_agents(delegation).await
         }
         async fn send(&self, message: Arc<AgentMessage>) -> Result<(), MailboxError> {
-            let question = matches!(&message.payload, MessagePayload::Request { request_type: RequestType::Custom(kind), .. } if kind == "question");
             self.0.send(message).await?;
-            if question {
+            if !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 Err(MailboxError::Transport("send acknowledgement lost".into()))
             } else {
                 Ok(())
@@ -687,7 +686,10 @@ mod tests {
 
         for ambiguous in [false, true] {
             let transport: Arc<dyn MessageTransport> = if ambiguous {
-                Arc::new(AmbiguousQuestionTransport(InProcessTransport::new()))
+                Arc::new(LostAcknowledgementTransport(
+                    InProcessTransport::new(),
+                    Default::default(),
+                ))
             } else {
                 Arc::new(InProcessTransport::new())
             };
@@ -1368,8 +1370,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_question_under_backpressure_leaves_no_reply_obligation() {
-        let (router, _parent_mailbox, child_mailbox, _dt) = setup_two_agents().await;
+    async fn correlated_answer_has_one_send_even_when_acknowledgement_is_lost() {
+        use crate::orchestration::agent_tool::handle_agent_send_message_with_router_observed as send;
+        for lost_ack in [false, true] {
+            let transport: Arc<dyn MessageTransport> = if lost_ack {
+                Arc::new(LostAcknowledgementTransport(
+                    InProcessTransport::new(),
+                    Default::default(),
+                ))
+            } else {
+                Arc::new(InProcessTransport::new())
+            };
+            let (router, _parent, mut child, _tracker) =
+                setup_two_agents_with_transport(transport).await;
+            let replies = QuestionCorrelations::default();
+            let mut args = json!({"to":"run-child-0","message_type":"answer","request_id":"q1","message":"first"});
+            let mut repeated = args.clone();
+            repeated["to"] = json!(" run-child-0 ");
+            repeated["message"] = json!("reworded");
+            let (first, second) = tokio::join!(
+                send(&args, &router, "run-parent", "orchestrator", &replies),
+                send(&repeated, &router, "run-parent", "orchestrator", &replies),
+            );
+            let delivered = child.try_recv().expect("one answer");
+            assert!(child.try_recv().is_none());
+            let mut results = [first, second];
+            results.sort_by_key(|r| {
+                serde_json::from_str::<Value>(&r.output).unwrap()["executed"] == false
+            });
+            let [sent, duplicate] = results;
+            let original: Value = serde_json::from_str(&sent.output).unwrap();
+            assert_eq!(original["message_id"], delivered.id);
+            assert_eq!(
+                original["status"],
+                if lost_ack {
+                    "delivery_unknown"
+                } else {
+                    "queued"
+                }
+            );
+            assert_eq!(sent.accepted_send.is_some(), !lost_ack);
+            assert!(duplicate.accepted_send.is_none());
+            let rejected: Value = serde_json::from_str(&duplicate.output).unwrap();
+            assert_eq!(rejected["executed"], false);
+            assert!(rejected["reason"].as_str().unwrap().contains(&delivered.id));
+
+            args["message_type"] = json!("text");
+            args["message"] = json!("correction");
+            send(&args, &router, "run-parent", "orchestrator", &replies).await;
+            let correction = child.try_recv().unwrap();
+            assert_eq!(correction.correlation_id.as_deref(), Some("q1"));
+            assert!(matches!(correction.payload, MessagePayload::Text { .. }));
+            args["message_type"] = json!("answer");
+            args["request_id"] = json!("q2");
+            send(&args, &router, "run-parent", "orchestrator", &replies).await;
+            assert!(
+                matches!(&child.try_recv().unwrap().payload, MessagePayload::Response {request_id,..} if request_id == "q2")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_exchange_under_backpressure_allows_retry() {
+        let (router, _parent_mailbox, mut child_mailbox, _dt) = setup_two_agents().await;
         let recipient = child_mailbox.address.clone();
         let sender = AgentAddress::new("run-parent", "orchestrator");
         let mut accepted = 0;
@@ -1412,6 +1475,24 @@ mod tests {
         assert_eq!(result["status"], "rejected");
         assert_eq!(result["executed"], false);
         assert!(replies.pending("run-parent").is_empty());
+        let args =
+            json!({"to":"run-child-0","message_type":"answer","request_id":"q","message":"reply"});
+        let send = || {
+            crate::orchestration::agent_tool::handle_agent_send_message_with_router_observed(
+                &args,
+                &router,
+                "run-parent",
+                "orchestrator",
+                &replies,
+            )
+        };
+        assert!(send().await.accepted_send.is_none());
+        let consumed = child_mailbox.try_recv().unwrap();
+        child_mailbox
+            .acknowledge_received(&[consumed])
+            .await
+            .unwrap();
+        assert!(send().await.accepted_send.is_some());
     }
 
     #[tokio::test]

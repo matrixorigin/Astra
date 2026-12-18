@@ -1,8 +1,8 @@
 //! Tool-surface contract tests: `tool_search` is the first-class always_load
 //! activation primitive. Selection returns a contract for `invoke_tool` without
 //! adding deferred schemas to the resident provider prefix or granting access.
-//! `introspect` stays eager for artifact recovery; `memory`, `reflect`, and
-//! `notify` remain discoverable through the same selection protocol.
+//! Ordinary memory and artifact recovery calls are available immediately.
+//! Selection still returns their full contracts and those of deferred tools.
 
 use astra_tools::schemas::all_tool_schemas;
 use astra_turn_core::tool_registry_meta::TOOL_CATALOG;
@@ -57,20 +57,12 @@ fn tool_search_schema_advertises_select_mode() {
         })
         .expect("tool_search schema must exist");
 
-    let desc = schema["function"]["description"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        desc.contains("select:"),
-        "description must explain the select:NAME activation form; got: {desc}"
-    );
-
-    let query_prop = &schema["function"]["parameters"]["properties"]["query"];
-    assert_eq!(
-        query_prop["type"].as_str(),
-        Some("string"),
-        "query must be a string"
-    );
+    let params = &schema["function"]["parameters"];
+    assert_eq!(params["required"], serde_json::json!(["names"]));
+    let names = &params["properties"]["names"];
+    assert_eq!(names["type"], "array");
+    assert_eq!(names["items"]["type"], "string");
+    assert_eq!(names["minItems"], 1);
 }
 
 // ── 2. artifact recovery is eager and deferred workflows remain searchable ──
@@ -118,16 +110,15 @@ fn artifact_recovery_is_eager_and_deferred_workflows_are_searchable() {
         .collect();
     assert!(!deferred.contains("introspect"));
     let resident = surface.always_load_schemas();
-    for name in ["memory", "reflect", "notify"] {
+    let visible = schema_names(&resident);
+    for (name, direct) in [("memory", true), ("reflect", false), ("notify", false)] {
         assert!(names.iter().any(|schema| schema == name));
-        assert!(!always_load.iter().any(|tool| tool == name));
-        assert!(!schema_names(&resident).iter().any(|tool| tool == name));
-        assert!(deferred.contains(name));
+        assert_eq!(always_load.iter().any(|tool| tool == name), direct);
+        assert_eq!(visible.iter().any(|tool| tool == name), direct);
+        assert_eq!(deferred.contains(name), !direct);
 
-        let selected = astra_tools::tool_search::tool_search(
-            &schemas,
-            &serde_json::json!({"query": format!("select:{name}")}),
-        );
+        let selected =
+            astra_tools::tool_search::tool_search(&schemas, &serde_json::json!({"names":[name]}));
         let selected: Value = serde_json::from_str(&selected).expect("structured select result");
         assert_eq!(selected["mode"], "select");
         assert_eq!(selected["resolved"], serde_json::json!([name]));

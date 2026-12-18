@@ -29,6 +29,23 @@ fn shell_footer_distinguishes_observed_failure_from_unsettled_outcome() {
 }
 
 #[test]
+fn dismissed_shell_does_not_count_status_line_warnings() {
+    let row = crate::tui::bottom_pane::background_task_view::BackgroundTaskRow::shell(
+        "cancelled",
+        "unavailable",
+        0,
+        "check",
+        None,
+        None,
+        None,
+    )
+    .with_terminal_attention(true, true)
+    .with_dismissed(true);
+    let counts = BackgroundTaskCounts::from_rows(&[row]);
+    assert!(counts.is_empty());
+}
+
+#[test]
 fn restored_agent_counts_do_not_claim_live_work_or_hide_other_attention() {
     use crate::tui::bottom_pane::background_task_view::{
         BackgroundTaskKind, BackgroundTaskRow, BackgroundTaskRowInit, LiveControlState,

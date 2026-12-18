@@ -28,6 +28,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod memory_organization;
 mod model_routing;
 
 use crate::orchestration::{AgentProgressEvent, CancellationOrigin, ProgressEventType};
@@ -3279,6 +3280,19 @@ fn resolve_llm_model_for_turn(
     })
 }
 
+pub(crate) fn summary_client_for_admitted_execution(
+    execution: &astra_services::AdmittedModelExecution,
+    max_output_tokens: usize,
+    authority: crate::turn::llm::durable::DurableInferenceRunAuthority,
+) -> Result<RuntimeSummaryClient, String> {
+    let config = resolve_llm_model_for_turn(None, Some(execution))?;
+    Ok(RuntimeSummaryClient::new(
+        config.execution_route(),
+        max_output_tokens,
+        authority,
+    ))
+}
+
 /// Build the self-contained canonical continuation saved at a real handoff.
 /// Normal provider rounds have no durable WAL head or chain to maintain.
 fn build_handoff_continuation(
@@ -3832,7 +3846,11 @@ pub struct ServerAgenticLoopHost {
     /// current-session snapshots, compaction, and server-only/subrun paths.
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
     /// Consumed before the first provider attempt, including on failure.
-    pub(super) opening_profile_pending: bool,
+    pub(super) opening_memory: Option<Arc<astra_tools::memoria::OpeningMemoryHealth>>,
+    // The host spans one user turn. Keep only the diagnostic across provider requests.
+    opening_memory_issue: Option<String>,
+    /// Immutable, request-local evidence shared by this command's tool rounds.
+    organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
     edge_callback_ledger: Arc<TokioMutex<HashMap<String, Value>>>,
     edge_dispatch_service: Option<Arc<dyn EdgeDispatchService>>,
@@ -3886,6 +3904,8 @@ pub struct ServerAgenticLoopHost {
     /// the sender but must not turn the remainder of a streaming run into an
     /// unbounded non-streaming replay buffer.
     streaming_turn_started: bool,
+    /// Set only by root streaming execution without an Explain artifact.
+    live_only_context_meta: bool,
     /// Durable, bounded owner of human-input and executable-client
     /// boundaries. Unlike progress SSE, these events may never be dropped or
     /// exposed before their replay fact is committed.
@@ -4376,8 +4396,11 @@ impl RuntimeExecutionHandoff {
 const PRIVATE_CONTEXT_RECOVERY_MESSAGE: &str = "Model context could not be recovered. Try a new turn; if it still fails, start a new session or choose another model.";
 
 impl ServerAgenticLoopHost {
-    pub(super) fn memoria_port(&self) -> Option<Arc<dyn astra_memoria::MemoriaPort>> {
-        self.memoria_client.clone()
+    pub(super) fn bind_session_memory(
+        &self,
+        executor: super::runtime_tool_executor::RuntimeToolExecutor,
+    ) -> super::runtime_tool_executor::RuntimeToolExecutor {
+        executor.with_session_memory(self.memoria_client.clone(), &self.edge_profile)
     }
 
     pub(crate) fn set_private_reasoning_origins(&mut self, mut origins: HashSet<String>) {
@@ -6777,6 +6800,7 @@ impl ServerAgenticLoopHostBuilder {
             event_protocol_fault: None,
             event_tx: None,
             streaming_turn_started: false,
+            live_only_context_meta: false,
             interaction_sink: None,
             prefer_client_tool_delivery: false,
             client_executor_disconnected: None,
@@ -6795,7 +6819,9 @@ impl ServerAgenticLoopHostBuilder {
             agent_live_mirror: None,
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
-            opening_profile_pending: false,
+            opening_memory: None,
+            opening_memory_issue: None,
+            organization_input: None,
             memoria_client: self
                 .memoria_client
                 .filter(|_| !edge_profile_restricted_tool_names.contains("memory")),
@@ -7209,7 +7235,11 @@ fn remove_tool_action_branches(schema: &mut Value, denied_actions: &[&str]) -> b
         .map(str::to_string)
         .collect::<Vec<_>>();
     for denied_action in denied_actions {
-        for key in ["x-astra-per-action-required", "x-astra-per-action-allowed"] {
+        for key in [
+            "x-astra-per-action-required",
+            "x-astra-per-action-allowed",
+            "x-astra-per-action-any-of-required",
+        ] {
             if let Some(map) = parameters.get_mut(key).and_then(Value::as_object_mut) {
                 map.remove(*denied_action);
             }
@@ -8070,23 +8100,17 @@ impl ServerAgenticLoopHost {
             if !decision.visible {
                 changed.push("availability");
             }
-            if selected
-                .descriptor
-                .as_ref()
-                .map(|descriptor| &descriptor.identity)
-                != current.as_ref().map(|descriptor| &descriptor.identity)
-            {
-                changed.push("execution_owner");
-            }
-            if selected
-                .descriptor
-                .as_ref()
-                .map(|descriptor| &descriptor.descriptor_version)
-                != current
-                    .as_ref()
-                    .map(|descriptor| &descriptor.descriptor_version)
-            {
-                changed.push("executable_contract");
+            if let Some(bound) = &selected.descriptor {
+                if Some(&bound.identity) != current.as_ref().map(|d| &d.identity) {
+                    changed.push("execution_owner");
+                }
+                if Some(&bound.descriptor_version)
+                    != current.as_ref().map(|d| &d.descriptor_version)
+                {
+                    changed.push("executable_contract");
+                }
+            } else {
+                changed.push("missing_descriptor");
             }
             if Some(selected.schema_digest.as_str()) != current_schema.as_deref() {
                 changed.push("input_schema");
@@ -8525,6 +8549,10 @@ impl ServerAgenticLoopHost {
             admission = self.canonicalize_tool_admission_for_state(state, admission);
         }
 
+        if let Some(input) = self.organization_input.as_ref() {
+            input.check_changes(&state.stall.tool_call_records, &mut admission);
+        }
+
         // `workspace_mutation` is an LLM-judged task semantic, not authority.
         // Keep it available for instructions and completion accounting, but
         // never turn an inferred ReadOnly value into a hidden capability or a
@@ -8775,13 +8803,14 @@ impl ServerAgenticLoopHost {
                     || (name == crate::turn::skill_tool::SKILL_TOOL_NAME
                         && resolver.has_dynamic_catalog())
             });
+            let discovery = name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME;
             let client_catalog_ready = self.runtime_declared_tool_names.contains(name)
                 && self.has_client_tool_delivery_lane()
                 && !self.client_executor_is_disconnected()
-                && !state.skills.client_pipeline_skills.is_empty();
-            if name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME
-                && !state.skills.client_pipeline_skills.is_empty()
-            {
+                && state.skills.client_pipeline_skills.iter().any(|skill| {
+                    discovery || skill.owner == astra_turn_types::SkillExecutionOwner::Client
+                });
+            if discovery && !state.skills.client_pipeline_skills.is_empty() {
                 // Discovery uses the selected client directory. A server
                 // catalog must not mask a missing client search contract.
                 return Some(client_catalog_ready);
@@ -8790,10 +8819,18 @@ impl ServerAgenticLoopHost {
         }
 
         let requires = astra_turn_core::tool::registry::meta::tool_meta(name)?.requires;
+        // A configured port can be temporarily unavailable. Only the
+        // binding affects the prompt. Check grants and health on use.
+        if requires.contains(&Capability::MemoryService) && self.memoria_client.is_none() {
+            return Some(false);
+        }
         let needs_dynamic_binding = requires.iter().any(|capability| {
             matches!(
                 capability,
-                Capability::ReflectService | Capability::WorkPlanning | Capability::WorkLifecycle
+                Capability::MemoryService
+                    | Capability::ReflectService
+                    | Capability::WorkPlanning
+                    | Capability::WorkLifecycle
             )
         });
         if !needs_dynamic_binding {
@@ -10216,11 +10253,9 @@ impl ServerAgenticLoopHost {
             if boundary_intent.workspace_mutation
                 != astra_config::user_profile::WorkspaceMutationIntent::Unknown
             {
+                // Scope belongs to this decision. In particular a read-only
+                // correction clears any previous workspace receipt obligation.
                 intent.workspace_mutation = boundary_intent.workspace_mutation;
-            }
-            if boundary_intent.mutation_completion_scope
-                != astra_config::user_profile::MutationCompletionScope::Unknown
-            {
                 intent.mutation_completion_scope = boundary_intent.mutation_completion_scope;
             }
             match intent.workspace_mutation {
@@ -13535,8 +13570,26 @@ impl ServerAgenticLoopHost {
         let client_owned_tool_event = self.prefer_client_tool_delivery
             && (provider_request_without_server_route
                 || Self::progress_event_is_client_owned_tool(&event));
-        if !client_owned_tool_event && let Some(sender) = &self.event_tx {
-            let disconnected = match sender.tx.try_send(event.clone()) {
+        // Root streaming settlement neither replays nor persists context_meta.
+        // Send the complete snapshot on the live lane, but don't keep every
+        // model round's manifest until settlement. Explain still needs its
+        // original event inventory, and subruns have a separate finalizer.
+        let live_only = self.live_only_context_meta
+            && event.get("type").and_then(Value::as_str) == Some("context_meta")
+            && event.get("event_type").is_none();
+        if live_only {
+            self.send_progress_to_observer(event);
+            return;
+        }
+        if !client_owned_tool_event && self.event_tx.is_some() {
+            self.send_progress_to_observer(event.clone());
+        }
+        self.retain_emitted_event(event, streaming_turn);
+    }
+
+    fn send_progress_to_observer(&mut self, event: Value) {
+        if let Some(sender) = &self.event_tx {
+            let disconnected = match sender.tx.try_send(event) {
                 Ok(()) => false,
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -13554,7 +13607,6 @@ impl ServerAgenticLoopHost {
                 }
             }
         }
-        self.retain_emitted_event(event, streaming_turn);
     }
 
     fn progress_event_is_client_owned_tool(event: &Value) -> bool {
@@ -14112,6 +14164,10 @@ impl ServerAgenticLoopHost {
         std::mem::take(&mut self.emitted_events)
     }
 
+    pub(crate) fn configure_root_context_delivery(&mut self, explain: bool) {
+        self.live_only_context_meta = self.streaming_turn_started && !explain;
+    }
+
     pub fn set_event_tx(&mut self, tx: tokio::sync::mpsc::Sender<Value>) {
         self.set_event_tx_with_gap(tx, HostEventGapTracker::default());
     }
@@ -14569,6 +14625,12 @@ impl ServerAgenticLoopHost {
                         .unwrap_or_default(),
                 },
             );
+        let executor_permission_mode = match state.permission_context.as_ref() {
+            Some(context) => context.read().await.mode(),
+            // A missing invocation context must not inherit the foreground
+            // process's executor authority.
+            None => astra_turn_types::PermissionMode::Auto,
+        };
         let mut delivered = self
             .deliver_canonical_edge_tools(
                 run_id,
@@ -14577,7 +14639,9 @@ impl ServerAgenticLoopHost {
                 action_context.as_ref().map_err(|reason| *reason),
                 resolved_deferred_activations,
                 &state.skills.client_pipeline_skills,
+                &state.user_intent,
                 state.runtime_tool_executor.as_deref(),
+                executor_permission_mode,
             )
             .await;
         for result in &mut delivered.results {
@@ -14627,7 +14691,7 @@ impl ServerAgenticLoopHost {
                 .skills
                 .client_pipeline_skills
                 .iter()
-                .any(|skill| skill.matches_selector(&target))
+                .any(|skill| skill.accepts_client_invocation(&target))
         })
     }
 
@@ -15333,7 +15397,9 @@ impl ServerAgenticLoopHost {
             Ok(action_context),
             &HashMap::new(),
             &[],
+            "",
             None,
+            astra_turn_types::PermissionMode::Auto,
         )
         .await
     }
@@ -15346,7 +15412,9 @@ impl ServerAgenticLoopHost {
         action_context: Result<&EdgeActionAdmissionContext, &str>,
         resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
         client_pipeline_skills: &[astra_turn_types::SkillCatalogIdentity],
+        current_task: &str,
         runtime_tool_executor: Option<&crate::server::runtime_tool_executor::RuntimeToolExecutor>,
+        executor_permission_mode: astra_turn_types::PermissionMode,
     ) -> AdmittedToolCallOutcome {
         use astra_turn_core::cloud_tool_delivery::{
             cloud_tool_requires_approval_for_delivery, collect_approval_items,
@@ -16145,6 +16213,7 @@ impl ServerAgenticLoopHost {
                     execution_timeout_ms,
                     execution_deadline_unix_ms,
                     self.workspace_binding.authority == WorkspaceAuthority::ReadOnly,
+                    executor_permission_mode,
                 ) {
                     let event = Value::Object(event);
                     if event.get("type").and_then(Value::as_str) == Some("tool_request") {
@@ -16180,10 +16249,27 @@ impl ServerAgenticLoopHost {
                             json!(
                                 client_pipeline_skills
                                     .iter()
+                                    .filter(|skill| tool_name == "discover_skills"
+                                        || skill.owner
+                                            == astra_turn_types::SkillExecutionOwner::Client)
                                     .map(|skill| &skill.name)
                                     .collect::<Vec<_>>()
                             ),
                         );
+                    }
+                    // Carry the same default as Server execution, outside the
+                    // model arguments and only for invocations that need it.
+                    if tool_name == "skill"
+                        && !current_task.trim().is_empty()
+                        && event.get("args").is_some_and(|args| {
+                            args.get("resource_path").is_none()
+                                && args
+                                    .get("task")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(|task| task.trim().is_empty())
+                        })
+                    {
+                        event.insert("skill_task".to_string(), json!(current_task));
                     }
                     if matches!(tool_name.as_str(), "bash" | "task_output") {
                         event.insert(
@@ -17329,6 +17415,13 @@ impl ServerAgenticLoopHost {
         restricted_tools: &HashSet<String>,
         state: &AgenticLoopState,
     ) -> Vec<Value> {
+        if self.organizing_memory(state) {
+            return if restricted_tools.contains("memory") {
+                Vec::new()
+            } else {
+                self.organization_tools(state)
+            };
+        }
         let mut tools = self.filtered_turn_tools(restricted_tools);
         // Build the stable resident surface, then let typed runtime readiness
         // remove entries that cannot execute in the current binding. Deferred
@@ -17581,9 +17674,6 @@ impl ServerAgenticLoopHost {
         let admission_schemas = self.current_admission_schemas();
         let snapshot = self.admission_snapshot(&admission_schemas, &registry);
         for activation in &mut state.deferred_tool_activations {
-            let Some(selected) = activation.descriptor.as_mut() else {
-                continue;
-            };
             let digest = discovery
                 .iter()
                 .find(|schema| tool_schema_name(schema) == Some(activation.name.as_str()))
@@ -17601,6 +17691,16 @@ impl ServerAgenticLoopHost {
                 .filter(|_| decision.visible)
                 .and_then(crate::server::tool_admission::ToolOffer::descriptor_ref)
             else {
+                continue;
+            };
+            // Paired search history preserves the public contract but loses
+            // the binding. Only canonical built-ins have a known native name.
+            let Some(selected) = activation.descriptor.as_mut() else {
+                if registry.get(&activation.name).is_some()
+                    && current.identity.native_tool_id.as_str() == activation.name
+                {
+                    activation.descriptor = Some(current);
+                }
                 continue;
             };
             if selected.identity.native_tool_id == current.identity.native_tool_id
@@ -18152,15 +18252,37 @@ impl ServerAgenticLoopHost {
             model_context_window,
         );
         let cache_cfg = PromptCacheConfig::from_cache_capability(cache_capability, provider);
-        let projected_history = self.project_model_history(&state.messages, state)?;
+        let command_history = self
+            .organization_input
+            .as_ref()
+            .map(|input| input.history(state))
+            .transpose()?;
+        // Command instructions are constant and contain no memory data. Keeping
+        // them out of the human message preserves the conversation language.
+        let command_guidance = command_history.as_ref().map(|_| {
+            crate::prompts::PromptSection::stable(
+                astra_prompts::memory_types::ORGANIZE_MEMORY_GUIDANCE,
+                crate::prompts::CacheScope::Session,
+            )
+        });
+        let request_history = command_history.as_deref().unwrap_or(&state.messages);
+        let projected_history = self.project_model_history(request_history, state)?;
         let planning_messages = if let Some(config) = self.resolved_llm_config.as_ref()
             && let Some((scope, wire_model)) = config.responses_budget_scope()
             && (matches!(projected_history, std::borrow::Cow::Owned(_))
-                || state.messages.iter().any(|message| {
+                || request_history.iter().any(|message| {
                     message
                         .get(astra_core::model_wire::responses::CONTINUATION_KEY)
                         .is_some()
                 })) {
+            // Only model_origin::project may introduce a verified foreign
+            // group. A marker already present in canonical input is not proof.
+            let projected_origin = matches!(projected_history, std::borrow::Cow::Owned(_))
+                && !request_history.iter().any(|message| {
+                    message
+                        .get(crate::turn::llm::model_origin::FOREIGN_GROUP)
+                        .is_some()
+                });
             let mut history = projected_history.into_owned();
             if config.responses_reasoning_history
                 == Some(astra_core::model_wire::responses::ReasoningHistory::CurrentTurn)
@@ -18170,30 +18292,14 @@ impl ServerAgenticLoopHost {
                 );
             }
             self.open_authorized_private_responses(&mut history, scope, wire_model)?;
-            let wire = crate::turn::llm::client::consolidate_system_messages_for_protocol(
+            Some(crate::turn::llm::client::project_responses_input(
                 &history,
                 provider,
                 cache_capability,
-                astra_core::model_wire::LlmProviderProtocol::OpenAiResponses,
-            );
-            let mut items = Vec::new();
-            astra_core::model_wire::responses::visit_input_items(
                 wire_model,
-                &wire,
                 scope,
-                |item| items.push(item),
-            )
-            .map_err(|cause| {
-                astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::InvalidRequest,
-                    if cause == astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE {
-                        astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE
-                    } else {
-                        "Model continuation is unavailable; start a new turn"
-                    },
-                )
-            })?;
-            Some(items)
+                projected_origin,
+            )?)
         } else {
             match projected_history {
                 std::borrow::Cow::Borrowed(_) => None,
@@ -18215,7 +18321,8 @@ impl ServerAgenticLoopHost {
                     &self.edge_profile,
                     plan_hint,
                 )
-                .with_extra_sections(&[], &lifecycle_sections)
+                .with_request_history(command_history)
+                .with_extra_sections(command_guidance.as_slice(), &lifecycle_sections)
                 .with_memory_entries(memory_entries)
                 .with_memory_provider_source(
                     self.memoria_client.is_some().then_some("server_config"),
@@ -18283,7 +18390,8 @@ impl ServerAgenticLoopHost {
         }
         // Admission owns canonical rewrite authority. Without a valid permit,
         // retain the request-local result and the existing WAL predecessor.
-        if let Some(summary) = result.history_summary.as_deref()
+        if !self.organizing_memory(state)
+            && let Some(summary) = result.history_summary.as_deref()
             && let Some(rewrite_permit) = state
                 .begin_canonical_rewrite()
                 .filter(|permit| permit.is_valid())
@@ -19327,7 +19435,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
     ) -> Result<(), String> {
         use astra_turn_types::PermissionMode;
         self.interaction_mode = Some(match mode {
-            PermissionMode::Auto | PermissionMode::Bypass => RequestedTurnInteractionMode::Auto,
+            PermissionMode::Auto | PermissionMode::Bypass | PermissionMode::DangerFullAccess => {
+                RequestedTurnInteractionMode::Auto
+            }
             PermissionMode::Deny => RequestedTurnInteractionMode::Deny,
             PermissionMode::Prompt | PermissionMode::AcceptEdits | PermissionMode::Plan => {
                 RequestedTurnInteractionMode::Prompt
@@ -20448,7 +20558,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
     }
 
-    async fn on_final_output_ready(&mut self, _state: &AgenticLoopState) {
+    async fn on_final_output_ready(&mut self, state: &AgenticLoopState) {
+        if self.organization_input.is_some()
+            && memory_organization::incomplete(&state.stall.tool_call_records)
+        {
+            self.emit_progress_event(json!({
+                "type": "warning", "code": "memory_organization_incomplete",
+                "message": "Memory check or change incomplete. Review /memory before repeating any changes."
+            }));
+        }
         if let Some(context) = self.explain_analyze_context.clone() {
             let node_id = format!("{}/settlement", context.root_node_id);
             self.start_explain_analyze_node(ExplainAnalyzeNode::new(
@@ -20808,6 +20926,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "resolved effective request tool restrictions"
         );
         let visible_tools = self.filtered_runtime_ready_turn_tools(&effective_restricted, state);
+        if self.organizing_memory(state) && self.organization_input.is_none() {
+            self.prepare_memory_organization(state, &visible_tools).await?;
+        }
         // The context contract and tool declarations must describe the same
         // provider-visible surface. At settlement/final-synthesis boundaries
         // strict-history providers intentionally reuse the preceding schema
@@ -20853,7 +20974,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let opening_profile = if std::mem::take(&mut self.opening_profile_pending)
+        let opening_profile = if let Some(health) = self.opening_memory.take()
+            && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
             && !effective_restricted.contains("memory")
@@ -20863,7 +20985,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 || self.current_deferred_tool_contract_schemas(state).iter()
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
-            executor.opening_profile().await
+            let (profile, issue) = executor.opening_memory(&health).await;
+            self.opening_memory_issue = issue;
+            profile
         } else {
             Vec::new()
         };
@@ -21028,6 +21152,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             final_pipeline_tool_schemas = rerun.tool_schemas;
             final_manifest_trace = rerun.manifest_trace;
         }
+        final_system_prompt_breakdown.memory_opening_issue.clone_from(&self.opening_memory_issue);
         // The active Work contract must be selected against the same
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
@@ -21140,6 +21265,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
+        if let Some(input) = &self.organization_input {
+            input.record_excerpts(&llm_messages, &mut final_system_prompt_breakdown);
+            if let Some(context) = final_manifest_trace.runtime_manifest.as_mut()
+                .and_then(|manifest| manifest.get_mut("memory_context"))
+            {
+                let count = final_system_prompt_breakdown.admitted_memories().map(|entries| entries.len());
+                context["prompt_entry_count"] = json!(count);
+                context["delivery"] = json!("organization_snapshot");
+            }
+        }
         // ── 3. Call LLM ─────────────────────────────────────────────────
         // A text-only settlement keeps the provider-visible schema prefix.
         // Marker/uncached protocols also receive their native no-tool choice;
@@ -22967,6 +23102,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .await
     }
 
+    fn on_held_tool_admission(&mut self, round_index: u32, call: &Value) {
+        self.start_explain_analyze_tool_admission(call, round_index);
+    }
+
     async fn handle_admitted_tool_calls(
         &mut self,
         state: &AgenticLoopState,
@@ -23137,7 +23276,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         result
     }
 
-    fn on_provider_recovery(&mut self, state: &AgenticLoopState, reason: astra_core::ErrorKind) {
+    fn on_provider_recovery(
+        &mut self,
+        state: &AgenticLoopState,
+        reason: astra_core::ErrorKind,
+        delay: std::time::Duration,
+    ) {
         self.emit_progress_event(json!({
             "type": "warning",
             "code": "provider_recovery",
@@ -23145,6 +23289,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "error_kind": reason.as_str(),
             "attempt": 1,
             "message": match reason {
+                astra_core::ErrorKind::ProviderFailure =>
+                    "The provider flagged this request under its cybersecurity policy. Waiting 3 seconds before one retry.",
+                astra_core::ErrorKind::StreamTransport if !delay.is_zero() =>
+                    "The connection closed before response headers arrived. Waiting 3 seconds before one retry with prior tool results.",
                 astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle =>
                     "The model stream was interrupted before delivery. Retrying once with the conversation and tool results.",
                 _ => "The model returned no usable response. Retrying once with the conversation and tool results.",
@@ -23187,6 +23335,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         pressure: f64,
         kind: CompactionKind,
     ) -> Result<Option<CompactionEvent>, &'static str> {
+        // The command already has its own bounded provider view. Never turn
+        // that projection into a rewrite of the user's conversation.
+        if self.organizing_memory(state) {
+            return Ok(None);
+        }
         state
             .begin_canonical_rewrite()
             .filter(|permit| permit.is_valid())
@@ -23295,36 +23448,30 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         )
         .await;
         accounted_client.settle(state);
-        if let Some(summary_text) = summary_text {
-            let event = self
-                .apply_pre_turn_summary(
-                    state,
-                    pressure,
-                    kind,
-                    &summary_text,
-                    can_recover,
-                    spill_count,
-                )
-                .await;
-            if event.is_none() {
-                tracing::warn!(
-                    target: "astra::pre_turn_compaction",
-                    pressure,
-                    session_id = %self.session_id,
-                    spill_count,
-                    "pre-turn compaction rejected because it did not reduce estimated context tokens"
-                );
-            }
-            Ok(event)
-        } else {
+        let summary_text = summary_text.inspect_err(|reason| {
+            tracing::warn!(target: "astra::pre_turn_compaction", pressure,
+                session_id = %self.session_id, reason = *reason, "pre-turn summary unavailable");
+        })?;
+        let event = self
+            .apply_pre_turn_summary(
+                state,
+                pressure,
+                kind,
+                &summary_text,
+                can_recover,
+                spill_count,
+            )
+            .await;
+        if event.is_none() {
             tracing::warn!(
                 target: "astra::pre_turn_compaction",
                 pressure,
                 session_id = %self.session_id,
-                "pre-turn LLM compaction produced no summary"
+                spill_count,
+                "pre-turn compaction rejected because it did not reduce estimated context tokens"
             );
-            Err("The model did not return a usable context summary.")
         }
+        Ok(event)
     }
 
     fn valid_tool_names(&self) -> &HashSet<String> {
@@ -24388,12 +24535,15 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn opening_profile_is_optional_scoped_and_read_once() {
+    async fn mock_llm_receives_scoped_opening_memory_once() {
         use crate::server::provider_test_support::{
             ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
             loop_state, server_host_builder,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
+        const PREFERENCE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const PREFERENCE: &str = "For release announcements, start with customer impact and timing, \
+            keep background short, and finish with a link to the migration guide.";
         struct ProfilePort {
             url: String,
             grants: AtomicUsize,
@@ -24406,14 +24556,14 @@ mod tests {
             ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
                 assert!(!write);
                 match self.grants.fetch_add(1, Ordering::Relaxed) {
-                    0 => Ok(Some(astra_memoria::MemoriaToolTransport {
+                    1 => Err("read denied".into()),
+                    2 => std::future::pending().await,
+                    _ => Ok(Some(astra_memoria::MemoriaToolTransport {
                         base_url: self.url.clone(),
                         owner_user_id: "provider-fixture-user".into(),
                         credential: "fixture".into(),
                         owner_scoped_master: false,
                     })),
-                    1 => Err("read denied".into()),
-                    _ => std::future::pending().await,
                 }
             }
 
@@ -24433,25 +24583,40 @@ mod tests {
             url: format!("http://{}", listener.local_addr().unwrap()),
             grants: AtomicUsize::new(0),
         });
+        let profiles = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new().route("/v1/memories", axum::routing::get(
-            |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+            |axum::extract::State(profiles): axum::extract::State<Arc<AtomicUsize>>, headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
                 assert_eq!(headers["x-user-id"], "provider-fixture-user");
+                if let Some(subject) = query.get("subject_id") {
+                    assert_eq!(subject, "git:0123456789abcdef0123456789abcdef:Juniper");
+                    assert_eq!(query["limit"], "6");
+                    return Ok(axum::Json(json!({"items":[
+                        {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
+                        {"user_id":"provider-fixture-user","memory_id":"working-note","subject_id":subject,"memory_type":"working","content":"Other session progress"}
+                    ],"next_cursor":null})));
+                }
                 assert_eq!(query["memory_type"], "profile");
-                assert_eq!(query["limit"], "5");
-                axum::Json(json!({"items":[
-                    {"memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
-                    {"memory_id":"pref-2","memory_type":"profile","content":"password: private-fixture"},
-                    {"memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
-                    {"memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
-                    {"memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
-                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
+                assert_eq!(query["limit"], "10");
+                match profiles.fetch_add(1, Ordering::Relaxed) {
+                    0 => {}
+                    1 => return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                    _ => return std::future::pending().await,
+                }
+                Ok(axum::Json(json!({"items":[
+                    {"user_id":"provider-fixture-user","memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
+                    {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE},
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE}
+                ],"next_cursor":PREFERENCE_ID})))
             }
-        ));
+        )).with_state(profiles.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
             |request| request.body["model"] == "ordinary-model",
-            (0..5).map(|_| ProviderResponse::OpenAi(json!({
+            (0..9).map(|_| ProviderResponse::OpenAi(json!({
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }))).collect(),
@@ -24465,6 +24630,10 @@ mod tests {
             "ordinary-model",
             None,
         )
+        .with_edge_profile(Map::from_iter([(
+            astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT.into(),
+            json!("git:0123456789abcdef0123456789abcdef:Juniper"),
+        )]))
         .with_static_tool_catalog_admissible(true)
         .with_memoria_client(Some(port.clone()))
         .build();
@@ -24476,16 +24645,16 @@ mod tests {
             "ordinary-session".into(),
             None,
             None,
-        )
-        .with_memoria_port(port.clone());
-        state.runtime_tool_executor = Some(Arc::new(executor));
-        host.opening_profile_pending = true;
+        );
+        state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
+        let health = Arc::default();
         host.prepare_model_selection(&mut state).await.unwrap();
-        // First request, retry, then independent openings with the tool
-        // restricted, read permission denied, and grant resolution stalled.
-        for index in 0..5 {
-            if index >= 2 {
-                host.opening_profile_pending = true;
+        // Initial request, retry, restriction, denial, stalled grant, then
+        // a 503, timeout and cooldown on just the profile endpoint.
+        // The last request continues the turn without another read or excerpt.
+        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6, 6].into_iter().enumerate() {
+            if !matches!(index, 1 | 8) {
+                host.opening_memory = Some(Arc::clone(&health));
             }
             if index == 2 {
                 state.restricted_tools.insert("memory".into());
@@ -24497,29 +24666,83 @@ mod tests {
                 .await
                 .expect("memory is not required to chat");
             assert_eq!(result.accum.full_text, "Done.");
-            assert_eq!(port.grants.load(Ordering::Relaxed), [1, 1, 1, 2, 3][index]);
+            assert_eq!(port.grants.load(Ordering::Relaxed), grants);
+            let breakdown = result.accum.system_prompt_breakdown.as_ref().unwrap();
+            assert_eq!(breakdown["memory_admission_recorded"], true);
+            let excerpts = breakdown["repository_memories"].as_array().unwrap();
+            if index == 0 {
+                assert_eq!(excerpts.len(), 3);
+                let saved = excerpts
+                    .iter()
+                    .find(|note| note["memory_id"] == PREFERENCE_ID)
+                    .unwrap();
+                // The picker caps its preview. The cost covers the full
+                // delivered note and excludes the optional cursor guidance.
+                assert_eq!(
+                    saved["tokens"],
+                    astra_turn_core::section_types::estimate_text_tokens(PREFERENCE)
+                );
+                assert!(saved["content_preview"].as_str().unwrap().ends_with('…'));
+            }
+            assert_eq!(
+                excerpts
+                    .iter()
+                    .any(|note| note["content_preview"] == "Audit migrations in pairs."),
+                matches!(index, 0 | 5..=7)
+            );
+            assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 3);
+            if index >= 5 {
+                assert!(
+                    breakdown["memory_opening_issue"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Preferences")
+                );
+            }
             let requests = gateway.requests.lock().await;
             let messages = requests[index].body["messages"].to_string();
             assert_eq!(
                 messages.contains("Saved preference excerpt: Use a saffron heading."),
                 index == 0
             );
+            assert_eq!(
+                messages.matches(PREFERENCE_ID).count(),
+                usize::from(index == 0)
+            );
             assert_eq!(messages.contains("More preferences available"), index == 0);
+            assert_eq!(
+                messages.contains("Saved project (Juniper): Audit migrations in pairs."),
+                matches!(index, 0 | 5..=7)
+            );
+            assert!(!messages.contains("Foreign preference"));
+            assert!(!messages.contains("Other session progress"));
             assert_eq!(
                 messages.contains("Persistent memory is disabled"),
                 index == 2
             );
-            let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
-            // This must be visible before tool selection, even with no saved
-            // profile or when the optional opening read fails.
+            let cue = astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION;
+            let tools = &requests[index].body["tools"];
+            let memory = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "memory");
+            assert!(!messages.contains(astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION));
+            assert_eq!(memory.is_some(), index != 2, "request {index}");
+            if let Some(memory) = memory {
+                assert_eq!(memory["function"]["description"], cue);
+                assert_eq!(
+                    memory["function"]["parameters"]["properties"]["action"]["enum"],
+                    json!(["remember", "recall", "expand", "profile"])
+                );
+                assert_eq!(
+                    tools, &requests[0].body["tools"],
+                    "a failed or empty opening read must not change the tool prefix"
+                );
+                assert!(messages.contains("Current requests take precedence"));
+            }
             assert_eq!(
-                messages.matches(cue).count(),
-                usize::from(index != 2),
-                "request {index}"
-            );
-            assert!(!requests[index].body["tools"].to_string().contains(cue));
-            assert_eq!(
-                messages.contains("Astra reviews: check the rollout plan."),
+                messages.contains(&format!("Saved preference: {PREFERENCE}")),
                 index == 0
             );
             assert!(!messages.contains("private-fixture"));
@@ -24531,6 +24754,11 @@ mod tests {
             );
             state.commit_volatile_attempt_lease();
         }
+        assert_eq!(
+            profiles.load(Ordering::Relaxed),
+            3,
+            "project success cannot reset profile backoff"
+        );
         server.abort();
         observations.assert_quiescent();
         gateway.assert_complete();
@@ -27215,7 +27443,9 @@ mod tests {
                 Ok(&context),
                 &HashMap::new(),
                 &[],
+                "",
                 None,
+                astra_turn_types::PermissionMode::Auto,
             )
             .await;
 
@@ -27487,6 +27717,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "original-client-skill".into(),
                 aliases: Vec::new(),
             });
@@ -27769,6 +28000,7 @@ mod tests {
             assert_eq!(
                 recovered.client_pipeline_skills,
                 vec![astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
                     name: "original-client-skill".into(),
                     aliases: Vec::new(),
                 }]
@@ -32707,7 +32939,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:get_agent_info"}))
+            .execute_with_metadata("tool_search", &json!({"names":["get_agent_info"]}))
             .await;
         assert!(
             !result.is_error,
@@ -32828,7 +33060,7 @@ mod tests {
         );
         let selected = astra_tools::tool_search::tool_search(
             std::slice::from_ref(bash),
-            &json!({"query": "select:bash"}),
+            &json!({"names":["bash"]}),
         );
         state.deferred_tool_activations =
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(
@@ -32842,6 +33074,14 @@ mod tests {
         );
         let selected_activations = state.deferred_tool_activations.clone();
         host.bind_deferred_tool_activations(&mut state, &selected_activations);
+        let bound = std::mem::take(&mut state.deferred_tool_activations);
+        assert!(bound[0].descriptor.is_some());
+        state.messages.extend([
+            json!({"role":"assistant","tool_calls":[{"id":"search","function":{"name":"tool_search","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"search","content":selected}),
+        ]);
+        host.visible_turn_tools(&mut state);
+        assert_eq!(state.deferred_tool_activations, bound);
         let carrier = json!({
             "id": "advanced-bash",
             "type": "function",
@@ -32939,7 +33179,7 @@ mod tests {
         );
         let contracts = host.current_deferred_tool_contract_schemas(&state);
         let selected =
-            astra_tools::tool_search::tool_search(&contracts, &json!({"query":"select:reflect"}));
+            astra_tools::tool_search::tool_search(&contracts, &json!({"names":["reflect"]}));
         state.deferred_tool_activations =
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(&selected);
         assert_eq!(state.deferred_tool_activations.len(), 1);
@@ -33023,7 +33263,7 @@ mod tests {
         );
 
         let selection = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:symbols"}))
+            .execute_with_metadata("tool_search", &json!({"names":["symbols"]}))
             .await;
         assert!(
             !selection.is_error,
@@ -33060,7 +33300,14 @@ mod tests {
                 "description": "Get a forecast from the CLI-owned provider.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"city": {"type": "string"}},
+                    "properties": {
+                        "city": {"type": "string"},
+                        "options": {"type":"object","oneOf":[
+                            {"properties":{"mode":{"const":"daily"},"days":{"type":"integer"}},"required":["mode","days"]},
+                            {"properties":{"mode":{"const":"hourly"},"hours":{"type":"integer"}},"required":["mode","hours"]}
+                        ]},
+                        "station": {"enum": (0..600).map(|i| format!("station-{i:05}")).collect::<Vec<_>>()}
+                    },
                     "required": ["city"]
                 }
             }
@@ -33172,10 +33419,7 @@ mod tests {
         assert!(host.current_deferred_tool_names.contains(tool_name));
         let wire_bytes = serde_json::to_vec(&wire).expect("initial wire surface");
         let selection = executor
-            .execute_with_metadata(
-                "tool_search",
-                &json!({"query": format!("select:{tool_name}")}),
-            )
+            .execute_with_metadata("tool_search", &json!({"names":[tool_name]}))
             .await;
         assert!(
             !selection.is_error,
@@ -33186,6 +33430,11 @@ mod tests {
         assert_eq!(
             selection_output["matches"][0]["name"].as_str(),
             Some(tool_name)
+        );
+        assert!(selection.output.len() > 8_000);
+        assert_eq!(
+            selection_output["matches"][0]["parameters"],
+            schema["function"]["parameters"]
         );
         let after_selection_wire = host.visible_turn_tools(&mut state);
         assert_eq!(
@@ -33219,82 +33468,84 @@ mod tests {
         let (_dir, mut host, executor, mut state, wire_bytes, carrier) =
             selected_weather_deferred_contract_fixture().await;
         let tool_name = "mcp__weather__forecast";
-        let admitted = host.resolve_deferred_tool_admission(
-            &state,
-            crate::turn::agentic::tool_interception::admit_tool_calls(
-                std::slice::from_ref(&carrier),
-                Some("tool_calls"),
-            ),
-        );
-        assert_eq!(admitted.rejected.len(), 0, "carrier must be admitted");
-        assert_eq!(admitted.admitted.len(), 1);
-        assert_eq!(
-            astra_turn_core::tool::args::shape::tool_call_name(
-                admitted.admitted[0].logical_target_call()
-            ),
-            Some(tool_name)
-        );
-
-        // A typed deferred call-id proof authorizes only this already-selected
-        // provider contract; it must not skip full argument validation. The
-        // rejection happens before approval or ledger registration, so an
-        // invalid dynamic call cannot acquire execution custody.
+        // Only the typed selection survives compaction. The carrier resolves
+        // the current offer. Edge delivery validates the full arguments before
+        // approval or ledger registration.
+        state.messages.clear();
         let sink = install_in_memory_interaction_sink(&mut host);
-        let invalid_call = json!({
-            "id": "invalid-weather",
-            "type": "function",
-            "function": {
-                "name": tool_name,
-                "arguments": r#"{"city":42}"#
-            }
-        });
         let invalid_context =
             test_edge_action_context("u-edge-contract", "run-invalid-weather").await;
-        let invalid_outcome = host
-            .deliver_canonical_edge_tools(
-                "run-invalid-weather",
-                "chain-invalid-weather",
-                std::slice::from_ref(&invalid_call),
-                Ok(&invalid_context),
-                &HashMap::from([(
-                    "invalid-weather".to_string(),
-                    state.deferred_tool_activations[0].clone(),
-                )]),
-                &[],
-                None,
-            )
-            .await;
-        assert_eq!(invalid_outcome.results.len(), 1);
-        assert_eq!(invalid_outcome.results[0].status, "rejected");
-        assert_eq!(
-            invalid_outcome.results[0]
-                .tool_result_fields
-                .as_ref()
-                .and_then(|fields| fields.get("error_kind"))
-                .and_then(Value::as_str),
-            Some("tool_invalid_args")
-        );
+        let valid = json!({"city":"Shanghai","options":{"mode":"daily","days":2}});
         assert!(
-            sink.committed
-                .lock()
-                .expect("interaction events")
-                .is_empty(),
-            "invalid dynamic arguments must not enter approval or tool-request delivery"
+            host.edge_provider_argument_validation_error(tool_name, &valid)
+                .is_none()
         );
-        let invalid_key = astra_turn_core::edge_ledger::tool_callback_key(
-            &astra_services::multi_agent::EdgeDispatchIdentity::new(
-                "u-edge-contract",
-                "s-edge-contract",
-                "run-invalid-weather",
-                "chain-invalid-weather",
-                "invalid-weather",
-            ),
-        );
-        assert!(!astra_turn_core::edge_ledger::ledger_entry_is_expected(
-            &host.edge_callback_ledger,
-            &invalid_key,
-            "edge-1",
-        ));
+        for arguments in [
+            json!({"city":42}),
+            json!({"city":"Shanghai","options":{"mode":"daily","hours":2}}),
+            json!({"city":"Shanghai","options":{"mode":"hourly","hours":"2"}}),
+            json!({"options":{"mode":"hourly","hours":2}}),
+        ] {
+            let mut call = carrier.clone();
+            call["id"] = json!("invalid-weather");
+            call["function"]["arguments"] =
+                json!(json!({"name":tool_name,"arguments":arguments}).to_string());
+            let admitted = host.resolve_deferred_tool_admission(
+                &state,
+                crate::turn::agentic::tool_interception::admit_tool_calls(
+                    &[call],
+                    Some("tool_calls"),
+                ),
+            );
+            let invalid_call = admitted.admitted[0].logical_target_call().clone();
+            let invalid_outcome = host
+                .deliver_canonical_edge_tools(
+                    "run-invalid-weather",
+                    "chain-invalid-weather",
+                    std::slice::from_ref(&invalid_call),
+                    Ok(&invalid_context),
+                    &HashMap::from([(
+                        "invalid-weather".to_string(),
+                        state.deferred_tool_activations[0].clone(),
+                    )]),
+                    &[],
+                    "",
+                    None,
+                    astra_turn_types::PermissionMode::Auto,
+                )
+                .await;
+            assert_eq!(invalid_outcome.results.len(), 1);
+            assert_eq!(invalid_outcome.results[0].status, "rejected");
+            assert_eq!(
+                invalid_outcome.results[0]
+                    .tool_result_fields
+                    .as_ref()
+                    .and_then(|fields| fields.get("error_kind"))
+                    .and_then(Value::as_str),
+                Some("tool_invalid_args")
+            );
+            assert!(
+                sink.committed
+                    .lock()
+                    .expect("interaction events")
+                    .is_empty(),
+                "invalid dynamic arguments must not enter approval or tool-request delivery"
+            );
+            let invalid_key = astra_turn_core::edge_ledger::tool_callback_key(
+                &astra_services::multi_agent::EdgeDispatchIdentity::new(
+                    "u-edge-contract",
+                    "s-edge-contract",
+                    "run-invalid-weather",
+                    "chain-invalid-weather",
+                    "invalid-weather",
+                ),
+            );
+            assert!(!astra_turn_core::edge_ledger::ledger_entry_is_expected(
+                &host.edge_callback_ledger,
+                &invalid_key,
+                "edge-1",
+            ));
+        }
 
         // A provider change after request projection must reject before ledger
         // admission, even if its contract is unchanged.
@@ -33341,7 +33592,7 @@ mod tests {
             "edge-2"
         );
 
-        let request = executor.tool_execution_request(tool_name, &json!({"city": "Shanghai"}));
+        let request = executor.tool_execution_request(tool_name, &valid);
         let selected_offer = request
             .selected_offer
             .expect("selected offer must survive deferred activation");
@@ -33392,6 +33643,13 @@ mod tests {
             );
             assert!(denied.admitted.is_empty());
             assert_eq!(denied.rejected.len(), 1);
+            if state.deferred_tool_activations[0].descriptor.is_none() {
+                let result: Value = serde_json::from_str(&denied.rejected[0].result).unwrap();
+                assert_eq!(
+                    result["contract_difference"]["changed_components"],
+                    json!(["missing_descriptor"])
+                );
+            }
         }
     }
 
@@ -35254,7 +35512,7 @@ mod tests {
             .build();
 
         let names = schema_names(&host.tool_schemas);
-        for expected in ["bash", "read_file", "tool_search"] {
+        for expected in ["bash", "read_file", "tool_search", "memory"] {
             assert!(
                 names.contains(expected),
                 "{expected} should be visible in the composed server+edge surface: {names:?}"
@@ -35265,7 +35523,7 @@ mod tests {
             );
         }
         let deferred = schema_names(&host.deferred_tool_schemas);
-        for expected in ["session", "web_search", "memory", "notify"] {
+        for expected in ["session", "web_search", "notify"] {
             assert!(
                 deferred.contains(expected),
                 "{expected} should remain available through deferred discovery: {deferred:?}"
@@ -35756,7 +36014,7 @@ mod tests {
         );
         assert!(!host.current_deferred_tool_names.contains("agent"));
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).expect("tool_search JSON");
         assert_eq!(parsed["status"], "completed");
@@ -36256,7 +36514,7 @@ mod tests {
             .with_edge_profile(profile)
             .with_memoria_client(Some(Arc::new(CompactionMemoryFixture::default())))
             .build();
-        assert!(host.memoria_port().is_none());
+        assert!(host.memoria_client.is_none());
         let block =
             host.deferred_tools_block_for_wire_surface(&[], &create_test_state(), "test", None);
         assert!(block.contains("Persistent memory is disabled"));
@@ -36453,7 +36711,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(
@@ -36512,11 +36770,7 @@ mod tests {
         let initial = host.visible_turn_tools(&mut state);
         let result = executor
             .execute_server_local_tool(
-                &request(
-                    &fixture.scope,
-                    "tool_search",
-                    json!({"query":format!("select:{key}")}),
-                ),
+                &request(&fixture.scope, "tool_search", json!({"names":[key]})),
                 None,
             )
             .await
@@ -36665,11 +36919,7 @@ mod tests {
                 script.push(("source-select", "skill", json!({"skill_name":key})));
             } else {
                 script.extend([
-                    (
-                        "source-select",
-                        "tool_search",
-                        json!({"query":format!("select:{key}")}),
-                    ),
+                    ("source-select", "tool_search", json!({"names":[key]})),
                     (
                         "source-invoke",
                         "invoke_tool",
@@ -37008,7 +37258,7 @@ mod tests {
         assert!(!schema_names(&wire).contains("agent_fanout"));
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         assert!(!result.is_error, "typed search failed: {result:?}");
         let parsed: Value = serde_json::from_str(&result.output).expect("search result");
@@ -37158,7 +37408,7 @@ mod tests {
             "disabled deferred offers must not be activatable"
         );
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "Select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -37222,7 +37472,7 @@ mod tests {
         );
 
         let result = executor
-            .execute_with_metadata("tool_search", &json!({"query": "select:bash"}))
+            .execute_with_metadata("tool_search", &json!({"names":["bash"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -37351,8 +37601,9 @@ mod tests {
             "{visible} should remain visible because it runs on the server"
         );
         assert!(
-            schema_names(&host.deferred_tool_schemas).contains("memory"),
-            "memory remains server-owned but deferred while the edge is offline"
+            names.contains("memory")
+                && schema_names(&host.deferred_tool_schemas).contains("memory"),
+            "server memory remains available for direct calls and selection while the edge is offline"
         );
         let deferred_names = schema_names(&host.deferred_tool_schemas);
         assert!(
@@ -38131,6 +38382,44 @@ mod tests {
             malformed_error.kind,
             astra_core::ErrorKind::ProviderDeadline
         );
+    }
+
+    #[test]
+    fn streaming_context_meta_is_live_without_displacing_terminal_evidence() {
+        let mut host = test_host_builder("user1", "sess1").build();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        host.set_event_tx(tx);
+        host.configure_root_context_delivery(false);
+        let terminal = json!({"type":"tool_call_end","call_id":"original","status":"completed"});
+        host.retain_emitted_event(terminal.clone(), true);
+        let meta = json!({"type":"context_meta","context_manifest_trace":{"wire":{"budget":{"input":42}}}});
+        for _ in 0..=MAX_STREAMED_TURN_EVENT_BUFFER {
+            host.emit_progress_event(meta.clone());
+            assert_eq!(rx.try_recv().unwrap(), meta);
+        }
+        host.detach_event_tx();
+        host.emit_progress_event(meta);
+        let (outcome, events) = host.settle_loop_turn(Ok(AgenticLoopOutcome::Completed));
+        assert!(outcome.is_ok());
+        assert_eq!(events, vec![terminal]);
+    }
+
+    #[test]
+    fn context_meta_remains_available_to_explain_and_non_streaming_settlement() {
+        for (streaming, explain) in [(true, true), (false, false), (false, true)] {
+            let mut host = test_host_builder("user1", "sess1").build();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            if streaming {
+                host.set_event_tx(tx);
+            }
+            host.configure_root_context_delivery(explain);
+            let meta = json!({"type":"context_meta","visible_tools":["read_file"]});
+            host.emit_progress_event(meta.clone());
+            if streaming {
+                assert_eq!(rx.try_recv().unwrap(), meta);
+            }
+            assert_eq!(host.take_emitted_events(), vec![meta]);
+        }
     }
 
     #[test]
@@ -39444,6 +39733,63 @@ mod tests {
                 && event["transition"] == "finished"
                 && event["outcome"] == "completed"
         }));
+    }
+
+    #[tokio::test]
+    async fn skill_sibling_closes_one_admission_without_starting_execution() {
+        let mut host = test_host_builder("u-explain", "s-explain").build();
+        let mut state = create_test_state();
+        state.current_run_id = Some("run-explain".into());
+        host.on_turn_started(&state);
+        host.on_turn_phase_started(&state, TurnPhaseKind::ToolExecution, 0, 0, Instant::now());
+        let batch = ordinary_admitted([
+            json!({"id":"skill", "function":{"name":"skill", "arguments":r#"{"skill_name":"fixture"}"#}}),
+            json!({"id":"read", "function":{"name":"read_file", "arguments":r#"{"path":"readme.md"}"#}}),
+        ]);
+        let dispatch = crate::turn::agentic::tool_interception::skill_only_dispatch(
+            &mut host,
+            state.current_round_index,
+            &batch,
+        )
+        .unwrap();
+        assert_eq!(dispatch.len(), 1);
+        assert_eq!(dispatch[0].provider_call_id(), Some("skill"));
+        host.handle_admitted_tool_invocations(&mut state, &dispatch)
+            .await;
+        let record = ToolCallRecord {
+            name: "read_file".into(),
+            tool_call_id: Some("read".into()),
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Suppressed),
+            result_full: Some("Deferred".into()),
+            ..Default::default()
+        };
+        host.on_pre_resolved_tool_calls_terminal(state.current_run_id.as_deref(), &[record])
+            .await;
+        let events = host.take_emitted_events();
+        let suppressed = events
+            .iter()
+            .filter(|event| {
+                event["kind"] == "admission"
+                    && event["transition"] == "finished"
+                    && event["outcome"] == "suppressed"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(suppressed.len(), 1);
+        assert!(events.iter().any(|event| {
+            event["kind"] == "admission"
+                && event["transition"] == "started"
+                && event["node_id"] == suppressed[0]["node_id"]
+        }));
+        assert!(!events.iter().any(|event| event["kind"] == "tool_call"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "tool_call_end" && event["disposition"] == "suppressed"
+                })
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -47948,6 +48294,40 @@ mod tests {
     }
 
     #[test]
+    fn work_admission_projects_the_current_intent_and_its_receipt_together() {
+        use astra_config::user_profile::{
+            MutationCompletionScope as Scope, WorkspaceMutationIntent as Mutation,
+        };
+        let mut host = test_host_builder("u-intent", "s-intent").build();
+        let mut state = create_test_state();
+        for (mutation, scope) in [
+            (Mutation::Unknown, Scope::Unknown),
+            (Mutation::MustMutate, Scope::Workspace),
+            (Mutation::ReadOnly, Scope::Unknown),
+        ] {
+            host.apply_work_admission_decision(
+                astra_services::WorkAdmissionDecision::NotRequired {
+                    assessment: None,
+                    domain: None,
+                    workspace_mutation: mutation,
+                    mutation_completion_scope: scope,
+                    execution_topology: astra_services::WorkExecutionTopology::Primary,
+                    required_capabilities: Vec::new(),
+                },
+            );
+            host.project_work_admission_semantics(&mut state, false);
+            let intent = state.turn_intent.as_ref().unwrap();
+            assert_eq!(
+                (intent.workspace_mutation, intent.mutation_completion_scope),
+                (mutation, scope)
+            );
+            let requires_receipt = mutation == Mutation::MustMutate;
+            assert_eq!(state.task_profile.mutates_workspace, requires_receipt);
+            assert_eq!(state.task_profile.verification_required, requires_receipt);
+        }
+    }
+
+    #[test]
     fn work_mutation_admission_does_not_expand_the_admitted_allowance() {
         let mut host = test_host_builder("u-work-budget", "s-work-budget").build();
         host.pending_work_admission = Some(
@@ -49668,7 +50048,7 @@ mod tests {
 
         let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &discovery,
-            &json!({"query": "select:agent"}),
+            &json!({"names":["agent"]}),
         ))
         .expect("parallel discovery selection");
         let selected_agent = &selected["matches"][0];
@@ -50997,7 +51377,7 @@ mod tests {
             response_with_tool_call(
                 "call-search-git",
                 "tool_search",
-                json!({"query": "select:glob"}),
+                json!({"names":["glob"]}),
             ),
             text_response("git selected for the next request"),
             response_with_tool_call(
@@ -51733,7 +52113,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} must be discoverable"));
         let selected = astra_tools::tool_search::tool_search(
             std::slice::from_ref(schema),
-            &json!({"query": format!("select:{name}")}),
+            &json!({"names":[name]}),
         );
         state.deferred_tool_activations.extend(
             astra_turn_core::tool::deferred_activation::deferred_tool_activations_from_tool_search_output(
@@ -52222,6 +52602,11 @@ mod tests {
 
         let visible = host.visible_turn_tools(&mut state);
         let names = astra_turn_core::tool::schema::tool_names_from_schemas(&visible);
+        assert!(raw_names.contains("memory"));
+        assert!(!names.contains("memory"));
+        assert!(
+            !schema_names(&host.current_deferred_tool_contract_schemas(&state)).contains("memory")
+        );
         assert!(
             !names.contains("reflect"),
             "executor readiness must not widen the default wire surface: {names:?}"
@@ -52296,10 +52681,7 @@ mod tests {
             let _visible = host.visible_turn_tools(&mut state);
             for name in ["skill", "discover_skills"] {
                 let selection = executor
-                    .execute_with_metadata(
-                        "tool_search",
-                        &json!({"query":format!("select:{name}")}),
-                    )
+                    .execute_with_metadata("tool_search", &json!({"names":[name]}))
                     .await;
                 assert!(!selection.is_error, "{name}: {}", selection.output);
                 let parsed: Value = serde_json::from_str(&selection.output)
@@ -52322,10 +52704,12 @@ mod tests {
         host.prefer_client_tool_delivery();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "analyze-session".into(),
                 aliases: Vec::new(),
             });
@@ -52391,6 +52775,8 @@ mod tests {
             host.emitted_events.iter().any(|event| {
                 event.get("type").and_then(Value::as_str) == Some("tool_request")
                     && event.get("request_id").and_then(Value::as_str) == Some("call-skill")
+                    && event["skill_task"] == state.user_intent
+                    && event["args"].get("task").is_none()
             }),
             "a client-declared local skill must be delivered over the existing typed result lane"
         );
@@ -52435,6 +52821,7 @@ mod tests {
         host.executor_binding.status = ExecutorStatus::Offline;
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ListedSkillResolver));
         let tool_calls = vec![json!({
             "id": "call-skill",
@@ -52465,11 +52852,13 @@ mod tests {
         host.prefer_client_tool_delivery();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ListedSkillResolver));
         state
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "review-code".into(),
                 aliases: Vec::new(),
             });
@@ -52536,13 +52925,23 @@ mod tests {
             .build();
         install_in_memory_interaction_sink(&mut host);
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         state.skills.resolver = Some(Arc::new(ServerSkillResolver));
         state
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "project-review".into(),
                 aliases: Vec::new(),
+            });
+        state
+            .skills
+            .client_pipeline_skills
+            .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Server,
+                name: "server-skill".into(),
+                aliases: vec![],
             });
         let client_call = json!({
             "id": "call-client",
@@ -52590,6 +52989,20 @@ mod tests {
         assert!(
             host.client_pipeline_tool_calls(&state, &[unknown_call])
                 .is_empty()
+        );
+        state
+            .skills
+            .client_pipeline_skills
+            .retain(|skill| skill.owner == astra_turn_types::SkillExecutionOwner::Server);
+        assert_eq!(
+            host.dynamic_service_binding_ready("skill", &state),
+            Some(false),
+            "hosted references alone cannot execute without a Server resolver"
+        );
+        assert_eq!(
+            host.dynamic_service_binding_ready("discover_skills", &state),
+            Some(true),
+            "the client can still search its directory"
         );
         state.skills.client_pipeline_skills.clear();
         let search_call = json!({
@@ -52658,6 +53071,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         // Delegation restricts to bash + read_file, then the active skill narrows
         // that set further to bash only.
         state.skills.request_constraints.allowed_tools = Some(
@@ -52707,6 +53121,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible = host.visible_turn_tools(&mut state);
         let visible_names = schema_names(&visible);
 
@@ -52727,6 +53142,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible = host.visible_turn_tools(&mut state);
         let visible_names = schema_names(&visible);
 
@@ -52998,6 +53414,7 @@ mod tests {
                 .with_execution_binding_snapshot(edge_runtime_snapshot_with_platform(platform))
                 .build();
             let mut state = create_test_state();
+            state.user_intent = "review the current task".into();
             let visible_names = schema_names(&host.visible_turn_tools(&mut state));
             assert_eq!(
                 visible_names.contains("powershell"),
@@ -53016,6 +53433,7 @@ mod tests {
             .build();
 
         let mut state = create_test_state();
+        state.user_intent = "review the current task".into();
         let visible_tools = host.visible_turn_tools(&mut state);
         let final_tools = astra_turn_core::tool_schema_prune::prune_tool_schemas(
             &visible_tools,

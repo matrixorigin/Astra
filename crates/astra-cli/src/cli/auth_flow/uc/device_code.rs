@@ -180,9 +180,8 @@ async fn exchange(
     }
 }
 
-async fn poll(
-    client: &reqwest::Client,
-    environment: &Environment,
+async fn poll_login(
+    login: &super::LoginAttempt<'_>,
     grant: &DeviceAuthorization,
     verifier: &str,
     interrupt: &mut super::LoginInterrupt,
@@ -213,7 +212,7 @@ async fn poll(
                 return Err(grant.deadline_error());
             }
             started.store(true, Ordering::SeqCst);
-            exchange(client, environment, grant, verifier).await
+            exchange(login.client, login.environment, grant, verifier).await
         };
         tokio::pin!(request);
         let (stopped, response) = tokio::select! {
@@ -231,12 +230,7 @@ async fn poll(
         let response = response?;
         if stopped {
             if let PollResponse::Tokens(tokens) = response {
-                return Err(super::unpublished_login_error(
-                    environment,
-                    &tokens.refresh_token,
-                    STOPPED.into(),
-                )
-                .await);
+                return Err(login.abandon(&tokens, STOPPED.into()).await);
             }
             return Err(STOPPED.into());
         }
@@ -306,25 +300,23 @@ pub(crate) async fn login_device_code(
         grant.user_code,
         grant.wait_duration().as_secs()
     );
-    let tokens = poll(
-        &client,
-        &environment,
+    let login = super::LoginAttempt::new(&store, &client, &environment, &nonce);
+    let tokens = poll_login(
+        &login,
         &grant,
         &verifier,
         &mut interrupt,
         started + grant.wait_duration(),
     )
     .await?;
-    // Preparation has no local publication. Cancellation revokes the new token;
+    // Preparation has no local publication. Cancellation cleans up a distinct grant;
     // the credential owner arbitrates cancellation against the commit boundary.
     eprintln!(
         "Authorization approved. Preparing sign-in. Credential lock waiting can be cancelled with Ctrl+C; once commit starts, please wait for it to settle."
     );
     let (session, bootstrap) = super::prepare_received_tokens(
-        &client,
-        &environment,
+        &login,
         &tokens,
-        &nonce,
         offline_access,
         Instant::now() + Duration::from_secs(60),
         &mut interrupt,
@@ -334,7 +326,14 @@ pub(crate) async fn login_device_code(
         session,
         bootstrap,
         warning,
-    } = super::publish_prepared_login(&store, session, bootstrap, &mut interrupt).await?;
+    } = super::publish_prepared_login(
+        &login,
+        session,
+        bootstrap,
+        tokens.grants_offline_access(),
+        &mut interrupt,
+    )
+    .await?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }

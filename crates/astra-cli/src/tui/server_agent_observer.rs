@@ -1721,6 +1721,22 @@ mod tests {
         server.verify().await;
     }
 
+    async fn mock_refresh_keys(server: &wiremock::MockServer) {
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+        Mock::given(method("GET"))
+            .and(path("/protocol/openid-connect/certs"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                include_str!("../../tests/fixtures/native_refresh_jwks.json"),
+                "application/json",
+            ))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     fn native_session_for_observer(
         issuer: &str,
         astra_url: &str,
@@ -1811,8 +1827,24 @@ mod tests {
             .expect("the original owner must recover when the credential lock is released");
         assert_eq!(recovered.snapshot.snapshot_revision, "ok");
 
-        // A new sign-in for the same account is a different authority.
-        let previous_generation = session.generation.clone();
+        // A verified re-login can renew this observer without registration.
+        let renewed = store
+            .publish_login(
+                session.clone(),
+                &astra_credentials::native::PublicationControl::new(Duration::from_secs(5)),
+                false,
+            )
+            .unwrap()
+            .session;
+        assert_ne!(renewed.generation, session.generation);
+        assert!(cli_utils::try_presented_owner_auth_snapshot().is_ok());
+        assert_eq!(
+            auth.access_token_result(&api, None).await.unwrap(),
+            renewed.access_token
+        );
+
+        // Generic replacement cannot assert continuity, even for the same account.
+        let previous_generation = renewed.generation;
         let (replacement, _) = store.publish(session).unwrap();
         assert_ne!(replacement.generation, previous_generation);
         assert!(matches!(
@@ -1843,6 +1875,21 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .and(wiremock::matchers::query_param(
+                "astra_cli_refresh_policy",
+                "1",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer":server.uri(),
+                "token_endpoint":format!("{}/protocol/openid-connect/token",server.uri()),
+                "astra_cli_refresh_token_reusable":false
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mock_refresh_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/protocol/openid-connect/token"))
             .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(6)))
@@ -1901,19 +1948,13 @@ mod tests {
             slow,
             Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
         ));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if matches!(
-                    binding.sign_in_status().await,
-                    Ok(astra_credentials::native::SignInStatus::ReauthenticationRequired)
-                ) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("the uncertain rotation should finish settlement");
+        // Once the issuer rules out reuse, another observer must not
+        // query policy again or re-submit the pending grant.
+        astra_credentials::native::drain_native_refresh(Duration::from_secs(5)).await;
+        assert!(matches!(
+            binding.sign_in_status().await,
+            Ok(astra_credentials::native::SignInStatus::ReauthenticationRequired)
+        ));
         let result = fetch_snapshot(&api, None, "session-1", None, &capture).await;
         assert!(matches!(
             result,
@@ -1984,6 +2025,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mock_refresh_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/protocol/openid-connect/token"))
             .respond_with(ResponseTemplate::new(503))

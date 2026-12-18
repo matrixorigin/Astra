@@ -115,17 +115,67 @@ pub fn shell_output_tail_may_be_partial(exit_code: i32) -> bool {
     exit_code == 23 || (128..256).contains(&exit_code)
 }
 
+/// A timeout or an unsettled execution can also carry a process status.
+/// Its original diagnostic takes precedence over a shell exit hint.
+#[must_use]
+pub fn observed_failure_code(
+    fields: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<i32> {
+    let fields = fields?;
+    if crate::execution_outcome::outcome_is_unknown(Some(fields))
+        || ["cancelled", "timed_out"]
+            .iter()
+            .any(|key| fields.get(*key).is_some_and(|v| v == true))
+    {
+        return None;
+    }
+    let code = i32::try_from(fields.get("exit_code")?.as_i64()?).ok()?;
+    (code > 0).then_some(code)
+}
+
 /// Context for an observed shell status, without guessing which process failed.
 #[must_use]
 pub fn shell_exit_hint(exit_code: i32) -> Option<&'static str> {
-    (exit_code == 141).then_some(
-        "Exit 141 can indicate SIGPIPE when a pipe closes early. Dependent commands may not have run; inspect the output and effects before retrying.",
-    )
+    match exit_code {
+        127 => Some(
+            "Exit 127 can mean a command was unavailable. Check the executable or use an available tool.",
+        ),
+        141 => Some(
+            "Exit 141 can indicate SIGPIPE when a pipe closes early. Dependent commands may not have run. Inspect the output and effects before retrying.",
+        ),
+        _ => None,
+    }
+}
+
+/// Optional advice must never displace a diagnostic or force a page.
+pub fn append_shell_exit_hint(output: &mut String, exit_code: i32, limit: usize) {
+    if let Some(hint) = shell_exit_hint(exit_code)
+        && output.len() + hint.len() < limit
+    {
+        output.push('\n');
+        output.push_str(hint);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CommandResultClass, ExitSemantics, classify_command_result, classify_exit};
+
+    #[test]
+    fn only_confirmed_failures_supply_exit_advice() {
+        use serde_json::json;
+        let code = |row: serde_json::Value| super::observed_failure_code(row.as_object());
+        assert_eq!(code(json!({"exit_code":127})), Some(127));
+        for fields in [
+            json!({"exit_code":127,"execution_fact":"unknown"}),
+            json!({"exit_code":141,"timed_out":true}),
+            json!({"exit_code":141,"cancelled":true}),
+            json!({"exit_code":-1}),
+            json!({"exit_code":0}),
+        ] {
+            assert_eq!(code(fields), None);
+        }
+    }
 
     #[test]
     fn shell_status_does_not_infer_cause_or_success_from_command_text() {

@@ -358,11 +358,11 @@ fn native_tool_response(call: Value) -> ProviderResponse {
     )
 }
 
-fn native_search_response(id: &str, tool: &str) -> ProviderResponse {
+fn native_search_response(id: &str, names: &[&str]) -> ProviderResponse {
     native_tool_response(provider_tool_call(
         id,
         "tool_search",
-        json!({"query":format!("select:{tool}")}),
+        json!({"names": names}),
     ))
 }
 
@@ -542,7 +542,10 @@ fn concurrent_fanout_scripts(
     let child_anchor = format!("{}: Return the", case.name);
     let call_id = format!("{}-fanout-start", case.name);
     let responses = vec![
-        native_search_response(&format!("{}-tool-search", case.name), "agent_fanout,agent"),
+        native_search_response(
+            &format!("{}-tool-search", case.name),
+            &["agent_fanout", "agent"],
+        ),
         native_invoke_response(
             &call_id,
             "agent_fanout",
@@ -1153,10 +1156,14 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
     const TASK: &str = "Identify the project language.";
     const QUESTION: &str = "Should I use it instead?";
     const REPLY: &str = "Yes, that is correct.";
+    const CHILD: &str = "Child check complete.";
+    const ANSWER: &str = "Understood.";
     let b = bootstrap().await;
     let ctx = &b.ctx;
     let child = ReleaseProviderGatesOnDrop(vec![std::sync::Arc::new(tokio::sync::Notify::new())]);
-    let parent = ProviderScript::new(
+    // The confirmation and child result can wake the parent together or
+    // separately. Require progress on every synthesis request in either case.
+    let parent = ProviderScript::bounded(
         "parent asks before the child completes",
         |r| {
             r.body["stream"] == true
@@ -1165,8 +1172,9 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
                         .any(|m| m["role"] == "user" && m["content"] == OPENING)
                 })
         },
+        4,
         vec![
-            native_search_response("select-agent", "agent"),
+            native_search_response("select-agent", &["agent"]),
             native_invoke_response(
                 "spawn-check",
                 "agent",
@@ -1175,8 +1183,8 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
                 }),
             ),
             native_text_response(QUESTION),
-            native_text_response("Understood."),
-            native_text_response("Understood."),
+            native_text_response(ANSWER),
+            native_text_response(ANSWER),
         ],
     );
     ctx.install_native_provider(
@@ -1187,11 +1195,7 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
                 format!("mock-{}", ctx.suffix),
                 OPENING,
                 TASK,
-                gated_native_delta(
-                    json!({"content":"Child check complete."}),
-                    "stop",
-                    child.0[0].clone(),
-                ),
+                gated_native_delta(json!({"content":CHILD}), "stop", child.0[0].clone()),
             ),
         ],
     )
@@ -1249,7 +1253,53 @@ pub async fn run_guidance_isolates_a_confirmation_after_omitted_tool_output() {
     {
         bytes.extend_from_slice(&chunk.unwrap());
     }
-    assert!(String::from_utf8_lossy(&bytes).contains("Understood."));
+    let events = parse_sse_events(&String::from_utf8_lossy(&bytes));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "text_delta" && event["content"] == ANSWER)
+    );
+    assert!(events.iter().any(|event| event["type"] == "run_finished"
+        && event["run_id"] == run_id
+        && event["status"] == "completed"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "user_intent_applied")
+            .count(),
+        1
+    );
+
+    let deliveries: Vec<_> = ctx
+        .native_provider_requests()
+        .await
+        .iter()
+        .filter(|request| request.body["stream"] == true)
+        .filter_map(|request| request.body["messages"].as_array())
+        .filter(|messages| {
+            messages
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == QUESTION)
+        })
+        .map(|messages| {
+            let received = |text: &str| {
+                messages.iter().any(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|content| content.contains(text))
+                })
+            };
+            (received(REPLY), received(CHILD))
+        })
+        .collect();
+    assert!(
+        matches!(
+            deliveries.as_slice(),
+            [(true, true)] | [(true, false) | (false, true), (true, true)]
+        ),
+        "each parent request must add evidence and the last must see both inputs: {deliveries:?}"
+    );
     assert!(
         ctx.app_state
             .drain_background_runs(std::time::Duration::from_secs(5))
@@ -1293,7 +1343,7 @@ pub async fn run_stream_corrects_invalid_model_policy_before_child_execution(exp
                         "agent",
                         corrected,
                     )),
-                    native_search_response("select-observation", "agent"),
+                    native_search_response("select-observation", &["agent"]),
                     native_invoke_response(
                         "wait-for-result",
                         "agent",
@@ -1710,7 +1760,7 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
                         })
                 },
                 vec![
-                    native_search_response("online-fanout-search", "agent_fanout,agent"),
+                    native_search_response("online-fanout-search", &["agent_fanout", "agent"]),
                     native_invoke_response("online-fanout-start", "agent_fanout", fanout_args),
                     gated_native_delta(json!({"tool_calls":[{"index":0,"id":"online-fanout-wait","type":"function","function":{"name":"invoke_tool","arguments":json!({"name":"agent","arguments":{"action":"wait","timeout_ms":10000}}).to_string()}}]}), "tool_calls", releases.0[3].clone()),
                     native_text_response(final_reply),
@@ -2345,7 +2395,7 @@ pub async fn run_stream_root_cancel_settles_slow_fanout_without_late_synthesis()
     );
     let mut child_responses:Vec<_>=releases.0.iter().map(|release|ProviderResponse::Stream { content_type:"text/event-stream", chunks:vec![format!("data: {}\n\n",json!({"choices":[{"index":0,"delta":{"content":"late child output must be suppressed"}}]})).into_bytes(),format!("data: {}\n\n",json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})).into_bytes(),b"data: [DONE]\n\n".to_vec()],release_before_chunk:Some((0,release.clone())) }).collect();
     ctx.install_native_provider(&auth,vec![
-        ProviderScript::new("cancel root exact requests",move |request|request.path=="/v1/chat/completions" && request.body["model"]==root_model && request.body["stream"]==true && delegation_assessment(&request.body).is_none() && request.body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|m["role"]=="user" && m["content"]=="Start three slow reviews; the user will cancel the live root.")),vec![native_search_response("slow-fanout-tool-search", "agent_fanout,agent"),native_invoke_response(
+        ProviderScript::new("cancel root exact requests",move |request|request.path=="/v1/chat/completions" && request.body["model"]==root_model && request.body["stream"]==true && delegation_assessment(&request.body).is_none() && request.body["messages"].as_array().is_some_and(|messages|messages.iter().any(|m|m["role"]=="user" && m["content"]=="Start three slow reviews; the user will cancel the live root.")),vec![native_search_response("slow-fanout-tool-search", &["agent_fanout", "agent"]),native_invoke_response(
                     "slow-fanout-before-root-cancel",
                     "agent_fanout",
                     json!({
@@ -3178,7 +3228,7 @@ pub async fn run_stream_failed_fanout_settles_once_without_orphaning_children() 
     let child_model = fixture_model.clone();
     ctx.install_native_provider(auth,vec![
         ProviderScript::new("actual parent fanout execution",move |request| request.path=="/v1/chat/completions" && request.body["model"]==root_model && request.body["stream"]==true && delegation_assessment(&request.body).is_none() && request.body["messages"].as_array().is_some_and(|messages|messages.iter().any(|message|message["role"]=="user" && message["content"]=="Run three reviews and preserve every failure cause.")),vec![
-                    native_search_response("online-failed-fanout-search", "agent_fanout,agent"),
+                    native_search_response("online-failed-fanout-search", &["agent_fanout", "agent"]),
                     native_invoke_response(
                         "online-failed-fanout-start",
                         "agent_fanout",

@@ -680,86 +680,90 @@ impl MemoriaPort for HttpMemoriaPort {
 // ---------------------------------------------------------------------------
 
 /// Preserve model-saved session working memories as bounded, attributed context.
-fn build_retrieved_working_memory_entries(
+pub(in crate::turn) fn build_retrieved_working_memory_entries(
     memories: &[MemoriaMemory],
     max_tokens: usize,
     more_may_exist: bool,
 ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
+    use astra_turn_core::context_sources::MemoryEntry;
+
     if max_tokens == 0 {
         return Vec::new();
     }
 
+    const GUIDANCE: &str = "It may be incomplete or stale; the latest user request and live tool results take precedence.\n";
     let mut candidates = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_content = std::collections::HashSet::new();
-    let mut candidate_tokens = 0_usize;
     let mut omitted = more_may_exist;
-
-    for memory in memories {
-        if memory.memory_type != "working" {
-            continue;
-        }
-        let memory_id = memory.memory_id.trim();
+    for memory in memories.iter().filter(|m| m.memory_type == "working") {
+        let id = memory.memory_id.trim();
         let content = memory.content.trim();
-        if memory_id.is_empty() || content.is_empty() {
+        if id.is_empty() || content.is_empty() {
             omitted = true;
             continue;
         }
-        if !seen_ids.insert(memory_id.to_string()) || !seen_content.insert(content.to_string()) {
+        if !seen_ids.insert(id) || !seen_content.insert(content) {
             continue;
         }
-
-        let freshness = memory.freshness_suffix();
-        let evidence = format!(
-            "Current-session working-memory evidence. It may be incomplete or stale; the latest user request and live tool results take precedence.\n{content}{freshness}"
-        );
-        let estimated_tokens = crate::prompts::estimate_str_tokens(&evidence).max(1);
-        if estimated_tokens > max_tokens {
-            omitted = true;
-            continue;
-        }
-
         let score = memory
             .retrieval_score
-            .filter(|score| score.is_finite())
-            .unwrap_or(0.0);
-        candidate_tokens = candidate_tokens.saturating_add(estimated_tokens);
-        candidates.push(
-            astra_turn_core::context_sources::MemoryEntry::scored(evidence, score)
-                .with_memory_identity(memory_id, "working")
-                .with_source("memoria.compaction_working")
-                .with_token_estimate(u32::try_from(estimated_tokens).unwrap_or(u32::MAX)),
+            .filter(|s| s.is_finite())
+            .unwrap_or_default();
+        let evidence = format!(
+            "Current-session working-memory evidence{}. {GUIDANCE}{content}",
+            memory.freshness_suffix()
         );
+        let body_start = evidence.len() - content.len();
+        let cost = crate::prompts::estimate_str_tokens(&evidence);
+        let mut entry = MemoryEntry::scored(evidence, score)
+            .with_memory_identity(id, "working")
+            .with_source(MemoryEntry::COMPACTION_WORKING)
+            .with_token_estimate(u32::try_from(cost).unwrap_or(u32::MAX));
+        entry.preview_range = body_start..entry.content.len();
+        candidates.push(entry);
+    }
+    if !omitted && retrieved_memory_tokens(&candidates) <= max_tokens {
+        return candidates;
     }
 
-    // Account for the notice before selecting candidates, so a large earlier
-    // record cannot displace both the notice and a smaller useful record.
-    let notice = (omitted || candidate_tokens > max_tokens)
-        .then(|| {
-            astra_turn_core::context_sources::MemoryEntry::scored(
-                concat!(
-                    "Some session working memories may be missing from this context; ",
-                    "use the memory tool to recall them if relevant."
-                ),
-                1.0,
-            )
-            .with_source("memoria.compaction_inventory_notice")
-        })
-        .filter(|entry| entry.token_estimate as usize <= max_tokens);
-    let mut remaining_tokens = max_tokens.saturating_sub(
-        notice
-            .as_ref()
-            .map_or(0, |entry| entry.token_estimate as usize),
-    );
+    // Prefer whole notes. Only spend the remaining budget on a prefix if
+    // even the smallest note cannot fit alongside the omission notice.
+    let notice = MemoryEntry::inventory_notice();
+    let mut remaining = max_tokens.saturating_sub(notice.token_estimate as usize);
     let mut entries = Vec::new();
+    candidates.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
+    let mut fallback = None;
     for entry in candidates {
-        let tokens = entry.token_estimate as usize;
-        if tokens <= remaining_tokens {
-            remaining_tokens -= tokens;
+        let cost = entry.token_estimate as usize;
+        if cost <= remaining {
+            remaining -= cost;
             entries.push(entry);
+        } else if entries.is_empty() && fallback.is_none() {
+            fallback = Some(entry);
         }
     }
-    if let Some(notice) = notice {
+    if entries.is_empty()
+        && let Some(entry) = fallback
+    {
+        use astra_core::model_wire::token_estimate::{estimate_str_tokens, prefix_within_tokens};
+        let prefix = prefix_within_tokens(
+            &entry.content,
+            remaining.saturating_sub(estimate_str_tokens("…")),
+        );
+        if prefix.len() > entry.preview_range.start {
+            let text = format!("{prefix}…");
+            let cost = estimate_str_tokens(&text);
+            let mut clipped = MemoryEntry::scored(text, entry.relevance_score)
+                .with_source(MemoryEntry::COMPACTION_WORKING)
+                .with_token_estimate(u32::try_from(cost).unwrap_or(u32::MAX));
+            clipped.memory_id = entry.memory_id;
+            clipped.memory_type = entry.memory_type;
+            clipped.preview_range = entry.preview_range.start..prefix.len();
+            entries.push(clipped);
+        }
+    }
+    if notice.token_estimate as usize <= max_tokens {
         entries.push(notice);
     }
     entries
@@ -851,6 +855,8 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
     parts.join(". ") + "."
 }
 
+/// Reserve history space with the same estimator as the surrounding messages.
+/// This reservation is separate from selection within the memory section.
 pub(crate) fn retrieved_memory_tokens(
     entries: &[astra_turn_core::context_sources::MemoryEntry],
 ) -> usize {
@@ -1221,7 +1227,10 @@ mod tests {
         let entries = build_retrieved_working_memory_entries(&memories, 1_000, false);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].memory_id.as_deref(), Some("working-1"));
-        assert!(entries[0].content.contains("Continue the migration"));
+        assert_eq!(
+            entries[0].content[entries[0].preview_range.clone()],
+            memories[0].content
+        );
         assert_eq!(entries[1].memory_id.as_deref(), Some("working-2"));
         assert_eq!(entries[1].memory_type.as_deref(), Some("working"));
         assert!(entries[1].content.contains("server bridge"));

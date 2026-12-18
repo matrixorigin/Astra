@@ -107,9 +107,13 @@ fn fmt_shell_tool(_name: &str, obj: &Map<String, Value>) -> Option<String> {
         .map(|c| truncate_str(c, 60))
 }
 
-fn fmt_search_tool(name: &str, obj: &Map<String, Value>) -> Option<String> {
+fn fmt_search_tool(name: &str, obj: &Value) -> Option<String> {
     match name {
-        "search" | "grep" | "find" | "tool_search" | "web_search" => {
+        "tool_search" => {
+            let names = astra_tools::tool_search::selected_tool_names(obj)?;
+            Some(truncate_str(&names.join(", "), 60))
+        }
+        "search" | "grep" | "find" | "web_search" => {
             let pattern = obj
                 .get("query")
                 .or_else(|| obj.get("pattern"))
@@ -521,7 +525,7 @@ pub fn tool_call_detail(name: &str, args: &Value) -> Option<String> {
     match registry().display_category(name) {
         ToolDisplayCategory::File => fmt_file_tool(name, obj),
         ToolDisplayCategory::Shell => fmt_shell_tool(name, obj),
-        ToolDisplayCategory::Search => fmt_search_tool(name, obj),
+        ToolDisplayCategory::Search => fmt_search_tool(name, args),
         ToolDisplayCategory::Git => None,
         ToolDisplayCategory::Code => fmt_code_tool(name, obj),
         ToolDisplayCategory::Mo => fmt_mo_tool(name, obj),
@@ -620,6 +624,19 @@ pub fn tool_error_summary(tool_name: &str, result: &str) -> String {
 #[must_use]
 pub fn tool_result_summary(name: &str, result: &str) -> Option<String> {
     match name {
+        "tool_search" => {
+            let receipt: Value = serde_json::from_str(result).ok()?;
+            let loaded = receipt.get("resolved")?.as_array()?.len();
+            let missing = receipt.get("missing")?.as_array()?.len();
+            match receipt.get("selection_status")?.as_str()? {
+                "ok" if loaded > 0 => Some(format!("{loaded} loaded")),
+                "partial" if loaded > 0 && missing > 0 => {
+                    Some(format!("{loaded} loaded, {missing} unavailable"))
+                }
+                "empty_surface" | "not_found" => Some("No matching tools".into()),
+                _ => None,
+            }
+        }
         "read_file" => {
             let lines = result.lines().count();
             let truncated = result.contains("[truncated");
@@ -756,9 +773,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_detail_tool_search_shows_query() {
-        let detail = tool_call_detail("tool_search", &json!({"query": "select:git"}));
-        assert_eq!(detail.as_deref(), Some("\"select:git\""));
+    fn tool_call_detail_tool_search_shows_names() {
+        let detail = tool_call_detail("tool_search", &json!({"names":["git"]}));
+        assert_eq!(detail.as_deref(), Some("git"));
     }
 
     #[test]

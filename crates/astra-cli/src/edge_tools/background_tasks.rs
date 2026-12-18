@@ -268,6 +268,7 @@ pub(crate) struct BackgroundTaskHandle {
     input: Option<watch::Receiver<Option<astra_sandbox::ProcessInput>>>,
     capture: Option<Arc<astra_tools::shell_output_capture::TaskCapture>>,
     background: bool,
+    dismissed: bool,
 }
 
 pub(crate) struct ShellTaskSubscription {
@@ -312,6 +313,20 @@ impl BackgroundTaskHandle {
 
     fn retain_terminal(&self) -> bool {
         self.background || self.has_retained_output()
+    }
+
+    pub(crate) fn dismissed(&self) -> bool {
+        self.dismissed
+    }
+
+    /// Whether dismissing this shell would hide a warning that is currently
+    /// present. A stale non-terminal projection must remain visible because
+    /// the registry cannot prove that the original process has terminated.
+    pub(crate) fn can_dismiss_warning(&self, pending_failure: bool) -> bool {
+        let status = self.status();
+        !self.dismissed
+            && status.is_terminal()
+            && (self.outcome_unsettled() || (pending_failure && status == BgTaskStatus::Failed))
     }
 
     // The registry's receiver is the delivery cursor. Subscription clones
@@ -480,16 +495,37 @@ impl BackgroundTaskHandle {
     }
 
     pub(crate) fn work_unit_status(&self) -> WorkUnitStatus {
-        if self.live_control == BgTaskLiveControl::StaleHandle && !self.status().is_terminal() {
+        self.work_status_for(self.status())
+    }
+
+    fn work_status_for(&self, status: BgTaskStatus) -> WorkUnitStatus {
+        if self.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {
             return WorkUnitStatus::Unavailable;
         }
-        match self.status() {
+        match status {
             BgTaskStatus::Running => WorkUnitStatus::Running,
             BgTaskStatus::Stopping => WorkUnitStatus::Stopping,
             BgTaskStatus::Completed => WorkUnitStatus::Completed,
             BgTaskStatus::Failed => WorkUnitStatus::Failed,
             BgTaskStatus::Killed => WorkUnitStatus::Cancelled,
         }
+    }
+
+    fn work_observation(&self, status: BgTaskStatus) -> Option<WorkUnitObservation> {
+        if !self.background {
+            return None;
+        }
+        // A waiter can see the producer's watch result before drain_join_set
+        // records the same completion. Use that transition's revision now.
+        let pending_join =
+            status.is_terminal() && self.completion.is_some() && self.ended_at_ms.is_none();
+        WorkUnitObservation::new(
+            &self.id,
+            "shell",
+            self.work_status_for(status),
+            self.work_revision.saturating_add(u64::from(pending_join)),
+            WorkUnitObservationMode::Current,
+        )
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -891,6 +927,7 @@ impl BackgroundTaskRegistry {
                 output_probe_in_flight: false,
                 last_activity: Instant::now(), work_revision: 1,
                 completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
+                dismissed: false,
             });
             if background {
                 state.push_event(BgTaskEvent::Started { id: id.clone(), description: command.into() });
@@ -1035,6 +1072,12 @@ impl BackgroundTaskRegistry {
     /// Bounded model context projected from the same producer record used by
     /// the task view. Private invocation/artifact metadata is not replayed.
     pub fn model_context(&self, id: &str) -> Option<Value> {
+        self.control_context(id).map(|(context, _)| context)
+    }
+
+    /// Sample lifecycle and display facts together. A later status read could
+    /// pair a live output window with a completion it never reported.
+    pub(crate) fn control_context(&self, id: &str) -> Option<(Value, Option<WorkUnitObservation>)> {
         self.with_state(|state| {
         state.drain_join_set();
         let handle = state.tasks.get_mut(id)?;
@@ -1097,11 +1140,25 @@ impl BackgroundTaskRegistry {
             .flatten()
             .map(|reason| astra_text_utils::credential_redaction::truncate_redacted_output(
                 astra_text_utils::credential_redaction::redact_credentials_for_display(reason).0, 1024));
-        Some(
-            json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
+        let context = json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
             "controls":{"observe":true,"wait":handle.completion.is_some(),"stdin":handle.stdin_available(),
-                "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason}),
-        )
+                "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason});
+        let terminal_observation = if status.is_terminal() {
+            handle.work_observation(status)
+        } else {
+            None
+        };
+        Some((context, terminal_observation))
+        })
+    }
+
+    /// Absence (including eviction) is not evidence of delivery.
+    pub(crate) fn terminal_acknowledged(&self, id: &str) -> bool {
+        self.with_state(|state| {
+            state
+                .tasks
+                .get(id)
+                .is_some_and(|task| task.status().is_terminal() && !task.terminal_unobserved())
         })
     }
 
@@ -1255,6 +1312,24 @@ impl BackgroundTaskRegistry {
             state.get(id).cloned()
         })
     }
+    /// Hide a terminal shell from status-line warnings without acknowledging
+    /// its model-facing terminal delivery or removing its inspectable history.
+    pub(crate) fn dismiss_terminal(&self, id: &str) -> bool {
+        self.with_state(|state| {
+            let pending_failure = state.pending_completions.iter().any(
+                |event| matches!(event, BgTaskEvent::Failed { id: event_id, .. } if event_id == id),
+            );
+            let Some(task) = state.tasks.get_mut(id) else {
+                return false;
+            };
+            if !task.can_dismiss_warning(pending_failure) {
+                return false;
+            }
+            task.dismissed = true;
+            true
+        })
+    }
+
     pub fn all_tasks(&self) -> std::vec::IntoIter<BackgroundTaskHandle> {
         self.with_state(|state| {
             state.drain_join_set();
@@ -1665,20 +1740,10 @@ impl TaskRegistryState {
         else {
             return;
         };
-        if !handle.background {
-            return;
+        if let Some(observation) = handle.work_observation(handle.status()) {
+            registry
+                .observe(&observation.with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal));
         }
-        let status = handle.work_unit_status();
-        let observation = WorkUnitObservation::new(
-            &handle.id,
-            "shell",
-            status,
-            handle.work_revision.max(1),
-            WorkUnitObservationMode::Current,
-        )
-        .expect("background shell task identities and revisions are canonical")
-        .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
-        registry.observe(&observation);
     }
 
     /// Re-scope output created by tasks spawned after the initial server
@@ -1790,6 +1855,7 @@ impl TaskRegistryState {
             // delete a file after the original owner has gone away.
             capture: None,
             background: true,
+            dismissed: false,
         };
         self.tasks.insert(id.to_string(), handle);
         self.publish_task(id);
@@ -3386,8 +3452,37 @@ mod tests {
             input: None,
             capture: None,
             background: true,
+            dismissed: false,
         };
         (handle, dir)
+    }
+
+    #[tokio::test]
+    async fn watch_completion_and_join_publish_the_same_lifecycle_revision() {
+        let dir = crate::tests::test_temp_dir();
+        let registry = BackgroundTaskRegistry::new(dir.path().to_path_buf());
+        let mut task = registry
+            .start_shell(
+                "failed work",
+                (dir.path().join("out"), dir.path().join("err"), None),
+                true,
+                false,
+                None,
+                |_, _| async { ToolExecutionOutcome::error("failed".into()) },
+            )
+            .unwrap();
+        task.wait().await.unwrap();
+        // Inspect the watch before any public registry read drains the join.
+        let early = registry.with_state(|state| {
+            let handle = &state.tasks[&task.id];
+            assert!(handle.ended_at_ms.is_none());
+            handle.work_observation(handle.status()).unwrap()
+        });
+        assert_eq!(early.status, WorkUnitStatus::Failed);
+        assert_eq!(early.revision, 2);
+        let joined = registry.get(&task.id).unwrap();
+        assert!(joined.ended_at_ms.is_some());
+        assert_eq!(joined.work_observation(joined.status()).unwrap(), early);
     }
 
     async fn wait_for_task_status(
@@ -3558,6 +3653,36 @@ mod tests {
             .err()
             .expect("capacity must reject with an explicit error");
         assert!(error.contains("task limit reached"), "{error}");
+    }
+
+    #[test]
+    fn dismiss_terminal_is_ui_only_and_rejects_running_tasks() {
+        let tmp = crate::tests::test_temp_dir();
+        let reg = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
+        let (mut running, _running_dir) = test_handle_with_status(BgTaskStatus::Running);
+        running.id = "running".into();
+        let (mut terminal, _terminal_dir) = test_handle_with_status(BgTaskStatus::Failed);
+        terminal.id = "terminal".into();
+        reg.with_state(|state| state.tasks.insert(running.id.clone(), running));
+        reg.with_state(|state| {
+            state.tasks.insert(terminal.id.clone(), terminal);
+            state.pending_completions.push(BgTaskEvent::Failed {
+                id: "terminal".into(),
+                title: "test".into(),
+                error: "failed".into(),
+            });
+        });
+
+        assert!(!reg.dismiss_terminal("running"));
+        assert!(reg.dismiss_terminal("terminal"));
+        assert!(!reg.get("running").expect("running task").dismissed());
+        let terminal = reg.get("terminal").expect("terminal task");
+        assert!(terminal.dismissed());
+        assert!(terminal.terminal_unobserved());
+        assert!(
+            reg.get("terminal").is_some(),
+            "dismissal must not remove task history"
+        );
     }
 
     #[tokio::test]

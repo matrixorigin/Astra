@@ -10,6 +10,11 @@ pub const HISTORY_INCOMPLETE: &str = "history_incomplete";
 pub const CONTINUATION_SCOPE_CHANGED: &str =
     "Model configuration changed during tool continuation; start a new turn";
 pub const CONTINUATION_INCOMPLETE: &str = "Tool continuation is incomplete; start a new turn";
+pub const DUPLICATE_CALL_ID: &str = "Duplicate Responses tool call identity";
+pub const MISSING_RESULT: &str = "Missing Responses tool result";
+pub const DUPLICATE_RESULT: &str = "Duplicate Responses tool result";
+pub const UNMATCHED_RESULT: &str = "Responses tool result has no matching call";
+pub const CALL_MISMATCH: &str = "Responses tool call does not match saved continuation";
 pub const CONTINUATION_HISTORY_INCOMPLETE: &str =
     "Saved model context is incomplete; start a new session or choose a different model";
 pub const REASONING_CONTINUATION_MISSING: &str = "responses_reasoning_continuation_missing";
@@ -276,7 +281,9 @@ pub fn temporary_server_error_code(code: &str) -> Option<&'static str> {
 /// Accept already normalized labels when projecting a stored failure.
 pub fn recognized_stream_diagnostic(value: &str) -> Option<&'static str> {
     match value {
-        "invalid_request_error" => return Some("invalid_request_error"),
+        "invalid_request" | "invalid_request_error" => return Some("invalid_request_error"),
+        "cyber_policy" => return Some("cyber_policy"),
+        "content_policy_violation" => return Some("content_policy_violation"),
         "invalid_value" => return Some("invalid_value"),
         "unsupported_parameter" => return Some("unsupported_parameter"),
         "model_not_found" => return Some("model_not_found"),
@@ -575,7 +582,7 @@ fn continuation_calls<'a>(
     }
     validate_reasoning_budget(items.iter())?;
     let mut calls = HashMap::new();
-    let mut pending = HashSet::new();
+    let mut results = HashMap::new();
     for call in message
         .get("tool_calls")
         .and_then(Value::as_array)
@@ -587,8 +594,8 @@ fn continuation_calls<'a>(
             .filter(|id| !id.is_empty())
             .ok_or(CONTINUATION_INCOMPLETE)?;
         let wire_id = provider_id(call).unwrap_or(id);
-        if !pending.insert(id) || calls.insert(wire_id, call).is_some() {
-            return Err(CONTINUATION_INCOMPLETE.into());
+        if results.insert(id, false).is_some() || calls.insert(wire_id, call).is_some() {
+            return Err(DUPLICATE_CALL_ID.into());
         }
     }
     let mut seen = HashSet::new();
@@ -606,30 +613,32 @@ fn continuation_calls<'a>(
             return Err(CONTINUATION_INCOMPLETE.into());
         }
         let id = item["call_id"].as_str().ok_or(CONTINUATION_INCOMPLETE)?;
-        let call = calls.get(id).ok_or(CONTINUATION_INCOMPLETE)?;
-        if !seen.insert(id)
-            || item["name"] != call["function"]["name"]
+        let call = calls.get(id).ok_or(CALL_MISMATCH)?;
+        if !seen.insert(id) {
+            return Err(DUPLICATE_CALL_ID.into());
+        }
+        if item["name"] != call["function"]["name"]
             || call["function"]["arguments"].as_str().is_none()
         {
-            return Err(CONTINUATION_INCOMPLETE.into());
+            return Err(CALL_MISMATCH.into());
         }
     }
     if seen.len() != calls.len() {
-        return Err(CONTINUATION_INCOMPLETE.into());
+        return Err(CALL_MISMATCH.into());
     }
     for result in following
         .iter()
         .take_while(|message| message["role"] == "tool")
     {
-        let id = result["tool_call_id"]
-            .as_str()
-            .ok_or(CONTINUATION_INCOMPLETE)?;
-        if !pending.remove(id) {
-            return Err(CONTINUATION_INCOMPLETE.into());
+        let id = result["tool_call_id"].as_str().ok_or(UNMATCHED_RESULT)?;
+        let received = results.get_mut(id).ok_or(UNMATCHED_RESULT)?;
+        if *received {
+            return Err(DUPLICATE_RESULT.into());
         }
+        *received = true;
     }
-    if !pending.is_empty() {
-        return Err(CONTINUATION_INCOMPLETE.into());
+    if results.values().any(|received| !received) {
+        return Err(MISSING_RESULT.into());
     }
     Ok(calls)
 }
@@ -1713,7 +1722,7 @@ mod tests {
         let partial = vec![assistant.clone(), first.clone()];
         assert_eq!(
             request("model", &partial, None, "scope", false, None).unwrap_err(),
-            CONTINUATION_INCOMPLETE
+            MISSING_RESULT
         );
         let mut corrupt = valid.clone();
         corrupt[0][CONTINUATION_KEY]["items"]
@@ -1722,7 +1731,7 @@ mod tests {
             .pop();
         assert_eq!(
             request("model", &corrupt, None, "scope", false, None).unwrap_err(),
-            CONTINUATION_INCOMPLETE
+            CALL_MISMATCH
         );
         corrupt[0][CONTINUATION_KEY]["items"]
             .as_array_mut()
@@ -1730,7 +1739,7 @@ mod tests {
             .push(json!({"type":"function_call","name":"read_file","call_id":"c1"}));
         assert_eq!(
             request("model", &corrupt, None, "scope", false, None).unwrap_err(),
-            CONTINUATION_INCOMPLETE
+            DUPLICATE_CALL_ID
         );
         let mut wrong_namespace = valid.clone();
         wrong_namespace[0][CONTINUATION_KEY]["items"][1]["namespace"] = json!("unadmitted");
@@ -1783,7 +1792,7 @@ mod tests {
         );
         assert_eq!(
             validate_active_continuations(&messages[..1], "model", "old", provider_id).unwrap_err(),
-            CONTINUATION_INCOMPLETE
+            MISSING_RESULT
         );
     }
 

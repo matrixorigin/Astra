@@ -225,10 +225,14 @@ Pool shutdown cancels an unfinished health check on a connection already being
 returned to the pool. The connection is discarded and its permit released;
 shutdown does not depend on a reply from that health check. A close listener is
 registered before checking the closed flag so concurrent close cannot lose its
-notification. Healthy returns still check and reuse their connections. This is
-not a deadline for application-held connections or other graceful-close I/O;
-callers must still stop admissions and drain the owning runtime first. Shared
-pool limits and process-wide connection quota remain unchanged.
+notification. Healthy returns still check and reuse their connections.
+
+Callers must stop admissions and drain the owning runtime first. Then
+`AppState::close_database_pools` closes the shared and auxiliary pools
+concurrently. If a pool still has outstanding work after ten seconds, shutdown
+returns a timeout with its role, size, idle count and capacity. Admission stays
+closed. The caller can retry closure after releasing outstanding checkouts.
+Pool limits and process-wide quota accounting remain unchanged.
 
 Settled execution continuation belongs to the Run checkpoint. Provider attempts
 retain their exact wire hash, byte count and admission identity; uncertain

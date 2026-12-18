@@ -140,7 +140,7 @@ async fn exercise_work_graph_input_recovery(invalid_rounds: usize, steer: bool) 
                 tool(
                     "tool_search",
                     "select-live-overview",
-                    json!({"query":"select:introspect"}),
+                    json!({"names":["introspect"]}),
                 )
             } else if !observed {
                 tool(

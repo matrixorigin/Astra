@@ -318,7 +318,7 @@ impl CapabilitySourceCustody {
                 return Err(SourceError::InvalidContract);
             }
             let activation = match receipt.candidate.kind {
-                CapabilityKind::Tool => format!("tool_search(select:{key})"),
+                CapabilityKind::Tool => format!("tool_search(names=[\"{key}\"])"),
                 CapabilityKind::Skill => format!("skill(skill_name:\"{key}\")"),
             };
             selections.push(CapabilitySelection {
@@ -1640,11 +1640,7 @@ pub(crate) mod tests {
         executor.set_agent_binding_mcp(fixture.transport.clone());
         executor.set_capability_source(Some(source.clone()));
         let cancel = tokio_util::sync::CancellationToken::new();
-        let search = request(
-            &fixture.scope,
-            "tool_search",
-            json!({"query":format!("select:{key}")}),
-        );
+        let search = request(&fixture.scope, "tool_search", json!({"names":[key]}));
         let execution = executor.execute_server_local_tool(&search, Some(&cancel));
         tokio::pin!(execution);
         tokio::select! {
@@ -1938,11 +1934,7 @@ pub(crate) mod tests {
         executor.set_capability_source(Some(source));
         let selected = executor
             .execute_server_local_tool(
-                &request(
-                    &fixture.scope,
-                    "tool_search",
-                    json!({"query":format!("select:{key}")}),
-                ),
+                &request(&fixture.scope, "tool_search", json!({"names":[key]})),
                 None,
             )
             .await
@@ -2092,7 +2084,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             selections["capabilities"][0]["activation"],
-            format!("tool_search(select:{key})")
+            format!("tool_search(names=[\"{key}\"])")
         );
         assert_eq!(
             source.custody.candidate(&fixture.scope, key).await.unwrap(),

@@ -182,6 +182,8 @@ pub struct ToolBatchRequest {
     pub work_attribution: Option<astra_services::runs::WorkInvocationAttribution>,
     /// Canonical skill directory admitted for this exact invocation.
     pub admitted_skill_names: Option<Vec<String>>,
+    /// Server-owned objective for a skill with an omitted task argument.
+    pub skill_task: Option<String>,
     pub session_id: String,
     pub run_id: String,
     pub turn_chain_id: String,
@@ -190,6 +192,9 @@ pub struct ToolBatchRequest {
     /// Keep it on the request so batching cannot lose the authority when the
     /// host advances to another SSE exchange.
     pub read_only_execution: bool,
+    /// Immutable executor policy issued for this exact invocation. The CLI
+    /// applies it to an invocation-scoped executor instead of shared state.
+    pub executor_permission_mode: astra_turn_types::PermissionMode,
     /// Immutable execution budget issued by the server for this invocation.
     pub execution_timeout_ms: u64,
     /// Effective local monotonic deadline, frozen when the request arrived.
@@ -1763,12 +1768,14 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
             ChatTurnEdgePending::ToolRequest {
                 work_attribution,
                 admitted_skill_names,
+                skill_task,
                 session_id,
                 run_id,
                 turn_chain_id,
                 request_id,
                 schema_admitted_by_server,
                 read_only_execution,
+                executor_permission_mode,
                 execution_deadline_unix_ms,
                 execution_timeout_ms,
                 execution_deadline_at,
@@ -1795,6 +1802,7 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
                 let request = ToolBatchRequest {
                     work_attribution,
                     admitted_skill_names,
+                    skill_task,
                     session_id,
                     run_id,
                     turn_chain_id,
@@ -1804,6 +1812,7 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
                     command_timeout_cap_ms,
                     execution_deadline_unix_ms,
                     read_only_execution,
+                    executor_permission_mode,
                     tool,
                     args,
                 };
@@ -5058,12 +5067,14 @@ mod tests {
         SsePending::Work(ChatTurnEdgePending::ToolRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            skill_task: None,
             session_id: "s1".to_string(),
             run_id: "r1".to_string(),
             turn_chain_id: "c1".to_string(),
             request_id: format!("req-{tool}"),
             schema_admitted_by_server: true,
             read_only_execution: false,
+            executor_permission_mode: astra_turn_types::PermissionMode::Auto,
             execution_deadline_unix_ms: 4_102_444_800_000,
             execution_timeout_ms: 300_000,
             execution_deadline_at: tokio::time::Instant::now()

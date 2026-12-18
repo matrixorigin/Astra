@@ -38,8 +38,18 @@ barriers and Work settlement remain authoritative. Question correlation is
 advisory and does not create another lifecycle dependency. A queued answer
 receipt identifies the original question by `request_id` and the outgoing
 answer by `message_id`. The sender should wait for new evidence before
-assuming delivery or completion and avoid resending the answer. Evaluation,
-recovery, and Server result projection consume the same classification; a later
+assuming delivery or completion and avoid resending the answer.
+
+Questions and answers require one resolved direct recipient. Broadcast remains
+available for ordinary messages. During a live run the sender keeps
+a bounded window of recent attempts keyed by run, resolved sender, recipient
+and request ID. Repeating an answer returns an unexecuted rejection referencing
+the prior message ID. A definite transport rejection permits retry. An unknown
+outcome keeps the attempt in the window. Corrections use a text follow-up
+with the same request ID. This window does not survive restart or guarantee
+exactly-once delivery after eviction.
+
+Evaluation, recovery, and Server result projection consume the same classification; a later
 control receipt cannot erase an unrelated failed verification.
 An observation error does not establish child termination or release ownership.
 Presentation windows preserve the typed child envelope and pagination authority.
@@ -146,6 +156,27 @@ summary
 | Repair agent | Attempts recovery after structured failure. |
 
 ## Safety
+
+Server pattern children inherit the live parent's effective permission mode,
+rules, and tool ceiling. Each child starts with its own permission context
+and may narrow its access through the request and profile.
+
+Server pattern delegation applies the live parent's authenticated model and
+reasoning requirements to each child. Requirements explicitly scoped to
+descendants remain in the child's admitted state. HTTP requests can narrow
+tool and Skill access. The reserved CLI model-requirement handoff is rejected
+on the HTTP delegation route.
+
+A fixed Offering is admitted by exact ID before a pattern child starts. A
+fixed name is resolved once using the parent's authorized catalog and the
+same selector admission used by dynamic children.
+Name resolution uses the first child's execution deadline and stops on parent
+cancellation. Sequential stages after the first receive their own budgets.
+Task-scoped requirements need a validated scope binding. The HTTP route uses
+the live parent's authorized model to match inherited human scope evidence to
+the actual pattern tasks. Every matched slot gets its applicable model and
+reasoning controls. An unresolved judgment stops the pattern before creating
+children.
 
 Delegated agents do not inherit unlimited authority. Capabilities are bounded
 by the delegation request, parent authorization, provider availability, and

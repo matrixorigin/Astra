@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::context_feedback::ContextFeedback;
+use crate::context_feedback::{CacheBreakReason, ContextFeedback};
 use crate::pipeline_stats::PipelineStats;
 use crate::recovery_state::RecoveryState;
 
@@ -38,34 +38,25 @@ pub fn evaluate_alerts(
 ) -> Vec<TraceAlert> {
     let mut alerts = Vec::new();
 
-    // Rule 1: Explicit prompt cache break attribution
+    // Cache creation is usage, not a measurement of estimation error.
+    // Emit one diagnostic per observation, with attribution only when known.
     if let Some(reason) = feedback.cache_break_detected.as_ref() {
+        let message = match reason {
+            CacheBreakReason::UnknownColdStart => format!(
+                "Unexplained cache miss on turn {turn}. The provider reported {} tokens read from cache and {} newly cached.",
+                feedback.tokens.cache_read, feedback.tokens.cache_creation,
+            ),
+            _ => format!("Prompt cache break on turn {turn}: {reason}."),
+        };
         alerts.push(TraceAlert {
             severity: AlertSeverity::Warning,
             rule: "prompt_cache_break".into(),
-            message: format!("Prompt cache break on turn {turn}: {reason}."),
+            message,
             turn,
         });
     }
 
-    // Rule 2: Cache cold start — no cache reads on turn > 1 without attribution
-    if turn > 1
-        && feedback.cache_break_detected.is_none()
-        && feedback.cache_hit_ratio == 0.0
-        && feedback.tokens.cache_creation > 0
-    {
-        alerts.push(TraceAlert {
-            severity: AlertSeverity::Warning,
-            rule: "cache_cold_start".into(),
-            message: format!(
-                "Cache hit ratio dropped to 0% on turn {turn}. cache_creation={} tokens.",
-                feedback.tokens.cache_creation,
-            ),
-            turn,
-        });
-    }
-
-    // Rule 3: Recent compaction frequency, without inferring its cause.
+    // Recent compaction frequency, without inferring its cause.
     if stats.has_new_compaction_cascade() {
         alerts.push(TraceAlert {
             severity: AlertSeverity::Warning,
@@ -75,7 +66,7 @@ pub fn evaluate_alerts(
         });
     }
 
-    // Rule 4: Recovery loop — PTL errors >= 2
+    // Recovery loop — PTL errors >= 2
     if recovery.consecutive_ptl_errors >= 2 {
         alerts.push(TraceAlert {
             severity: AlertSeverity::Error,
@@ -88,35 +79,12 @@ pub fn evaluate_alerts(
         });
     }
 
-    // Rule 5: Predictive miss — > 20% error between estimated and actual
-    if stats.turns_executed >= 2 {
-        let estimated_input = feedback.tokens.total_input();
-        // If there's a big gap between what we expected and what we got,
-        // the estimator needs widening. We use a simple heuristic here:
-        // if cache_creation is > 20% of total input, something shifted.
-        if estimated_input > 0 {
-            let creation_ratio = feedback.tokens.cache_creation as f64 / estimated_input as f64;
-            if creation_ratio > 0.20 && feedback.cache_break_detected.is_some() {
-                alerts.push(TraceAlert {
-                    severity: AlertSeverity::Warning,
-                    rule: "predictive_miss".into(),
-                    message: format!(
-                        "Cache creation is {:.0}% of input tokens — predictive estimate may be off.",
-                        creation_ratio * 100.0,
-                    ),
-                    turn,
-                });
-            }
-        }
-    }
-
     alerts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context_feedback::CacheBreakReason;
 
     fn make_feedback(cache_read: u64, cache_creation: u64) -> ContextFeedback {
         ContextFeedback::from_usage(0, cache_read, cache_creation, 100, false)
@@ -129,12 +97,14 @@ mod tests {
     }
 
     #[test]
-    fn cache_cold_start_alert_on_turn_gt_1() {
-        let f = make_feedback(0, 5000);
-        let stats = PipelineStats::default();
-        let recovery = RecoveryState::default();
-        let alerts = evaluate_alerts(2, &f, &stats, &recovery);
-        assert!(alerts.iter().any(|a| a.rule == "cache_cold_start"));
+    fn child_first_request_does_not_infer_a_miss_from_the_parent_turn() {
+        let alerts = evaluate_alerts(
+            7,
+            &make_feedback(0, 5000),
+            &PipelineStats::default(),
+            &RecoveryState::default(),
+        );
+        assert!(alerts.is_empty());
     }
 
     #[test]
@@ -142,17 +112,8 @@ mod tests {
         let mut f = make_feedback(0, 5000);
         f.cache_break_detected = Some(CacheBreakReason::CacheControlChanged);
         let alerts = evaluate_alerts(3, &f, &PipelineStats::default(), &RecoveryState::default());
-        assert!(alerts.iter().any(|a| a.rule == "prompt_cache_break"));
-        assert!(!alerts.iter().any(|a| a.rule == "cache_cold_start"));
-    }
-
-    #[test]
-    fn no_cache_cold_start_on_turn_1() {
-        let f = make_feedback(0, 5000);
-        let stats = PipelineStats::default();
-        let recovery = RecoveryState::default();
-        let alerts = evaluate_alerts(1, &f, &stats, &recovery);
-        assert!(!alerts.iter().any(|a| a.rule == "cache_cold_start"));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].rule, "prompt_cache_break");
     }
 
     #[test]
@@ -309,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn predictive_miss_alert_on_high_creation_ratio() {
+    fn cache_creation_alone_cannot_diagnose_a_prediction_error() {
         let mut f = make_feedback(0, 5000); // 100% creation
         f.cache_break_detected = Some(CacheBreakReason::UnknownColdStart);
         let stats = PipelineStats {
@@ -318,6 +279,9 @@ mod tests {
         };
         let recovery = RecoveryState::default();
         let alerts = evaluate_alerts(4, &f, &stats, &recovery);
-        assert!(alerts.iter().any(|a| a.rule == "predictive_miss"));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].rule, "prompt_cache_break");
+        assert!(alerts[0].message.contains("5000"));
+        assert!(alerts[0].message.contains("Unexplained"));
     }
 }

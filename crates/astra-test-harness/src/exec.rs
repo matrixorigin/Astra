@@ -687,6 +687,7 @@ async fn run_case_subprocess(cfg: &RunnerConfig, case: &Case, model: &str) -> Ru
                 turn_rounds: 0,
                 cache_hits: 0,
                 total_tool_calls: 0,
+                merged_tool_calls: None,
                 ttft_ms: 0,
             };
         }
@@ -1336,6 +1337,7 @@ pub(crate) mod test_support {
                     turn_rounds: 0,
                     cache_hits: 0,
                     total_tool_calls: 0,
+                    merged_tool_calls: None,
                     ttft_ms: 0,
                     final_state: None,
                     interruption_kind: None,
@@ -2847,6 +2849,7 @@ cat "$TERMINAL_FILE"
             turn_rounds: 0,
             cache_hits: 0,
             total_tool_calls: 0,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,

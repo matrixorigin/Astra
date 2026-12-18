@@ -9,6 +9,7 @@ use super::bottom_pane::BottomPane;
 use super::bottom_pane::chat_composer::ComposerDraft;
 use super::history_cell::system::SystemCell;
 use crate::cli::clipboard::{ClipboardImage, read_clipboard_image_async, read_pasted_image_file};
+use crate::cli::session::session_runtime::{self, AccessMiss, AdmittedAuth};
 use crate::cli::session::session_state::is_initial_session_attachment;
 
 pub(super) enum ImagePasteSource<'a> {
@@ -238,8 +239,7 @@ pub(super) fn start_image_paste(
     let cached_support = pane
         .loaded_model_catalog()
         .map(|catalog| check_image_support(model_name.as_deref(), offering_id.as_deref(), catalog));
-    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-    let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
+    let auth = capture_image_catalog_auth(profile);
     let api = api.clone();
     let events = events.clone();
     tokio::spawn(cancel.run_until_cancelled_owned(async move {
@@ -255,7 +255,7 @@ pub(super) fn start_image_paste(
             offering_id.as_deref(),
             cached_support,
             &api,
-            auth.as_ref(),
+            auth.as_ref().map_err(|miss| *miss),
             read,
         )
         .await;
@@ -334,13 +334,36 @@ pub(crate) fn check_image_support(
     }
 }
 
+fn capture_image_catalog_auth(profile: Option<&str>) -> Result<AdmittedAuth, AccessMiss> {
+    let owner = crate::cli::cli_config::cli_utils::try_presented_owner_auth_snapshot()?;
+    if !owner.is_current() {
+        return Err(AccessMiss::AccountChanged);
+    }
+    // /login can replace the native account after the workbench captured its
+    // startup profile. The active native binding is the selected identity.
+    let selected_profile = if owner.native_binding.is_some() {
+        None
+    } else {
+        profile
+    };
+    session_runtime::capture_presented_auth(selected_profile, &owner).ok_or_else(|| {
+        if !owner.is_current()
+            || matches!((selected_profile, owner.profile_name.as_deref()), (Some(a), Some(b)) if a != b)
+        {
+            AccessMiss::AccountChanged
+        } else {
+            AccessMiss::NotLoggedIn
+        }
+    })
+}
+
 async fn prepare_pasted_image(
     (image_count, attached_bytes): (usize, usize),
     current_model: Option<&str>,
     offering_id: Option<&str>,
     cached_support: Option<Result<(), String>>,
     api: &astra_thin_client::ThinClient,
-    auth: Option<&crate::cli::session::session_runtime::AdmittedAuth>,
+    auth: Result<&AdmittedAuth, AccessMiss>,
     read: impl Future<Output = Result<ClipboardImage, String>>,
 ) -> Result<(Value, String), String> {
     if image_count >= MAX_IMAGE_PARTS {
@@ -356,14 +379,19 @@ async fn prepare_pasted_image(
         return Err(MESSAGE_IMAGE_LIMIT_NOTICE.into());
     }
     if needs_catalog {
-        let auth = auth.ok_or("Sign in to check which models accept images.")?;
+        let auth = auth.map_err(|miss| miss.user_warning().trim().to_owned())?;
         let catalog = tokio::time::timeout(
             astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
-            crate::cli::session::session_runtime::fetch_admitted_model_catalog(api, auth),
+            session_runtime::fetch_admitted_model_catalog(api, auth),
         )
         .await
         .map_err(|_| "Checking image support timed out. Try pasting again.")?
-        .map_err(|error| format!("Could not check image support: {error}. Try pasting again."))?;
+        .map_err(|error| match error {
+            session_runtime::ModelCatalogError::Credential(miss) => {
+                miss.user_warning().trim().to_owned()
+            }
+            error => format!("Could not check image support: {error}. Try pasting again."),
+        })?;
         check_image_support(current_model, offering_id, &catalog)?;
     }
     Ok((image_part(&image), image_label(image_count, &image)))
@@ -682,7 +710,7 @@ mod tests {
             Some("offer-1"),
             None,
             &api,
-            Some(&auth),
+            Ok(&auth),
             async {
                 assert!(server.received_requests().await.unwrap().is_empty());
                 Ok(image())
@@ -691,6 +719,98 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(part, image_part(&image()));
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn image_paste_checks_catalog_with_the_current_native_login() {
+        use crate::cli::{cli_config::cli_utils, native_auth};
+        use fs2::FileExt;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+
+        let _credentials = crate::tests::isolate_credentials();
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .and(header("authorization", "Bearer test-access-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [catalog_model("vision", "offer-1", true)],
+                "next_cursor": null, "total": 1, "limit": 50, "catalog_revision": "r1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            astra_credentials::native::NativeStore::with_directory(root.path().join("auth"));
+        let mut session = native_auth::test_session();
+        session.environment.astra_url = server.uri();
+        let (session, _) = store.publish(session).unwrap();
+        let binding = native_auth::binding_for_test(store.clone(), session.clone());
+        let _active = native_auth::install_active_for_test(binding.clone());
+        let _identity = cli_utils::install_cli_profile_identity_for_test(
+            &binding.profile_name(),
+            Some(&session.astra_user_id),
+        )
+        .unwrap();
+        let mut state = crate::SessionState::default();
+        state.model = Some("vision".into());
+        let path = root.path().join("fixture.png");
+        tokio::fs::write(&path, &image().bytes).await.unwrap();
+        let text = path.to_str().unwrap();
+        let mut pane = test_pane();
+        let (events, mut received) = tokio::sync::mpsc::channel(1);
+        // /login can select a native identity after the workbench starts.
+        let paste = |pane: &mut BottomPane| {
+            assert!(
+                start_image_paste(
+                    ImagePasteSource::File {
+                        path: pasted_image_path(text).unwrap(),
+                        text
+                    },
+                    &state,
+                    pane,
+                    &api,
+                    Some("prior-profile"),
+                    &events,
+                )
+                .is_none()
+            );
+        };
+        paste(&mut pane);
+        let attachment = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(attachment.result.is_ok(), "{:?}", attachment.result);
+        let notice = apply_clipboard_image_read(&state, &mut pane, attachment, &[]).unwrap();
+        assert!(
+            notice.message().contains("attached."),
+            "{}",
+            notice.message()
+        );
+        assert!(pane.composer.has_visible_images());
+
+        let lock = std::fs::File::open(store.directory().join("auth.lock")).unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let mut pane = test_pane();
+        paste(&mut pane);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap_err();
+        assert!(error.contains("temporarily busy"), "{error}");
+        assert!(!error.contains("/login"), "{error}");
+        drop(lock);
+        server.verify().await;
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn strings(names: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn tool_search_missing_or_blank_query_returns_typed_contract_error() {
+async fn tool_search_missing_or_blank_names_returns_typed_contract_error() {
     let executor = executor();
     set_visible(&executor, &["tool_search"]);
 
@@ -68,7 +68,7 @@ async fn tool_search_missing_or_blank_query_returns_typed_contract_error() {
     let blank = astra_tools::ToolExecutor::execute_with_metadata(
         &executor,
         "tool_search",
-        &json!({"query": "   "}),
+        &json!({"names": ["   "]}),
     )
     .await;
     assert_tool_invalid_args(&blank);
@@ -79,12 +79,8 @@ async fn direct_tool_search_fails_closed_without_installed_surface() {
     let executor = executor();
     executor.clear_current_tool_surface_for_tests();
 
-    let parsed: Value = serde_json::from_str(
-        &executor
-            .tool_search(&json!({"query": "select:bash"}))
-            .output,
-    )
-    .unwrap();
+    let parsed: Value =
+        serde_json::from_str(&executor.tool_search(&json!({"names":["bash"]})).output).unwrap();
 
     assert_eq!(parsed["mode"].as_str(), Some("select"));
     assert_eq!(parsed["status"].as_str(), Some("completed"));
@@ -103,11 +99,10 @@ async fn select_resolves_only_current_visible_tools_with_full_schema() {
     let executor = executor();
     set_visible(&executor, &["bash", "rollback_file_edits", "tool_search"]);
 
-    let parsed = run_search(&executor, json!({"query": "select:bash"})).await;
+    let parsed = run_search(&executor, json!({"names":["bash"]})).await;
 
     assert_eq!(parsed["mode"].as_str(), Some("select"));
-    assert_eq!(parsed["query"].as_str(), Some("select:bash"));
-    assert_eq!(field_strings(&parsed, "requested"), strings(&["bash"]));
+    assert_eq!(field_strings(&parsed, "names"), strings(&["bash"]));
     assert!(field_strings(&parsed, "missing").is_empty());
     assert_eq!(match_names(&parsed), strings(&["bash"]));
     assert_eq!(parsed["total_tools"].as_u64(), Some(3));
@@ -122,7 +117,7 @@ async fn select_resolves_only_current_visible_tools_with_full_schema() {
         !properties.contains_key("source_artifacts") && properties.contains_key("command"),
         "selection must expose the callable local bash contract: {parsed}"
     );
-    let rollback = run_search(&executor, json!({"query": "select:rollback_file_edits"})).await;
+    let rollback = run_search(&executor, json!({"names":["rollback_file_edits"]})).await;
     let properties = &rollback["matches"][0]["parameters"]["properties"];
     assert!(properties.get("receipt_id").is_none(), "{rollback}");
     assert!(
@@ -140,10 +135,10 @@ async fn select_reflect_returns_normalized_observation_schema() {
     let executor = executor();
     set_visible(&executor, &["reflect", "tool_search"]);
 
-    let parsed = run_search(&executor, json!({"query": "select:reflect"})).await;
+    let parsed = run_search(&executor, json!({"names":["reflect"]})).await;
 
     assert_eq!(parsed["mode"].as_str(), Some("select"));
-    assert_eq!(field_strings(&parsed, "requested"), strings(&["reflect"]));
+    assert_eq!(field_strings(&parsed, "names"), strings(&["reflect"]));
     assert!(field_strings(&parsed, "missing").is_empty());
     assert_eq!(match_names(&parsed), strings(&["reflect"]));
     let properties = parsed["matches"][0]["parameters"]["properties"]
@@ -166,7 +161,7 @@ async fn selecting_introspect_exposes_advanced_observation_contract() {
     let executor = executor();
     set_visible(&executor, &["introspect", "tool_search"]);
 
-    let parsed = run_search(&executor, json!({"query": "select:introspect"})).await;
+    let parsed = run_search(&executor, json!({"names":["introspect"]})).await;
 
     let properties = parsed["matches"][0]["parameters"]["properties"]
         .as_object()
@@ -184,7 +179,7 @@ async fn selecting_resident_ask_user_restores_structured_question_contract() {
     let executor = executor();
     set_visible(&executor, &["ask_user", "tool_search"]);
 
-    let parsed = run_search(&executor, json!({"query": "select:ask_user"})).await;
+    let parsed = run_search(&executor, json!({"names":["ask_user"]})).await;
 
     let question_properties =
         parsed["matches"][0]["parameters"]["properties"]["questions"]["items"]["properties"]
@@ -205,12 +200,12 @@ async fn select_is_case_insensitive_and_deduplicates_requested_names() {
 
     let parsed = run_search(
         &executor,
-        json!({"query": "select:BASH,bash,READ_FILE,missing_tool"}),
+        json!({"names":["BASH", "bash", "READ_FILE", "missing_tool"]}),
     )
     .await;
 
     assert_eq!(
-        field_strings(&parsed, "requested"),
+        field_strings(&parsed, "names"),
         strings(&["BASH", "READ_FILE", "missing_tool"])
     );
     assert_eq!(match_names(&parsed), strings(&["bash", "read_file"]));
@@ -229,7 +224,7 @@ async fn select_pool_is_visible_union_activatable_not_full_catalog() {
 
     let parsed = run_search(
         &executor,
-        json!({"query": "select:bash,web_fetch,read_file"}),
+        json!({"names":["bash", "web_fetch", "read_file"]}),
     )
     .await;
 
@@ -244,7 +239,7 @@ async fn explicit_selection_uses_the_same_visible_union_activatable_pool() {
     set_visible(&executor, &["bash", "tool_search"]);
     executor.set_current_activatable_tool_names(HashSet::from(["web_fetch".to_string()]));
 
-    let parsed = run_search(&executor, json!({"query": "select:web_fetch"})).await;
+    let parsed = run_search(&executor, json!({"names":["web_fetch"]})).await;
     let names = match_names(&parsed);
 
     assert_eq!(parsed["mode"].as_str(), Some("select"));
@@ -264,11 +259,24 @@ async fn natural_language_query_fails_without_guessing_from_the_edge_surface() {
     set_visible(&executor, &["bash", "tool_search"]);
     executor.set_current_activatable_tool_names(HashSet::from(["web_fetch".to_string()]));
 
-    let parsed = run_search(&executor, json!({"query": "fetch web url"})).await;
-
-    assert_eq!(parsed["mode"].as_str(), Some("error"));
-    assert_eq!(parsed["status"].as_str(), Some("failed"));
-    assert!(parsed.get("matches").is_none());
+    let rejected = astra_tools::ToolExecutor::execute_with_metadata(
+        &executor,
+        "tool_search",
+        &json!({"query":"fetch web url"}),
+    )
+    .await;
+    assert_tool_invalid_args(&rejected);
+    let result: Value = serde_json::from_str(&rejected.output).unwrap();
+    assert_eq!(result["status"], "rejected");
+    assert_eq!(result["executed"], false);
+    assert_eq!(result["retryable"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains(r#"{"names":["NAME"]}"#),
+        "{result}"
+    );
 }
 
 #[tokio::test]
@@ -289,7 +297,7 @@ async fn mcp_schema_on_cli_local_provider_is_not_visible() {
     });
     executor.set_cli_local_provider_schemas(vec![schema]);
 
-    let hidden = run_search(&executor, json!({"query": "select:mcp__weather"})).await;
+    let hidden = run_search(&executor, json!({"names":["mcp__weather"]})).await;
     assert!(match_names(&hidden).is_empty());
     assert_eq!(
         field_strings(&hidden, "missing"),
@@ -298,7 +306,7 @@ async fn mcp_schema_on_cli_local_provider_is_not_visible() {
     assert_eq!(hidden["total_tools"].as_u64(), Some(2));
 
     executor.set_current_activatable_tool_names(HashSet::from(["mcp__weather".to_string()]));
-    let activatable = run_search(&executor, json!({"query": "select:mcp__weather"})).await;
+    let activatable = run_search(&executor, json!({"names":["mcp__weather"]})).await;
     assert!(
         match_names(&activatable).is_empty(),
         "MCP schemas installed on the CLI local provider must not resolve without a manager-owned runtime tool: {activatable}"

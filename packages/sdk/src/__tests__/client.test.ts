@@ -366,6 +366,24 @@ describe("AstraClient — Runs", () => {
     expect(result.fallbackPolicy).toBe("disabled");
   });
 
+  test.each([null, false, "0", -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "getRunStatus rejects an invalid event count (%j)",
+    async events_count => {
+      globalThis.fetch = mockFetch(200, { run_id: "r1", status: "completed", events_count });
+      await expect(createClient().getRunStatus("r1")).rejects.toThrow("Invalid Run event watermark");
+    },
+  );
+
+  test("listRuns rejects malformed event counts after a valid empty run", async () => {
+    const empty = { run_id: "r1", session_id: "s1", status: "completed", events_count: 0 };
+    globalThis.fetch = mockFetch(200, { runs: [empty], limit: 10 });
+    expect((await createClient().listRuns()).runs[0].eventsCount).toBe(0);
+    globalThis.fetch = mockFetch(200, {
+      runs: [empty, { ...empty, run_id: "r2", events_count: [] }], limit: 10,
+    });
+    await expect(createClient().listRuns()).rejects.toThrow("Invalid Run event watermark");
+  });
+
   test("getRunStatus normalizes blocked execution-boundary state", async () => {
     globalThis.fetch = mockFetch(200, {
       run_id: "r-blocked",
@@ -496,6 +514,38 @@ describe("AstraClient — Runs", () => {
       await vi.advanceTimersByTimeAsync(30_000);
       await rejected;
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test.each([
+    [200, "abort"], [200, "idle"], [429, "abort"], [429, "idle"],
+  ] as const)("run replay releases a stalled HTTP %i body on %s", async (status, reason) => {
+    vi.useFakeTimers();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("data: [DONE]"));
+      },
+    });
+    const [body, other] = source.tee();
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(body, { status }));
+    const caller = new AbortController();
+    const rejected = vi.fn();
+    const pending = createClient().getRunEvents("r1", 0, { signal: caller.signal }).catch(rejected);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(body.locked).toBe(true);
+      if (reason === "abort") caller.abort(new Error("left replay"));
+      await vi.advanceTimersByTimeAsync(reason === "idle" ? 60_000 : 0);
+      expect(rejected).toHaveBeenCalledOnce();
+      expect(rejected.mock.calls[0][0].message).toContain(
+        reason === "idle" ? "made no progress" : "left replay",
+      );
+      expect(body.locked).toBe(false);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      await pending;
+    } finally {
+      void other.cancel();
       vi.useRealTimers();
     }
   });
@@ -1017,6 +1067,64 @@ describe("AstraClient — Memory", () => {
     expect(body.content).toBe("hello");
   });
 
+  test.each([
+    [200, { status: "completed", memory_id: "mem-1" }],
+    [201, { memory_id: "mem-1", content: "fact", is_active: true }],
+    [200, { status: "created", memory_id: "mem-1", id: "mem-1" }],
+  ] as const)("memoryStore exposes the record ID from HTTP %i receipt %j", async (status, receipt) => {
+    globalThis.fetch = mockFetch(status, receipt);
+    const result = await createClient().memoryStore({ content: "fact", session_id: "s1" });
+    expect(result.id).toBe("mem-1");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/memory/store",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ content: "fact", session_id: "s1" }) }),
+    );
+  });
+
+  test.each([
+    [202, { status: "completed", memory_id: "provisional" }],
+    [200, { status: "accepted", memory_id: "provisional" }],
+    [200, { status: "queued", id: "provisional" }],
+    [200, { status: "pending" }],
+    [200, { status: "updated", memory_id: "other-operation" }],
+    [200, { status: "completed", success: false, memory_id: "m" }],
+    [200, { status: "completed", error: "synthetic detail", memory_id: "m" }],
+    [200, { skipped: true, memory_id: "m" }],
+    [200, { is_active: false, memory_id: "m" }],
+    [200, { memory_id: "one", id: "two" }],
+    [200, { memory_id: null, id: "m" }],
+    [200, { memory_id: " bad " }],
+    [200, { id: "a\nb" }],
+    [200, { id: ".." }],
+    [200, { status: "completed" }],
+    [204, null],
+    [200, "malformed synthetic detail"],
+  ] as const)("memoryStore does not confirm or replay HTTP %i receipt %j", async (status, receipt) => {
+    globalThis.fetch = mockFetch(status, receipt);
+    const operation = createClient().memoryStore({ content: "fact" });
+    await expect(operation).rejects.toMatchObject({
+      name: "AstraApiError", path: "/memory/store", status, retryable: false,
+      code: "memory_store_unconfirmed",
+      body: expect.stringContaining("before retrying"),
+    });
+    await expect(operation).rejects.not.toThrow("synthetic detail");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test("memoryStore rejects HTTP 202 without waiting for the body or its cancellation", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const response = new Response(new ReadableStream({ cancel }), { status: 202 });
+    globalThis.fetch = vi.fn().mockResolvedValue(response);
+
+    await expect(createClient().memoryStore({ content: "fact" })).rejects.toMatchObject({
+      name: "AstraApiError", path: "/memory/store", status: 202, retryable: false,
+      code: "memory_store_unconfirmed",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
   test("memorySearch", async () => {
     globalThis.fetch = mockFetch(200, [
       { id: "m1", content: "hello", score: 0.9 },
@@ -1379,6 +1487,55 @@ describe("AstraClient — Skills", () => {
     expect(
       (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0],
     ).toContain("/skills");
+  });
+
+  test("listSkills follows the full seek cursor and normalizes later skills", async () => {
+    const first = { skill_id: "a@1", skill_name: "alpha", version: "1+local" };
+    const last = { skill_id: "b@2", skill_name: "beta", version: "2" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [first], next_cursor: first, total: 2, limit: 1,
+      })())
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [{ ...last, status: "published", description: "Second" }],
+        next_cursor: null, total: 2, limit: 1,
+      })());
+    globalThis.fetch = fetchMock;
+
+    expect(await createClient().listSkills()).toEqual([
+      { id: "a@1", name: "alpha", status: "1+local", description: "" },
+      { id: "b@2", name: "beta", status: "published", description: "Second" },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(Object.fromEntries(new URL(fetchMock.mock.calls[1][0]).searchParams)).toEqual({
+      after_skill_name: "alpha",
+      after_version: "1+local",
+      after_skill_id: "a@1",
+    });
+  });
+
+  test("listSkills rejects a cursor cycle even when JSON key order changes", async () => {
+    const a = { skill_name: "alpha", version: "1", skill_id: "a" };
+    const b = { skill_name: "beta", version: "1", skill_id: "b" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, { skills: [a], next_cursor: a })())
+      .mockResolvedValueOnce(mockFetch(200, { skills: [b], next_cursor: b })())
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [a], next_cursor: { skill_id: "a", version: "1", skill_name: "alpha" },
+      })());
+    globalThis.fetch = fetchMock;
+
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("listSkills rejects an empty page with a continuation cursor", async () => {
+    globalThis.fetch = mockFetch(200, {
+      skills: [],
+      next_cursor: { skill_id: "a", skill_name: "alpha", version: "1" },
+    });
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
   test("listRuntimeSkills preserves pagination envelope", async () => {
