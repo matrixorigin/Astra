@@ -817,9 +817,26 @@ fn model_tool_result_session_dir(
     }
 }
 
-fn truncate_tool_error(result_str: &str) -> String {
-    // Take the first non-empty line as the error summary, truncated to 200 chars.
-    result_str
+fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
+    // An edge wrapper can put a generic status line ahead of the diagnostic.
+    // Only the process owner can attest the exit, never the command's text.
+    if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
+        && record.was_executed()
+        && !record.outcome_is_unknown()
+        && matches!(
+            record.error_kind,
+            None | Some(astra_core::ErrorKind::Unknown)
+        )
+        && let Some(code) = astra_tools::exit_semantics::observed_failure_code(
+            execution.tool_result_fields.as_ref(),
+        )
+    {
+        let mut summary = astra_tools::exit_semantics::process_exit_status(code);
+        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
+        return summary;
+    }
+    execution
+        .result_str
         .lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or("(no output)")
@@ -1407,7 +1424,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         format!(
                             "tool '{}' failed: {}",
                             execution.name,
-                            truncate_tool_error(&execution.result_str)
+                            journal_error_summary(&execution, rec)
                         )
                     };
                     let event = astra_services::session_journal::JournalEvent::tool_call_error(

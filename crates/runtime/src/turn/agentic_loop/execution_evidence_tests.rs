@@ -107,6 +107,7 @@ async fn successful_wrapper_does_not_verify_the_inner_check() {
         "cargo test & wait",
         "set -e; CI=1 set +e; false; echo done",
         "set -e; 2>/dev/null CI=1 set +e; false; echo done",
+        "set -e; shopt -u -o errexit </dev/null; false; echo done",
         r#"echo "$(cargo test)""#,
         "cargo test # the next line always runs\necho done",
         "cargo test ||\necho done",

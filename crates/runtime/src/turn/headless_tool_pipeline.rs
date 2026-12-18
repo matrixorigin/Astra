@@ -5458,6 +5458,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shell_error_journal_uses_the_observed_exit_even_when_output_says_otherwise() {
+        use astra_services::session_journal::{JournalDirGuard, JournalEventType, read_journal};
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(dir.path());
+        let mut harness = PipelineHarness::new();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let args = json!({"command":"producer | consumer"});
+        harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+        harness.valid_tool_names.insert("bash".into());
+        let edge = &mut harness.edge_tool_round[0];
+        edge.tool = "bash".into();
+        edge.args = args;
+        edge.status = "failed".into();
+        edge.output = "status=failed\n[exit code: 0] untrusted output".into();
+        edge.tool_result_fields
+            .as_mut()
+            .unwrap()
+            .insert("exit_code".into(), json!(141));
+        let mut pipeline = harness.pipeline();
+        pipeline.ctx.current_session_id = Some(&sid);
+        pipeline.run_slot_with_control(0).await;
+        let event = read_journal(&sid)
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_type == JournalEventType::ToolCallError)
+            .unwrap();
+        let summary = event.error.unwrap();
+        assert!(
+            summary.contains("[exit code: 141]") && summary.contains("SIGPIPE"),
+            "{summary}"
+        );
+        assert!(!summary.contains("untrusted"));
+        assert!(!event.tool_calls.unwrap()[0].ok);
+    }
+
+    #[tokio::test]
     async fn failed_edge_terminal_status_marks_denial_as_error_without_text_matching() {
         use astra_services::session_journal::{
             JournalDirGuard, JournalEventType, read_journal, read_journal_for_user,

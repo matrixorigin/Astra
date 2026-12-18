@@ -1785,14 +1785,18 @@ async fn task_output_timeout_does_not_stop_an_interactive_process() {
             result.tool_result_fields.as_ref().unwrap()["wait_result"],
             "timeout"
         );
-        assert!(
-            !executor
-                .background_tasks
-                .get(&id)
-                .unwrap()
-                .status()
-                .is_terminal()
-        );
+        let snapshot: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(snapshot["status"], "running", "{snapshot}");
+        assert_eq!(snapshot["terminal"], false);
+        assert!(snapshot["controls"].is_object(), "{snapshot}");
+        let observation =
+            &result.tool_result_fields.as_ref().unwrap()["background_task_observation"];
+        assert_eq!(observation["status"], snapshot["status"]);
+        assert_eq!(observation["terminal"], false);
+        if !wake_on_output {
+            assert!(observation.get("end_offset").is_none());
+            assert!(snapshot.get("output").is_none());
+        }
     }
     let closed = call(
         &executor,

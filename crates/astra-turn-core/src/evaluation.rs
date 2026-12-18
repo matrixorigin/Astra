@@ -2591,14 +2591,12 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
             return true;
         }
         for part in parts {
-            if strict {
-                match astra_sandbox::literal_bash_command_name(part).as_deref() {
-                    None
-                    | Some(
-                        "set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!",
-                    ) => return true,
-                    Some(_) => {}
-                }
+            if strict
+                && astra_sandbox::literal_bash_command_name(part)
+                    .as_deref()
+                    .is_none_or(shell_may_change_status_handling)
+            {
+                return true;
             }
             if part.contains(CONTROL)
                 && let Some(script) = astra_sandbox::literal_shell_script(part)
@@ -2609,6 +2607,14 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
         }
     }
     !shell_command_preserves_pipeline_status(command)
+}
+
+// The same builtins can change errexit and pipefail directly or indirectly.
+fn shell_may_change_status_handling(name: &str) -> bool {
+    matches!(
+        name,
+        "set" | "shopt" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "enable" | "!"
+    )
 }
 
 /// Bash executors enable pipefail for real pipelines. Commands that can
@@ -2644,15 +2650,17 @@ pub fn shell_command_preserves_pipeline_status(command: &str) -> bool {
             let Some(words) = split_static_shell_words(bracket.as_deref().unwrap_or(part)) else {
                 return false;
             };
-            match words.first().map(String::as_str) {
-                Some(
-                    "source" | "." | "eval" | "builtin" | "command" | "shopt" | "trap" | "enable",
-                ) => false,
+            match words
+                .iter()
+                .find(|word| !shell_assignment(word))
+                .map(String::as_str)
+            {
                 Some("set") => {
                     shell_control_segment_is_static_and_neutral(part)
                         && !words.iter().skip(1).any(|word| word.starts_with('+'))
                 }
-                _ => true,
+                Some(name) => !shell_may_change_status_handling(name),
+                None => false,
             }
         })
     })
@@ -3439,6 +3447,12 @@ mod tests {
             ("set -e; CI=1 check; report", false),
             ("set -e; > /dev/null CI=1 set +e; false; echo done", true),
             ("set -e; CI=1 2>/dev/null set +e; false; echo done", true),
+            (
+                "set -e; shopt -u -o errexit </dev/null; false; echo done",
+                true,
+            ),
+            ("set -e; CI=1 shopt -ou errexit; false; echo done", true),
+            ("CI=1 shopt -ou pipefail; false | true", true),
             ("set -e; < /dev/null CI=1 check; report", false),
             ("set -e; \"$mode\" +e; false; echo done", true),
             ("set -e; false && build; true", true),

@@ -3712,9 +3712,29 @@ impl ToolExecutor {
             if let Some(initial) = initial_snapshot {
                 Ok(initial)
             } else {
-                tool_result_fields
-                    .get_or_insert_default()
-                    .insert("wait_result".into(), json!("timeout"));
+                let fields = tool_result_fields.get_or_insert_default();
+                fields.insert("wait_result".into(), json!("timeout"));
+                // The wait budget is exhausted. A live shell handle still
+                // gives us status without reading output or inventing offsets.
+                if let Some(status) = self
+                    .background_tasks
+                    .get(&task_id)
+                    .map(|task| task.work_unit_status())
+                    && matches!(status, WorkUnitStatus::Running | WorkUnitStatus::Stopping)
+                {
+                    fields.insert(
+                        "background_task_observation".into(),
+                        json!({
+                            "task_id": task_id, "task_kind":"shell", "mode":"wait",
+                            "status":status.as_str(), "terminal":false
+                        }),
+                    );
+                    return json!({
+                        "ok":true, "task_id":task_id, "kind":"shell",
+                        "status":status.as_str(), "terminal":false, "wait_result":"timeout",
+                        "notice":"Observation deadline reached. The task was not stopped. Wait again or use task_output without block to read available output."
+                    }).to_string();
+                }
                 return json!({
                     "task_id": task_id,
                     "wait_result": "timeout",
