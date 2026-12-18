@@ -263,6 +263,10 @@ export function useStreamLifecycle(
   }, []);
   const stopOperationRef = useRef<StopOperation | null>(null);
   const runControlMutationRef = useRef(false);
+  const modelSavesRef = useRef(new Map<string, {
+    confirmedModel: string | null;
+    pending: Array<{ model: string }>;
+  }>());
   const detailRef = useRef(detail);
   detailRef.current = detail;
   const [pendingApprovals, setPendingApprovals] = useState<PendingRunApproval[]>([]);
@@ -1597,23 +1601,46 @@ export function useStreamLifecycle(
   // -- Model change --
   const handleModelChange = useCallback(
     (model: string) => {
-      const previousModel = detail.chat.model ?? null;
-      setDetail((current) => ({
+      const chatId = detail.chat.id;
+      const saves = modelSavesRef.current;
+      const state = saves.get(chatId) ?? {
+        confirmedModel: detail.chat.model ?? null,
+        pending: [],
+      };
+      saves.set(chatId, state);
+      const attempt = { model };
+      state.pending.push(attempt);
+      setDetail((current) => current.chat.id !== chatId ? current : ({
         ...current,
         chat: {
           ...current.chat,
           model,
         },
       }));
-      void updateChatModel(detail.chat.id, model).catch(() => {
-        setDetail((current) => ({
-          ...current,
-          chat: {
-            ...current.chat,
-            model: previousModel,
-          },
-        }));
-      });
+
+      // An older failure may not undo a newer selection. Remove failed choices
+      // from the fallback chain so consecutive failures cannot restore one.
+      const finish = (succeeded: boolean) => {
+        const index = state.pending.indexOf(attempt);
+        if (index < 0) return;
+        const visibleAttempt = state.pending.at(-1);
+        if (succeeded) {
+          state.confirmedModel = model;
+          state.pending.splice(0, index + 1);
+        } else {
+          state.pending.splice(index, 1);
+          if (visibleAttempt === attempt) {
+            const fallback = state.pending.at(-1)?.model ?? state.confirmedModel;
+            setDetail((current) =>
+              current.chat.id === chatId && current.chat.model === model
+                ? { ...current, chat: { ...current.chat, model: fallback } }
+                : current,
+            );
+          }
+        }
+        if (state.pending.length === 0) saves.delete(chatId);
+      };
+      void updateChatModel(chatId, model).then(() => finish(true), () => finish(false));
     },
     [detail.chat.id, detail.chat.model, setDetail],
   );
