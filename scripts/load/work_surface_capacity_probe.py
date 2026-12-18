@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 import time
@@ -156,7 +157,6 @@ def schedule_request(
 
 
 def validate_args(args: argparse.Namespace) -> None:
-    defaults = PROFILE_DEFAULTS[args.profile]
     for name in ("owners", "sessions_per_owner", "readers", "active_views", "rounds", "concurrency"):
         value = getattr(args, name)
         if value is None:
@@ -167,14 +167,13 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ProbeError("--active-views cannot exceed --owners")
     if args.concurrency > args.readers:
         raise ProbeError("--concurrency cannot exceed --readers")
-    if args.request_timeout_secs <= 0 or args.connect_timeout_secs <= 0:
-        raise ProbeError("HTTP timeouts must be positive")
-    if args.poll_interval_secs <= 0:
-        raise ProbeError("--poll-interval-secs must be positive")
-    if args.max_p95_ms is not None and args.max_p95_ms <= 0:
-        raise ProbeError("--max-p95-ms must be positive")
-    if args.max_p99_ms is not None and args.max_p99_ms <= 0:
-        raise ProbeError("--max-p99-ms must be positive")
+    for name in (
+        "request_timeout_secs", "connect_timeout_secs", "poll_interval_secs",
+        "max_p95_ms", "max_p99_ms",
+    ):
+        value = getattr(args, name)
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ProbeError(f"--{name.replace('_', '-')} must be positive and finite")
     if not args.dry_run:
         if not args.work_id_template or not args.branch_id_template:
             raise ProbeError("live probes require --work-id-template and --branch-id-template")
@@ -196,7 +195,6 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.max_body_bytes <= 0:
         raise ProbeError("--max-body-bytes must be positive")
-    del defaults
 
 
 def percentile_values(results: list[WorkResult]) -> dict[str, float | None]:
@@ -347,16 +345,21 @@ async def run_isolation_checks(
 
 
 async def run_probe(args: argparse.Namespace) -> int:
-    defaults = PROFILE_DEFAULTS[args.profile]
-    args.owners = args.owners or defaults["owners"]
-    args.sessions_per_owner = args.sessions_per_owner or defaults["sessions_per_owner"]
-    args.readers = args.readers or defaults["readers"]
-    args.active_views = args.active_views or defaults["active_views"]
-    args.rounds = args.rounds or defaults["rounds"]
-    args.concurrency = args.concurrency or min(args.readers, args.active_views)
+    for name, default in PROFILE_DEFAULTS[args.profile].items():
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+    if args.concurrency is None:
+        args.concurrency = min(args.readers, args.active_views)
     args.output_dir = args.output_dir or Path("tmp/capacity-probe") / f"work-surface-{args.profile}"
     args.tokens = load_tokens(args.token_file, args.auth_token or os.environ.get("ASTRA_AUTH_TOKEN"))
     validate_args(args)
+    try:
+        poll_rps = args.active_views / args.poll_interval_secs
+    except OverflowError as exc:
+        raise ProbeError("--active-views is too large to estimate the polling rate") from exc
+    if not math.isfinite(poll_rps):
+        raise ProbeError("--poll-interval-secs is too small to estimate the polling rate")
+    estimated_poll_rps = round(poll_rps, 3)
 
     if args.dry_run:
         sample = schedule_request(0, args.readers, args.owners, args.sessions_per_owner, args.active_views)
@@ -372,7 +375,7 @@ async def run_probe(args: argparse.Namespace) -> int:
                     "rounds": args.rounds,
                     "concurrency": args.concurrency,
                     "total_requests": args.readers * args.rounds,
-                    "estimated_active_poll_rps": round(args.active_views / args.poll_interval_secs, 3),
+                    "estimated_active_poll_rps": estimated_poll_rps,
                     "work_id_example": render_identifier(args.work_id_template or "work-{owner_index}-{session_index}", sample),
                     "branch_id_example": render_identifier(args.branch_id_template or "branch-{owner_index}-{session_index}", sample),
                     "check_owner_isolation": args.check_owner_isolation,
@@ -471,7 +474,7 @@ async def run_probe(args: argparse.Namespace) -> int:
             "owner_isolation_passed": len(isolation),
             "failed": len(failures),
             "latency_ms": latency,
-            "estimated_active_poll_rps": round(args.active_views / args.poll_interval_secs, 3),
+            "estimated_active_poll_rps": estimated_poll_rps,
             "contract_violations": violations,
             "failure_examples": [result.to_json() for result in failures[:10]],
         }
