@@ -438,7 +438,11 @@ MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
 a ten-second budget. A timed-out pre-invocation hook stops the skill. A
 timed-out follow-up reports a warning and preserves the execution result.
 Shell hooks discard standard output and error. Cancellation terminates the
-child and, on Unix, its process group.
+child and, on Unix, its process group. Server cancellation also interrupts
+skill lookup, resource reads, remote calls and fork waits. It stops the
+pipeline even at an optional step. The tool journal distinguishes a pending
+call rejected before execution from one cancelled after dispatch with no
+confirmed outcome. Check for partial effects before retrying the latter.
 
 ## Observability
 

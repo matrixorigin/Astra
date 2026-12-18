@@ -9660,9 +9660,12 @@ fn finalize_cli_skill_execution(
             true,
         );
     };
+    if executed.disposition == ToolCallDisposition::Unknown {
+        return astra_tools::cancelled_tool_result_without_receipt(executed.output, true);
+    }
     if !executed.succeeded() {
         let mut result = astra_tools::ToolResult::error(executed.output);
-        if executed.rejected_before_execution {
+        if executed.disposition == ToolCallDisposition::Rejected {
             result.metadata = Some(rejected_tool_result_fields());
         }
         return result;
@@ -22278,7 +22281,7 @@ mod tests {
                 &ParallelResolver,
                 Some("parallel-review"),
                 Some(astra_runtime::turn::skill_tool::SkillCallResult {
-                    rejected_before_execution: false,
+                    disposition: ToolCallDisposition::Executed,
                     output: "partial evidence".into(),
                     success: succeeded_before_verification,
                     activation: None,

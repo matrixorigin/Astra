@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use astra_services::session_journal::ToolCallDisposition;
 use astra_turn_core::section_types::estimate_text_tokens;
 use serde_json::Value;
 
@@ -106,6 +107,21 @@ impl fmt::Debug for SkillContext {
 }
 
 impl SkillContext {
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    // Check before the first poll as well as during every wait. Dropping a
+    // dispatched operation cannot establish what the remote side committed.
+    async fn while_running<F: Future>(&self, operation: F) -> Option<F::Output> {
+        match self.cancellation.as_ref() {
+            Some(token) => token.run_until_cancelled(operation).await,
+            None => Some(operation.await),
+        }
+    }
+
     /// Convert context fields into a flat `HashMap` for argument substitution.
     ///
     /// Keys are prefixed with `CTX_` to avoid collisions with user-defined arguments.
@@ -692,13 +708,7 @@ async fn execute_skill_arguments(
         None => None,
         Some(Value::String(path)) if valid_skill_resource_path(path) => Some(path.as_str()),
         Some(_) => {
-            return SkillCallResult {
-                rejected_before_execution: true,
-                output: "skill_resource_path_invalid".into(),
-                success: false,
-                activation: None,
-                verification: None,
-            };
+            return SkillCallResult::rejected("skill_resource_path_invalid");
         }
     };
     execute_skill_with_origin(
@@ -802,15 +812,15 @@ pub struct SkillVerificationOutcome {
 pub struct SkillCallResult {
     pub output: String,
     pub success: bool,
-    /// Admission or validation rejected the request before any skill work began.
-    pub rejected_before_execution: bool,
+    /// Preserve rejection before launch and uncertainty after dispatch separately.
+    pub disposition: ToolCallDisposition,
     pub activation: Option<SkillActivation>,
     pub verification: Option<SkillVerificationOutcome>,
 }
 
 impl SkillCallResult {
     pub fn succeeded(&self) -> bool {
-        !self.rejected_before_execution
+        self.disposition == ToolCallDisposition::Executed
             && self.success
             && self
                 .verification
@@ -822,7 +832,7 @@ impl SkillCallResult {
         Self {
             output: output.into(),
             success: false,
-            rejected_before_execution: false,
+            disposition: ToolCallDisposition::Executed,
             activation: None,
             verification: None,
         }
@@ -830,8 +840,17 @@ impl SkillCallResult {
 
     fn rejected(output: impl Into<String>) -> Self {
         Self {
-            rejected_before_execution: true,
+            disposition: ToolCallDisposition::Rejected,
             ..Self::failed(output)
+        }
+    }
+
+    fn interrupted() -> Self {
+        Self {
+            disposition: ToolCallDisposition::Unknown,
+            ..Self::failed(
+                "Skill cancelled during execution. Check for partial effects before retrying.",
+            )
         }
     }
 
@@ -842,7 +861,7 @@ impl SkillCallResult {
     ) -> Self {
         let success = verification.as_ref().is_none_or(|v| v.all_required_passed);
         Self {
-            rejected_before_execution: false,
+            disposition: ToolCallDisposition::Executed,
             output,
             success,
             activation: success.then(|| build_activation(skill)),
@@ -853,7 +872,7 @@ impl SkillCallResult {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct InterceptedToolResult {
-    pub rejected_before_execution: bool,
+    pub disposition: ToolCallDisposition,
     pub tool_call_id: String,
     pub tool_name: String,
     pub ok: bool,
@@ -915,7 +934,11 @@ pub async fn partition_discover_and_execute_skills(
         };
 
         combined_results.push(InterceptedToolResult {
-            rejected_before_execution: !ok,
+            disposition: if ok {
+                ToolCallDisposition::Executed
+            } else {
+                ToolCallDisposition::Rejected
+            },
             tool_call_id: call_id,
             tool_name: tc
                 .get("function")
@@ -953,7 +976,7 @@ pub async fn partition_discover_and_execute_skills(
 /// via the resolver.
 ///
 /// When `executor` is provided, fork-context skills are executed via the executor
-/// (which may run them in a sub-agent loop). Otherwise all skills are inlined.
+/// (which may run them in a sub-agent loop). A missing fork executor rejects the call.
 ///
 /// Returns `(skill_results, remaining_tool_calls, activation)` where:
 /// - `skill_results`: intercepted tool results with optional verifier summaries
@@ -1015,7 +1038,9 @@ pub async fn partition_and_execute_skills(
                 let duration_ms = start.elapsed().as_millis() as u64;
 
                 let effective_success = r.succeeded();
-                if let Some(ref mut tracker) = quality_tracker {
+                if r.disposition == ToolCallDisposition::Executed
+                    && let Some(ref mut tracker) = quality_tracker
+                {
                     tracker.record_outcome(&crate::skills::quality::SkillOutcome {
                         skill_name: skill_name.to_string(),
                         tokens_used: estimate_text_tokens(&r.output),
@@ -1033,7 +1058,7 @@ pub async fn partition_and_execute_skills(
                     r.output
                 };
                 InterceptedToolResult {
-                    rejected_before_execution: r.rejected_before_execution,
+                    disposition: r.disposition,
                     tool_call_id: call_id,
                     tool_name,
                     ok: effective_success,
@@ -1042,7 +1067,7 @@ pub async fn partition_and_execute_skills(
                 }
             }
             None => InterceptedToolResult {
-                rejected_before_execution: true,
+                disposition: ToolCallDisposition::Rejected,
                 tool_call_id: call_id,
                 tool_name,
                 ok: false,
@@ -1117,6 +1142,7 @@ async fn execute_pipeline(
     let mut results: Vec<(&str, String, bool)> = Vec::with_capacity(steps.len());
     let mut activation = None;
     let mut stopped = false;
+    let mut disposition = ToolCallDisposition::Executed;
 
     for (i, step) in steps.iter().enumerate() {
         let label = step.label.as_deref().unwrap_or(&step.skill);
@@ -1157,7 +1183,13 @@ async fn execute_pipeline(
             activation = Some(merge_activations(activation, a));
         }
         results.push((label, result.output, passed));
-        if (!passed && step.required) || composition_ctx.check_timeout().is_err() {
+        if result.disposition == ToolCallDisposition::Unknown {
+            disposition = ToolCallDisposition::Unknown;
+        }
+        if skill_ctx.cancelled()
+            || (!passed && step.required)
+            || composition_ctx.check_timeout().is_err()
+        {
             stopped = true;
             break;
         }
@@ -1181,7 +1213,7 @@ async fn execute_pipeline(
         summary.push_str(&format!("## {icon} Step: {label}\n\n{output}\n\n---\n\n"));
     }
     SkillCallResult {
-        rejected_before_execution: false,
+        disposition,
         output: summary,
         success: all_passed,
         activation: if all_passed { activation } else { None },
@@ -1741,15 +1773,27 @@ fn execute_skill_with_origin<'a>(
         {
             return SkillCallResult::rejected(format!("Composition error: {error}"));
         }
-        let skill = match resolve_admitted_skill(resolver, skill_name, skill_ctx, origin).await {
-            Ok(skill) => skill,
-            Err(error) => return SkillCallResult::rejected(error),
+        let admission = resolve_admitted_skill(resolver, skill_name, skill_ctx, origin);
+        let skill = match skill_ctx.while_running(admission).await {
+            Some(Ok(skill)) => skill,
+            Some(Err(error)) => return SkillCallResult::rejected(error),
+            None => {
+                return SkillCallResult::rejected(
+                    "Skill cancelled before execution. It did not run.",
+                );
+            }
         };
         if let Some(path) = resource_path {
-            return match resolver.read_resource(skill_name, path).await {
+            let Some(resource) = skill_ctx
+                .while_running(resolver.read_resource(skill_name, path))
+                .await
+            else {
+                return SkillCallResult::interrupted();
+            };
+            return match resource {
                 Ok(resource) if resource.path == path && resource.content.len() <= 64 * 1024
                     && !resource.content.contains('\0') => SkillCallResult {
-                    rejected_before_execution: false,
+                    disposition: ToolCallDisposition::Executed,
                     output: serde_json::json!({"skill_name": skill_name, "resource_path": path, "content": resource.content}).to_string(),
                     success: true, activation: None, verification: None,
                 },
@@ -1830,43 +1874,51 @@ fn execute_skill_with_origin<'a>(
         }
 
         let restricted = is_mcp || skill_ctx.read_only_execution;
-        let cancel = skill_ctx.cancellation.as_deref();
-        if let Err(reason) = run_hooks(&skill.hooks.pre_invoke, restricted, cancel).await {
-            return SkillCallResult::failed(format!(
-                "The pre-invocation hook {reason}. The skill did not run. Check for partial effects before retrying."
-            ));
-        }
-        let mut result = if let Some(exec) = fork {
-            execute_fork(exec, &skill, task_hint, skill_ctx).await
-        } else if let Some(url) = skill.remote_url.as_deref() {
-            match execute_remote_skill(url, &skill, task_hint, skill_ctx).await {
-                Ok(remote) => {
-                    let (output, verification) = validate_skill_output_schema(
-                        &skill,
-                        remote.text,
-                        remote.payload_json.as_ref(),
-                    );
-                    SkillCallResult::completed(&skill, output, verification)
-                }
-                Err(error) => {
-                    SkillCallResult::failed(format!("Remote skill '{skill_name}' failed: {error}"))
-                }
+        let invocation = async {
+            if let Err(reason) = run_hooks(&skill.hooks.pre_invoke, restricted, skill_ctx).await {
+                return SkillCallResult::failed(format!(
+                    "The pre-invocation hook {reason}. The skill did not run. Check for partial effects before retrying."
+                ));
             }
-        } else {
-            let output = inline_instructions(&skill, task_hint, skill_ctx);
-            SkillCallResult::completed(&skill, output, None)
+            if skill_ctx.cancelled() {
+                return SkillCallResult::interrupted();
+            }
+            let mut result = if let Some(exec) = fork {
+                execute_fork(exec, &skill, task_hint, skill_ctx).await
+            } else if let Some(url) = skill.remote_url.as_deref() {
+                match execute_remote_skill(url, &skill, task_hint, skill_ctx).await {
+                    Ok(remote) => {
+                        let (output, verification) = validate_skill_output_schema(
+                            &skill,
+                            remote.text,
+                            remote.payload_json.as_ref(),
+                        );
+                        SkillCallResult::completed(&skill, output, verification)
+                    }
+                    Err(error) => SkillCallResult::failed(format!(
+                        "Remote skill '{skill_name}' failed: {error}"
+                    )),
+                }
+            } else {
+                let output = inline_instructions(&skill, task_hint, skill_ctx);
+                SkillCallResult::completed(&skill, output, None)
+            };
+            let after = if result.succeeded() {
+                &skill.hooks.post_invoke
+            } else {
+                &skill.hooks.on_error
+            };
+            if let Err(reason) = run_hooks(after, restricted, skill_ctx).await {
+                result.output.push_str(&format!(
+                    "\n\nA follow-up hook {reason}. Check its effects before repeating any work."
+                ));
+            }
+            result
         };
-        let after = if result.succeeded() {
-            &skill.hooks.post_invoke
-        } else {
-            &skill.hooks.on_error
-        };
-        if let Err(reason) = run_hooks(after, restricted, cancel).await {
-            result.output.push_str(&format!(
-                "\n\nA follow-up hook {reason}. Check its effects before repeating any work."
-            ));
-        }
-        result
+        skill_ctx
+            .while_running(invocation)
+            .await
+            .unwrap_or_else(SkillCallResult::interrupted)
     })
 }
 
@@ -2021,7 +2073,7 @@ fn inline_instructions(skill: &ResolvedSkill, task_hint: &str, skill_ctx: &Skill
 async fn run_hooks(
     actions: &[HookAction],
     restricted: bool,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    skill_ctx: &SkillContext,
 ) -> Result<(), &'static str> {
     if restricted || actions.is_empty() {
         return Ok(());
@@ -2030,6 +2082,9 @@ async fn run_hooks(
         std::time::Duration::from_secs(u64::from(astra_skills::hooks::default_hook_timeout()));
     let run = async {
         for action in actions {
+            if skill_ctx.cancelled() {
+                return;
+            }
             match action {
                 HookAction::Shell { command } => {
                     if let Some(reason) = astra_skills::hooks::shell_hook_policy_error(command) {
@@ -2053,15 +2108,7 @@ async fn run_hooks(
             }
         }
     };
-    let bounded = tokio::time::timeout(budget, run);
-    let result = match cancel {
-        Some(token) => token
-            .run_until_cancelled(bounded)
-            .await
-            .ok_or("was cancelled")?,
-        None => bounded.await,
-    };
-    result.map_err(|_| {
+    tokio::time::timeout(budget, run).await.map_err(|_| {
         tracing::warn!(target: "hook", timeout_secs = budget.as_secs(), "Skill hook phase timed out");
         "timed out"
     })
@@ -2171,11 +2218,13 @@ mod tests {
         let hook = HookAction::Shell {
             command: format!("touch '{}'", marker.display()),
         };
-        run_hooks(std::slice::from_ref(&hook), true, None)
+        run_hooks(std::slice::from_ref(&hook), true, &SkillContext::default())
             .await
             .unwrap();
         assert!(!marker.exists());
-        run_hooks(&[hook], false, None).await.unwrap();
+        run_hooks(&[hook], false, &SkillContext::default())
+            .await
+            .unwrap();
         assert!(marker.exists());
     }
 
@@ -2191,10 +2240,25 @@ mod tests {
                     dir.path().display()
                 ),
             };
-            let token = tokio_util::sync::CancellationToken::new();
-            let run_cancel = token.clone();
-            let job =
-                tokio::spawn(async move { run_hooks(&[hook], false, Some(&run_cancel)).await });
+            struct HookResolver(HookAction);
+            impl SkillResolver for HookResolver {
+                fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                    let mut skill = stub_resolver().resolve(name)?;
+                    skill.hooks.pre_invoke.push(self.0.clone());
+                    Ok(skill)
+                }
+                fn available_skills(&self) -> Vec<SkillToolInfo> {
+                    stub_resolver().available_skills()
+                }
+            }
+            let token = Arc::new(tokio_util::sync::CancellationToken::new());
+            let ctx = SkillContext {
+                cancellation: Some(token.clone()),
+                ..Default::default()
+            };
+            let job = tokio::spawn(async move {
+                execute_skill_direct(&HookResolver(hook), None, "code-review", "", None, &ctx).await
+            });
             // Wait for the real descendant before exercising either stop path.
             let pid = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -2212,11 +2276,11 @@ mod tests {
             .expect("skill hook did not start");
             if cancel {
                 token.cancel();
-                assert_eq!(job.await.unwrap(), Err("was cancelled"));
+                assert_eq!(job.await.unwrap().disposition, ToolCallDisposition::Unknown);
             } else {
                 tokio::time::pause();
                 tokio::time::advance(Duration::from_secs(11)).await;
-                assert_eq!(job.await.unwrap(), Err("timed out"));
+                assert!(job.await.unwrap().output.contains("timed out"));
                 tokio::time::resume();
             }
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -4162,7 +4226,8 @@ mod tests {
             &SkillContext::default(),
         )
         .await;
-        assert!(unavailable.rejected_before_execution && !unavailable.success);
+        assert_eq!(unavailable.disposition, ToolCallDisposition::Rejected);
+        assert!(!unavailable.success);
         assert!(unavailable.activation.is_none());
         assert!(
             unavailable.output.contains("isolated"),
@@ -4703,7 +4768,10 @@ mod tests {
             .await;
             assert_eq!(result.succeeded(), allowed, "{}", result.output);
             assert_eq!(result.activation.is_some(), allowed);
-            assert_eq!(result.rejected_before_execution, !allowed);
+            assert_eq!(
+                result.disposition == ToolCallDisposition::Rejected,
+                !allowed
+            );
         }
     }
 
@@ -5542,6 +5610,72 @@ mod tests {
                 assert_eq!(start.elapsed(), std::time::Duration::from_secs(elapsed));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_an_inflight_remote_step_and_rejects_pending_calls() {
+        use tokio::io::AsyncReadExt;
+        use tokio_util::sync::CancellationToken;
+
+        struct RemoteStep(String, std::sync::Mutex<Vec<String>>);
+        impl SkillResolver for RemoteStep {
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                self.1.lock().unwrap().push(name.to_owned());
+                let mut skill = PipelineResolver.resolve(name)?;
+                if name == "pipeline-skill" {
+                    skill.composition.as_mut().unwrap().steps[0].required = false;
+                } else {
+                    skill.remote_url = Some(self.0.clone());
+                }
+                Ok(skill)
+            }
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resolver = RemoteStep(
+            format!("http://{}/run", listener.local_addr().unwrap()),
+            Default::default(),
+        );
+        let cancel = Arc::new(CancellationToken::new());
+        let ctx = SkillContext {
+            cancellation: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let calls = ["pipeline-skill", "step-b"].map(|name| {
+            serde_json::json!({
+                "id": name, "function":{"name":"skill","arguments":{"skill_name":name}}
+            })
+        });
+        let run = partition_and_execute_skills(&calls, &resolver, None, None, None, &ctx);
+        // Cancel only after observing a real HTTP request. Keep the socket
+        // open so cancellation must interrupt the wait for a response.
+        let blocked_peer = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut method = [0; 4];
+            peer.read_exact(&mut method).await.unwrap();
+            assert_eq!(&method, b"POST");
+            cancel.cancel();
+            std::future::pending::<()>().await;
+        };
+        let (results, remaining, activation) = tokio::select! {
+            _ = blocked_peer => unreachable!(),
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), run) =>
+                result.expect("cancellation must interrupt the active request"),
+        };
+        assert!(cancel.is_cancelled());
+        assert_eq!(*resolver.1.lock().unwrap(), ["pipeline-skill", "step-a"]);
+        assert!(remaining.is_empty() && activation.is_none());
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|r| !r.ok && !r.result.contains("<skill-loaded"))
+        );
+        assert!(results[0].result.contains("partial effects"));
+        assert_eq!(results[0].disposition, ToolCallDisposition::Unknown);
+        assert_eq!(results[1].disposition, ToolCallDisposition::Rejected);
     }
 
     #[tokio::test]

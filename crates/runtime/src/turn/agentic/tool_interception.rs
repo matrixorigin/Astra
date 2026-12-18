@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use astra_services::SessionArtifactStore;
-use astra_services::session_journal::ToolCallRecord;
+use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
 use serde_json::Value;
 
 use astra_turn_core::headless_tool_assembly::HeadlessPreResolvedToolResult;
@@ -733,7 +733,7 @@ fn intercept_disallowed_tool_calls<'a>(
                 .unwrap_or("unknown")
                 .to_string();
             blocked.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: true,
+                disposition: ToolCallDisposition::Rejected,
                 tool_call_id,
                 tool_name: "<missing>".to_string(),
                 ok: false,
@@ -758,7 +758,7 @@ fn intercept_disallowed_tool_calls<'a>(
             .unwrap_or("unknown")
             .to_string();
         blocked.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: true,
+                disposition: ToolCallDisposition::Rejected,
             tool_call_id,
             tool_name: tool_name.clone(),
             ok: false,
@@ -928,7 +928,7 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             let tool_name =
                 astra_turn_core::tool::args::shape::tool_call_name(tc).unwrap_or("unknown");
             skill_results.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: false,
+                disposition: ToolCallDisposition::Suppressed,
                 tool_call_id: call_id.to_string(),
                 tool_name: tool_name.to_string(),
                 ok: false,
@@ -1026,14 +1026,7 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             Some(buf) => (Some(buf.current_round()), Some(buf.offset_ms())),
             None => (None, None),
         };
-        let disposition = if result.rejected_before_execution {
-            astra_services::session_journal::ToolCallDisposition::Rejected
-        } else if result.result_class.is_some() {
-            // Skill exclusivity defers this sibling without executing it.
-            astra_services::session_journal::ToolCallDisposition::Suppressed
-        } else {
-            astra_services::session_journal::ToolCallDisposition::Executed
-        };
+        let disposition = result.disposition;
         state.stall.tool_call_records.push(ToolCallRecord {
             tool_call_id: Some(result.tool_call_id.clone()),
             name: result.tool_name.clone(),
@@ -1055,8 +1048,9 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             start_offset_ms,
             result_class: result.result_class.clone(),
             disposition: Some(disposition),
-            work_attribution: (disposition
-                == astra_services::session_journal::ToolCallDisposition::Executed)
+            error_kind: (disposition == ToolCallDisposition::Unknown)
+                .then_some(astra_core::ErrorKind::ToolOutcomeUnknown),
+            work_attribution: (disposition == ToolCallDisposition::Executed)
                 .then(|| skill_work_attribution.clone()),
             ..Default::default()
         });
