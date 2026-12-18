@@ -61,6 +61,7 @@ function canonicalTaskGraph(): WorkTaskGraphPageV2 {
   };
 }
 
+let composerUsesInitialModel = false;
 let composerPayload: {
   text: string;
   options: ComposerOptions;
@@ -147,11 +148,15 @@ vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
 vi.mock("@/components/app/composer", () => ({
   Composer: ({
     disabled,
+    initialModel,
+    onModelChange,
     onSubmit,
     showStop,
     stopDisabled,
     onStop,
   }: {
+    initialModel?: string;
+    onModelChange?: (model: string) => void;
     disabled?: boolean;
     showStop?: boolean;
     stopDisabled?: boolean;
@@ -163,6 +168,8 @@ vi.mock("@/components/app/composer", () => ({
     }) => Promise<void>;
   }) => (
     <>
+      <button type="button" onClick={() => onModelChange?.("model-b")}>Model B</button>
+      <button type="button" onClick={() => onModelChange?.("model-c")}>Model C</button>
       <button
         type="button"
         disabled={disabled}
@@ -170,7 +177,9 @@ vi.mock("@/components/app/composer", () => ({
           void onSubmit({
             text: composerPayload.text,
             attachments: [],
-            options: composerPayload.options,
+            options: composerUsesInitialModel
+              ? { ...composerPayload.options, model: initialModel ?? composerPayload.options.model }
+              : composerPayload.options,
           }).catch(error => { composerSubmissionError = error; })
         }
       >
@@ -288,6 +297,7 @@ function mockAnimationFrameQueue() {
 
 describe("ChatView deferred-input unhappy paths", () => {
   beforeEach(() => {
+    composerUsesInitialModel = false;
     composerPayload = {
       text: "queue this follow-up",
       options: {
@@ -335,6 +345,72 @@ describe("ChatView deferred-input unhappy paths", () => {
     window.localStorage.clear();
     window.alert = vi.fn();
     HTMLElement.prototype.scrollTo = vi.fn();
+  });
+
+  it("keeps a newer model on the next turn when an older model save fails", async () => {
+    const user = userEvent.setup();
+    composerUsesInitialModel = true;
+    let rejectOlder: (reason: Error) => void = () => undefined;
+    mockUpdateChatModel
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject; }))
+      .mockResolvedValueOnce(makeDetail(null));
+    mockStreamChatMessage.mockResolvedValue("streamed answer");
+    render(<ChatView initial={makeDetail(null)} />);
+
+    await user.click(screen.getByRole("button", { name: "Model B" }));
+    await user.click(screen.getByRole("button", { name: "Model C" }));
+    await act(async () => rejectOlder(new Error("older save failed")));
+    await user.click(screen.getByRole("button", { name: "Submit composer" }));
+
+    await waitFor(() => {
+      expect(mockStreamChatMessage).toHaveBeenCalledOnce();
+      expect(mockStreamChatMessage).toHaveBeenCalledWith(
+        "chat-123",
+        expect.objectContaining({ options: expect.objectContaining({ model: "model-c" }) }),
+        expect.any(Object),
+      );
+    });
+  });
+
+  it("rolls back the latest model selection when its own save fails", async () => {
+    const user = userEvent.setup();
+    composerUsesInitialModel = true;
+    mockUpdateChatModel.mockRejectedValueOnce(new Error("latest save failed"));
+    mockStreamChatMessage.mockResolvedValue("streamed answer");
+    render(<ChatView initial={makeDetail(null)} />);
+
+    await user.click(screen.getByRole("button", { name: "Model B" }));
+    expect(mockUpdateChatModel).toHaveBeenCalledWith("chat-123", "model-b");
+    await user.click(screen.getByRole("button", { name: "Submit composer" }));
+
+    await waitFor(() => expect(mockStreamChatMessage).toHaveBeenCalledWith(
+      "chat-123",
+      expect.objectContaining({ options: expect.objectContaining({ model: "sonnet-4.6-adaptive" }) }),
+      expect.any(Object),
+    ));
+  });
+
+  it("restores the last confirmed model if both newer choices fail", async () => {
+    const user = userEvent.setup();
+    composerUsesInitialModel = true;
+    let rejectFirst: (reason: Error) => void = () => undefined;
+    mockUpdateChatModel
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }))
+      .mockRejectedValueOnce(new Error("second save failed"));
+    mockStreamChatMessage.mockResolvedValue("streamed answer");
+    render(<ChatView initial={makeDetail(null)} />);
+
+    await user.click(screen.getByRole("button", { name: "Model B" }));
+    await user.click(screen.getByRole("button", { name: "Model C" }));
+    expect(mockUpdateChatModel.mock.calls).toEqual([["chat-123", "model-b"], ["chat-123", "model-c"]]);
+    await act(async () => rejectFirst(new Error("first save failed")));
+
+    await user.click(screen.getByRole("button", { name: "Submit composer" }));
+    await waitFor(() => expect(mockStreamChatMessage).toHaveBeenCalledWith(
+      "chat-123",
+      expect.objectContaining({ options: expect.objectContaining({ model: "sonnet-4.6-adaptive" }) }),
+      expect.any(Object),
+    ));
   });
 
   it("does not start a fresh stream when queueing fails for a non-conflict error", async () => {
