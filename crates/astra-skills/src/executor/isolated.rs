@@ -20,7 +20,8 @@ use crate::traits::{SkillError, SkillExecutionContext, SkillExecutionResult, Ski
 #[allow(clippy::too_many_arguments)]
 pub trait SkillSubRunExecutor: Send + Sync {
     /// Run a skill in an isolated sub-agent loop.
-    /// Returns the final text output from the sub-run.
+    /// Return the child receipt for a known outcome. After dispatch, use
+    /// `SkillError::OutcomeUnknown` if no receipt can be confirmed.
     async fn execute_skill_subrun(
         &self,
         skill_name: &str,
@@ -34,7 +35,7 @@ pub trait SkillSubRunExecutor: Send + Sync {
         invocation_id: Option<&str>,
         expected_control_epoch: Option<i64>,
         parent_turn_chain_id: Option<&str>,
-    ) -> Result<SubRunResult, String>;
+    ) -> Result<SubRunResult, SkillError>;
 }
 
 /// Typed terminal outcome of an isolated skill sub-run.
@@ -144,11 +145,9 @@ impl SkillExecutor for IsolatedSkillExecutor {
                     .get("__astra_parent_turn_chain_id")
                     .map(String::as_str),
             )
-            .await;
+            .await?;
 
         let duration_ms = start.elapsed().as_millis() as u64;
-
-        let result = result.map_err(SkillError::ExecutionFailed)?;
 
         let outcome_note = result.outcome.detail().map_or_else(String::new, |detail| {
             format!(
@@ -216,7 +215,7 @@ mod tests {
             _invocation_id: Option<&str>,
             _expected_control_epoch: Option<i64>,
             _parent_turn_chain_id: Option<&str>,
-        ) -> Result<SubRunResult, String> {
+        ) -> Result<SubRunResult, SkillError> {
             Ok(SubRunResult {
                 output: format!("Result from {skill_name}: processed '{task_context}'"),
                 tokens_used: 500,
@@ -243,7 +242,7 @@ mod tests {
             _invocation_id: Option<&str>,
             _expected_control_epoch: Option<i64>,
             _parent_turn_chain_id: Option<&str>,
-        ) -> Result<SubRunResult, String> {
+        ) -> Result<SubRunResult, SkillError> {
             Ok(SubRunResult {
                 output: "partial review".to_string(),
                 tokens_used: 240,
@@ -332,8 +331,8 @@ mod tests {
             _invocation_id: Option<&str>,
             _expected_control_epoch: Option<i64>,
             _parent_turn_chain_id: Option<&str>,
-        ) -> Result<SubRunResult, String> {
-            Err("sub-run failed: timeout".into())
+        ) -> Result<SubRunResult, SkillError> {
+            Err(SkillError::OutcomeUnknown("no receipt".into()))
         }
     }
 
@@ -359,7 +358,7 @@ mod tests {
         };
 
         let err = executor.execute(&skill, &context).await.unwrap_err();
-        assert!(matches!(err, SkillError::ExecutionFailed(_)));
+        assert!(matches!(err, SkillError::OutcomeUnknown(_)));
     }
 
     #[test]
@@ -403,7 +402,7 @@ mod tests {
             _invocation_id: Option<&str>,
             _expected_control_epoch: Option<i64>,
             _parent_turn_chain_id: Option<&str>,
-        ) -> Result<SubRunResult, String> {
+        ) -> Result<SubRunResult, SkillError> {
             *self
                 .captured_effort
                 .lock()

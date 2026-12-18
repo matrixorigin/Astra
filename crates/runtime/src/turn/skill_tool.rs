@@ -894,10 +894,14 @@ impl SkillCallResult {
     }
 
     fn interrupted(reason: &str) -> Self {
+        Self::unknown(format!("Skill {reason} during execution."))
+    }
+
+    fn unknown(detail: String) -> Self {
         Self {
             disposition: ToolCallDisposition::Unknown,
             ..Self::failed(format!(
-                "Skill {reason} during execution. Outcome unknown. Check for partial effects before retrying."
+                "Outcome unknown. {detail} Check for partial effects before retrying."
             ))
         }
     }
@@ -1576,24 +1580,26 @@ fn resolve_remote_forward_headers(
 async fn read_remote_skill_body_limited(
     response: reqwest::Response,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, SkillCallResult> {
     use futures_util::StreamExt;
 
     if let Some(content_length) = response.content_length() {
         if content_length > max_bytes as u64 {
-            return Err(format!(
+            return Err(SkillCallResult::failed(format!(
                 "response body too large: {content_length} bytes (max {max_bytes})"
-            ));
+            )));
         }
     }
 
     let mut stream = response.bytes_stream();
     let mut collected = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| format!("failed to read response body: {err}"))?;
+        let chunk = chunk.map_err(|_| SkillCallResult::interrupted("lost the response body"))?;
         let remaining = max_bytes.saturating_sub(collected.len());
         if chunk.len() > remaining {
-            return Err(format!("response body exceeds max {max_bytes} bytes"));
+            return Err(SkillCallResult::failed(format!(
+                "response body exceeds max {max_bytes} bytes"
+            )));
         }
         collected.extend_from_slice(&chunk);
     }
@@ -1690,9 +1696,7 @@ async fn execute_remote_skill(
             })
         })?;
     let status = response.status();
-    let body = read_remote_skill_body_limited(response, REMOTE_SKILL_MAX_RESPONSE_BYTES)
-        .await
-        .map_err(SkillCallResult::failed)?;
+    let body = read_remote_skill_body_limited(response, REMOTE_SKILL_MAX_RESPONSE_BYTES).await?;
 
     if !status.is_success() {
         let detail = String::from_utf8_lossy(&body).trim().to_string();
@@ -2049,12 +2053,16 @@ async fn execute_fork(
     let result = match exec.execute(&loaded, &ctx).await {
         Ok(result) if result.success => result,
         Ok(result) => return SkillCallResult::failed(result.output),
-        Err(error) => {
-            return SkillCallResult::failed(format!(
-                "Fork execution of skill '{}' failed: {error}",
-                skill.name
-            ));
+        Err(crate::skills::SkillError::OutcomeUnknown(detail)) => {
+            return SkillCallResult::unknown(detail);
         }
+        Err(crate::skills::SkillError::ExecutionFailed(detail)) => {
+            return SkillCallResult::failed(detail);
+        }
+        Err(crate::skills::SkillError::ExecutionRejected(detail)) => {
+            return SkillCallResult::rejected(detail);
+        }
+        Err(error) => return SkillCallResult::unknown(error.to_string()),
     };
     let (output, verification) = validate_skill_output_schema(skill, result.output, None);
     if verification
@@ -3955,6 +3963,7 @@ mod tests {
             &SkillContext::default(),
         )
         .await;
+        assert_eq!(result.disposition, ToolCallDisposition::Executed);
         assert!(
             result.output.contains("response body too large")
                 || result.output.contains("response body exceeds"),
@@ -4292,6 +4301,7 @@ mod tests {
             > {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if self.return_error {
+                    // An unclassified executor error supplies no dispatch evidence.
                     return Err(crate::skills::SkillError::Internal(
                         "child executed but settlement failed".into(),
                     ));
@@ -4348,6 +4358,7 @@ mod tests {
             assert!(!result.success);
             assert!(result.activation.is_none());
             if return_error {
+                assert_eq!(result.disposition, ToolCallDisposition::Unknown);
                 assert!(
                     result
                         .output

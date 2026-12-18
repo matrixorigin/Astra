@@ -467,9 +467,13 @@ failed calls. Each fork in a pipeline carries its own step identity.
 Automatic routing assigns its invocation ID before dispatch. The receipt
 and the isolated child's invocation ledger use that same ID so replay can
 recover the original result. A timeout during admission rejects the step.
-After dispatch, an unconfirmed timeout or cancellation records an unknown
-outcome and carries no Work attribution. A later successful step cannot
-resolve it.
+After dispatch, a lost response body, timeout or cancellation can leave
+the outcome unknown. Replay also preserves uncertainty when the original
+fork is unresolved, the same invocation ID has conflicting inputs, or the
+result envelope is missing. Even an optional step stops the pipeline in
+these cases, without activating the skill or attributing Work. A confirmed
+failure, such as a response rejected for exceeding the size limit, still
+follows the step's normal failure policy.
 
 MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
 a ten-second budget. A timed-out pre-invocation hook stops the skill. A

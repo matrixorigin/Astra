@@ -2540,22 +2540,34 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum PeerInterruption {
+        Deadline,
+        Cancel,
+        PartialBody,
+    }
+
     #[tokio::test]
     async fn dispatched_step_interruption_records_unknown_without_work_or_activation() {
-        for cancel in [false, true] {
-            check_interrupted_pipeline(cancel).await;
+        for interruption in [
+            PeerInterruption::Deadline,
+            PeerInterruption::Cancel,
+            PeerInterruption::PartialBody,
+        ] {
+            check_interrupted_pipeline(interruption).await;
         }
     }
 
-    async fn check_interrupted_pipeline(cancel: bool) {
+    async fn check_interrupted_pipeline(interruption: PeerInterruption) {
         use crate::skills::{BundledSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider = BundledSkillProvider::new();
         for definition in [
             json!({"name":"review","composition":{"steps":[{"skill":"submit","timeout_sec":10,"required":false},{"skill":"later"}]}}),
-            json!({"name":"later","composition":{"composable":true}}),
+            json!({"name":"later","composition":{"composable":true},
+                "remote_url":format!("http://{}/later",listener.local_addr().unwrap())}),
             json!({"name":"submit","composition":{"composable":true},
                 "remote_url":format!("http://{}/submit",listener.local_addr().unwrap())}),
         ] {
@@ -2581,20 +2593,28 @@ mod tests {
             socket.read_exact(&mut method).await.unwrap();
             assert_eq!(&method, b"POST");
             posted = true;
-            if cancel {
-                token.cancel();
-            } else {
-                tokio::time::pause();
-                tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            match interruption {
+                PeerInterruption::Cancel => token.cancel(),
+                PeerInterruption::Deadline => {
+                    tokio::time::pause();
+                    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+                }
+                PeerInterruption::PartialBody => {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial")
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
+                }
             }
-            std::future::pending::<()>().await;
+            listener.accept().await.unwrap();
         };
         let prepared = tokio::select! {
-            _ = peer => unreachable!(),
+            _ = peer => panic!("an interrupted step allowed a second dispatch"),
             round = prepare_intercepted_tool_round(&mut state, &turn, &calls, &batch, vec![]) => round,
         };
         assert!(posted);
-        if !cancel {
+        if matches!(interruption, PeerInterruption::Deadline) {
             tokio::time::resume();
         }
         let record = &state.stall.tool_call_records[0];
@@ -2609,6 +2629,9 @@ mod tests {
         assert!(record.work_attribution.is_none() && !record.ok);
         assert!(state.skills.execution.invoked.is_empty());
         let content = &prepared.pre_resolved_results[0].content;
+        if matches!(interruption, PeerInterruption::PartialBody) {
+            assert!(content.contains("lost the response body"), "{content}");
+        }
         assert!(
             content.contains("Outcome unknown")
                 && !content.contains("<skill-loaded")
