@@ -2596,7 +2596,10 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
                     return true;
                 };
                 if matches!(
-                    words.first().map(String::as_str),
+                    words
+                        .iter()
+                        .find(|word| !shell_assignment(word))
+                        .map(String::as_str),
                     Some("set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!")
                 ) {
                     return true;
@@ -3437,6 +3440,8 @@ mod tests {
             ("set -euo pipefail; build; check", false),
             ("false # ignore\ntrue", true),
             ("set -e; set +e; false; true", true),
+            ("set -e; CI=1 DEBUG=x set +e; false; echo done", true),
+            ("set -e; CI=1 check; report", false),
             ("set -e; false && build; true", true),
             ("set -e; build && check", false),
             ("false & wait", true),

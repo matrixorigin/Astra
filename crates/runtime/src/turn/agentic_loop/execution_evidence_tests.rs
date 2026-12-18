@@ -105,6 +105,7 @@ async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
 async fn successful_wrapper_does_not_verify_the_inner_check() {
     for command in [
         "cargo test & wait",
+        "set -e; CI=1 set +e; false; echo done",
         r#"echo "$(cargo test)""#,
         "cargo test # the next line always runs\necho done",
         "cargo test ||\necho done",

@@ -157,6 +157,8 @@ In `echo "$(false)"`, the status belongs to `echo`. A standalone assignment
 such as `result=$(false)` propagates the substitution's status. A straight-line
 sequence with a recognized leading `set -e` can supply positive evidence if it
 does not override that setting or mask a failure through control flow.
+The check follows the command past environment assignments. For example,
+`CI=1 set +e` disables exit-on-error just as `set +e` does.
 Keep the process receipt intact and annotate the model view when the status
 is ambiguous. An inconclusive result cannot settle an earlier failed operation.
 A completed search with zero matches resolves an earlier unknown outcome for
