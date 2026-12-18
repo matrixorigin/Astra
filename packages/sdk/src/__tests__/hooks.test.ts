@@ -349,6 +349,80 @@ describe("useAstraChat", () => {
     expect(result.current.usage.totalTokens).toBe(3);
   });
 
+  test("accounts for runtime usage frames across requests and turns", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const enqueue = (id: string, frames: object[]) => {
+      const events = [
+        { type: "run_started", run_id: id },
+        ...frames,
+        { type: "run_finished", run_id: id, owner_generation: 1, status: "completed" },
+      ];
+      fetch.mockResolvedValueOnce(new Response(
+        events.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+      ));
+    };
+    const request = {
+      type: "usage", usage_scope: "logical_request_total",
+      input_tokens: 2, cached_input_tokens: 3, cache_creation_tokens: 1, output_tokens: 4, total_tokens: 10,
+    };
+    try {
+      const client = new AstraClient({ baseUrl: "https://example.test" });
+      const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+      const send = async (id: string, frames: object[]) => {
+        enqueue(id, frames);
+        act(() => result.current.sendMessage(id));
+        await waitFor(() => expect(result.current.runStatus).toBe("completed"));
+        return result.current.usage;
+      };
+
+      const first = await send("one", [request, request]);
+      expect(first).toEqual({
+        promptTokens: 4, cacheReadTokens: 6, cacheCreationTokens: 2, completionTokens: 8, totalTokens: 20,
+      });
+      const totals = { input_tokens: 7, cached_input_tokens: 11, cache_creation_tokens: 2, output_tokens: 3, total_tokens: 23 };
+      const second = await send("two", [
+        request,
+        { type: "usage", usage_scope: "run_total", ...totals, qualified_usage: totals },
+        { type: "context_usage", ...totals },
+      ]);
+      expect(second).toEqual({
+        promptTokens: 11, cacheReadTokens: 17, cacheCreationTokens: 4, completionTokens: 11, totalTokens: 43,
+      });
+      expect(await send("three", [{ type: "usage", usage_scope: "run_total", qualified_usage: null }])).toEqual(second);
+      expect(await send("four", [
+        { type: "usage", usage_scope: "run_total", input_tokens: 13, output_tokens: 5 },
+      ])).toEqual({ ...second, promptTokens: 24, completionTokens: 16, totalTokens: 61 });
+      const fifth = await send("five", [
+        request, { type: "usage", usage_scope: "run_total", cache_creation_tokens: 2 },
+      ]);
+      expect(fifth).toEqual({
+        promptTokens: 24, cacheReadTokens: 17, cacheCreationTokens: 6, completionTokens: 16, totalTokens: 63,
+      });
+      expect(await send("six", [
+        request,
+        { type: "usage", usage_scope: "run_total", input_tokens: 0, cached_input_tokens: 0,
+          cache_creation_tokens: 0, output_tokens: 0, total_tokens: 0 },
+        { type: "usage", input_tokens: -1, output_tokens: 1 },
+        { type: "usage", input_tokens: Number.MAX_SAFE_INTEGER },
+      ])).toEqual(fifth);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  test("preserves prompt totals and alternate cache fields on older usage frames", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [{
+      type: "usage", prompt_tokens: 10, completion_tokens: 2,
+      cache_read_input_tokens: 3, cache_creation_input_tokens: 1,
+    }]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("usage"));
+    expect(result.current.usage).toEqual({
+      promptTokens: 10, completionTokens: 2, totalTokens: 12, cacheReadTokens: 3, cacheCreationTokens: 1,
+    });
+  });
+
   test("terminal run_total usage replaces live request deltas", () => {
     const { client, streamChatMock } = createMockClient();
     mockStreamEvents(streamChatMock, [

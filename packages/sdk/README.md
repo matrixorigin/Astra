@@ -311,6 +311,14 @@ function Chat() {
 }
 ```
 
+`useAstraChat` accumulates observed usage across turns. For runtime accounting
+frames, `promptTokens` counts fresh input and `totalTokens` includes fresh input,
+cache reads, cache creation and output. A reported run total replaces that
+turn's increments. Partial reports contribute only their reported counts.
+An unavailable report leaves the current counters unchanged. These counters
+are observed subtotals and do not establish full billing coverage. Older
+prompt/completion frames retain their original sum.
+
 `useAstraChat` projects task-board snapshots and agent lifecycle events into
 stable `tasks` and `agents` arrays while retaining raw `agentEvents` for custom
 audit or visualization needs. Integration boundaries such as
