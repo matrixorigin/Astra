@@ -534,6 +534,39 @@ describe("useAstraChat", () => {
     expect(result.current.toolCalls[0].result).toBe("Duplicate call skipped.");
   });
 
+  test("distinguishes cancelled transports from tool failures in the chat stream", async () => {
+    const frames = [
+      { type: "run_started", run_id: "root" },
+      { type: "tool_transport_started", call_id: "cancel", tool: "search" },
+      {
+        type: "tool_transport_failed", call_id: "cancel", success: false,
+        error_kind: "cancelled", error: "Cancelled before completion", duration_ms: 15,
+      },
+      { type: "tool_transport_failed", call_id: "offline", error_kind: "executor_offline" },
+      { type: "tool_transport_completed", call_id: "failed", success: false },
+      { type: "run_finished", run_id: "root", owner_generation: 1, status: "completed" },
+    ];
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
+      frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+    ));
+    try {
+      const client = new AstraClient({ baseUrl: "https://example.test" });
+      const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+      act(() => result.current.sendMessage("search"));
+      await waitFor(() => expect(result.current.runStatus).toBe("completed"));
+      expect(result.current.toolCalls).toMatchObject([
+        {
+          callId: "cancel", tool: "search", status: "cancelled", errorKind: "cancelled",
+          result: "Cancelled before completion", durationMs: 15,
+        },
+        { callId: "offline", status: "error" },
+        { callId: "failed", status: "error" },
+      ]);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   test("projects raw tool_call and transport lifecycle into one bound tool card", () => {
     const { client, streamChatMock } = createMockClient();
     mockStreamEvents(streamChatMock, [
