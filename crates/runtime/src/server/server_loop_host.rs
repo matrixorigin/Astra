@@ -10253,11 +10253,9 @@ impl ServerAgenticLoopHost {
             if boundary_intent.workspace_mutation
                 != astra_config::user_profile::WorkspaceMutationIntent::Unknown
             {
+                // Scope belongs to this decision. In particular a read-only
+                // correction clears any previous workspace receipt obligation.
                 intent.workspace_mutation = boundary_intent.workspace_mutation;
-            }
-            if boundary_intent.mutation_completion_scope
-                != astra_config::user_profile::MutationCompletionScope::Unknown
-            {
                 intent.mutation_completion_scope = boundary_intent.mutation_completion_scope;
             }
             match intent.workspace_mutation {
@@ -48307,6 +48305,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn work_admission_projects_the_current_intent_and_its_receipt_together() {
+        use astra_config::user_profile::{
+            MutationCompletionScope as Scope, WorkspaceMutationIntent as Mutation,
+        };
+        let mut host = test_host_builder("u-intent", "s-intent").build();
+        let mut state = create_test_state();
+        for (mutation, scope) in [
+            (Mutation::Unknown, Scope::Unknown),
+            (Mutation::MustMutate, Scope::Workspace),
+            (Mutation::ReadOnly, Scope::Unknown),
+        ] {
+            host.apply_work_admission_decision(
+                astra_services::WorkAdmissionDecision::NotRequired {
+                    assessment: None,
+                    domain: None,
+                    workspace_mutation: mutation,
+                    mutation_completion_scope: scope,
+                    execution_topology: astra_services::WorkExecutionTopology::Primary,
+                    required_capabilities: Vec::new(),
+                },
+            );
+            host.project_work_admission_semantics(&mut state, false);
+            let intent = state.turn_intent.as_ref().unwrap();
+            assert_eq!(
+                (intent.workspace_mutation, intent.mutation_completion_scope),
+                (mutation, scope)
+            );
+            let requires_receipt = mutation == Mutation::MustMutate;
+            assert_eq!(state.task_profile.mutates_workspace, requires_receipt);
+            assert_eq!(state.task_profile.verification_required, requires_receipt);
+        }
     }
 
     #[test]
