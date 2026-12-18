@@ -693,6 +693,11 @@ pub(crate) async fn handle_chat_input_with_ui(
         let _ = ui.restore_input(restore_line, state.session_id.as_deref());
         return Ok(InteractiveTurnOutcome::NotStarted);
     }
+    // A task_output callback can be acknowledged after the TUI queued its
+    // notification. Drop delivered facts before taking the retry snapshot.
+    state
+        .pending_bg_notifications
+        .retain(|n| n.needs_delivery(&state.background_tasks));
     let consumed_bg_notifications = state.pending_bg_notifications.clone();
     let finalized_input = finalize_effective_line(prepare_input(&line, state), line.clone(), state);
     let turn_start = Instant::now();
@@ -778,6 +783,9 @@ pub(crate) async fn handle_runtime_notifications_with_ui(
     ctx: TurnContext<'_>,
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) -> Result<InteractiveTurnOutcome, String> {
+    state
+        .pending_bg_notifications
+        .retain(|n| n.needs_delivery(&state.background_tasks));
     if state.pending_bg_notifications.is_empty() {
         return Ok(InteractiveTurnOutcome::Completed(None));
     }
@@ -1818,10 +1826,11 @@ mod tests {
             session_id: Some("mock-session".into()),
             model: Some("gpt-5".into()),
             background_tasks: registry.clone(),
-            pending_bg_notifications: vec![RuntimeNotification {
-                content: "Background command failed.".into(),
-                complete_shell: Some(task.id.clone()),
-            }],
+            pending_bg_notifications: vec![RuntimeNotification::shell(
+                "Background command failed.".into(),
+                task.id.clone(),
+                true,
+            )],
             tui_render_policy: Some(crate::cli::stream::stream_render::RenderPolicy::Silent),
             tui_approval_request_tx: Some(approval_tx),
             tui_ask_user_request_tx: Some(ask_user_tx),

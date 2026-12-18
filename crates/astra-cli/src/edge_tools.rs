@@ -4852,7 +4852,7 @@ impl ToolExecutor {
                 )
             });
             if let Some(id) = task_id.as_deref()
-                && let Some(mut context) = self.background_tasks.model_context(id)
+                && let Some((mut context, observation)) = self.background_tasks.control_context(id)
                 && (name != "task_output" || read_failed || {
                     let observed = snapshot
                         .as_ref()
@@ -4940,10 +4940,18 @@ impl ToolExecutor {
                         }
                     }
                 }
-                outcome
-                    .tool_result_fields
-                    .get_or_insert_default()
-                    .insert("task".into(), context);
+                let fields = outcome.tool_result_fields.get_or_insert_default();
+                // Only a matching producer snapshot can retire the remote
+                // detach receipt. Output offsets aren't lifecycle revisions.
+                if name == "task_output"
+                    && let Some(mut observation) = observation
+                {
+                    if fields.contains_key("wait_result") {
+                        observation.mode = WorkUnitObservationMode::Wait;
+                    }
+                    observation.insert_into(fields);
+                }
+                fields.insert("task".into(), context);
             }
             return EdgeToolRun::from_tool_result(control_tool_result(outcome, snapshot));
         }

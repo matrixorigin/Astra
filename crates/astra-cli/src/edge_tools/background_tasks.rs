@@ -495,16 +495,37 @@ impl BackgroundTaskHandle {
     }
 
     pub(crate) fn work_unit_status(&self) -> WorkUnitStatus {
-        if self.live_control == BgTaskLiveControl::StaleHandle && !self.status().is_terminal() {
+        self.work_status_for(self.status())
+    }
+
+    fn work_status_for(&self, status: BgTaskStatus) -> WorkUnitStatus {
+        if self.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {
             return WorkUnitStatus::Unavailable;
         }
-        match self.status() {
+        match status {
             BgTaskStatus::Running => WorkUnitStatus::Running,
             BgTaskStatus::Stopping => WorkUnitStatus::Stopping,
             BgTaskStatus::Completed => WorkUnitStatus::Completed,
             BgTaskStatus::Failed => WorkUnitStatus::Failed,
             BgTaskStatus::Killed => WorkUnitStatus::Cancelled,
         }
+    }
+
+    fn work_observation(&self, status: BgTaskStatus) -> Option<WorkUnitObservation> {
+        if !self.background {
+            return None;
+        }
+        // A waiter can see the producer's watch result before drain_join_set
+        // records the same completion. Use that transition's revision now.
+        let pending_join =
+            status.is_terminal() && self.completion.is_some() && self.ended_at_ms.is_none();
+        WorkUnitObservation::new(
+            &self.id,
+            "shell",
+            self.work_status_for(status),
+            self.work_revision.saturating_add(u64::from(pending_join)),
+            WorkUnitObservationMode::Current,
+        )
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -1051,6 +1072,12 @@ impl BackgroundTaskRegistry {
     /// Bounded model context projected from the same producer record used by
     /// the task view. Private invocation/artifact metadata is not replayed.
     pub fn model_context(&self, id: &str) -> Option<Value> {
+        self.control_context(id).map(|(context, _)| context)
+    }
+
+    /// Sample lifecycle and display facts together. A later status read could
+    /// pair a live output window with a completion it never reported.
+    pub(crate) fn control_context(&self, id: &str) -> Option<(Value, Option<WorkUnitObservation>)> {
         self.with_state(|state| {
         state.drain_join_set();
         let handle = state.tasks.get_mut(id)?;
@@ -1113,11 +1140,25 @@ impl BackgroundTaskRegistry {
             .flatten()
             .map(|reason| astra_text_utils::credential_redaction::truncate_redacted_output(
                 astra_text_utils::credential_redaction::redact_credentials_for_display(reason).0, 1024));
-        Some(
-            json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
+        let context = json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
             "controls":{"observe":true,"wait":handle.completion.is_some(),"stdin":handle.stdin_available(),
-                "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason}),
-        )
+                "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason});
+        let terminal_observation = if status.is_terminal() {
+            handle.work_observation(status)
+        } else {
+            None
+        };
+        Some((context, terminal_observation))
+        })
+    }
+
+    /// Absence (including eviction) is not evidence of delivery.
+    pub(crate) fn terminal_acknowledged(&self, id: &str) -> bool {
+        self.with_state(|state| {
+            state
+                .tasks
+                .get(id)
+                .is_some_and(|task| task.status().is_terminal() && !task.terminal_unobserved())
         })
     }
 
@@ -1699,20 +1740,10 @@ impl TaskRegistryState {
         else {
             return;
         };
-        if !handle.background {
-            return;
+        if let Some(observation) = handle.work_observation(handle.status()) {
+            registry
+                .observe(&observation.with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal));
         }
-        let status = handle.work_unit_status();
-        let observation = WorkUnitObservation::new(
-            &handle.id,
-            "shell",
-            status,
-            handle.work_revision.max(1),
-            WorkUnitObservationMode::Current,
-        )
-        .expect("background shell task identities and revisions are canonical")
-        .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
-        registry.observe(&observation);
     }
 
     /// Re-scope output created by tasks spawned after the initial server
@@ -3424,6 +3455,34 @@ mod tests {
             dismissed: false,
         };
         (handle, dir)
+    }
+
+    #[tokio::test]
+    async fn watch_completion_and_join_publish_the_same_lifecycle_revision() {
+        let dir = crate::tests::test_temp_dir();
+        let registry = BackgroundTaskRegistry::new(dir.path().to_path_buf());
+        let mut task = registry
+            .start_shell(
+                "failed work",
+                (dir.path().join("out"), dir.path().join("err"), None),
+                true,
+                false,
+                None,
+                |_, _| async { ToolExecutionOutcome::error("failed".into()) },
+            )
+            .unwrap();
+        task.wait().await.unwrap();
+        // Inspect the watch before any public registry read drains the join.
+        let early = registry.with_state(|state| {
+            let handle = &state.tasks[&task.id];
+            assert!(handle.ended_at_ms.is_none());
+            handle.work_observation(handle.status()).unwrap()
+        });
+        assert_eq!(early.status, WorkUnitStatus::Failed);
+        assert_eq!(early.revision, 2);
+        let joined = registry.get(&task.id).unwrap();
+        assert!(joined.ended_at_ms.is_some());
+        assert_eq!(joined.work_observation(joined.status()).unwrap(), early);
     }
 
     async fn wait_for_task_status(
