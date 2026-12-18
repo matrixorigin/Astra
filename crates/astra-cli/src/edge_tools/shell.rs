@@ -5166,17 +5166,28 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let executor = test_executor_in(&root);
         executor.apply_runtime_permission_sandbox(PermissionMode::Bypass);
+        for command in [
+            "touch started; rm -r ../checkout # cleanup",
+            "touch started; git -C .. worktree remove --force checkout",
+            "touch started; git -C \"$UNKNOWN_BASE\" worktree remove --force checkout",
+        ] {
+            let outcome = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":command}))
+                .await;
+            assert_preparation_rejected(outcome);
+            assert!(root.is_dir() && !root.join("started").exists(), "{command}");
+        }
+        std::fs::create_dir(root.join("scratch")).unwrap();
         let outcome = executor
             .execute_with_metadata(
                 "bash",
-                &serde_json::json!({
-                    "command": "touch started; rm -r ../checkout # cleanup"
-                }),
+                &serde_json::json!({"command":"touch started; rm -r scratch"}),
             )
             .await;
-        assert!(outcome.output.contains("active workspace"), "{outcome:?}");
-        assert_preparation_rejected(outcome);
-        assert!(root.is_dir() && !root.join("started").exists());
+        assert!(
+            root.join("started").exists() && !root.join("scratch").exists(),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]

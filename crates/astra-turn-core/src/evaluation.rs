@@ -2592,17 +2592,12 @@ fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
         }
         for part in parts {
             if strict {
-                let Some(words) = split_static_shell_words(part) else {
-                    return true;
-                };
-                if matches!(
-                    words
-                        .iter()
-                        .find(|word| !shell_assignment(word))
-                        .map(String::as_str),
-                    Some("set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!")
-                ) {
-                    return true;
+                match astra_sandbox::literal_bash_command_name(part).as_deref() {
+                    None
+                    | Some(
+                        "set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!",
+                    ) => return true,
+                    Some(_) => {}
                 }
             }
             if part.contains(CONTROL)
@@ -3442,6 +3437,10 @@ mod tests {
             ("set -e; set +e; false; true", true),
             ("set -e; CI=1 DEBUG=x set +e; false; echo done", true),
             ("set -e; CI=1 check; report", false),
+            ("set -e; > /dev/null CI=1 set +e; false; echo done", true),
+            ("set -e; CI=1 2>/dev/null set +e; false; echo done", true),
+            ("set -e; < /dev/null CI=1 check; report", false),
+            ("set -e; \"$mode\" +e; false; echo done", true),
             ("set -e; false && build; true", true),
             ("set -e; build && check", false),
             ("false & wait", true),

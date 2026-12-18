@@ -31,6 +31,16 @@ fn single_command_words(command: &str) -> Option<(Vec<CommandWord>, bool)> {
     Some((command_words(body, command)?, redirected))
 }
 
+/// The literal command name after assignment and redirect prefixes.
+/// Unresolved command names cannot establish shell status propagation.
+pub fn literal_bash_command_name(command: &str) -> Option<String> {
+    let (words, _) = single_command_words(command)?;
+    match words.into_iter().next()? {
+        CommandWord::Literal(name) => Some(name),
+        CommandWord::Dynamic { .. } => None,
+    }
+}
+
 /// Resolve the script executed by a single shell command, including
 /// launchers, redirects and dynamic positional arguments after a literal -c.
 pub fn literal_shell_script(command: &str) -> Option<String> {
