@@ -26,9 +26,10 @@ Reserve the actual system, schema, framing and retrieved memory costs once.
 Automatic preparation uses the larger of the local estimate and the latest
 applicable physical request input (including cache reads and writes). A history
 rewrite invalidates that measurement for pressure, not for accounting. The run
-total never measures occupancy. A pressure warning marks entry into the warning
-interval, not a reduction. Cache creation alone is not a cache break; the cache
-diagnostics owner compares request prefixes, not parent session turn numbers.
+total never measures occupancy. A pressure warning marks an upward crossing
+of a warning or reduction threshold, not a reduction. Cache creation alone is
+not a cache break; the cache diagnostics owner compares request prefixes, not
+parent session turn numbers.
 
 For Responses auxiliary requests, prefer declared low effort, then explicitly
 supported suppression. Without an effort inventory, preserve the model default.

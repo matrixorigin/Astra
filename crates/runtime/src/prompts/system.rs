@@ -645,7 +645,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
     );
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
-            "         - Absent fields/actions: Tool Availability Protocol; select via `tool_search(names=[\"NAME\"])`, then `invoke_tool`. Reuse contracts; runtime revalidates access; selection never adds schemas to `tools[]`.\n",
+            "         - Absent fields/actions: Tool Availability Protocol; select via `tool_search(names=[\"NAME\"])`, then `invoke_tool`. Reuse contracts in scope; reselect if stale or lost. Runtime revalidates access; selection never adds schemas to `tools[]`.\n",
         );
     } else {
         body.push_str(
@@ -671,7 +671,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            "\n",
+            " Share brief verified command/flag limits with same-executor children, not review conclusions. Recheck after path or version changes.\n",
         ));
     }
     if agent_visible {
@@ -1525,6 +1525,11 @@ mod tests {
         // Deferred diagnostics: discovery guidance is conditional on the
         // authoritative manifest rather than pretending the schemas are live.
         let p_deferred_diag = tool_conditional_section(&["tool_search", "bash"]);
+        assert!(p_deferred_diag.contains("reselect if stale or lost"));
+        assert!(!p_deferred_diag.contains("same-executor children"));
+        let parent = tool_conditional_section(&["agent", "bash"]);
+        assert!(parent.contains("same-executor children, not review conclusions"));
+        assert!(!parent.contains("reselect if stale or lost"));
         assert!(p_deferred_diag.contains("Self-Diagnosis"));
         assert!(p_deferred_diag.contains("tool_search(names=[\"introspect\"])"));
         assert!(p_deferred_diag.contains("tool_search(names=[\"reflect\"])"));

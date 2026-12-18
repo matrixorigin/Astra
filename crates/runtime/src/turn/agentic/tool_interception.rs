@@ -916,6 +916,9 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             .collect()
     };
 
+    // Admission has already closed its own calls. Only project subsequent
+    // interceptor receipts; these IDs bypass the dispatch pipeline entirely.
+    let intercepted_start = state.stall.tool_call_records.len();
     for result in &blocked_tool_results {
         let args_preview = calls_by_id
             .get(result.tool_call_id.as_str())
@@ -961,6 +964,46 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
     pre_resolved_results.extend(
         intercept_and_record_skills(state, &allowed_tool_calls, defer_skill_siblings).await,
     );
+
+    let intercepted = &state.stall.tool_call_records[intercepted_start..];
+    if !intercepted.is_empty() {
+        let recorder = &mut state.step_recorder;
+        super::headless_round::ensure_headless_tool_slots(recorder, &logical_tool_calls);
+        for record in intercepted {
+            let Some(id) = record.tool_call_id.as_deref() else {
+                continue;
+            };
+            let disposition = record.effective_disposition();
+            let fact = match disposition {
+                ToolCallDisposition::Suppressed | ToolCallDisposition::Deferred => {
+                    recorder.skip_tool_with_reason_and_metadata(
+                        &record.name,
+                        Some(id),
+                        None,
+                        record.canonical_terminal_event_type(),
+                        false,
+                        None,
+                    );
+                    continue;
+                }
+                ToolCallDisposition::Executed => "executed",
+                ToolCallDisposition::Rejected | ToolCallDisposition::Reused => "not_executed",
+                ToolCallDisposition::Unknown => "unknown",
+            };
+            // Never copy private skill bodies or resource data into the step trace.
+            recorder.complete_tool_with_result_and_metadata(
+                &record.name,
+                id,
+                None,
+                !record.ok,
+                record.ms,
+                disposition == ToolCallDisposition::Reused,
+                record.canonical_terminal_event_type(),
+                Some(fact),
+                None,
+            );
+        }
+    }
 
     Ok(PreparedToolRound {
         preparation_calls: if defer_skill_siblings {
@@ -2426,6 +2469,7 @@ mod tests {
         // Without this test the request-only branch of compute_effective_allowlist
         // had no regression guard.
         let mut state = make_state();
+        state.step_recorder.begin_turn(0);
         state.skills.request_constraints.allowed_tools =
             Some(["bash".to_string()].into_iter().collect());
 
@@ -2462,6 +2506,34 @@ mod tests {
                 .iter()
                 .all(|result| result.call_id != "call-bash"),
             "request-only allowlist should leave allowed bash alone"
+        );
+        use astra_pipeline::step_protocol::{SlotState, StepEventType};
+        let slots = &state
+            .step_recorder
+            .current_step()
+            .unwrap()
+            .execution
+            .cursor
+            .slots;
+        assert_eq!(slots[0].state, SlotState::Pending);
+        assert_eq!(slots[1].state, SlotState::Failed);
+        let events: Vec<_> = state
+            .step_recorder
+            .events()
+            .iter()
+            .filter(|e| {
+                e.payload
+                    .as_ref()
+                    .is_some_and(|p| p["call_id"] == "call-rf")
+            })
+            .map(|e| &e.event_type)
+            .collect();
+        assert_eq!(
+            events,
+            [
+                &StepEventType::ToolCallStarted,
+                &StepEventType::ToolCallFailed
+            ]
         );
     }
 

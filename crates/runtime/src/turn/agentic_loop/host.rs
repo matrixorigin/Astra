@@ -3960,8 +3960,8 @@ pub struct AgenticLoopState {
     /// Whether the latest physical sample may still floor context pressure.
     /// Canonical replacement invalidates this fact without changing paid usage.
     pub(crate) prompt_measurement_current: bool,
-    /// Warn on entry, not on every preparation in the same pressure interval.
-    pub(crate) pressure_warning_active: bool,
+    /// Only upward threshold crossings emit a new pressure warning.
+    pub(crate) last_preparation_pressure: f64,
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
     pub consecutive_context_window_errors: u32,
 
@@ -4234,7 +4234,7 @@ impl AgenticLoopState {
             last_composite_snapshot: None,
             last_measured_prompt_tokens: None,
             prompt_measurement_current: false,
-            pressure_warning_active: false,
+            last_preparation_pressure: 0.0,
             consecutive_context_window_errors: 0,
             manual_compaction_requested: false,
             compaction_effectiveness: Default::default(),

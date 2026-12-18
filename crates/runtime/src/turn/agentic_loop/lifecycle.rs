@@ -2074,9 +2074,8 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
         record_context_compaction(host, state, event, outcome.layer_results.len() as u32);
     }
     // A rewrite can leave the warning interval before the next request.
-    if total_freed > 0 && state.pressure_warning_active {
-        state.pressure_warning_active = estimate_context_pressure_with_measurement(state).0
-            >= CompactionTier::pre_turn_warning(max_tokens);
+    if total_freed > 0 {
+        state.last_preparation_pressure = estimate_context_pressure_with_measurement(state).0;
     }
     if total_freed > 0 && kind == CompactionKind::ReactiveBudget {
         if let Some(ref mut sess) = state.pipeline_session {
@@ -2583,8 +2582,17 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
     let requested = std::mem::take(&mut state.manual_compaction_requested);
     if requested || turn_index > 0 || state.messages.len() > 1 {
         let (pressure, tokens) = estimate_context_pressure_with_measurement(state);
-        let warning = pressure >= CompactionTier::pre_turn_warning(state.max_turn_input_tokens);
-        if warning && !state.pressure_warning_active {
+        let budget = state.max_turn_input_tokens;
+        let previous = std::mem::replace(&mut state.last_preparation_pressure, pressure);
+        if [
+            CompactionTier::pre_turn_warning(budget),
+            CompactionTier::pre_turn_trigger(budget),
+            CompactionTier::aggressive_trigger(budget),
+            1.0,
+        ]
+        .into_iter()
+        .any(|threshold| previous < threshold && pressure >= threshold)
+        {
             host.on_compaction(CompactionEvent::new(
                 CompactionKind::PressureWarning,
                 pressure,
@@ -2596,8 +2604,7 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 vec![],
             ));
         }
-        state.pressure_warning_active = warning;
-        if requested || pressure >= CompactionTier::pre_turn_trigger(state.max_turn_input_tokens) {
+        if requested || pressure >= CompactionTier::pre_turn_trigger(budget) {
             let kind = if requested {
                 CompactionKind::Manual
             } else if state.prompt_measurement_current

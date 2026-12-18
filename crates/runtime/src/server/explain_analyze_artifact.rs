@@ -1437,8 +1437,13 @@ fn observed_shell_task(receipt: &Value) -> Option<Value> {
         return None;
     }
     let mut observed = json!({"task_id": task_id, "status": status.as_str(), "terminal": terminal});
-    if terminal && let Some(code) = task["exit_code"].as_i64() {
-        observed["exit_code"] = code.into();
+    if terminal {
+        let execution = &task["execution"];
+        if astra_tools::execution_outcome::outcome_is_unknown(execution.as_object()) {
+            observed["execution_fact"] = "unknown".into();
+        } else if let Some(code) = execution["exit_code"].as_i64() {
+            observed["exit_code"] = code.into();
+        }
     }
     Some(observed)
 }
@@ -1593,6 +1598,13 @@ fn project_exact_run_observation_event(event: &Value) -> Value {
                     Some("unknown" | "delivery_unknown")
                 ) {
                 Some("unknown")
+            } else if projected["status"] == "skipped"
+                || matches!(
+                    projected["disposition"].as_str(),
+                    Some("suppressed" | "deferred")
+                )
+            {
+                Some("skipped")
             } else if projected["disposition"] == "rejected"
                 || projected["status"] == "rejected"
                 || (projected["executed"] == false && projected["success"] == false)
@@ -2480,12 +2492,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exact_run_skipped_siblings_are_not_rejections() {
+        for disposition in ["suppressed", "deferred"] {
+            let event = project_exact_run_observation_event(&json!({
+                "type":"tool_call_end", "call_id":"sibling", "tool":"read_file",
+                "status":"skipped", "success":false, "executed":false,
+                "disposition":disposition, "terminal_event_type":format!("tool_call_{disposition}")
+            }));
+            assert_eq!(event["call_outcome"], "skipped");
+            assert_eq!(tool_issue_key(&event), None);
+        }
+    }
+
+    #[test]
     fn exact_run_budget_keeps_call_failures_separate_from_observed_task_failures() {
         let mut run = crate::orchestration::spawner::tests::durable_run("run", 0, "completed");
         let shell = |status: &str, terminal: bool| {
             json!({
                 "ok": true, "kind": "shell", "task_id": "job", "terminal": terminal,
                 "status": status, "output": "log".repeat(400),
+                "execution": terminal.then(|| json!({"execution_fact":"executed", "exit_code":100})),
             })
             .to_string()
         };
@@ -2551,6 +2577,16 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(read["call_outcome"], "succeeded");
         assert_eq!(read["observed_task"]["status"], "failed");
+        assert_eq!(read["observed_task"]["exit_code"], 100);
+        let unknown = observed_shell_task(&json!({
+            "tool":"task_output", "success":true, "result":{
+                "ok":true, "kind":"shell", "task_id":"job", "terminal":true, "status":"failed",
+                "execution":{"execution_fact":"unknown", "exit_code":100}
+            }
+        }))
+        .unwrap();
+        assert_eq!(unknown["execution_fact"], "unknown");
+        assert!(unknown.get("exit_code").is_none());
         assert!(events.iter().any(|event| event["call_id"] == "recheck"));
         let coverage = &result["tool_event_coverage"];
         assert_eq!(
