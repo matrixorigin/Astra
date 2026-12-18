@@ -1553,9 +1553,10 @@ export class AstraClient {
     workId: string,
     options: { afterEventSeq?: number; limit?: number } = {},
   ): Promise<WorkEventPageV1> {
+    const { afterEventSeq } = options;
     if (
-      options.afterEventSeq !== undefined &&
-      (!Number.isSafeInteger(options.afterEventSeq) || options.afterEventSeq < 1)
+      afterEventSeq !== undefined &&
+      (!Number.isSafeInteger(afterEventSeq) || afterEventSeq < 1)
     ) {
       throw new TypeError("afterEventSeq must be a positive safe integer");
     }
@@ -1567,7 +1568,7 @@ export class AstraClient {
     }
     const raw = await this.fetch<unknown>(
       `${workEventsPath(workId)}${buildQueryString({
-        after_event_seq: options.afterEventSeq,
+        after_event_seq: afterEventSeq,
         limit: options.limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
@@ -1575,6 +1576,9 @@ export class AstraClient {
     const page = decodeWorkEventPageV1(raw);
     if (page.work_id !== workId) {
       throw new TypeError("Work event page belongs to a different Work");
+    }
+    if (page.requested_after_event_seq !== (afterEventSeq ?? null)) {
+      throw new TypeError("Work event page cursor does not match the request");
     }
     return page;
   }

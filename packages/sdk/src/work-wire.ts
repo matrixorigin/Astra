@@ -1072,6 +1072,9 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
     object.retained_from_event_seq,
     `${path}.retained_from_event_seq`,
   );
+  if (retained > head) {
+    throw new TypeError(`${path}.retained_from_event_seq must not exceed event_head`);
+  }
   if (!Array.isArray(object.events) || object.events.length > 100) {
     throw new TypeError(`${path}.events must be a bounded array`);
   }
@@ -1086,8 +1089,12 @@ export function decodeWorkEventPageV1(value: unknown): WorkEventPageV1 {
   if (typeof hasMore !== "boolean") {
     throw new TypeError(`${path}.has_more must be boolean`);
   }
-  const expectedNext = events.at(-1)?.event_seq ?? requested;
-  if (next !== expectedNext || (!hasMore && (next ?? effectiveAfter) !== head)) {
+  const lastSeq = events.at(-1)?.event_seq;
+  if (
+    next !== (lastSeq ?? requested) ||
+    (hasMore && (lastSeq === undefined || lastSeq >= head)) ||
+    (!hasMore && (next ?? effectiveAfter) !== head)
+  ) {
     throw new TypeError(`${path} cursor and event tail disagree`);
   }
   const coverage = oneOf(
