@@ -782,6 +782,8 @@ describe("Provider token subtotal evidence", () => {
     const usage = screen.getByLabelText("Model token usage");
     expect(usage.textContent).toContain("Fresh input 5(1/2 requests)");
     expect(usage.textContent).toContain("Reported subtotal · 1/2 requests");
+    expect(screen.queryByText(/^in (8|80)$/)).toBeNull();
+    expect(screen.getByText("in 5")).toBeInTheDocument();
   });
 
   it("keeps runtime estimates out of provider totals and request coverage", () => {
