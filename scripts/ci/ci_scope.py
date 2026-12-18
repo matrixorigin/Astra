@@ -70,6 +70,8 @@ SCOPES = (
     "test_services",
     "test_core",
     "test_macos",
+    "ci_contracts",
+    "moi_compatibility",
     "online_core",
     "online_integration",
 )
@@ -187,7 +189,7 @@ def _rust_scope_for(path: str, result: dict[str, bool]) -> None:
         )
 
 
-def classify(paths: list[str]) -> dict[str, bool]:
+def classify(paths: list[str], *, pull_request: bool = True) -> dict[str, bool]:
     normalized = {_normalize(path) for path in paths if _normalize(path)}
     if not normalized:
         return _scopes(*SCOPES)
@@ -215,14 +217,19 @@ def classify(paths: list[str]) -> dict[str, bool]:
             _enable(result, *RUST_SCOPES)
             continue
         if path.startswith("packages/sdk/"):
-            # Web consumes the SDK; real Next/runtime tests run in integration.
-            _enable(result, "sdk", "web", "online_integration")
-            # The core contract test compares this manifest with ErrorKind.
+            _enable(result, "sdk", "web")
             if path == "packages/sdk/src/explain-analyze-error-kinds.json":
-                _enable(result, "test_core")
+                # Both Rust ErrorKind and the harness diagnostic validator consume it.
+                _enable(result, "test_core", "ci_contracts")
             continue
         if path.startswith("web/"):
-            _enable(result, "web", "online_integration")
+            _enable(result, "web")
+            # browser_session_next_db_it drives both sides of the browser fixture.
+            if (
+                path.startswith("web/app/e2e/browser-session/")
+                or path == "web/e2e/browser-session-recovery.mjs"
+            ):
+                _enable(result, "online_integration")
             continue
         if path.startswith("scripts/tui-reflow/"):
             _enable(result, "test_cli")
@@ -258,6 +265,16 @@ def classify(paths: list[str]) -> dict[str, bool]:
         # A new or unclassified area must not silently bypass its relevant gate.
         return _scopes(*SCOPES)
 
+    # Pushes keep the full consumer checks. On PRs, scripts can affect CI
+    # contracts without changing the Rust consumer or its MatrixOne stack.
+    backend = not pull_request or result["rust"] or any(
+        path.startswith("deployment/") for path in normalized
+    )
+    result["moi_compatibility"] = backend
+    if backend or ".nvmrc" in normalized or any(path.startswith("scripts/") for path in normalized):
+        _enable(result, "ci_contracts")
+    if backend and result["web"]:
+        _enable(result, "online_integration")
     return result
 
 
@@ -334,7 +351,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         paths = args.paths or changed_paths_from_event()
-        emit(classify(paths), paths)
+        emit(classify(paths, pull_request=os.environ.get("GITHUB_EVENT_NAME") == "pull_request"), paths)
     except (
         OSError,
         RuntimeError,

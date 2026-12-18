@@ -1219,6 +1219,97 @@ test("requires inline confirmation and removes an archived approach only after t
   expect(refresh).toHaveBeenCalled();
 });
 
+function archiveWindow(revision: number, day: number, more = true) {
+  const archived_at = `2026-08-0${day}T00:00:00Z`;
+  const branch_id = `archived-${day}`;
+  return {
+    schema_version: 1 as const,
+    work_id: "work-1",
+    work_revision: revision,
+    branches: [{
+      branch_id,
+      branch_revision: 2,
+      origin_branch_id: "branch-1",
+      archived_at,
+      created_at: "2026-07-31T00:00:00Z",
+    }],
+    next_cursor: more ? { archived_at, branch_id } : null,
+  };
+}
+
+test("an archive page requested during deletion cannot restore the deleted row at the same revision", async () => {
+  const operation = {
+    schema_version: 1 as const,
+    operation_id: "deletion-1",
+    work_id: "work-1",
+    branch_id: "archived-2",
+    work_revision: 4,
+    branch_revision: 3,
+    created_at: "2026-08-02T00:01:00Z",
+  };
+  deleteBranch.mockResolvedValueOnce({
+    ok: true,
+    operation: {
+      ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
+    },
+  });
+  const progress = Promise.withResolvers<Awaited<ReturnType<typeof observeDeletion>>>();
+  observeDeletion.mockReturnValueOnce(progress.promise);
+  const completed = {
+    ok: true,
+    operation: {
+      ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+      completed_at: "2026-08-02T00:01:01Z",
+    },
+  } as const;
+  const earlier = Promise.withResolvers<Awaited<ReturnType<typeof loadArchivedBranches>>>();
+  loadArchivedBranches.mockReturnValueOnce(earlier.promise);
+  render(<TestWorkOverviewPage initial={snapshot()} archivedBranches={archiveWindow(3, 2)} />);
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  await screen.findByText("Removing session history…");
+  fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
+  fireEvent.click(screen.getByRole("button", { name: "Show more archived" }));
+  expect(loadArchivedBranches).toHaveBeenCalledTimes(1);
+  await act(async () => progress.resolve(completed));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  expect(screen.queryByText("Archived Aug 2, 2026")).not.toBeInTheDocument();
+
+  await act(async () => earlier.resolve({ ok: true, page: archiveWindow(4, 1, false) }));
+  expect(screen.queryByText("Archived Aug 2, 2026")).not.toBeInTheDocument();
+});
+
+test.each(["success", "conflict", "reject"])(
+  "a late archive %s cannot replace a refreshed page or end its pending request",
+  async (outcome) => {
+    const earlier = Promise.withResolvers<Awaited<ReturnType<typeof loadArchivedBranches>>>();
+    const latest = Promise.withResolvers<Awaited<ReturnType<typeof loadArchivedBranches>>>();
+    loadArchivedBranches.mockReturnValueOnce(earlier.promise).mockReturnValueOnce(latest.promise);
+    const initial = snapshot();
+    const { rerender } = render(
+      <TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2)} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Show more archived" }));
+    rerender(<TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(4, 3)} />);
+    expect(screen.getByText("Archived Aug 3, 2026")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Show more archived" }));
+    expect(loadArchivedBranches).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      if (outcome === "success") earlier.resolve({ ok: true, page: archiveWindow(3, 1, false) });
+      else if (outcome === "reject") earlier.reject(new Error("offline"));
+      else earlier.resolve({ ok: false, status: 409, code: "stale_archive", retryable: false });
+    });
+    expect(screen.getByText("Archived Aug 3, 2026")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Loading…" })).toBeDisabled();
+    expect(screen.queryByText(/Archived approaches (are temporarily unavailable|changed)/)).toBeNull();
+    expect(refresh).not.toHaveBeenCalled();
+    await act(async () => latest.resolve({ ok: true, page: archiveWindow(4, 1, false) }));
+    expect(screen.getByText("Archived Aug 1, 2026")).toBeVisible();
+    expect(screen.queryByText("Archived Aug 2, 2026")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Show more archived" })).toBeNull();
+  },
+);
+
 test("keeps a converging deletion visible as typed operation progress", async () => {
   const value = snapshot();
   const branchProps = mainBranchProps(value);

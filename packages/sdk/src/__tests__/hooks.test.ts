@@ -281,6 +281,54 @@ describe("useAstraChat", () => {
     expect(assistantMsg?.content).toBe("Hello World");
   });
 
+  test("keeps batched text on the superseded assistant and streams only the replacement", () => {
+    const { client, streamChatMock } = createMockClient();
+    const closeFirst = mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "old" },
+      { type: "text_delta", content: "first" },
+    ], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+
+    const first = streamChatMock.mock.calls[0][1];
+    mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "new" },
+      { type: "text_delta", content: "second" },
+    ], true);
+    act(() => {
+      first.onEvent({ type: "text_delta", content: " partial" });
+      result.current.sendMessage("two");
+      first.onEvent({ type: "text_delta", content: " stale" });
+    });
+
+    expect(closeFirst).toHaveBeenCalledTimes(1);
+    expect(result.current.runId).toBe("new");
+    expect(result.current.messages.filter(message => message.role === "assistant")).toMatchObject([
+      { content: "first partial", streaming: false },
+      { content: "second", streaming: true },
+    ]);
+    act(() => result.current.stop());
+    expect(result.current.messages.some(message => message.streaming)).toBe(false);
+  });
+
+  test("a rejected follow-up cannot report failure against the previous run", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "old" },
+      { type: "run_finished", run_id: "old", owner_generation: 1, status: "completed", index: 1 },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.runId).toBe("old");
+    expect(result.current.runStatus).toBe("completed");
+
+    mockStreamEvents(streamChatMock, [{ type: "error", message: "rejected" }]);
+    act(() => result.current.sendMessage("two"));
+    expect(streamChatMock.mock.calls[1][0].sessionId).toBe("session");
+    expect(result.current.runStatus).toBe("failed");
+    expect(result.current.runId).toBeNull();
+  });
+
   test("ignores late events from superseded streams", () => {
     const { client, streamChatMock } = createMockClient();
     const closeSpy = vi.fn();
@@ -348,6 +396,80 @@ describe("useAstraChat", () => {
     expect(assistant?.content).toBe("Ok");
     expect(assistant?.streaming).toBe(false);
     expect(result.current.usage.totalTokens).toBe(3);
+  });
+
+  test("accounts for runtime usage frames across requests and turns", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const enqueue = (id: string, frames: object[]) => {
+      const events = [
+        { type: "run_started", run_id: id },
+        ...frames,
+        { type: "run_finished", run_id: id, owner_generation: 1, status: "completed" },
+      ];
+      fetch.mockResolvedValueOnce(new Response(
+        events.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+      ));
+    };
+    const request = {
+      type: "usage", usage_scope: "logical_request_total",
+      input_tokens: 2, cached_input_tokens: 3, cache_creation_tokens: 1, output_tokens: 4, total_tokens: 10,
+    };
+    try {
+      const client = new AstraClient({ baseUrl: "https://example.test" });
+      const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+      const send = async (id: string, frames: object[]) => {
+        enqueue(id, frames);
+        act(() => result.current.sendMessage(id));
+        await waitFor(() => expect(result.current.runStatus).toBe("completed"));
+        return result.current.usage;
+      };
+
+      const first = await send("one", [request, request]);
+      expect(first).toEqual({
+        promptTokens: 4, cacheReadTokens: 6, cacheCreationTokens: 2, completionTokens: 8, totalTokens: 20,
+      });
+      const totals = { input_tokens: 7, cached_input_tokens: 11, cache_creation_tokens: 2, output_tokens: 3, total_tokens: 23 };
+      const second = await send("two", [
+        request,
+        { type: "usage", usage_scope: "run_total", ...totals, qualified_usage: totals },
+        { type: "context_usage", ...totals },
+      ]);
+      expect(second).toEqual({
+        promptTokens: 11, cacheReadTokens: 17, cacheCreationTokens: 4, completionTokens: 11, totalTokens: 43,
+      });
+      expect(await send("three", [{ type: "usage", usage_scope: "run_total", qualified_usage: null }])).toEqual(second);
+      expect(await send("four", [
+        { type: "usage", usage_scope: "run_total", input_tokens: 13, output_tokens: 5 },
+      ])).toEqual({ ...second, promptTokens: 24, completionTokens: 16, totalTokens: 61 });
+      const fifth = await send("five", [
+        request, { type: "usage", usage_scope: "run_total", cache_creation_tokens: 2 },
+      ]);
+      expect(fifth).toEqual({
+        promptTokens: 24, cacheReadTokens: 17, cacheCreationTokens: 6, completionTokens: 16, totalTokens: 63,
+      });
+      expect(await send("six", [
+        request,
+        { type: "usage", usage_scope: "run_total", input_tokens: 0, cached_input_tokens: 0,
+          cache_creation_tokens: 0, output_tokens: 0, total_tokens: 0 },
+        { type: "usage", input_tokens: -1, output_tokens: 1 },
+        { type: "usage", input_tokens: Number.MAX_SAFE_INTEGER },
+      ])).toEqual(fifth);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  test("preserves prompt totals and alternate cache fields on older usage frames", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [{
+      type: "usage", prompt_tokens: 10, completion_tokens: 2,
+      cache_read_input_tokens: 3, cache_creation_input_tokens: 1,
+    }]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("usage"));
+    expect(result.current.usage).toEqual({
+      promptTokens: 10, completionTokens: 2, totalTokens: 12, cacheReadTokens: 3, cacheCreationTokens: 1,
+    });
   });
 
   test("terminal run_total usage replaces live request deltas", () => {
@@ -533,6 +655,39 @@ describe("useAstraChat", () => {
     expect(result.current.toolCalls).toHaveLength(1);
     expect(result.current.toolCalls[0].status).toBe("skipped");
     expect(result.current.toolCalls[0].result).toBe("Duplicate call skipped.");
+  });
+
+  test("distinguishes cancelled transports from tool failures in the chat stream", async () => {
+    const frames = [
+      { type: "run_started", run_id: "root" },
+      { type: "tool_transport_started", call_id: "cancel", tool: "search" },
+      {
+        type: "tool_transport_failed", call_id: "cancel", success: false,
+        error_kind: "cancelled", error: "Cancelled before completion", duration_ms: 15,
+      },
+      { type: "tool_transport_failed", call_id: "offline", error_kind: "executor_offline" },
+      { type: "tool_transport_completed", call_id: "failed", success: false },
+      { type: "run_finished", run_id: "root", owner_generation: 1, status: "completed" },
+    ];
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
+      frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+    ));
+    try {
+      const client = new AstraClient({ baseUrl: "https://example.test" });
+      const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+      act(() => result.current.sendMessage("search"));
+      await waitFor(() => expect(result.current.runStatus).toBe("completed"));
+      expect(result.current.toolCalls).toMatchObject([
+        {
+          callId: "cancel", tool: "search", status: "cancelled", errorKind: "cancelled",
+          result: "Cancelled before completion", durationMs: 15,
+        },
+        { callId: "offline", status: "error" },
+        { callId: "failed", status: "error" },
+      ]);
+    } finally {
+      fetch.mockRestore();
+    }
   });
 
   test("projects raw tool_call and transport lifecycle into one bound tool card", () => {

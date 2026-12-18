@@ -7,6 +7,7 @@ import type {
   ToolCall,
   PlanState,
   TokenUsage,
+  UsageEvent,
   ChatConfig,
   ConnectionState,
   WorkspaceBinding,
@@ -60,6 +61,30 @@ const emptyUsage: TokenUsage = {
   cacheCreationTokens: 0,
   cacheReadTokens: 0,
 };
+
+// Runtime input, cache reads, cache writes and output are disjoint. Keep
+// the hook's existing prompt + completion convention for older chat frames.
+function observedUsage(event: Partial<UsageEvent> & {
+  input_tokens?: number;
+  cached_input_tokens?: number;
+  output_tokens?: number;
+}): TokenUsage | undefined {
+  const canonical = event.input_tokens !== undefined || event.output_tokens !== undefined
+    || event.cached_input_tokens !== undefined
+    || (event.prompt_tokens === undefined && event.completion_tokens === undefined);
+  const prompt = canonical ? event.input_tokens : event.prompt_tokens;
+  const completion = canonical ? event.output_tokens : event.completion_tokens;
+  const read = canonical ? event.cached_input_tokens : event.cache_read_tokens ?? event.cache_read_input_tokens;
+  const creation = event.cache_creation_tokens ?? event.cache_creation_input_tokens;
+  const counts = [prompt, completion, read, creation].filter((n): n is number => n != null);
+  if (!counts.length || counts.some(n => !Number.isSafeInteger(n) || n < 0)) return undefined;
+  const total = (prompt ?? 0) + (completion ?? 0) + (canonical ? (read ?? 0) + (creation ?? 0) : 0);
+  if (!Number.isSafeInteger(total)) return undefined;
+  return {
+    promptTokens: prompt ?? 0, completionTokens: completion ?? 0, totalTokens: total,
+    cacheReadTokens: read ?? 0, cacheCreationTokens: creation ?? 0,
+  };
+}
 
 type RunExecutionBoundary = {
   workspace?: WorkspaceBinding;
@@ -401,7 +426,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
   } = state;
 
   const controllerRef = useRef<AbortController | null>(null);
-  const accumulatedTextRef = useRef("");
   const accumulatedThinkingRef = useRef("");
   const toolCallMapRef = useRef(new Map<string, ToolCall>());
   const assistantIdRef = useRef(0);
@@ -430,7 +454,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
   const processEvent = useCallback((event: StreamEvent, generation?: number) => {
     // Guard against stale events from an aborted stream leaking into the
-    // new stream's state (accumulatedTextRef, toolCallMapRef, etc.).
+    // new stream's state (accumulatedThinkingRef, toolCallMapRef, etc.).
     const expectedGeneration = generation ?? streamGenerationRef.current;
     const isStale = () => streamGenerationRef.current !== expectedGeneration;
 
@@ -573,7 +597,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         break;
 
       case "text_delta":
-        accumulatedTextRef.current += event.content;
         dispatch({
           type: "SET_MESSAGES",
           messages: (prev) => {
@@ -581,7 +604,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
             if (last?.role === "assistant" && last.streaming) {
               return [
                 ...prev.slice(0, -1),
-                { ...last, content: accumulatedTextRef.current },
+                { ...last, content: last.content + event.content },
               ];
             }
             return prev;
@@ -594,7 +617,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         // Output-cap retries can legitimately diverge from the first streamed
         // prefix; appending here would leave the UI showing text that differs
         // from the durable assistant message.
-        accumulatedTextRef.current = event.full_text;
         dispatch({
           type: "SET_MESSAGES",
           messages: (prev) => {
@@ -726,10 +748,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
             event.type === "tool_transport_completed"
               ? (valueToToolString(event.result) ?? existing?.result)
               : (event.error ?? existing?.result),
-          status:
-            event.type === "tool_transport_failed" || event.success === false
-              ? "error"
-              : "done",
+          status: toolTerminalStatus(event),
           startedAt: existing?.startedAt ?? Date.now(),
           finishedAt: Date.now(),
           ...executionFieldsFromEvent(event),
@@ -739,36 +758,23 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
       case "usage":
         {
-          const next = {
-            promptTokens: event.prompt_tokens,
-            completionTokens: event.completion_tokens,
-            totalTokens: event.prompt_tokens + event.completion_tokens,
-            cacheCreationTokens: event.cache_creation_tokens ?? 0,
-            cacheReadTokens: event.cache_read_tokens ?? 0,
-          };
+          const next = observedUsage(event);
+          if (!next) break;
           // Live request usage is an incremental observation. The terminal
           // run aggregate is authoritative for this turn, but the public hook
           // keeps session usage cumulative, so restore the pre-turn base first
           // instead of discarding prior completed turns.
-          const base = turnUsageBaseRef.current;
-          const previous = usageRef.current;
-          usageRef.current =
-            event.usage_scope === "run_total"
-              ? {
-                  promptTokens: base.promptTokens + next.promptTokens,
-                  completionTokens: base.completionTokens + next.completionTokens,
-                  totalTokens: base.totalTokens + next.totalTokens,
-                  cacheCreationTokens: base.cacheCreationTokens + next.cacheCreationTokens,
-                  cacheReadTokens: base.cacheReadTokens + next.cacheReadTokens,
-                }
-              : {
-                  promptTokens: previous.promptTokens + next.promptTokens,
-                  completionTokens: previous.completionTokens + next.completionTokens,
-                  totalTokens: previous.totalTokens + next.totalTokens,
-                  cacheCreationTokens: previous.cacheCreationTokens + next.cacheCreationTokens,
-                  cacheReadTokens: previous.cacheReadTokens + next.cacheReadTokens,
-                };
-          dispatch({ type: "SET_USAGE", usage: usageRef.current });
+          const base = event.usage_scope === "run_total" ? turnUsageBaseRef.current : usageRef.current;
+          const updated = {
+            promptTokens: base.promptTokens + next.promptTokens,
+            completionTokens: base.completionTokens + next.completionTokens,
+            totalTokens: base.totalTokens + next.totalTokens,
+            cacheCreationTokens: base.cacheCreationTokens + next.cacheCreationTokens,
+            cacheReadTokens: base.cacheReadTokens + next.cacheReadTokens,
+          };
+          if (!Object.values(updated).every(Number.isSafeInteger)) break;
+          usageRef.current = updated;
+          dispatch({ type: "SET_USAGE", usage: updated });
         }
         break;
 
@@ -866,7 +872,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         if (event.assistant_text !== undefined) {
           // The server-owned terminal projection is the final authoritative
           // text even when the live stream began with a provisional retry.
-          accumulatedTextRef.current = event.assistant_text;
           dispatch({
             type: "SET_MESSAGES",
             messages: (prev) => {
@@ -972,7 +977,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
       // Create placeholder assistant message
       turnUsageBaseRef.current = { ...usageRef.current };
-      accumulatedTextRef.current = "";
       accumulatedThinkingRef.current = "";
       toolCallMapRef.current.clear();
       const assistantMsg: ChatMessage = {
@@ -985,8 +989,9 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
 
       dispatch({
         type: "SET_MESSAGES",
-        messages: (prev) => [...prev, userMsg, assistantMsg],
+        messages: (prev) => [...finishLastAssistant(prev), userMsg, assistantMsg],
       });
+      dispatch({ type: "SET_RUN_ID", runId: null });
       dispatch({ type: "SET_TOOL_CALLS", toolCalls: [] });
       dispatch({ type: "SET_ERROR", error: null });
       dispatch({ type: "SET_RUN_STATUS", status: "running", waitingFor: null });
@@ -1099,7 +1104,6 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
     dispatch({ type: "RESET" });
     usageRef.current = { ...emptyUsage };
     turnUsageBaseRef.current = { ...emptyUsage };
-    accumulatedTextRef.current = "";
     accumulatedThinkingRef.current = "";
     toolCallMapRef.current.clear();
   }, []);

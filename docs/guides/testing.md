@@ -255,9 +255,16 @@ those boundaries require the real database consumer journey below.
 
 `Test: MOI fresh-Astra compatibility` starts real MatrixOne and the real Astra
 HTTP router over a newly created, uniquely named database. The existing required
-`Test: online (core)` check requires this job to succeed; cancellation, failure,
-or skipping it cannot produce a green aggregate. It runs independently of path
-classification and needs no repository secrets or external model service.
+`Test: online (core)` check requires this job to succeed unless a successful
+scope check explicitly excludes it. Rust, deployment and CI routing changes
+retain MOI coverage, as do pushes and unknown diffs. Other script changes run
+workflow lint and the CI script suite without starting MOI. The MOI job needs
+no repository secrets or external model service.
+
+Every PR validates repository metadata, the capability reference, the PR
+template and release version consistency across Cargo, SDK, Web, citation
+and deployment files. Lightweight PRs run these checks without the rest of
+the CI script suite. Full discovery already includes the same tests.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
 `normal_chat.rs` module share one baseline: Matrixflow `dev` commit
@@ -564,8 +571,14 @@ The integration lane also runs the real Next/browser-session database test. It
 installs the Node version pinned in `.nvmrc`, builds the local SDK and Web from
 that job's checkout, and installs Playwright's Chromium headless shell. The real
 browser checks recovery from an unreadable session, retry and explicit sign-in.
-Web, SDK and Node-version changes select this lane as
-well as their ordinary static checks; the other online lanes do not install Node.
+Web and SDK changes run this lane on push and on PRs that also select backend
+checks. Client-only PRs run Web typechecking, tests and build, plus SDK checks
+when the SDK changes. The Rust browser test drives both the Next fixture under
+`web/app/e2e/browser-session/` and `web/e2e/browser-session-recovery.mjs`.
+Changing either selects integration even on a Web-only PR.
+The shared SDK error-kind manifest selects its Rust and CI diagnostic contracts.
+Node-version changes always select integration. Unselected
+required online checks report a no-op without starting services or Rust builds.
 Before running the integration lane, `make test-online` without a lane, or
 `make test-ignored-integration` on a clean local checkout, run:
 

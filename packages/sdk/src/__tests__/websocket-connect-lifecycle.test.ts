@@ -2,6 +2,7 @@ import { AstraWebSocket } from '../websocket';
 
 class ControlledSocket {
   static OPEN = 1;
+  static CLOSING = 2;
   static CLOSED = 3;
   static instances: ControlledSocket[] = [];
   readyState = 0;
@@ -109,6 +110,36 @@ test('close settles an authenticated reconnect waiting for run attachment', asyn
   ws.close();
   await expect(pending).rejects.toThrow('WebSocket closed');
   expect(ws.runId).toBe('existing-run');
+});
+
+test.each(['before', 'after'])('reconnect %s the close event settles attachRun and restores its cursor', async (when) => {
+  const ws = client();
+  const first = ws.connect();
+  const old = ControlledSocket.instances[0];
+  old.authenticate();
+  await first;
+  const outcomes: string[] = [];
+  const attachment = ws.attachRun('owned-run', 7).then(
+    () => outcomes.push('attached'),
+    (error: Error) => outcomes.push(error.message),
+  );
+  old.readyState = ControlledSocket.CLOSING;
+  if (when === 'after') {
+    old.close();
+    await Promise.resolve();
+  }
+  const next = ws.connect().then(() => outcomes.push('connected'));
+  const replacement = ControlledSocket.instances[1];
+  replacement.authenticate();
+  await Promise.resolve();
+  expect(outcomes).toEqual(['WebSocket closed before run attachment']);
+  expect(ws.isConnected).toBe(false);
+  expect(JSON.parse(replacement.sent[1])).toEqual({ type: 'attach_run', run_id: 'owned-run', last_index: 7 });
+  replacement.onmessage?.({ data: JSON.stringify({ type: 'session_info', run_id: 'owned-run' }) });
+  await Promise.all([attachment, next]);
+  expect(outcomes).toEqual(['WebSocket closed before run attachment', 'connected']);
+  expect(ws.isConnected).toBe(true);
+  ws.close();
 });
 
 test('a constructor failure clears the pending attempt so a later connect can succeed', async () => {

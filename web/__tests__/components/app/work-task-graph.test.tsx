@@ -379,6 +379,61 @@ test("loads the exact pinned continuation and exposes dependency identities", as
   expect(screen.getByText("Blocked by")).toBeInTheDocument();
 });
 
+test.each(["refresh", "continuation"])(
+  "keeps a same-revision delivery and the next plan page when %s finishes first",
+  async (first) => {
+    const refreshResult = Promise.withResolvers();
+    const pageResult = Promise.withResolvers();
+    refreshHead.mockReturnValueOnce(refreshResult.promise);
+    loadPage.mockReturnValueOnce(pageResult.promise);
+    const initial = page();
+    const delivered = item("root", "Prepare implementation", {
+      status: "completed",
+      terminal: true,
+      run: {
+        run_id: "run-1",
+        attempt_id: "run-1",
+        graph_revision: 2,
+        run_generation: 1,
+        last_event_idx: 4,
+        updated_at: "2026-08-03T00:00:04Z",
+      },
+    }, { status: "delivered", summary: "Done", blocker_kind: null, unavailable_capabilities: [] });
+    const finishRefresh = () => refreshResult.resolve({
+      ok: true,
+      page: page({ items: { ...initial.items, entries: [delivered] } }),
+    });
+    const finishPage = () => pageResult.resolve({
+      ok: true,
+      page: page({
+        cursor: initial.next_cursor!,
+        next_cursor: null,
+        items: { offset: 1, limit: 1, total: 2, entries: [item("verify", "Verify behavior")] },
+        dependencies: { offset: 1, limit: 1, total: 1, entries: [] },
+      }),
+    });
+
+    render(<WorkTaskGraph initial={initial} live />);
+    await waitFor(() => expect(refreshHead).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Show more plan items" }));
+    expect(loadPage).toHaveBeenCalledOnce();
+    if (first === "refresh") {
+      await act(finishRefresh);
+      expect(screen.queryByText("Prepare implementation")).not.toBeInTheDocument();
+      await act(finishPage);
+    } else {
+      await act(finishPage);
+      expect(screen.getByText("Verify behavior")).toBeInTheDocument();
+      await act(finishRefresh);
+    }
+    expect(screen.getByText("Verify behavior")).toBeInTheDocument();
+    expect(screen.queryByText("Prepare implementation")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Current 1" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /history/i }));
+    expect(screen.getByText("Completed")).toBeInTheDocument();
+  },
+);
+
 test("rejects a continuation from another graph instead of splicing revisions", async () => {
   const drifted = page({
     basis: {

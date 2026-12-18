@@ -32,18 +32,37 @@ export async function readHttpErrorMessage(response: Response): Promise<string> 
   }
 }
 
+/** A custom transport may ignore cancellation before it returns a response. */
+function waitForStreamHeaders(request: Promise<Response>, signal: AbortSignal): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    request.then(response => {
+      signal.removeEventListener('abort', abort);
+      if (signal.aborted) {
+        // Never wait for a late body's cancellation (it may be one side of a tee).
+        void response.body?.cancel().catch(() => {});
+        return;
+      }
+      resolve(response);
+    }, error => {
+      signal.removeEventListener('abort', abort);
+      reject(error);
+    });
+  });
+}
+
 /** A custom transport's body may ignore the fetch signal, even on a failed request. */
-async function readStreamHttpError(
+export async function readStreamHttpError<T>(
   response: Response,
   signal: AbortSignal | undefined,
-  decode: (response: Response) => Promise<StreamEvent | string>,
-): Promise<StreamEvent | string> {
+  decode: (response: Response) => Promise<T>,
+): Promise<T> {
   if (!signal || !response.body) return decode(response);
 
   const reader = response.body.getReader();
-  // A tee can leave cancel() pending until the other consumer finishes.
-  const cancel = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', cancel, { once: true });
+  const cancel = cancelReaderOnAbort(reader, signal);
   try {
     const body = new ReadableStream<Uint8Array>({
       async pull(controller) {
@@ -66,6 +85,14 @@ async function readStreamHttpError(
     cancel();
     reader.releaseLock();
   }
+}
+
+/** A custom transport's body can outlive fetch. A tee must not wait for its other consumer. */
+function cancelReaderOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal) {
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  if (signal.aborted) cancel();
+  else signal.addEventListener('abort', cancel, { once: true });
+  return cancel;
 }
 
 function decodeHttpErrorMessage(response: Response, text: string): string {
@@ -123,14 +150,18 @@ function collectSseReplay(recordProgress?: () => void) {
 export async function readSseReplay(
   body: ReadableStream<Uint8Array>,
   recordProgress: () => void,
+  signal: AbortSignal,
 ) {
   const replay = collectSseReplay(recordProgress);
   const reader = body.getReader();
+  const cancel = cancelReaderOnAbort(reader, signal);
   // The parser strips the BOM so buffered and streaming framing agree.
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   try {
     while (!replay.complete) {
       const { done, value } = await reader.read();
+      // Cancelling a pending read looks like EOF. Never promote a partial frame to [DONE].
+      signal.throwIfAborted();
       if (done) break;
       replay.parser.push(decoder.decode(value, { stream: true }));
     }
@@ -143,7 +174,8 @@ export async function readSseReplay(
     return result;
   } finally {
     // A tee may keep cancellation pending until its other consumer finishes.
-    void reader.cancel().catch(() => {});
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -326,18 +358,26 @@ export class SSEClient {
           if (!this.closed && !this.sawStreamCompletion) heartbeatController.abort();
         });
       }
-      response = await (this.options.transport ?? fetch)(this.options.url, {
+      const request = (this.options.transport ?? fetch)(this.options.url, {
         method: this.options.method ?? 'GET',
         headers,
         body: this.options.body,
         signal: fetchSignal.signal,
       });
 
-      if (this.closed || linkedSignal.aborted) return;
-      if (heartbeatController.signal.aborted) throw heartbeatController.signal.reason;
+      response = await (this.options.transport
+        ? waitForStreamHeaders(request, fetchSignal.signal)
+        : request);
+      // Cancellation can race the handoff from the header wait to the body reader.
+      if (fetchSignal.signal.aborted) {
+        void response.body?.cancel().catch(() => {});
+        if (linkedSignal.aborted) return;
+        throw heartbeatController.signal.reason;
+      }
+      if (this.closed) return;
       this.heartbeatTimer?.progress();
       if (!response.ok) {
-        const error = await readStreamHttpError(
+        const error = await readStreamHttpError<StreamEvent | string>(
           response,
           this.options.transport ? fetchSignal.signal : undefined,
           this.options.decodeHttpError ?? (res => res.text()),
@@ -416,11 +456,7 @@ export class SSEClient {
 
   private async readStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
     const reader = body.getReader();
-    // A custom transport may return a stream independent of its fetch signal.
-    // Cancelling one tee branch wakes read() but can itself stay pending.
-    const cancelRead = () => { void reader.cancel().catch(() => {}); };
-    if (signal.aborted) cancelRead();
-    else signal.addEventListener('abort', cancelRead, { once: true });
+    const cancelRead = cancelReaderOnAbort(reader, signal);
     // Preserve the BOM here; SseDataParser owns removing exactly one leading BOM.
     const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
     const parser = new SseDataParser(

@@ -45,6 +45,53 @@ test.each(['GET', 'POST'] as const)('bounds a %s whose response headers never ar
   }
 });
 
+test.each(['close', 'abort', 'GET', 'POST'])(
+  '%s releases the header wait even when the transport ignores its signal',
+  async mode => {
+    vi.useFakeTimers();
+    let respond!: (response: Response) => void;
+    const stalled = new Promise<Response>(resolve => { respond = resolve; });
+    const transport = vi.fn()
+      .mockReturnValueOnce(stalled)
+      .mockImplementation(async () => new Response('data: [DONE]\n\n'));
+    const external = new AbortController();
+    const events: StreamEvent[] = [];
+    const client = new SSEClient({
+      url: 'https://example.test/stream', transport, signal: external.signal,
+      method: mode === 'POST' ? 'POST' : 'GET',
+      heartbeatTimeoutMs: 100, retryDelayMs: 10, maxRetries: 1,
+      onEvent: event => events.push(event),
+    });
+    const settled = vi.fn();
+    const pending = client.connect().then(settled);
+    try {
+      if (mode === 'close') client.close();
+      if (mode === 'abort') external.abort();
+      await vi.advanceTimersByTimeAsync(mode === 'GET' || mode === 'POST' ? 110 : 0);
+      expect(settled).toHaveBeenCalledOnce();
+      expect(transport).toHaveBeenCalledTimes(mode === 'GET' ? 2 : 1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const cancel = vi.fn();
+      respond(new Response(new ReadableStream({ cancel })));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      if (mode === 'GET' || mode === 'POST') {
+        expect(events).toMatchObject([{
+          type: 'error', code: 'stream_observation_interrupted', retryable: mode === 'GET',
+          message: expect.stringContaining('waiting for response headers'),
+        }]);
+      } else {
+        expect(events).toEqual([]);
+      }
+    } finally {
+      client.close();
+      respond(new Response(null));
+      await pending;
+    }
+  },
+);
+
 test('a stalled HTTP error body retains the status and does not retry a rejection', async () => {
   vi.useFakeTimers();
   const transport = vi.fn(async (_url: string, { signal }: RequestInit) =>

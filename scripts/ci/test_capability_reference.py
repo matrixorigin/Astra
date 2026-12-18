@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 
 from scripts.ci.validate_repository import (
+    CORE_CAPABILITIES,
     capability_reference_errors,
     markdown_link_errors,
 )
@@ -19,35 +20,32 @@ class CapabilityReferenceTests(unittest.TestCase):
         self.assertEqual(markdown_link_errors(REFERENCE, text), [])
 
     def test_mutations_fail_the_shared_validator(self):
-        text = REFERENCE.read_text()
-        first = next(
-            line for line in text.splitlines() if line.startswith("| Agent chat |")
+        # Use stable test data so editing a link label cannot silently undo a mutation.
+        header = (
+            "| Capability | Status | Profiles | Default / flags | Dependencies | Implementation |"
+            " Verification lane | Run evidence | Limits / tracking | Compatibility |\n"
+            + "| --- " * 10 + "|"
         )
+        rows = [
+            f"| {name} | Beta | CLI | On | None | [Code](code.rs) | [Test](test.rs) | Pending | None | 1.x |"
+            for name in sorted(CORE_CAPABILITIES)
+        ]
+        baseline = "\n".join([header, *rows])
+        self.assertEqual(capability_reference_errors(baseline), [])
         cases = {
-            "missing row": text.replace(first + "\n", ""),
-            "duplicate row": text + "\n" + first,
-            "wrong status": text.replace("| Beta |", "| Stable |", 1),
-            "wrong profile": text.replace(
-                "| CLI, Server, Web |", "| Ambient host |", 1
-            ),
-            "missing dependency": text.replace(
-                "| MatrixOne, admitted model; Web build for Web |", "|  |", 1
-            ),
-            "missing source": text.replace(
-                "[Shared loop](../../crates/runtime/src/turn/agentic_loop/mod.rs)",
-                "unverified",
-            ),
-            "untracked broken claim": text.replace("| Beta |", "| Known-broken |", 1),
-            "wrong shape": text.replace("| Run evidence |", "| Results |", 1),
+            "missing core row": "\n".join([header, *rows[1:]]),
+            "duplicate row": baseline + "\n" + rows[0],
+            "unsupported status": baseline.replace("| Beta |", "| Stable |", 1),
+            "unsupported profile": baseline.replace("| CLI |", "| Ambient host |", 1),
+            "empty field": baseline.replace("| None |", "|  |", 1),
+            "missing local source": baseline.replace("[Code](code.rs)", "unverified", 1),
+            "missing defect issue": baseline.replace("| Beta |", "| Known-broken |", 1),
+            "invalid table header": baseline.replace("Run evidence", "Results", 1),
         }
-        for name, mutated in cases.items():
-            with self.subTest(name=name):
-                self.assertTrue(capability_reference_errors(mutated), name)
-        broken = text.replace(
-            "../../crates/runtime/src/turn/agentic_loop/mod.rs",
-            "../../missing-implementation.rs",
-        )
-        self.assertTrue(markdown_link_errors(REFERENCE, broken))
+        for reason, mutated in cases.items():
+            with self.subTest(reason=reason):
+                self.assertIn(reason, "\n".join(capability_reference_errors(mutated)))
+        self.assertTrue(markdown_link_errors(REFERENCE, "[Broken](missing-implementation.rs)"))
 
 
 if __name__ == "__main__":
