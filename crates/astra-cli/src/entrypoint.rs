@@ -282,14 +282,15 @@ async fn run_async() -> i32 {
         api = api.with_bearer_provider(binding);
     }
 
-    let danger_full_access =
-        match cli.resolve_danger_opt_in(cli::config_manager::read_danger_opt_in) {
-            Ok(enabled) => enabled,
-            Err(error) => {
-                eprintln!("Error: {error}");
-                return 2;
-            }
-        };
+    let permission_mode = match cli
+        .resolve_launch_permission_mode(cli::config_manager::read_config_permission_mode)
+    {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return 2;
+        }
+    };
     let Cli {
         api_url: _,
         profile,
@@ -349,7 +350,7 @@ async fn run_async() -> i32 {
             return 1;
         }
     };
-    cli_context.danger_full_access = danger_full_access;
+    cli_context.permission_mode = permission_mode;
     // Preserve the historical process-wide signal for call sites that still
     // construct SessionState directly instead of going through CliContext.
     if auto_approve {
@@ -877,26 +878,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "invalid permission mode in CliContext")]
-    fn session_state_invalid_permission_mode_does_not_fallback_to_prompt() {
-        let context = cli::cli_config::cli_context::CliContext::from_launch_options(
-            false,
-            &[],
-            &[],
-            &[],
-            false,
-            None,
-            None,
-        )
-        .expect("cli context")
-        .with_permission_mode(Some("bogus".into()));
-
-        let _ = initialize_session_state(None, None, &context);
+    fn invalid_permission_mode_is_rejected_before_session_initialization() {
+        assert!(Cli::try_parse_from(["astra", "chat", "--permission-mode", "bogus"]).is_err());
     }
 
     #[test]
     fn session_state_cli_context_permission_mode_overrides_auto_approve() {
-        let context = cli::cli_config::cli_context::CliContext::from_launch_options(
+        let mut context = cli::cli_config::cli_context::CliContext::from_launch_options(
             false,
             &[],
             &[],
@@ -905,8 +893,8 @@ mod tests {
             None,
             None,
         )
-        .expect("cli context")
-        .with_permission_mode(Some("plan".into()));
+        .expect("cli context");
+        context.permission_mode = Some(permission_manager::PermissionMode::Plan);
 
         let state = initialize_session_state(None, None, &context);
 

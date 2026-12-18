@@ -140,6 +140,59 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permissions_reports_user_mode_and_bad_settings_can_be_repaired() {
+    let mock = start_mock().await;
+    let home = isolated_home();
+    let settings = home.path().join(".astra/settings.json");
+    let run = |args: &[&str]| {
+        let mut cmd = fixture_command(&mock, &home);
+        cmd.args(args).stdin(Stdio::null());
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for (mode, label) in [
+        ("danger_full_access", "Danger"),
+        ("deny", "Deny"),
+        ("plan", "Read-only"),
+    ] {
+        assert!(
+            run(&["config", "set", "permission_mode", mode])
+                .await
+                .status
+                .success()
+        );
+        let output = run(&["permissions"]).await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.contains(&format!("Permission mode: {label}")),
+            "{stderr}"
+        );
+    }
+
+    let previous = std::fs::read(&settings).unwrap();
+    let rejected = run(&["config", "set", "permission_mode", "typo"]).await;
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read(&settings).unwrap(), previous);
+    for invalid in [json!("typo"), json!(true), Value::Null] {
+        std::fs::write(&settings, json!({"permission_mode":invalid}).to_string()).unwrap();
+        let output = run(&["chat", "-m", "hello"]).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("permission_mode"));
+    }
+    assert!(
+        run(&["config", "set", "permission_mode", "auto"])
+            .await
+            .status
+            .success()
+    );
+    assert!(mock.received_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_danger_setting_yields_to_explicit_cli_mode() {
     use astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY as MODE;
 

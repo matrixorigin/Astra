@@ -17,6 +17,7 @@
 //!
 //! See repository `README.md` for `RUST_LOG` / `ASTRA_LOG_FORMAT`.
 
+use crate::cli::permission_manager::PermissionMode;
 use astra_core::DEFAULT_API_PORT;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -303,27 +304,37 @@ impl Cli {
 
     /// Explicit permission options take precedence over the user setting.
     /// The danger flag conflicts with an explicit mode (validated separately).
-    pub(crate) fn resolve_danger_opt_in(
+    pub(crate) fn resolve_launch_permission_mode(
         &self,
-        user_opt_in: impl FnOnce() -> Result<bool, String>,
-    ) -> Result<bool, String> {
+        user_mode: impl FnOnce() -> Result<Option<PermissionMode>, String>,
+    ) -> Result<Option<PermissionMode>, String> {
         if self.dangerously_bypass_approvals_and_sandbox {
-            return Ok(true);
+            return Ok(Some(PermissionMode::DangerFullAccess));
+        }
+        if let Some(Command::Chat(args)) = &self.command {
+            if let Some(mode) = &args.permission_mode {
+                return mode.parse().map(Some);
+            }
+            if args.auto_approve {
+                return Ok(Some(PermissionMode::Auto));
+            }
         }
         if self.yes {
-            return Ok(false);
+            // Preserve the surface-specific semantics of --yes.
+            return Ok(None);
         }
         match self.command.as_ref() {
-            Some(Command::Chat(args)) if args.auto_approve || args.permission_mode.is_some() => {
-                Ok(false)
-            }
-            None | Some(Command::Interactive | Command::Chat(_) | Command::Message(_)) => {
-                user_opt_in()
-            }
+            None
+            | Some(
+                Command::Interactive
+                | Command::Chat(_)
+                | Command::Message(_)
+                | Command::Permissions(_),
+            ) => user_mode(),
             Some(Command::Serve(args)) if matches!(args.mode, Some(ServeMode::Stdio)) => {
-                user_opt_in()
+                user_mode()
             }
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 
@@ -1624,21 +1635,27 @@ mod tests {
     }
 
     #[test]
-    fn danger_user_setting_respects_explicit_cli_choices() {
+    fn user_permission_mode_respects_explicit_cli_choices() {
+        use super::PermissionMode::{Auto, DangerFullAccess, Deny};
         for (argv, expected) in [
-            (vec!["astra"], true),
-            (vec!["astra", "chat"], true),
-            (vec!["astra", "--print", "hello"], true),
-            (vec!["astra", "serve", "stdio"], true),
-            (vec!["astra", "serve"], false),
-            (vec!["astra", "--yes", "serve", "stdio"], false),
-            (vec!["astra", "--yes", "hello"], false),
-            (vec!["astra", "chat", "--auto-approve"], false),
-            (vec!["astra", "chat", "--permission-mode", "deny"], false),
+            (vec!["astra"], Some(DangerFullAccess)),
+            (vec!["astra", "permissions"], Some(DangerFullAccess)),
+            (vec!["astra", "chat"], Some(DangerFullAccess)),
+            (vec!["astra", "--print", "hello"], Some(DangerFullAccess)),
+            (vec!["astra", "serve", "stdio"], Some(DangerFullAccess)),
+            (vec!["astra", "serve"], None),
+            (vec!["astra", "--yes", "serve", "stdio"], None),
+            (vec!["astra", "--yes", "hello"], None),
+            (vec!["astra", "chat", "--auto-approve"], Some(Auto)),
+            (
+                vec!["astra", "chat", "--permission-mode", "deny"],
+                Some(Deny),
+            ),
         ] {
             let cli = Cli::try_parse_from(&argv).unwrap();
             assert_eq!(
-                cli.resolve_danger_opt_in(|| Ok(true)).unwrap(),
+                cli.resolve_launch_permission_mode(|| Ok(Some(DangerFullAccess)))
+                    .unwrap(),
                 expected,
                 "{argv:?}"
             );
@@ -1650,7 +1667,11 @@ mod tests {
             "stdio",
         ])
         .unwrap();
-        assert!(cli.resolve_danger_opt_in(|| Ok(false)).unwrap());
+        assert_eq!(
+            cli.resolve_launch_permission_mode(|| Ok(Some(Deny)))
+                .unwrap(),
+            Some(DangerFullAccess)
+        );
     }
 
     #[test]

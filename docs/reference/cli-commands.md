@@ -98,9 +98,12 @@ local OS account. Both steps are required.
 2. Include `"permissionMode": "danger_full_access"` in the parameters of
    each `turn/start` that needs this access.
 
-Without local authorization, or when the worker uses `--yes`, the request
-fails before turn admission. Omitting `permissionMode` selects `auto` even
-after a Danger turn. Other modes retain their usual restrictions.
+Without local authorization, or when the worker uses `--yes`, a Danger request
+fails before turn admission. If a turn omits `permissionMode`, the worker uses
+the ordinary user default, falling back to `auto` when there is no setting or
+the local selection is Danger. Each turn is independent. An explicit ordinary
+turn mode overrides the configured default. Workers started with `--yes` retain
+their existing `auto` behavior.
 
 ### Send guidance while a turn is running
 
@@ -512,27 +515,40 @@ denials. The danger flag cannot be combined with an explicit
 resuming a session. Remove one option so the requested permission mode is
 unambiguous.
 
-To opt in across launches, set the following key in the user settings file
-`~/.astra/settings.json` (or `settings.json` in an absolute
-`ASTRA_LOCAL_STATE_ROOT`). **This grants unrestricted local execution to
-ordinary chat, interactive and print sessions started with that user state.**
-Use a dedicated state root for a gateway that needs separate permissions.
+Set a default in `~/.astra/settings.json` or in `settings.json` under an
+absolute `ASTRA_LOCAL_STATE_ROOT`. The `permission_mode` key accepts `auto`,
+`bypass`, `plan`, `accept_edits`, `prompt`, `deny` and `danger_full_access`.
+Use `astra permissions` to inspect the effective interactive default.
+
+```bash
+astra config set permission_mode deny
+astra permissions
+```
+
+Explicit CLI permission options take precedence over the user setting. The
+user setting takes precedence over the saved session mode. With no selection,
+the existing defaults for each command apply. Invalid values fail before
+session startup. Use `astra config set permission_mode prompt` to repair an
+invalid value, or remove the key to restore the original defaults.
+
+**Review existing settings before upgrading.** A value saved by an older CLI
+takes effect at the next launch. This example grants local chat and interactive
+sessions unrestricted execution under the current OS account.
 
 ```json
 {"permission_mode": "danger_full_access"}
 ```
 
-You can also run `astra config set permission_mode danger_full_access`.
-Remove the key to revoke this grant for future processes. Only the exact
-string above enables Danger. Project files and runtime `--settings` overlays
-cannot grant it. Explicit `--yes`, `chat --auto-approve` or
-`chat --permission-mode` suppress the configured opt-in for that invocation.
-The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) additionally
-requires an explicit request on every turn.
+Use a dedicated state root for a gateway that needs separate permissions.
+The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) also
+requires an explicit Danger request on every turn. Restart existing workers
+after changing the setting. Print mode (`--print`) remains text-only with
+tools disabled in every permission mode.
 
-A saved session alone cannot authorize Danger. Resuming a saved Danger session
-without either startup opt-in restores it as `Auto`. Child agents retain their
-own permission ceilings for both approval and sandbox checks.
+Project files, runtime `--settings` overlays and saved sessions cannot grant
+Danger. A saved Danger session resumes as `Auto` when no launch mode is
+selected. Child agents retain their own permission ceilings for both approval
+and sandbox checks.
 
 Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
 In the workbench, press `Alt+S` with the cursor in the composer or enter

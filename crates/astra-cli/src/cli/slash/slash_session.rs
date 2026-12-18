@@ -867,12 +867,18 @@ fn persist_resumed_workspace_metadata(
 
 fn parse_restored_permission_mode(
     restored: &RestoredSession,
-    renewed_danger_full_access_opt_in: bool,
+    launch_mode: Option<PermissionMode>,
 ) -> Result<Option<PermissionMode>, String> {
     restored
         .permission_mode
         .as_deref()
-        .map(|mode| PermissionMode::from_persisted_str(mode, renewed_danger_full_access_opt_in))
+        .map(|mode| {
+            let saved = PermissionMode::from_persisted_str(
+                mode,
+                launch_mode == Some(PermissionMode::DangerFullAccess),
+            )?;
+            Ok::<_, String>(launch_mode.unwrap_or(saved))
+        })
         .transpose()
         .map_err(|error| {
             format!(
@@ -1215,7 +1221,7 @@ async fn apply_restored_session(
         restored.permission_mode = None;
     }
     let restored_permission_mode =
-        parse_restored_permission_mode(&restored, state.cli_context.danger_full_access)?;
+        parse_restored_permission_mode(&restored, state.cli_context.permission_mode)?;
     let restored_resume_messages = if use_typed_continuation {
         typed_continuation
             .as_ref()
@@ -2136,12 +2142,21 @@ mod resume_tests {
             ..Default::default()
         };
         assert_eq!(
-            super::parse_restored_permission_mode(&restored, false).unwrap(),
+            super::parse_restored_permission_mode(&restored, None).unwrap(),
             Some(PermissionMode::Auto)
         );
         assert_eq!(
-            super::parse_restored_permission_mode(&restored, true).unwrap(),
+            super::parse_restored_permission_mode(
+                &restored,
+                Some(PermissionMode::DangerFullAccess)
+            )
+            .unwrap(),
             Some(PermissionMode::DangerFullAccess)
+        );
+
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, Some(PermissionMode::Deny)).unwrap(),
+            Some(PermissionMode::Deny)
         );
 
         let restored = RestoredSession {
@@ -2149,7 +2164,7 @@ mod resume_tests {
             ..restored
         };
         assert_eq!(
-            super::parse_restored_permission_mode(&restored, false).unwrap(),
+            super::parse_restored_permission_mode(&restored, None).unwrap(),
             Some(PermissionMode::Plan)
         );
     }

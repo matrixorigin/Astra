@@ -2,6 +2,7 @@
 //!
 //! Extracted from `command_router.rs` as part of the god-module refactor (P0-2).
 
+use super::permission_manager::PermissionMode;
 use super::theme;
 use crate::cli::cli_config::cli_args::{ConfigCmd, ConfigVersionCmd};
 use crate::cli::cli_config::cli_utils::{
@@ -40,15 +41,29 @@ fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String>
     read_settings_from(None)
 }
 
-/// Only the operator's settings may grant startup authority. Never read
-/// project settings, runtime overlays or the relative no-home fallback.
-pub(crate) fn read_danger_opt_in() -> Result<bool, String> {
+// The generic mode parser deliberately excludes Danger. Only an exact
+// selection in the user settings can authorize it without the launch flag.
+fn parse_user_permission_mode(value: &str) -> Result<PermissionMode, String> {
+    match value {
+        "danger_full_access" => Ok(PermissionMode::DangerFullAccess),
+        _ => value.parse().map_err(|_| {
+            "invalid permission_mode in user settings: expected auto, bypass, plan, accept_edits, prompt, deny, or danger_full_access".to_owned()
+        }),
+    }
+}
+
+/// Never use project settings, runtime overlays or the relative no-home fallback.
+pub(crate) fn read_config_permission_mode() -> Result<Option<PermissionMode>, String> {
     let path = settings_path(None)?;
     if !path.is_absolute() {
-        return Ok(false);
+        return Ok(None);
     }
     let settings = read_settings_from(Some(&path))?;
-    Ok(settings.get("permission_mode").and_then(|v| v.as_str()) == Some("danger_full_access"))
+    match settings.get("permission_mode") {
+        None => Ok(None),
+        Some(serde_json::Value::String(mode)) => parse_user_permission_mode(mode).map(Some),
+        Some(_) => Err("permission_mode in user settings must be a string".into()),
+    }
 }
 
 /// Read `default_model` from settings.json, if set.
@@ -216,7 +231,7 @@ pub(crate) const KNOWN_SETTINGS: &[(&str, &str)] = &[
     ("theme", "Color theme (auto/dark/light)"),
     (
         "permission_mode",
-        "Default permission mode (auto/plan/accept_edits/prompt/deny). danger_full_access disables approvals and executor sandboxing",
+        "Default permission mode (auto/bypass/plan/accept_edits/prompt/deny/danger_full_access). Danger disables approvals and executor sandboxing",
     ),
 ];
 
@@ -615,6 +630,9 @@ fn config_set(key: &str, value: &str) -> Result<(), String> {
         v => serde_json::Value::String(v.to_string()),
     };
 
+    if key == "permission_mode" {
+        parse_user_permission_mode(value)?;
+    }
     settings.insert(key.to_string(), json_value);
     write_settings(&settings)?;
     stdout_println!("  {} Set '{}' = {}", theme::icon_ok(), key.magenta(), value);
@@ -625,6 +643,31 @@ fn config_set(key: &str, value: &str) -> Result<(), String> {
 mod config_cli_tests {
     use super::{KNOWN_SETTINGS, read_config_api_url_from};
     use crate::cli::arg_render::apply_system_prompt;
+
+    #[test]
+    fn user_permission_mode_accepts_only_canonical_values() {
+        use super::{PermissionMode, parse_user_permission_mode};
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Prompt,
+            PermissionMode::Deny,
+            PermissionMode::DangerFullAccess,
+        ] {
+            assert_eq!(parse_user_permission_mode(&mode.to_string()).unwrap(), mode);
+        }
+        for invalid in [
+            "",
+            "ask",
+            "danger-full-access",
+            " danger_full_access",
+            "true",
+        ] {
+            assert!(parse_user_permission_mode(invalid).is_err());
+        }
+    }
 
     #[test]
     fn read_settings_missing_file_returns_empty() {

@@ -1079,8 +1079,9 @@ fn effective_one_shot_permission_mode(
     explicit_auto: bool,
     restored_mode: Option<&str>,
     fallback_auto: bool,
-    danger_full_access: bool,
+    launch_mode: Option<PermissionMode>,
 ) -> Result<PermissionMode, String> {
+    let danger_full_access = launch_mode == Some(PermissionMode::DangerFullAccess);
     Cli::validate_permission_mode_combination(danger_full_access, explicit_mode)?;
     if danger_full_access {
         return Ok(PermissionMode::DangerFullAccess);
@@ -1092,6 +1093,9 @@ fn effective_one_shot_permission_mode(
     }
     if explicit_auto {
         return Ok(PermissionMode::Auto);
+    }
+    if let Some(mode) = launch_mode {
+        return Ok(mode);
     }
     if let Some(mode) = restored_mode.filter(|mode| !mode.trim().is_empty()) {
         return PermissionMode::from_persisted_str(mode, false).map_err(|error| {
@@ -1117,7 +1121,7 @@ mod one_shot_permission_mode_tests {
                 false,
                 Some("danger_full_access"),
                 false,
-                false,
+                None,
             )
             .unwrap(),
             PermissionMode::Auto
@@ -1128,13 +1132,13 @@ mod one_shot_permission_mode_tests {
                 false,
                 Some("danger_full_access"),
                 false,
-                true,
+                Some(PermissionMode::DangerFullAccess),
             )
             .unwrap(),
             PermissionMode::DangerFullAccess
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, Some("plan"), false, false).unwrap(),
+            effective_one_shot_permission_mode(None, false, Some("plan"), false, None).unwrap(),
             PermissionMode::Plan
         );
         assert_eq!(
@@ -1143,7 +1147,7 @@ mod one_shot_permission_mode_tests {
                 false,
                 Some("danger_full_access"),
                 false,
-                false,
+                None,
             )
             .unwrap(),
             PermissionMode::Bypass
@@ -2095,7 +2099,7 @@ async fn execute_cli_command_impl(
                         global_model.as_deref(),
                         system_prompt.as_deref(),
                         auto_approve,
-                        cli_context.danger_full_access,
+                        cli_context.permission_mode,
                     )
                     .await?;
                 }
@@ -2145,7 +2149,7 @@ async fn execute_cli_command_impl(
                 auto_approve,
                 session_routing.restored_permission_mode(),
                 false,
-                cli_context.danger_full_access,
+                cli_context.permission_mode,
             )?;
             let (mut continuation_messages, deferred_tool_activations) =
                 session_routing.continuation_turn_inputs()?;
@@ -2155,7 +2159,7 @@ async fn execute_cli_command_impl(
                 &std::env::current_dir().unwrap_or_default(),
                 &crate::cli::permission_manager::PermissionLoadPolicy::HeadlessSafe,
             );
-            pm.set_danger_full_access_opt_in(cli_context.danger_full_access);
+            pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
 
             let auth_owner = crate::cli::session::session_runtime::capture_admitted_auth_owner(
                 api,
@@ -2652,9 +2656,7 @@ async fn execute_cli_command_impl(
             } else {
                 // No message → start interactive TUI with optional pre-set session/model
                 let model = args.model.as_deref().or(global_model.as_deref());
-                let mut interactive_context = cli_context
-                    .clone()
-                    .with_permission_mode(args.permission_mode.clone());
+                let mut interactive_context = cli_context.clone();
                 let resume_session_id = args
                     .session_id
                     .clone()
@@ -2765,7 +2767,7 @@ async fn execute_cli_command_impl(
                 args.auto_approve || auto_approve,
                 session_routing.restored_permission_mode(),
                 false,
-                cli_context.danger_full_access,
+                cli_context.permission_mode,
             )?;
             let (mut continuation_messages, deferred_tool_activations) =
                 if created_session_for_native {
@@ -2786,7 +2788,7 @@ async fn execute_cli_command_impl(
                     &crate::cli::permission_manager::PermissionLoadPolicy::HeadlessSafe,
                 )
             };
-            pm.set_danger_full_access_opt_in(cli_context.danger_full_access);
+            pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
             // One-shot chat owns shell tasks for this turn only. The same
             // registry is shared by every tool callback until shutdown.
             let mut background_tasks =
@@ -4844,7 +4846,7 @@ pub(crate) async fn run_print_mode(
         false,
         session_routing.restored_permission_mode(),
         true,
-        cli_context.danger_full_access,
+        cli_context.permission_mode,
     )?;
     let (mut continuation_messages, deferred_tool_activations) =
         session_routing.continuation_turn_inputs()?;
@@ -4861,7 +4863,7 @@ pub(crate) async fn run_print_mode(
         &std::env::current_dir().unwrap_or_default(),
         &crate::cli::permission_manager::PermissionLoadPolicy::HeadlessSafe,
     );
-    pm.set_danger_full_access_opt_in(cli_context.danger_full_access);
+    pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
     // Surface load_errors as exit-1: a corrupt project permissions.json
     // in CI must not silently fall back to "no rules" (issue #326 P0
     // task #12 / scenario #34).
@@ -7569,6 +7571,21 @@ mod one_shot_effective_settings_tests {
     }
 
     #[test]
+    fn configured_permission_mode_precedes_saved_mode_and_fallback() {
+        assert_eq!(
+            effective_one_shot_permission_mode(
+                None,
+                false,
+                Some("bypass"),
+                true,
+                Some(PermissionMode::Deny)
+            )
+            .unwrap(),
+            PermissionMode::Deny
+        );
+    }
+
+    #[test]
     fn effective_one_shot_permission_mode_prefers_explicit_then_auto_then_restored() {
         assert_eq!(
             effective_one_shot_permission_mode(
@@ -7576,27 +7593,27 @@ mod one_shot_effective_settings_tests {
                 true,
                 Some("accept_edits"),
                 false,
-                false,
+                None,
             )
             .unwrap(),
             PermissionMode::Plan
         );
         assert_eq!(
-            effective_one_shot_permission_mode(Some("bypass"), false, Some("plan"), false, false,)
+            effective_one_shot_permission_mode(Some("bypass"), false, Some("plan"), false, None,)
                 .unwrap(),
             PermissionMode::Bypass
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, true, Some("plan"), false, false).unwrap(),
+            effective_one_shot_permission_mode(None, true, Some("plan"), false, None).unwrap(),
             PermissionMode::Auto
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, Some("accept_edits"), false, false,)
+            effective_one_shot_permission_mode(None, false, Some("accept_edits"), false, None,)
                 .unwrap(),
             PermissionMode::AcceptEdits
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, None, true, false).unwrap(),
+            effective_one_shot_permission_mode(None, false, None, true, None).unwrap(),
             PermissionMode::Auto
         );
     }
@@ -7604,7 +7621,14 @@ mod one_shot_effective_settings_tests {
     #[test]
     fn danger_opt_in_applies_to_one_shot_and_gates_persisted_danger() {
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, None, false, true).unwrap(),
+            effective_one_shot_permission_mode(
+                None,
+                false,
+                None,
+                false,
+                Some(PermissionMode::DangerFullAccess)
+            )
+            .unwrap(),
             PermissionMode::DangerFullAccess
         );
         let error = effective_one_shot_permission_mode(
@@ -7612,7 +7636,7 @@ mod one_shot_effective_settings_tests {
             false,
             Some("danger_full_access"),
             false,
-            true,
+            Some(PermissionMode::DangerFullAccess),
         )
         .expect_err("an explicit restricted mode must not be overwritten by danger full access");
         assert!(error.contains("--permission-mode"));
@@ -7622,7 +7646,7 @@ mod one_shot_effective_settings_tests {
                 false,
                 Some("danger_full_access"),
                 false,
-                true,
+                Some(PermissionMode::DangerFullAccess),
             )
             .unwrap(),
             PermissionMode::DangerFullAccess
@@ -7633,7 +7657,7 @@ mod one_shot_effective_settings_tests {
                 false,
                 Some("danger_full_access"),
                 false,
-                false,
+                None,
             )
             .unwrap(),
             PermissionMode::Auto
@@ -7644,7 +7668,7 @@ mod one_shot_effective_settings_tests {
                 false,
                 None,
                 false,
-                false,
+                None,
             )
             .is_err()
         );
