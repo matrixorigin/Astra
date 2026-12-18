@@ -184,6 +184,54 @@ describe('AstraWebSocket', () => {
     expect(JSON.parse(raw.sent[2])).toEqual({ type: 'resume_run', run_id: 'r1' });
   });
 
+  test.each([
+    ['cancelRun', 'cancel_run'],
+    ['pauseRun', 'pause_run'],
+    ['resumeRun', 'resume_run'],
+  ] as const)('%s uses the attached run only when the target is omitted', async (method, type) => {
+    const ws = new AstraWebSocket({ url: 'ws://localhost/ws', token: 'test-token' });
+    await ws.connect();
+    const raw = (ws as any).ws as MockWebSocket;
+    raw._receive({ type: 'run_started', run_id: 'current' });
+    ws[method]();
+    ws[method]('other');
+    expect(raw.sent.slice(1).map(frame => JSON.parse(frame))).toEqual([
+      { type, run_id: 'current' },
+      { type, run_id: 'other' },
+    ]);
+    expect(() => ws[method]('')).toThrow('runId is required');
+    raw._receive({ type: 'run_cancelled', run_id: 'current' });
+    expect(ws.runId).toBeNull();
+    expect(() => ws[method]()).toThrow('runId is required');
+    expect(raw.sent).toHaveLength(3);
+    ws.close();
+  });
+
+  test('cancelling another run preserves the attached run and its replay cursor', async () => {
+    const ws = new AstraWebSocket({
+      url: 'ws://localhost/ws', token: 'test-token', reconnectDelayMs: 1,
+    });
+    const cancelled = vi.fn();
+    ws.on('run_cancelled', cancelled);
+    await ws.connect();
+    const first = (ws as any).ws as MockWebSocket;
+    const attached = ws.attachRun('current', 3);
+    first._receive({ type: 'session_info', session_id: 's1', run_id: 'current' });
+    await attached;
+    first._receive({ type: 'text_delta', index: 7, content: 'partial' });
+    ws.cancelRun('other');
+    first._receive({ type: 'run_cancelled', run_id: 'other' });
+    expect(cancelled).toHaveBeenCalledWith({ type: 'run_cancelled', run_id: 'other' });
+    expect(ws.runId).toBe('current');
+    first.close();
+    const next = await nextAttachedSocket(ws, first);
+    expect(JSON.parse(next.sent[1])).toEqual({
+      type: 'attach_run', run_id: 'current', last_index: 7,
+    });
+    next._receive({ type: 'session_info', session_id: 's1', run_id: 'current' });
+    ws.close();
+  });
+
   test('authenticates in the first frame without placing the token in the URL', async () => {
     const ws = new AstraWebSocket({ url: 'ws://localhost/ws', token: 'secret' });
     await ws.connect();
