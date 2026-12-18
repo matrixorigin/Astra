@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { getEdgeStatus, updateChatWorkspaceSelection } from "@/lib/api/chats";
 import { isNotFoundError } from "@/lib/api/errors";
 import type { ChatDetail, WorkspaceSelection } from "@/lib/api/types";
@@ -81,7 +81,7 @@ function storeWorkspaceSelectionState(
 
 export interface UseWorkspaceSelectionParams {
   detail: ChatDetail;
-  setDetail: (detail: ChatDetail) => void;
+  setDetail: Dispatch<SetStateAction<ChatDetail>>;
 }
 
 export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
@@ -102,33 +102,44 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
 
   const previousWorkspaceRef = useRef(workspaceSelectionState);
   const workspaceSelectionRequestRef = useRef(0);
+  const activeChatIdRef = useRef(detail.chat.id);
+  activeChatIdRef.current = detail.chat.id;
 
   const setWorkspaceSelection = useCallback(
     (selection: WorkspaceSelection | null) => {
+      const chatId = detail.chat.id;
       const previous = previousWorkspaceRef.current;
       const next = { selection, explicit: Boolean(selection) };
       const requestId = workspaceSelectionRequestRef.current + 1;
       workspaceSelectionRequestRef.current = requestId;
       previousWorkspaceRef.current = next;
       setWorkspaceSelectionState(next);
-      storeWorkspaceSelectionState(detail.chat.id, next);
-      void updateChatWorkspaceSelection(detail.chat.id, selection)
+      storeWorkspaceSelectionState(chatId, next);
+      void updateChatWorkspaceSelection(chatId, selection)
         .then((updated) => {
-          if (workspaceSelectionRequestRef.current !== requestId) {
+          if (workspaceSelectionRequestRef.current !== requestId ||
+              activeChatIdRef.current !== chatId || updated.chat.id !== chatId) {
             return;
           }
           const updatedState = workspaceSelectionStateFromDetail(updated);
-          setDetail(updated);
+          // The response acknowledges only workspace selection. Its chat,
+          // messages, and run snapshot can be older than local changes.
+          setDetail((current) => current.chat.id === chatId ? {
+            ...current,
+            workspaceSelection: updated.workspaceSelection,
+            workspaceSelectionExplicit: updated.workspaceSelectionExplicit,
+          } : current);
           setWorkspaceSelectionState(updatedState);
-          storeWorkspaceSelectionState(updated.chat.id, updatedState);
+          storeWorkspaceSelectionState(chatId, updatedState);
           previousWorkspaceRef.current = updatedState;
         })
         .catch((error) => {
-          if (workspaceSelectionRequestRef.current !== requestId) {
+          if (workspaceSelectionRequestRef.current !== requestId ||
+              activeChatIdRef.current !== chatId) {
             return;
           }
           setWorkspaceSelectionState(previous);
-          storeWorkspaceSelectionState(detail.chat.id, previous);
+          storeWorkspaceSelectionState(chatId, previous);
           previousWorkspaceRef.current = previous;
           addToast(
             `Environment was not updated. ${
