@@ -1316,8 +1316,21 @@ pub fn split_shell_control_segments_with_ops(command: &str) -> Option<Vec<(&str,
             // a following newline. It does not itself change command status.
             _ => ShellControlOp::Neutral,
         };
-        segments.push((&command[start..index], op));
+        let text = &command[start..index];
         start = index + width;
+        // A list operator still needs its right-hand command. Blank lines
+        // and comments here continue the list. After a complete command the
+        // same newline ends it, even when a trailing comment consumed its text.
+        if text.trim().is_empty()
+            && matches!(
+                segments.last(),
+                Some((_, ShellControlOp::And | ShellControlOp::Or))
+            )
+            && matches!(bytes[index], b'\n' | b'\r' | b'#')
+        {
+            continue;
+        }
+        segments.push((text, op));
     }
     segments.push((&command[start..], ShellControlOp::Neutral));
     Some(segments)
@@ -3433,6 +3446,11 @@ mod tests {
             ("echo '&'", false),
             ("cargo test 2>&1", false),
             ("cargo test && cargo fmt --check", false),
+            ("cargo fmt --check &&\n  cargo test", false),
+            ("build && # comment\n\n check", false),
+            ("build # comment\n check", true),
+            ("build ||\n check", true),
+            ("build &&\n check\n report", true),
             (r#"echo "$(cargo test)""#, true),
             ("printf '%s' `false`", true),
             (r#"bash -c 'echo "$(false)"'"#, true),
