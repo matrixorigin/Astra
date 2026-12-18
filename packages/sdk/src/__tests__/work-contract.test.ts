@@ -1508,6 +1508,94 @@ test("Work event reconciliation is contiguous, duplicate-safe, and fail-closed",
   ).toThrow("different reconcile cursor");
 });
 
+function pagedWorkEventResponse(
+  requested: number,
+  head: number,
+  retained: number,
+  sequences: number[],
+): WorkEventPageV1 {
+  const next = sequences.at(-1) ?? requested;
+  return {
+    schema_version: 1,
+    work_id: "work-1",
+    requested_after_event_seq: requested,
+    next_after_event_seq: next,
+    event_head: head,
+    retained_from_event_seq: retained,
+    coverage: requested < retained - 1 ? "expired" : "complete",
+    has_more: next < head,
+    events: sequences.map((event_seq) => ({
+      event_seq,
+      branch_id: "branch-1",
+      kind: "graph_replaced",
+      work_revision: null,
+      goal_revision: null,
+      branch_revision: null,
+      graph_revision: 1,
+      source_ref: `proposal-${event_seq}`,
+      created_at: "2026-08-01T01:02:03Z",
+    })),
+  };
+}
+
+test("overlapping Work polls apply only fresh events and do not regress on late replies", async () => {
+  const first = pagedWorkEventResponse(2, 4, 1, [3, 4]);
+  const overlap = pagedWorkEventResponse(2, 6, 1, [3, 4, 5]);
+  const final = pagedWorkEventResponse(5, 6, 1, [6]);
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(response(200, first))
+    .mockResolvedValueOnce(response(200, overlap))
+    .mockResolvedValueOnce(response(200, final));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const poll = (afterEventSeq: number) => client.listWorkEvents("work-1", { afterEventSeq });
+
+  const start = { work_id: "work-1", applied_through_event_seq: 2 };
+  const firstPage = await poll(2);
+  const firstResult = reconcileWorkEventPageV1(start, firstPage);
+  expect(firstResult).toMatchObject({ kind: "applied", at_head: true });
+
+  const overlapping = reconcileWorkEventPageV1(firstResult.cursor, await poll(2));
+  expect(overlapping).toEqual({
+    kind: "applied",
+    cursor: { work_id: "work-1", applied_through_event_seq: 5 },
+    events: overlap.events.slice(2),
+    at_head: false,
+  });
+
+  expect(reconcileWorkEventPageV1(overlapping.cursor, firstPage)).toEqual({
+    kind: "duplicate",
+    cursor: overlapping.cursor,
+    at_head: false,
+  });
+  expect(reconcileWorkEventPageV1(overlapping.cursor, await poll(5))).toEqual({
+    kind: "applied",
+    cursor: { work_id: "work-1", applied_through_event_seq: 6 },
+    events: final.events,
+    at_head: true,
+  });
+});
+
+test("an expired request only prevents resume when the consumer missed retained events", async () => {
+  const page = pagedWorkEventResponse(1, 6, 4, [4, 5, 6]);
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, page));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const decoded = await client.listWorkEvents("work-1", { afterEventSeq: 1 });
+  const stale = { work_id: "work-1", applied_through_event_seq: 2 };
+
+  expect(reconcileWorkEventPageV1(stale, decoded)).toEqual({
+    kind: "expired",
+    cursor: stale,
+    retained_from_event_seq: 4,
+    event_head: 6,
+  });
+  expect(reconcileWorkEventPageV1({ ...stale, applied_through_event_seq: 3 }, decoded)).toEqual({
+    kind: "applied",
+    cursor: { work_id: "work-1", applied_through_event_seq: 6 },
+    events: page.events,
+    at_head: true,
+  });
+});
+
 const taskGraphPage = {
   schema_version: 2,
   scope: "declared_work",
