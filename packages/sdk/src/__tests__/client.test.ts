@@ -1399,6 +1399,55 @@ describe("AstraClient — Skills", () => {
     ).toContain("/skills");
   });
 
+  test("listSkills follows the full seek cursor and normalizes later skills", async () => {
+    const first = { skill_id: "a@1", skill_name: "alpha", version: "1+local" };
+    const last = { skill_id: "b@2", skill_name: "beta", version: "2" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [first], next_cursor: first, total: 2, limit: 1,
+      })())
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [{ ...last, status: "published", description: "Second" }],
+        next_cursor: null, total: 2, limit: 1,
+      })());
+    globalThis.fetch = fetchMock;
+
+    expect(await createClient().listSkills()).toEqual([
+      { id: "a@1", name: "alpha", status: "1+local", description: "" },
+      { id: "b@2", name: "beta", status: "published", description: "Second" },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(Object.fromEntries(new URL(fetchMock.mock.calls[1][0]).searchParams)).toEqual({
+      after_skill_name: "alpha",
+      after_version: "1+local",
+      after_skill_id: "a@1",
+    });
+  });
+
+  test("listSkills rejects a cursor cycle even when JSON key order changes", async () => {
+    const a = { skill_name: "alpha", version: "1", skill_id: "a" };
+    const b = { skill_name: "beta", version: "1", skill_id: "b" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, { skills: [a], next_cursor: a })())
+      .mockResolvedValueOnce(mockFetch(200, { skills: [b], next_cursor: b })())
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [a], next_cursor: { skill_id: "a", version: "1", skill_name: "alpha" },
+      })());
+    globalThis.fetch = fetchMock;
+
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test("listSkills rejects an empty page with a continuation cursor", async () => {
+    globalThis.fetch = mockFetch(200, {
+      skills: [],
+      next_cursor: { skill_id: "a", skill_name: "alpha", version: "1" },
+    });
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
   test("listRuntimeSkills preserves pagination envelope", async () => {
     globalThis.fetch = mockFetch(200, {
       skills: [
