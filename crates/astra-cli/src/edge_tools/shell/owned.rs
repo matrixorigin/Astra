@@ -397,6 +397,23 @@ impl OwnedShellInvocation {
             outcome.output =
                 header + &astra_tools::shell_ops::bounded_shell_output(&outcome.output, budget);
         }
+        // Only the final representation knows how much room remains after
+        // stream diagnostics, terminal facts and the mandatory reader notice.
+        if streams_complete
+            && let Some(code) =
+                exit_semantics::observed_failure_code(outcome.tool_result_fields.as_ref())
+        {
+            let reserve = if needs_more_output {
+                self.renderer.reader_reserve()
+            } else {
+                0
+            };
+            exit_semantics::append_shell_exit_hint(
+                &mut outcome.output,
+                code,
+                inline_limit.saturating_sub(reserve),
+            );
+        }
         if self.retain_for_task
             && let Some(capture) = capture
         {

@@ -36,6 +36,13 @@ keeps these bounded facts alongside its own failure classification.
 These facts describe the observed response, not its cause; an HTTP 200 does not
 prove a streaming response completed. Arbitrary provider messages and response
 bodies are not part of this diagnostic contract.
+
+A verified provider policy decision carries the same reason into the
+interruption record and CLI journal. Review the request or contact the
+provider before retrying. The recovery block separately explains why
+automatic replay stopped. An unknown provider event retains generic
+guidance without inferring a policy decision from free text.
+
 If the event channel closes, or the owner's terminal publication grace expires,
 the SSE adapter emits an existing error frame with code
 `stream_observation_interrupted`, kind `stream_transport` and
@@ -86,6 +93,11 @@ false for a supported zero with complete coverage, and null when unknown.
 Numeric fields remain known observed subtotals; qualified usage and its coverage
 identify missing buckets or calls. This changes reporting, not provider prompts,
 cache keys, or cacheable prefixes.
+
+A cache miss with no established cause produces a single cache diagnostic
+with the reported token counts. Cache creation alone cannot establish a
+prompt change or an inaccurate input estimate. The trace retains the actual
+usage and context estimates for comparison.
 
 ## Status model
 

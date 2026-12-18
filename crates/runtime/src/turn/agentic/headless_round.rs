@@ -198,6 +198,34 @@ struct HeadlessPreparedRound<'a> {
     consumed_edge: Vec<bool>,
 }
 
+/// Admission may already have settled rejected calls. Preserve their slots and
+/// ACT result count when the same provider batch reaches the executor.
+pub(super) fn ensure_headless_tool_slots(recorder: &mut StepRecorder, calls: &[Value]) {
+    if !calls.is_empty()
+        && recorder.current_step().is_some_and(|step| {
+            let slots = &step.execution.cursor.slots;
+            slots.len() == calls.len()
+                && slots.iter().zip(calls).all(|(slot, call)| {
+                    call.get("id").and_then(Value::as_str) == Some(slot.call_id.as_str())
+                })
+        })
+    {
+        return;
+    }
+    let slots = (0..calls.len())
+        .map(|idx| {
+            let slot = resolve_headless_tool_slot(idx, calls);
+            ExecutionSlotSpec {
+                args_preview: make_args_preview(&slot.name, &slot.args),
+                tool_name: slot.name,
+                call_id: slot.id,
+                idempotency_key: None,
+            }
+        })
+        .collect();
+    recorder.begin_act_with_slots(slots);
+}
+
 async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
     permission_context: Option<&PermissionSyncHandle>,
     physical_tool_calls: &'a [Value],
@@ -257,24 +285,7 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
         tool_results.push(tr);
     }
 
-    let slot_specs = opening
-        .indices
-        .iter()
-        .map(|idx| {
-            let slot = resolve_headless_tool_slot(*idx, logical_tool_calls);
-            ExecutionSlotSpec {
-                args_preview: make_args_preview(&slot.name, &slot.args),
-                tool_name: slot.name,
-                call_id: slot.id,
-                idempotency_key: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    if slot_specs.is_empty() {
-        step_recorder.begin_act(opening.tool_count);
-    } else {
-        step_recorder.begin_act_with_slots(slot_specs);
-    }
+    ensure_headless_tool_slots(step_recorder, logical_tool_calls);
     let step_deadline =
         HeadlessStepDeadline::from_scheduling_timeout_ms(step_recorder.scheduling().timeout_ms);
 
@@ -1430,6 +1441,7 @@ mod tests {
         };
         let calls = skill_and_sibling_calls();
         let mut state = crate::turn::agentic_loop::host::tests::make_state();
+        state.step_recorder.begin_turn(0);
         state.skills.resolver = Some(std::sync::Arc::new(TestSkillResolver(size)));
         if client_owned {
             state
@@ -1494,7 +1506,7 @@ mod tests {
         let scope = format!("sha256:{}", "a".repeat(64));
 
         for size in [10, 600] {
-            let (prepared, _) = intercept_skill_round(size, Vec::new(), false).await;
+            let (prepared, state) = intercept_skill_round(size, Vec::new(), false).await;
             assert_eq!(prepared.physical_tool_calls.len(), 2);
             assert_eq!(prepared.pre_resolved_results.len(), 2);
             let calls = skill_and_sibling_calls();
@@ -1514,7 +1526,7 @@ mod tests {
             .continuation(&scope, "fixture-model");
             let mut messages = vec![json!({"role":"user","content":"use the skill"})];
             let mut tool_results = Vec::new();
-            let mut step = StepRecorder::new("user", "session", "skill-round");
+            let mut step = state.step_recorder;
             let opening = prepare_headless_tool_round(
                 None,
                 &prepared.physical_tool_calls,
@@ -1532,6 +1544,34 @@ mod tests {
             )
             .await;
             assert!(opening.pre_resolved_ids.contains("read-call"));
+            use astra_pipeline::step_protocol::{SlotState, StepEventType, StepResult};
+            let execution = &step.current_step().unwrap().execution;
+            assert_eq!(execution.cursor.slots[0].state, SlotState::Completed);
+            assert_eq!(execution.cursor.slots[1].state, SlotState::Skipped);
+            assert!(matches!(
+                execution.result,
+                Some(StepResult::Act {
+                    tool_results_count: 2,
+                    ..
+                })
+            ));
+            for (id, terminal) in [
+                ("skill-call", StepEventType::ToolCallCompleted),
+                ("read-call", StepEventType::ToolCallSkipped),
+            ] {
+                let events: Vec<_> = step
+                    .events()
+                    .iter()
+                    .filter(|event| {
+                        event
+                            .payload
+                            .as_ref()
+                            .is_some_and(|payload| payload["call_id"] == id)
+                    })
+                    .map(|event| &event.event_type)
+                    .collect();
+                assert_eq!(events, [&StepEventType::ToolCallStarted, &terminal]);
+            }
             assert!(messages.iter().any(|m| m["tool_call_id"] == "read-call"
                 && m["content"].as_str().unwrap().contains("Deferred")));
             let thinking = ThinkingConfig::ModelDefault;

@@ -9955,10 +9955,12 @@ mod workdir_tests {
             format!("touch started; r''m -rf -- '{}'", root.display()),
             "touch started; rm -r ../work # cleanup".into(),
             "touch started; cd .. && rm -r work".into(),
+            "touch started; git -C .. worktree remove --force work".into(),
+            "touch started; git -C \"$UNKNOWN_BASE\" worktree remove --force work".into(),
         ] {
             let result = execute_bash(&ctx, &serde_json::json!({"command":command})).await;
             assert!(
-                result.is_error && result.output.contains("active workspace"),
+                result.is_error && result.output.contains("Command not run"),
                 "{result:?}"
             );
             assert!(!root.join("started").exists());

@@ -21848,7 +21848,11 @@ impl SkillService for MockSkillService {
         Ok(SkillListRecord {
             skills: vec![SkillListItem {
                 skill_id: "remote-db@1.0.0".to_string(),
-                skill_name: "remote-db".to_string(),
+                skill_name: if self.endpoint.is_some() {
+                    "remote-review".into()
+                } else {
+                    "remote-db".into()
+                },
                 version: "1.0.0".to_string(),
                 description: Some("Remote DB skill".to_string()),
                 status: Some("active".to_string()),
@@ -21882,7 +21886,7 @@ impl SkillService for MockSkillService {
                 metadata: Some(json!({
                     "skill_type":"remote", "remote_url":self.endpoint,
                     "instructions":"Do not substitute these instructions for a POST.",
-                    "input_schema":{"type":"object","required":["task"]},
+                    "input_schema":{"type":"object","required":["task"],"properties":{"task":{"enum":["Check changes","Check output"]}}},
                     "output_schema":{"type":"object","required":["finding"]}
                 })),
             });
@@ -22082,30 +22086,49 @@ async fn cli_directory_references_require_an_authorized_server_lookup_on_use() {
     let app = axum::Router::new().route(
         "/review",
         axum::routing::post(move |Json(body): Json<Value>| async move {
+            let valid = body["task"] == "Check changes";
             sent.send(body).unwrap();
-            Json(json!({"result":"Incomplete review"}))
+            Json(if valid {
+                json!({"finding":"Reviewed"})
+            } else {
+                json!({"result":"Incomplete review"})
+            })
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let result = crate::turn::skill_tool::execute_skill_direct(
-        resolver.as_ref(),
-        None,
-        "remote-review",
-        "Check changes",
-        None,
-        &Default::default(),
-    )
-    .await;
-    server.abort();
-    assert_eq!(
-        received
-            .try_recv()
-            .expect("hosted endpoint must receive the task")["task"],
-        "Check changes"
-    );
-    assert!(!result.succeeded() && result.activation.is_none());
-    assert!(!result.verification.unwrap().all_required_passed);
     assert_eq!(service.list_calls.load(Ordering::SeqCst), 0);
+    let mut direct = crate::skills::UnifiedSkillRegistry::new();
+    direct.add_provider(Box::new(crate::skills::DatabaseSkillProvider::new(
+        service.clone(),
+        "test-user".into(),
+    )));
+    direct.discover_all().await.unwrap();
+    let direct = crate::skills::UnifiedSkillResolver::new(Arc::new(direct));
+    for path in [resolver.as_ref(), &direct] {
+        for (task, dispatched, ok) in [
+            ("Invalid", false, false),
+            ("Check changes", true, true),
+            ("Check output", true, false),
+        ] {
+            let result = crate::turn::skill_tool::execute_skill_direct(
+                path,
+                None,
+                "remote-review",
+                task,
+                None,
+                &Default::default(),
+            )
+            .await;
+            assert_eq!(result.succeeded(), ok, "{}", result.output);
+            assert_eq!(result.activation.is_some(), ok);
+            if dispatched {
+                assert_eq!(received.try_recv().unwrap()["task"], task);
+                assert_eq!(result.verification.unwrap().all_required_passed, ok);
+            }
+            assert!(received.try_recv().is_err());
+        }
+    }
+    server.abort();
 }
 
 #[tokio::test(flavor = "current_thread")]

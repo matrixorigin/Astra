@@ -445,7 +445,7 @@ pub(super) async fn consume_remote_turn(
                         },
                     ))
                 } else {
-                    astra_turn_core::interruption::interruption_from_error_kind(error.kind)
+                    astra_turn_core::interruption::interruption_from_error(error)
                 };
                 if let Some((kind, action)) = interruption {
                     let mut interruption = InterruptionRecord::new(
@@ -604,7 +604,9 @@ async fn consume_remote_turn_inner(
     // The local notification owner retains these facts across auth/session
     // retries. Durable guidance and its acknowledgements stay on the Server.
     if let Some(control) = state.run_control.as_ref() {
-        let content = control.runtime_notifications_for_request().join("\n\n");
+        let content = control
+            .runtime_notifications_for_request(&host.executor.background_tasks)
+            .join("\n\n");
         state.push_volatile(VolatileKind::RuntimeInputBoundary, content);
     }
     let mut turn = host.fetch_remote_turn(state).await?;

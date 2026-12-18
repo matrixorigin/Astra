@@ -252,6 +252,7 @@ pub async fn generate_compact_summary(
         client,
     )
     .await
+    .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -285,14 +286,14 @@ pub async fn generate_compact_summary(
 ///   projection contract and stable history-side instructions are excluded.
 /// - `client`: LLM client used to POST the request.
 ///
-/// Returns a complete-input summary or None. The caller keeps the source on
-/// rejection; retrying with omitted rounds cannot establish summary coverage.
+/// Return the complete-input summary or a safe, bounded reason for keeping
+/// the source. Never propagate provider messages into compaction notices.
 pub async fn generate_inline_summary(
     system_messages: &[Value],
     history: &[Value],
     history_projection: InlineSummaryHistoryProjection,
     client: &dyn SummaryLlmClient,
-) -> Option<String> {
+) -> Result<String, &'static str> {
     let runtime_frames_visible = matches!(
         history_projection,
         InlineSummaryHistoryProjection::AppendOnlyRuntimeAuthorityPrefix
@@ -309,10 +310,7 @@ pub async fn generate_inline_summary(
                     != Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext)
             })
         {
-            eprintln!(
-                "[inline_summary] refusing runtime-owned history without the append-only semantic contract"
-            );
-            return None;
+            return Err("Runtime history cannot be summarized safely.");
         }
     }
     let summaries = history
@@ -346,7 +344,7 @@ pub async fn generate_inline_summary(
         .map(std::borrow::Cow::Borrowed)
         .eq(normalized_source)
     {
-        return None;
+        return Err("Summary history is incomplete.");
     }
 
     // Keep historical evidence in assistant context while satisfying
@@ -374,28 +372,40 @@ pub async fn generate_inline_summary(
     }));
     record_summary_prompt_clone(&messages);
 
-    match client
+    let resp = client
         .summarize(
             astra_turn_types::InferencePurpose::RequiredCompaction,
             &messages,
         )
         .await
-    {
-        Ok(resp) if !resp.is_ptl_error => {
-            if resp.finish_reason.as_deref() == Some("length") {
-                return None;
+        .map_err(|error| match error.kind {
+            astra_core::ErrorKind::InvalidRequest => {
+                let details = error
+                    .details_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                match details.as_ref().and_then(|v| v["parameter"].as_str()) {
+                    Some("reasoning" | "reasoning.effort" | "reasoning_effort") => {
+                        "Summary reasoning setting rejected."
+                    }
+                    _ => "Invalid summary request.",
+                }
             }
-            // Only runtime-marked history may supply recovery references.
-            let mut summary = history_preview(&validated_structured_summary(&resp.text)?);
-            carry_history_links(&mut summary, history);
-            Some(summary)
-        }
-        Ok(_) => None,
-        Err(e) => {
-            eprintln!("[inline_summary] LLM error: {e}, giving up");
-            None
-        }
+            astra_core::ErrorKind::ContextWindow => "Summary input exceeded the context window.",
+            astra_core::ErrorKind::Network => "Summary service unreachable.",
+            _ => "Summary request failed.",
+        })?;
+    if resp.is_ptl_error {
+        return Err("Summary input exceeded the context window.");
     }
+    if resp.finish_reason.as_deref() == Some("length") {
+        return Err("Summary output truncated.");
+    }
+    // Only runtime-marked history may supply recovery references.
+    let validated = validated_structured_summary(&resp.text).ok_or("Invalid summary output.")?;
+    let mut summary = history_preview(&validated);
+    carry_history_links(&mut summary, history);
+    Ok(summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +624,7 @@ mod tests {
                     &client,
                 )
                 .await
+                .ok()
             } else {
                 generate_compact_summary(&history, &client).await
             };
@@ -821,7 +832,7 @@ mod tests {
                 &missing_policy_client,
             )
             .await
-            .is_none()
+            .is_err()
         );
         assert_eq!(missing_policy_client.call_count.load(Ordering::SeqCst), 0);
 
@@ -893,6 +904,7 @@ mod tests {
                     &client,
                 )
                 .await
+                .ok()
             } else {
                 generate_compact_summary(&history, &client).await
             };
@@ -942,6 +954,7 @@ mod tests {
                         &client,
                     )
                     .await
+                    .ok()
                 } else {
                     generate_compact_summary(&history, &client).await
                 };

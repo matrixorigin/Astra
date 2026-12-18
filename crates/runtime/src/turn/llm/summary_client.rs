@@ -1316,6 +1316,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_compaction_uses_admitted_effort_and_reports_rejection_without_replay() {
+        use astra_turn_core::cloud_summary::{
+            InlineSummaryHistoryProjection, generate_inline_summary,
+        };
+        use serde_json::json;
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let app = Router::new().route("/responses", post({
+            let calls = calls.clone();
+            move |axum::Json(body): axum::Json<Value>| {
+                let index = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(body["reasoning"]["effort"], "low");
+                    if index >= 2 {
+                        return Response::builder().status(400).header("content-type", "application/json")
+                            .body(Body::from(json!({"error":{"type":"invalid_request_error", "code":"unsupported_value", "param":"reasoning.effort", "message":"private diagnostic"}}).to_string())).unwrap();
+                    }
+                    let text = "### Primary Request\nInspect the report\n### Pending Tasks\nRead the report\n### Current Work\nLocate evidence\n### Current State\nReport found";
+                    let created = json!({"type":"response.created","response":{"id":"resp_fixture","output":[]}});
+                    let completed = json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]}});
+                    Response::builder().header("content-type", "text/event-stream")
+                        .body(Body::from(format!("data: {created}\n\ndata: {completed}\n\n"))).unwrap()
+                }
+            }
+        }));
+        let mut route =
+            route_with_capability(Some(astra_services::models::ThinkingCapability::Both));
+        route.base_url = spawn_summary_test_server(app).await;
+        route.response_scope = Some("scope".into());
+        route.inference_protocol =
+            Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        route.thinking_protocol =
+            Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+        route.supported_reasoning_efforts = Some(vec!["low".into(), "high".into()]);
+        let client = test_client(route, 512);
+        let history = [json!({"role":"user","content":"Inspect the report"})];
+        for index in 0..3 {
+            let result = generate_inline_summary(
+                &[],
+                &history,
+                InlineSummaryHistoryProjection::Semantic,
+                &client,
+            )
+            .await;
+            if index < 2 {
+                assert!(result.unwrap().contains("Read the report"));
+            } else {
+                assert_eq!(result.unwrap_err(), "Summary reasoning setting rejected.");
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn inline_compaction_sends_only_provider_visible_history() {
         use astra_turn_core::cloud_summary::{
             InlineSummaryHistoryProjection, generate_inline_summary,

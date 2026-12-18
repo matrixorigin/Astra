@@ -562,6 +562,7 @@ mod tests {
                 outcome_unknown: false,
             },
             &mut HeadlessOutputEnrichCtx {
+                can_suggest: &|_| true,
                 turn_guard: &mut turn_guard,
                 advisories: &mut advisories,
             },
@@ -714,6 +715,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let term = &mut self.ctx.term;
         let mut advisories = Vec::new();
         let mut enrich_ctx = HeadlessOutputEnrichCtx {
+            can_suggest: &|name| {
+                self.ctx.valid_tool_names.contains(name)
+                    && !self.ctx.restricted_tools.contains(name)
+            },
             turn_guard: self.ctx.turn_guard,
             advisories: &mut advisories,
         };
@@ -771,12 +776,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             && source_recovery_evidence
                 .as_ref()
                 .is_some_and(astra_core::ToolFailureEvidence::is_observed_command_exit)
-            && execution
-                .tool_result_fields
-                .as_ref()
-                .and_then(|fields| fields.get("exit_code"))
-                .and_then(Value::as_i64)
-                .is_some_and(|code| code > 0);
+            && astra_tools::exit_semantics::observed_failure_code(
+                execution.tool_result_fields.as_ref(),
+            )
+            .is_some();
 
         let dispatch = execution
             .pending_runtime_completion

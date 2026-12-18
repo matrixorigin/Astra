@@ -36,6 +36,7 @@ mod device;
 #[path = "responses.rs"]
 mod responses;
 pub(crate) use device::RunDeviceInference;
+pub(crate) use responses::project_responses_input;
 
 const INCOMPLETE_TOOL_CONTINUATION_MESSAGE: &str = "Some previous tool results could not be verified. Inspect the recorded calls and their effects before retrying, then start a new turn.";
 
@@ -24760,7 +24761,7 @@ mod tests {
                     &client
                 )
                 .await
-                .is_some()
+                .is_ok()
             );
             let request = client.recorded_requests().pop().unwrap();
             let body = build_provider_request_body(

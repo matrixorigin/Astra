@@ -5166,25 +5166,24 @@ fn background_task_notification(
     registry: &crate::edge_tools::background_tasks::BackgroundTaskRegistry,
     event: &crate::edge_tools::background_tasks::BgTaskEvent,
 ) -> Option<crate::cli::turn::local_run_control::RuntimeNotification> {
-    let mut content = crate::edge_tools::background_tasks::format_notification_xml(event);
-    if content.is_empty() {
+    use crate::edge_tools::background_tasks::BgTaskEvent;
+    let id = match event {
+        BgTaskEvent::Failed { id, .. }
+        | BgTaskEvent::Completed { id, .. }
+        | BgTaskEvent::Killed { id, .. } => id,
+        _ => return None,
+    };
+    // The TUI still renders the event even if task_output already delivered it.
+    if registry.terminal_acknowledged(id) {
         return None;
     }
-    let terminal_id = match event {
-        crate::edge_tools::background_tasks::BgTaskEvent::Failed { id, .. }
-        | crate::edge_tools::background_tasks::BgTaskEvent::Completed { id, .. }
-        | crate::edge_tools::background_tasks::BgTaskEvent::Killed { id, .. } => Some(id),
-        _ => None,
-    };
-    if let Some(execution) = terminal_id
-        .and_then(|id| registry.model_context(id))
-        .and_then(|context| {
-            context
-                .get("execution")
-                .and_then(serde_json::Value::as_object)
-                .cloned()
-        })
-    {
+    let mut content = crate::edge_tools::background_tasks::format_notification_xml(event);
+    if let Some(execution) = registry.model_context(id).and_then(|context| {
+        context
+            .get("execution")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+    }) {
         if astra_tools::execution_outcome::outcome_is_unknown(Some(&execution)) {
             content.push_str("\nExecution outcome is unknown and may have side effects; inspect state before retrying.");
         }
@@ -5196,19 +5195,13 @@ fn background_task_notification(
             content.push_str("\nProcess cleanup is unconfirmed.");
         }
     }
-    let complete_shell = match event {
-        crate::edge_tools::background_tasks::BgTaskEvent::Failed { id, .. }
-        | crate::edge_tools::background_tasks::BgTaskEvent::Completed { id, .. }
-            if registry.terminal_notification_is_complete(id) =>
-        {
-            Some(id.clone())
-        }
-        _ => None,
-    };
-    Some(crate::cli::turn::local_run_control::RuntimeNotification {
-        content,
-        complete_shell,
-    })
+    Some(
+        crate::cli::turn::local_run_control::RuntimeNotification::shell(
+            content,
+            id.clone(),
+            registry.terminal_notification_is_complete(id),
+        ),
+    )
 }
 
 /// Service tool-to-workbench background commands in every event-loop phase.
@@ -5239,7 +5232,21 @@ async fn refresh_background_task_surfaces(
     );
     let mut changed = false;
     if shared_due {
-        let xml = render_background_task_rows_xml(&rows);
+        // This cache is for active-run guidance, not the history panel.
+        // Retain whole fanout groups; never infer group state from child rows.
+        let guidance_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.kind != crate::tui::bottom_pane::background_task_view::BackgroundTaskKind::Shell
+                    || !row.status.is_terminal()
+            })
+            .cloned()
+            .collect();
+        let xml = if guidance_rows.is_empty() {
+            String::new()
+        } else {
+            render_background_task_rows_xml(&guidance_rows)
+        };
         let mut cache = list_cache.write().await;
         if *cache != xml {
             *cache = xml;
@@ -17160,14 +17167,17 @@ mod tests {
             .await
             .unwrap();
             let notification = super::background_task_notification(&registry, &event).unwrap();
-            assert_eq!(notification.complete_shell.is_some(), complete);
+            assert!(notification.needs_delivery(&registry));
             if unknown {
                 assert!(notification.content.contains("outcome is unknown"));
                 assert!(notification.content.contains("cleanup is unconfirmed"));
             }
             let control = LocalRunControl::shared();
             control.accept_runtime_notification(notification).unwrap();
-            assert_eq!(control.runtime_notifications_for_request().len(), 1);
+            assert_eq!(
+                control.runtime_notifications_for_request(&registry).len(),
+                1
+            );
             assert!(registry.get(&task.id).unwrap().terminal_unobserved());
 
             // A failed turn returns its request facts to the next turn.
@@ -17177,7 +17187,7 @@ mod tests {
             control
                 .accept_runtime_notification(pending[0].clone())
                 .unwrap();
-            control.runtime_notifications_for_request();
+            control.runtime_notifications_for_request(&registry);
             for settled in control.commit_applied_runtime_notifications() {
                 settled.acknowledge(&registry);
             }
@@ -17185,6 +17195,20 @@ mod tests {
                 registry.get(&task.id).unwrap().terminal_unobserved(),
                 !complete
             );
+            // An explicit task_output delivery can win the race with the TUI
+            // tick, even for output too large to acknowledge by notification.
+            control
+                .accept_runtime_notification(pending[0].clone())
+                .unwrap();
+            registry.acknowledge_terminal(&task.id);
+            assert!(!pending[0].needs_delivery(&registry));
+            control.accept_runtime_notification("agent update").unwrap();
+            assert_eq!(
+                control.runtime_notifications_for_request(&registry),
+                ["agent update"]
+            );
+            assert!(super::background_task_notification(&registry, &event).is_none());
+            assert!(!super::background_task_event_system_messages(&[event]).is_empty());
         }
     }
 
@@ -24945,10 +24969,32 @@ mod tests {
             )
             .await
         );
-        assert_eq!(
-            cache.read().await.as_str(),
-            "<background_tasks count=\"0\" />"
-        );
+        assert!(cache.read().await.is_empty());
+        let mut shell = registry
+            .start_shell(
+                "retained command",
+                (temp.path().join("out"), temp.path().join("err"), None),
+                true,
+                false,
+                None,
+                |_, _| async {
+                    astra_tools::execution_outcome::ToolExecutionOutcome::error("failed".into())
+                },
+            )
+            .unwrap();
+        shell.wait().await.unwrap();
+        refresh_background_task_surfaces(
+            &mut registry,
+            &snapshot,
+            &[],
+            &cache,
+            &mut bottom_pane,
+            &mut next_refresh,
+            true,
+        )
+        .await;
+        assert!(cache.read().await.is_empty());
+        assert!(registry.get(&shell.id).unwrap().terminal_unobserved());
 
         assert!(
             !refresh_background_task_surfaces(

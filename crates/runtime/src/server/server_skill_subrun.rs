@@ -31,6 +31,7 @@ use crate::turn::agentic_loop::host::{
     StopHookState, project_skill_subrun_outcome, run_agentic_loop_with_host,
 };
 use astra_pipeline::step_recorder::StepRecorder;
+use astra_skills::SkillError;
 use astra_skills::executor::isolated::{SkillSubRunExecutor, SubRunOutcome, SubRunResult};
 use astra_text_utils::semantic_dedup::SemanticDedup;
 use astra_turn_types::{
@@ -721,7 +722,33 @@ impl ServerSkillSubRunExecutor {
         .to_string())
     }
 
+    // Both preparation and the dispatch race can return an existing receipt.
+    // Only completed invocations carry a decodable child envelope.
     async fn replay_outer_skill_result(
+        &self,
+        identity: &ToolInvocationIdentity,
+        replay: super::tool_invocation_runtime::FinishedToolInvocation,
+    ) -> Result<SubRunResult, SkillError> {
+        let result = replay.result;
+        if super::tool_invocation_runtime::result_outcome_unknown(&result) {
+            return Err(SkillError::OutcomeUnknown(result.output));
+        }
+        if replay
+            .record
+            .as_deref()
+            .is_some_and(|record| record.state == astra_turn_types::ToolInvocationState::Rejected)
+        {
+            return Err(SkillError::ExecutionRejected(result.output));
+        }
+        if result.is_error {
+            return Err(SkillError::ExecutionFailed(result.output));
+        }
+        self.decode_outer_skill_envelope(identity, &result.output)
+            .await
+            .map_err(SkillError::OutcomeUnknown)
+    }
+
+    async fn decode_outer_skill_envelope(
         &self,
         identity: &ToolInvocationIdentity,
         envelope: &str,
@@ -845,46 +872,52 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
         invocation_id: Option<&str>,
         expected_control_epoch: Option<i64>,
         parent_turn_chain_id: Option<&str>,
-    ) -> Result<SubRunResult, String> {
+    ) -> Result<SubRunResult, SkillError> {
+        fn rejected(error: impl std::fmt::Display) -> SkillError {
+            SkillError::ExecutionRejected(error.to_string())
+        }
+        let missing = |field: &str| {
+            SkillError::ExecutionRejected(format!("forked skill execution is missing {field}"))
+        };
         let runtime_ceiling = astra_config::RuntimeConfig::cached()
             .runtime_limits
-            .resolve_turn_ceiling(false)?;
+            .resolve_turn_ceiling(false)
+            .map_err(rejected)?;
         let child_recursion_depth =
             astra_turn_core::agentic_recursion_guard::checked_child_recursion_depth(
                 parent_recursion_depth,
-            )?;
-        let parent_run_id = self.parent_run_id.as_deref().ok_or_else(|| {
-            "forked skill execution is missing parent run invocation authority".to_string()
-        })?;
-        let parent_owner_generation = self.parent_owner_generation.ok_or_else(|| {
-            "forked skill execution is missing parent owner generation".to_string()
-        })?;
-        let parent_owner_pod_id = self.parent_owner_pod_id.as_deref().ok_or_else(|| {
-            "forked skill execution is missing parent owner pod authority".to_string()
-        })?;
-        let invocation_ledger = self.invocation_ledger.clone().ok_or_else(|| {
-            "forked skill execution is missing the lifecycle invocation ledger".to_string()
-        })?;
+            )
+            .map_err(rejected)?;
+        let parent_run_id = self
+            .parent_run_id
+            .as_deref()
+            .ok_or_else(|| missing("parent run invocation authority"))?;
+        let parent_owner_generation = self
+            .parent_owner_generation
+            .ok_or_else(|| missing("parent owner generation"))?;
+        let parent_owner_pod_id = self
+            .parent_owner_pod_id
+            .as_deref()
+            .ok_or_else(|| missing("parent owner pod authority"))?;
+        let invocation_ledger = self
+            .invocation_ledger
+            .clone()
+            .ok_or_else(|| missing("the lifecycle invocation ledger"))?;
         let invocation_id = invocation_id
             .filter(|value| !value.is_empty() && value.trim() == *value)
-            .ok_or_else(|| {
-                "forked skill execution is missing its parent tool invocation identity".to_string()
-            })?;
+            .ok_or_else(|| missing("its parent tool invocation identity"))?;
         let expected_control_epoch = expected_control_epoch
             .filter(|value| *value >= 0)
-            .ok_or_else(|| {
-                "forked skill execution is missing its selection-time control epoch".to_string()
-            })?;
+            .ok_or_else(|| missing("its selection-time control epoch"))?;
         let inherited_user_intent_cursor = usize::try_from(expected_control_epoch)
-            .map_err(|_| "forked skill control epoch exceeds process limits".to_string())?;
+            .map_err(|_| rejected("forked skill control epoch exceeds process limits"))?;
         let parent_turn_chain_id = parent_turn_chain_id
             .filter(|value| !value.is_empty() && value.trim() == *value)
-            .ok_or_else(|| {
-                "forked skill execution is missing its parent turn-chain authority".to_string()
-            })?;
-        let completion_checks = self.completion_checks.as_ref().ok_or_else(|| {
-            "forked skill execution is missing its frozen parent completion contract".to_string()
-        })?;
+            .ok_or_else(|| missing("its parent turn-chain authority"))?;
+        let completion_checks = self
+            .completion_checks
+            .as_ref()
+            .ok_or_else(|| missing("its frozen parent completion contract"))?;
         let outer_identity = ToolInvocationIdentity::new(
             &self.user_id,
             &self.session_id,
@@ -892,15 +925,14 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
             parent_turn_chain_id,
             invocation_id,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(rejected)?;
         let outer_decision = ToolInvocationDecision::new(&json!({
             "route": "fork_skill",
             "contract": "v1",
         }))
-        .map_err(|error| error.to_string())?;
+        .map_err(rejected)?;
         let outer_fingerprint = ToolInvocationFingerprint::new(
-            DurableToolReference::built_in("skill", "fork-v1")
-                .map_err(|error| error.to_string())?,
+            DurableToolReference::built_in("skill", "fork-v1").map_err(rejected)?,
             &json!({
                 "skill_name": skill_name,
                 "instructions": instructions,
@@ -913,28 +945,39 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
             }),
             &outer_decision.decision_id,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(rejected)?;
+        // An admission refusal is definitive. A conflicting or unreadable
+        // receipt cannot rule out effects from an earlier dispatch of this ID.
+        let ledger_error = |error: super::tool_invocation_runtime::RuntimeInvocationLedgerError| {
+            if error.is_action_authority_failure() {
+                return rejected(error);
+            }
+            tracing::warn!(%error, invocation_id, "could not verify forked skill invocation");
+            SkillError::OutcomeUnknown(
+                "Astra could not verify the existing invocation record for this skill.".into(),
+            )
+        };
         match invocation_ledger
             .prepare_for_execution(&outer_identity, &outer_fingerprint, &outer_decision, |_| {
                 Ok(())
             })
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(ledger_error)?
         {
             crate::server::tool_invocation_runtime::InvocationPrepareDisposition::Return(
                 replay,
             ) => {
                 return self
-                    .replay_outer_skill_result(&outer_identity, &replay.result.output)
+                    .replay_outer_skill_result(&outer_identity, replay)
                     .await;
             }
             crate::server::tool_invocation_runtime::InvocationPrepareDisposition::Superseded {
                 user_intent_event_index,
                 ..
             } => {
-                return Err(format!(
+                return Err(SkillError::ExecutionRejected(format!(
                     "forked skill execution was superseded by user intent event {user_intent_event_index}"
-                ));
+                )));
             }
             crate::server::tool_invocation_runtime::InvocationPrepareDisposition::Prepared {
                 ..
@@ -953,7 +996,7 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
                 ),
             )
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(ledger_error)?
         {
             crate::server::tool_invocation_runtime::InvocationBeginDisposition::Execute {
                 owner_id,
@@ -961,7 +1004,7 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
             } => owner_id,
             crate::server::tool_invocation_runtime::InvocationBeginDisposition::Return(replay) => {
                 return self
-                    .replay_outer_skill_result(&outer_identity, &replay.result.output)
+                    .replay_outer_skill_result(&outer_identity, replay)
                     .await;
             }
         };
@@ -1238,7 +1281,8 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
             Ok(result) => {
                 let envelope = self
                     .persist_outer_skill_result(&outer_identity, &result)
-                    .await?;
+                    .await
+                    .map_err(SkillError::OutcomeUnknown)?;
                 let durable = invocation_ledger
                     .finish(
                         &outer_identity,
@@ -1250,10 +1294,7 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
                     heartbeat.stop().await;
                 }
                 if durable.result.is_error {
-                    return Err(format!(
-                        "forked skill completed but its outer invocation could not settle: {}",
-                        durable.result.output
-                    ));
+                    return Err(SkillError::OutcomeUnknown(durable.result.output));
                 }
                 outer_guard.settled = true;
                 Ok(result)
@@ -1266,12 +1307,12 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
                     heartbeat.stop().await;
                 }
                 settlement.map_err(|settlement_error| {
-                        format!(
-                            "forked skill failed ({error}); outer outcome settlement also failed: {settlement_error}"
-                        )
-                    })?;
+                    SkillError::OutcomeUnknown(format!(
+                        "forked skill failed ({error}), unable to confirm settlement: {settlement_error}"
+                    ))
+                })?;
                 outer_guard.settled = true;
-                Err(error)
+                Err(SkillError::OutcomeUnknown(error))
             }
         }
     }
@@ -1520,7 +1561,7 @@ mod tests {
                 )
                 .await
                 .expect_err("fork identity must be validated at the real executor entrypoint");
-            assert!(error.contains(reason), "{error}");
+            assert!(error.to_string().contains(reason), "{error}");
         }
         let frozen = executor.completion_checks.take();
         let record = engine.load_run(USER_ID, parent).await.unwrap().unwrap();
@@ -1540,7 +1581,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(error.contains("frozen parent completion contract"));
+        assert!(
+            matches!(error, SkillError::ExecutionRejected(ref reason) if reason.contains("frozen parent completion contract")),
+            "{error}"
+        );
         executor.completion_checks = frozen;
         assert!(gateway.requests.lock().await.is_empty());
         assert!(inference.requests().is_empty());
@@ -1548,24 +1592,34 @@ mod tests {
         // Route the first fork through the real automatic selection and
         // Server admission path. The synthetic receipt must replay that
         // exact invocation without another child or another inference.
-        use crate::skills::{BundledSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
+        use crate::skills::{LocalSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
         use crate::turn::agentic_loop::host::tests::{MockHost, make_state};
         let executor = Arc::new(executor);
-        let provider = BundledSkillProvider::new();
-        provider
-            .register(
-                crate::skills::SkillManifest {
-                    name: "explanation".into(),
-                    execution_context: crate::skills::ExecutionContext::Fork,
-                    max_tokens: Some(4096),
-                    allowed_tools: allowed_tools.clone(),
-                    ..Default::default()
-                },
-                "Explain only; do not modify files.".into(),
-            )
-            .unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let root = installed.path().join("explanation");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("SKILL.md"),
+            r#"---
+name: explanation
+context: fork
+max_tokens: 4096
+allowed_tools: [read_file, bash]
+success_criteria:
+  - id: evidence
+    description: Check installed evidence
+    verifier: {kind: file_exists, paths: [evidence.txt]}
+    required: true
+    timeout_sec: 5
+---
+Explain only; do not modify files."#,
+        )
+        .unwrap();
+        std::fs::write(root.join("evidence.txt"), "ok").unwrap();
         let mut registry = UnifiedSkillRegistry::new();
-        registry.add_provider(Box::new(provider));
+        registry.add_provider(Box::new(LocalSkillProvider::with_paths(vec![
+            installed.path().into(),
+        ])));
         registry.discover_all().await.unwrap();
         let mut host = MockHost::new(vec![]).with_skill_auto_route_decision("explanation");
         let mut state = make_state();
@@ -1589,35 +1643,54 @@ mod tests {
             .iter()
             .find(|m| m["role"] == "tool")
             .expect("the auto-routed fork must produce a receipt");
-        let first_id = receipt["tool_call_id"].as_str().unwrap();
+        let first_id = receipt["tool_call_id"].as_str().unwrap().to_owned();
         assert!(
             receipt["content"]
                 .as_str()
                 .unwrap()
                 .contains("first explanation is complete.")
         );
+        assert!(
+            receipt["content"]
+                .as_str()
+                .unwrap()
+                .contains("<skill-loaded")
+        );
+        assert!(state.stall.tool_call_records.last().unwrap().ok);
         let second = engine.load_run(USER_ID, parent).await.unwrap().unwrap();
         let expected_epochs =
             std::collections::HashSet::from([record.last_event_idx, second.last_event_idx]);
-        let result = executor
-            .execute_skill_subrun(
-                "explanation",
-                "Explain only; do not modify files.",
-                TASK,
-                Some(4096),
-                &allowed_tools,
-                0,
-                None,
-                None,
-                Some("second-outer-call"),
-                Some(second.last_event_idx),
-                Some("parent-chain"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.outcome, SubRunOutcome::Completed);
-        assert_eq!(result.output, "second explanation is complete.");
-        assert_eq!(result.tokens_used, 44);
+        // A new explicit invocation runs a fresh child. Its completed text
+        // cannot activate the skill once the required evidence is gone.
+        std::fs::remove_file(root.join("evidence.txt")).unwrap();
+        state
+            .user_intents
+            .set_user_intent_cursor_for_test(second.last_event_idx as usize);
+        state.skills.execution.invoked.clear();
+        let call = json!({"id":"second-outer-call","type":"function","function":{
+            "name":"skill","arguments":json!({"skill_name":"explanation","task":TASK}).to_string()
+        }});
+        let result = crate::turn::agentic::tool_interception::intercept_and_record_skills(
+            &mut state,
+            &[call],
+            false,
+        )
+        .await
+        .pop()
+        .unwrap();
+        assert!(
+            result.content.contains("second explanation is complete."),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("required verification criteria failed")
+        );
+        assert!(!result.content.contains("<skill-loaded"));
+        assert!(state.skills.execution.invoked.is_empty());
+        assert!(!state.stall.tool_call_records.last().unwrap().ok);
         let record = engine.load_run(USER_ID, parent).await.unwrap().unwrap();
         let replay = executor
             .execute_skill_subrun(
@@ -1629,7 +1702,7 @@ mod tests {
                 0,
                 None,
                 None,
-                Some(first_id),
+                Some(&first_id),
                 Some(record.last_event_idx),
                 Some("parent-chain"),
             )
@@ -1727,7 +1800,7 @@ mod tests {
                 !wire.contains("advisory-for-work-profile"),
                 "child profile filters advisory checks"
             );
-            assert!(!request.body.to_string().contains(first_id));
+            assert!(!request.body.to_string().contains(&first_id));
             assert!(!request.body.to_string().contains("parent-chain"));
         }
     }
@@ -2232,7 +2305,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            err.contains("recursion depth") && err.contains("absolute safety ceiling"),
+            matches!(err, SkillError::ExecutionRejected(ref reason)
+                if reason.contains("recursion depth") && reason.contains("absolute safety ceiling")),
             "error must cite depth limit; got: {err}"
         );
     }
@@ -2502,7 +2576,10 @@ mod tests {
             "ledger envelope must remain bounded"
         );
         let replay = executor
-            .replay_outer_skill_result(&identity, &envelope)
+            .replay_outer_skill_result(
+                &identity,
+                astra_tools::ToolResult::text(envelope.clone()).into(),
+            )
             .await
             .unwrap();
         assert_eq!(replay.output, result.output);
@@ -2510,8 +2587,8 @@ mod tests {
         assert_eq!(replay.turns, result.turns);
         assert_eq!(replay.outcome, result.outcome);
 
-        let envelope: Value = serde_json::from_str(&envelope).unwrap();
-        let hash = envelope["sha256"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(&envelope).unwrap();
+        let hash = parsed["sha256"].as_str().unwrap();
         let owner = astra_services::OwnerScope::user("test-user").unwrap();
         let path = astra_services::local_session_artifact_store()
             .session_path_for_owner(
@@ -2521,6 +2598,10 @@ mod tests {
             )
             .unwrap();
         tokio::fs::remove_file(path).await.unwrap();
+        let missing = executor
+            .replay_outer_skill_result(&identity, astra_tools::ToolResult::text(envelope).into())
+            .await;
+        assert!(matches!(missing, Err(SkillError::OutcomeUnknown(_))));
     }
 
     #[tokio::test]
@@ -2542,13 +2623,22 @@ mod tests {
             "test-session",
             "fork-outer-run",
             "parent-chain",
-            "outer-call",
+            "outer-call:step:0",
         )
         .unwrap();
-        let decision = ToolInvocationDecision::new(&json!({"route": "fork_skill"})).unwrap();
+        let later = ToolInvocationIdentity {
+            invocation_id: "outer-call:step:1".into(),
+            ..identity.clone()
+        };
+        let decision =
+            ToolInvocationDecision::new(&json!({"route": "fork_skill", "contract":"v1"})).unwrap();
         let fingerprint = ToolInvocationFingerprint::new(
             DurableToolReference::built_in("skill", "fork-v1").unwrap(),
-            &json!({"task": "original"}),
+            &json!({
+                "skill_name":"child", "instructions":"review", "task_context":"check",
+                "max_tokens":null, "allowed_tools":[], "parent_recursion_depth":0,
+                "effort":null, "agent_type":null
+            }),
             &decision.decision_id,
         )
         .unwrap();
@@ -2577,18 +2667,74 @@ mod tests {
             } => owner_id,
             _ => panic!("first outer invocation must execute"),
         };
-        assert!(matches!(
-            ledger
-                .prepare_for_execution(&identity, &fingerprint, &decision, |_| Ok(()))
-                .await
-                .unwrap(),
-            crate::server::tool_invocation_runtime::InvocationPrepareDisposition::Return(_)
-        ));
-        assert_eq!(
-            ledger.get(&identity).await.unwrap().unwrap().attempt_count,
-            1
+        use crate::skills::{BundledSkillProvider, UnifiedSkillRegistry, UnifiedSkillResolver};
+        let provider = BundledSkillProvider::new();
+        for definition in [
+            json!({"name":"review","composition":{"steps":[{"skill":"child","required":false},{"skill":"later"}]}}),
+            json!({"name":"child","execution_context":"fork","composition":{"composable":true}}),
+            json!({"name":"later","execution_context":"fork","composition":{"composable":true}}),
+        ] {
+            provider
+                .register(serde_json::from_value(definition).unwrap(), "review".into())
+                .unwrap();
+        }
+        let mut registry = UnifiedSkillRegistry::new();
+        registry.add_provider(Box::new(provider));
+        registry.discover_all().await.unwrap();
+        let executor = ServerSkillSubRunExecutor::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "test-user".into(),
+            "test-session".into(),
+        )
+        .with_completion_checks(Default::default())
+        .with_parent_invocation_authority(
+            "fork-outer-run".into(),
+            0,
+            "test-owner".into(),
+            ledger.clone(),
         );
-
+        let resolver = Arc::new(UnifiedSkillResolver::new(Arc::new(registry)));
+        let executor = Arc::new(
+            astra_skills::executor::isolated::IsolatedSkillExecutor::new(Arc::new(executor)),
+        );
+        let replay = async |task: &str| {
+            let mut state = crate::turn::agentic_loop::host::tests::make_state();
+            state.canonical_turn_chain_id = Some("parent-chain".into());
+            state.skills.resolver = Some(resolver.clone());
+            state.skills.executor = Some(executor.clone());
+            let calls = [json!({"id":"outer-call","type":"function","function":{
+                "name":"skill","arguments":json!({"skill_name":"review","task":task}).to_string()}})];
+            let results = crate::turn::agentic::tool_interception::intercept_and_record_skills(
+                &mut state, &calls, false,
+            )
+            .await;
+            let output = &results[0].content;
+            let record = &state.stall.tool_call_records[0];
+            assert_eq!(
+                record.effective_disposition(),
+                astra_services::session_journal::ToolCallDisposition::Unknown,
+                "{output}"
+            );
+            assert_eq!(
+                record.error_kind,
+                Some(astra_core::ErrorKind::ToolOutcomeUnknown)
+            );
+            assert!(record.work_attribution.is_none() && !record.ok);
+            assert!(state.skills.execution.invoked.is_empty());
+            assert!(
+                output.contains("Outcome unknown")
+                    && !output.contains("Step: later")
+                    && !output.contains("<skill-loaded"),
+                "{output}"
+            );
+            assert_eq!(
+                ledger.get(&identity).await.unwrap().unwrap().attempt_count,
+                1
+            );
+            assert!(ledger.get(&later).await.unwrap().is_none());
+        };
+        replay("check").await;
         drop(OuterSkillDispatchGuard {
             ledger: ledger.clone(),
             identity: identity.clone(),
@@ -2608,6 +2754,10 @@ mod tests {
         })
         .await
         .expect("aborted outer fork must converge to outcome unknown");
+
+        replay("check").await;
+        // A conflict cannot establish what the original dispatch did.
+        replay("changed").await;
 
         let changed = ToolInvocationFingerprint::new(
             DurableToolReference::built_in("skill", "fork-v1").unwrap(),

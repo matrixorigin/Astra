@@ -82,6 +82,9 @@ async fn ordinary_commands_do_not_create_implicit_validation_obligations() {
 async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
     for command in [
         "./custom-check",
+        r#"[[ -d "$PWD" ]]"#,
+        r#"[[ -d "$PWD" && -r "$PWD" ]]"#,
+        r#"bash -c -- 'test -d "$1"' _ "$PWD""#,
         "set -e; cargo test; cargo fmt --check",
         "cargo fmt --check &&\ncargo test",
         "build && # tests require the build\n\n  ./custom-check",
@@ -106,6 +109,12 @@ async fn successful_wrapper_does_not_verify_the_inner_check() {
     for command in [
         "cargo test & wait",
         "set -e; CI=1 set +e; false; echo done",
+        "set -e; 2>/dev/null CI=1 set +e; false; echo done",
+        "set -e; shopt -u -o errexit </dev/null; false; echo done",
+        r#"set -e; bash -c "false; echo $PWD""#,
+        r#"set -e; bash -c -- "false; echo $PWD""#,
+        "set -e; bash -c -x -- 'false; echo done'",
+        r#"[[ -n "$(false; echo done)" ]]"#,
         r#"echo "$(cargo test)""#,
         "cargo test # the next line always runs\necho done",
         "cargo test ||\necho done",

@@ -210,15 +210,27 @@ impl ServerAgenticLoopHost {
             astra_core::ClassifiedError::new(astra_core::ErrorKind::ToolUnavailable,
                 format!("{reason} No changes were sent. Check /memory before trying again."))
         })?;
-        let mut snapshot = recent_evidence(&state.messages[..start]);
+        let prior = &state.messages[..start];
+        let mut snapshot = recent_evidence(prior);
         tracing::debug!(target:"astra::memory", session_id = %self.session_id, notes = notes.len(), sources = snapshot.len(), "prepared memory organization");
-        snapshot.insert(
-            0,
-            history_summary_message(format!(
-                "Saved notes from this session (up to eight previews)\n{}",
-                json!(notes)
-            )),
-        );
+        // Keep the fresh read next to the command. A prior organization
+        // request proves neither that it succeeded nor that every topic was saved.
+        let repeated = prior
+            .iter()
+            .rev()
+            .find(|m| astra_turn_types::is_human_user_message(m))
+            .and_then(extract_text_content)
+            .as_deref()
+            == Some(ORGANIZE_MEMORY_REQUEST);
+        let recency = if repeated {
+            "No new conversation since the previous organization request.\n"
+        } else {
+            ""
+        };
+        snapshot.push(history_summary_message(format!(
+            "{recency}Current saved notes from this session (up to eight previews)\n{}",
+            json!(notes)
+        )));
         self.organization_input = Some(Input { snapshot, notes });
         Ok(())
     }
@@ -262,7 +274,7 @@ impl Input {
         }
         if self
             .snapshot
-            .first()
+            .last()
             .and_then(summary_evidence_message)
             .is_some_and(|snapshot| messages.contains(&snapshot))
         {
@@ -320,6 +332,10 @@ impl Input {
                 Some(
                     "This change was not sent. Check the first write's receipt before making another change.",
                 )
+            } else if action == Some("remember") && self.already_saved(records, &args) {
+                Some(
+                    "This note is already saved. No write was sent. Reuse the matching note in the current snapshot.",
+                )
             } else if action == Some("update") && !self.inspected(records, &args["memory_id"]) {
                 Some("Read the complete current note with expand before updating its exact ID.")
             } else {
@@ -338,34 +354,67 @@ impl Input {
         admission.admitted = accepted;
     }
 
+    // Do not infer equivalence from a prefix, another project, or optional
+    // metadata absent from the index. Leave semantic matches to the model.
+    fn already_saved(&self, records: &[ToolCallRecord], args: &Value) -> bool {
+        let project = args.get("project").and_then(Value::as_str).map(str::trim);
+        let kind = args
+            .get("memory_type")
+            .and_then(Value::as_str)
+            .unwrap_or("semantic");
+        args.get("tags").is_none()
+            && args.get("importance").is_none()
+            && self.notes.iter().any(|note| {
+                !note.truncated
+                    && !note.different_project_scope
+                    && note.project.as_deref() == project
+                    && note.memory_type == kind
+                    && args["content"] == note.content
+                    && latest_observation(records, &note.memory_id).is_none_or(|row| {
+                        row["memory_id"] == note.memory_id
+                            && row["content"] == note.content
+                            && complete_note(&row)
+                    })
+            })
+    }
+
     fn inspected(&self, records: &[ToolCallRecord], id: &Value) -> bool {
         let Some(id) = id.as_str() else {
             return false;
         };
-        // A later preview supersedes even a complete snapshot of the same ID.
-        for value in records
-            .iter()
-            .rev()
-            .filter(|record| record.name == "memory" && record.ok && record.was_executed())
-            .filter_map(observation)
-        {
-            let row = if value["memory_id"] == id {
-                Some(&value)
-            } else {
-                astra_memoria::strict_recall_entries(&value)
-                    .ok()
-                    .and_then(|rows| rows.iter().find(|row| row["memory_id"] == id))
-            };
-            if let Some(row) = row {
-                return row.get("truncated").is_none_or(|flag| flag == false)
-                    && row["content"].is_string()
-                    && astra_memoria::usable_read(row);
-            }
+        if let Some(row) = latest_observation(records, id) {
+            return row["memory_id"] == id && complete_note(&row);
         }
         self.notes
             .iter()
             .any(|note| note.memory_id == id && !note.truncated)
     }
+}
+
+fn complete_note(row: &Value) -> bool {
+    row.get("truncated").is_none_or(|flag| flag == false)
+        && row["content"].is_string()
+        && astra_memoria::usable_read(row)
+}
+
+// The latest observation of this ID supersedes the opening snapshot, even
+// when it is a preview, an edit receipt or the replacement of the old ID.
+fn latest_observation(records: &[ToolCallRecord], id: &str) -> Option<Value> {
+    records
+        .iter()
+        .rev()
+        .filter(|record| record.name == "memory" && record.ok && record.was_executed())
+        .filter_map(observation)
+        .find_map(|value| {
+            if value["memory_id"] == id || value["replaces_memory_id"] == id {
+                return Some(value);
+            }
+            astra_memoria::strict_recall_entries(&value)
+                .ok()?
+                .iter()
+                .find(|row| row["memory_id"] == id)
+                .cloned()
+        })
 }
 
 fn observation(record: &ToolCallRecord) -> Option<Value> {
@@ -443,9 +492,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn organization_does_not_report_a_snapshot_lost_to_compaction() {
-        let input = Input {
+    fn saved_note_fixture() -> Input {
+        Input {
             snapshot: vec![history_summary_message("saved notes".into())],
             notes: vec![astra_tools::memoria::ContextNote {
                 memory_id: "old".into(),
@@ -453,9 +501,48 @@ mod tests {
                 content: "saved notes".into(),
                 truncated: false,
                 project: None,
+                different_project_scope: false,
                 profile_cursor: false,
             }],
+        }
+    }
+
+    #[test]
+    fn only_a_complete_current_match_can_prevent_a_plain_write() {
+        let mut input = saved_note_fixture();
+        let args = json!({"action":"remember","memory_type":"profile","content":"saved notes"});
+        let row = |data: Value| ToolCallRecord {
+            name: "memory".into(),
+            ok: true,
+            runtime_model_result_full: Some(data.to_string()),
+            ..Default::default()
         };
+        assert!(input.already_saved(&[], &args));
+        let current = row(json!({"memory_id":"old","content":"saved notes"}));
+        assert!(input.already_saved(&[current], &args));
+        for change in [
+            json!({"memory_id":"old","content":"saved notes","truncated":true}),
+            json!({"memory_id":"old","content":"corrected"}),
+            json!({"memory_id":"new","replaces_memory_id":"old","status":"completed"}),
+        ] {
+            assert!(!input.already_saved(&[row(change)], &args));
+        }
+        for (key, value) in [
+            ("memory_type", json!("semantic")),
+            ("tags", json!(["release"])),
+            ("importance", json!(0.8)),
+        ] {
+            let mut different = args.clone();
+            different[key] = value;
+            assert!(!input.already_saved(&[], &different));
+        }
+        input.notes[0].truncated = true;
+        assert!(!input.already_saved(&[], &args));
+    }
+
+    #[test]
+    fn organization_does_not_report_a_snapshot_lost_to_compaction() {
+        let input = saved_note_fixture();
         let mut prompt = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
             memory_admission_recorded: true,
             ..Default::default()

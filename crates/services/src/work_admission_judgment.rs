@@ -1929,7 +1929,16 @@ mod tests {
                     .unwrap()
                     .remove(MUTATION_SOURCE_ID);
             }
-            let result = parse_chat(&request, &wire.to_string()).unwrap();
+            let result = parse_chat(&request, &wire.to_string())
+                .unwrap()
+                .into_not_required()
+                .unwrap()
+                .turn_intent();
+            assert_eq!(
+                result.requires_workspace_mutation(),
+                expected == MustMutate,
+                "{message}"
+            );
             assert_eq!(result.workspace_mutation, expected, "{message}");
             let scope = if expected == MustMutate {
                 MutationCompletionScope::Workspace

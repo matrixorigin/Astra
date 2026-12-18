@@ -1074,14 +1074,14 @@ pub(crate) async fn start_headless_native_delivery(
             return Err("selected native collaborator capacity is unavailable".into());
         }
     };
-    let materialization_id = match astra_runtime_env::load_or_create_materialization_id(&root) {
+    let materialization_id = match crate::cli::chat_stream::workspace_identity(&root).await {
         Ok(id) => id,
         Err(error) => {
             tracing::debug!(%error, "headless native collaborator materialization unavailable");
             return Err("selected native collaborator capacity is unavailable".into());
         }
     };
-    let edge_agent_id = match crate::cli::chat_stream::try_edge_executor_instance_id() {
+    let edge_agent_id = match crate::cli::chat_stream::try_edge_executor_instance_id_typed().await {
         Ok(id) => id.to_owned(),
         Err(error) => {
             tracing::debug!(%error, "headless native collaborator Edge identity unavailable");
@@ -1743,14 +1743,14 @@ pub(crate) async fn ensure_session_native_delivery(
             return Err("selected native collaborator capacity is unavailable".into());
         }
     };
-    let materialization_id = match astra_runtime_env::load_or_create_materialization_id(&root) {
+    let materialization_id = match crate::cli::chat_stream::workspace_identity(&root).await {
         Ok(id) => id,
         Err(error) => {
             tracing::warn!(%error, "native collaborator delivery skipped: materialization is unavailable");
             return Err("selected native collaborator capacity is unavailable".into());
         }
     };
-    let edge_agent_id = match crate::cli::chat_stream::try_edge_executor_instance_id() {
+    let edge_agent_id = match crate::cli::chat_stream::try_edge_executor_instance_id_typed().await {
         Ok(id) => id.to_owned(),
         Err(error) => {
             tracing::warn!(%error, "native collaborator delivery skipped: Edge identity unavailable");
@@ -2133,12 +2133,14 @@ for line in sys.stdin:
             .await;
         let mut config = (*consumer.config).clone();
         config.api = astra_thin_client::ThinClient::new(&http.uri(), None).unwrap();
-        config.edge_agent_id = chat_stream::try_edge_executor_instance_id()
+        config.edge_agent_id = chat_stream::try_edge_executor_instance_id_typed()
+            .await
             .unwrap()
             .to_owned();
         config.edge_transport_id = Arc::new(tokio::sync::RwLock::new(config.edge_agent_id.clone()));
-        config.materialization_id =
-            astra_runtime_env::load_or_create_materialization_id(&root).unwrap();
+        config.materialization_id = crate::cli::chat_stream::workspace_identity(&root)
+            .await
+            .unwrap();
         let snapshot = Arc::new(
             discovery_snapshot(
                 &config.edge_agent_id,

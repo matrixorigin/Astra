@@ -72,7 +72,8 @@ pub struct SkillExecutionResult {
 /// Executes a loaded skill in a specific mode (inline or isolated).
 #[async_trait]
 pub trait SkillExecutor: Send + Sync {
-    /// Execute the skill and return its result.
+    /// Report rejection before dispatch, a confirmed result, or an unknown
+    /// outcome. A generic error cannot attest whether a skill ran.
     async fn execute(
         &self,
         skill: &LoadedSkill,
@@ -302,8 +303,12 @@ pub enum SkillError {
     VersionConflict(String),
     /// Dependency resolution failed.
     DependencyError(String),
-    /// Execution failed.
+    /// Admission stopped this call before dispatch.
+    ExecutionRejected(String),
+    /// The executor confirmed a failed operation.
     ExecutionFailed(String),
+    /// A dispatch has no confirmed result. Repeating it may duplicate effects.
+    OutcomeUnknown(String),
     /// Permission denied.
     PermissionDenied(String),
     /// Token budget exceeded.
@@ -320,7 +325,9 @@ impl std::fmt::Display for SkillError {
             SkillError::ParseFailed(msg) => write!(f, "skill parse failed: {msg}"),
             SkillError::VersionConflict(msg) => write!(f, "version conflict: {msg}"),
             SkillError::DependencyError(msg) => write!(f, "dependency error: {msg}"),
+            SkillError::ExecutionRejected(msg) => write!(f, "execution rejected: {msg}"),
             SkillError::ExecutionFailed(msg) => write!(f, "execution failed: {msg}"),
+            SkillError::OutcomeUnknown(msg) => write!(f, "outcome unknown: {msg}"),
             SkillError::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             SkillError::BudgetExceeded(msg) => write!(f, "budget exceeded: {msg}"),
             SkillError::Internal(msg) => write!(f, "internal error: {msg}"),
