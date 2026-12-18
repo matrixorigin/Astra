@@ -3758,7 +3758,7 @@ async fn text_with_reasoning_streams_both() {
 }
 
 #[tokio::test]
-async fn usage_event_emitted() {
+async fn usage_preserves_inclusive_input_without_inventing_cache_buckets() {
     init_env();
     let (app, gateway, inference) = build_native_test_app(vec![ProviderScript::new("usage_event_emitted", |request| primary_request_for(request, "hello"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}))])]).await;
 
@@ -3769,9 +3769,17 @@ async fn usage_event_emitted() {
 
     let events = chat_stream_collect(&app, payload).await;
     let usage = find_events(&events, "usage");
-    assert!(!usage.is_empty(), "expected usage event");
-    assert_eq!(usage[0]["input_tokens"], 100);
-    assert_eq!(usage[0]["output_tokens"], 50);
+    let [request, total] = usage.as_slice() else {
+        panic!("expected one request and one run usage receipt, got {usage:?}");
+    };
+    assert_eq!(request["usage_scope"], "logical_request_total");
+    assert_eq!(request["last_request_usage"]["input_total_tokens"], 100);
+    assert_eq!(total["usage_scope"], "run_total");
+    assert_eq!(total["last_request_input_tokens"], 100);
+    // The provider reported an inclusive total without a cache breakdown.
+    for receipt in [request, total] {
+        assert_eq!(receipt["qualified_usage"], json!({"output_tokens": 50}));
+    }
     gateway.assert_complete();
     inference.assert_quiescent();
     assert_eq!(inference.attempt_count(), 1);
@@ -5206,53 +5214,35 @@ async fn completed_run_can_be_queried_and_replayed_by_its_owner() {
 
     let (code, all) = get_run_stream(&app, &run_id, 0).await;
     assert_eq!(code, StatusCode::OK);
-    assert!(
-        all.len() >= 2,
-        "completed run must have durable visible events"
-    );
-    let indices: Vec<_> = all
+    // Only the final frame of a durable row advances the cursor. A reconnect
+    // before run_finished must receive the usage projection again.
+    let [rows @ .., usage, finished] = all.as_slice() else {
+        panic!("expected a completed run with usage");
+    };
+    assert_eq!(all[0]["type"], "run_started");
+    assert_eq!(usage["type"], "usage");
+    assert_eq!(usage["usage_scope"], "run_total");
+    assert!(usage.get("index").is_none());
+    assert_eq!(finished["type"], "run_finished");
+    let indices: Vec<_> = rows
         .iter()
+        .chain([finished])
         .map(|event| event["index"].as_u64().expect("durable event index"))
         .collect();
     assert_eq!(indices[0], 0);
-    // One durable terminal row projects usage and run_finished at the same index.
-    assert!(indices.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert!(all.iter().any(|event| matches!(
-        event["type"].as_str().or(event["event_type"].as_str()),
-        Some("run_started" | "run_finished")
-    )));
+    assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
 
-    let (code, from_one) = get_run_stream(&app, &run_id, 1).await;
-    assert_eq!(code, StatusCode::OK);
-    assert_eq!(
-        from_one,
-        all.iter()
-            .filter(|event| event["index"].as_u64().unwrap() >= 1)
-            .cloned()
-            .collect::<Vec<_>>(),
-        "cursor refers to durable rows, including hidden rows"
-    );
-    let visible_cursor = *indices.iter().find(|index| **index > 0).unwrap();
-    assert!(visible_cursor > 0);
-    let (code, from_visible) =
-        get_run_stream(&app, &run_id, u32::try_from(visible_cursor).unwrap()).await;
-    assert_eq!(code, StatusCode::OK);
-    assert_eq!(
-        from_visible,
-        all.iter()
-            .filter(|event| event["index"].as_u64().unwrap() >= visible_cursor)
-            .cloned()
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        from_visible.first().unwrap()["index"],
-        visible_cursor,
-        "cursor is inclusive"
-    );
+    let terminal = *indices.last().unwrap();
+    for cursor in std::collections::BTreeSet::from([1, indices[1], terminal]) {
+        let (code, replay) = get_run_stream(&app, &run_id, u32::try_from(cursor).unwrap()).await;
+        assert_eq!(code, StatusCode::OK);
+        let start = indices.partition_point(|&index| index < cursor);
+        assert_eq!(replay, &all[start..], "inclusive durable cursor {cursor}");
+    }
     let beyond = status["events_count"]
         .as_u64()
         .expect("durable last index plus one");
-    assert!(beyond > *indices.last().unwrap());
+    assert!(beyond > terminal);
     let (code, empty) = get_run_stream(&app, &run_id, u32::try_from(beyond).unwrap()).await;
     assert_eq!(code, StatusCode::OK);
     assert!(
