@@ -195,6 +195,7 @@ import {
   readSseReplay,
   readStreamHttpError,
   startSseIdleTimeout,
+  waitForStreamHeaders,
 } from "./sse-client";
 import {
   decodeAstraError,
@@ -845,13 +846,20 @@ export class AstraClient {
   ): Promise<Response> {
     const method = (init?.method ?? "GET").toUpperCase();
     const json = init?.body != null && ["POST", "PUT", "PATCH", "DELETE"].includes(method);
-    const res = await this.fetchResponse(path, {
+    const signal = options?.stream ? init?.signal ?? undefined : undefined;
+    signal?.throwIfAborted();
+    const request = this.fetchResponse(path, {
       ...init,
       headers: headersInitToRecord(json ? { "Content-Type": "application/json" } : {}, init?.headers),
     }, { auth: options?.auth, retryUnauthorized: true });
 
+    const res = signal ? await waitForStreamHeaders(request, signal) : await request;
+    // Cancellation can race the handoff from headers to either body reader.
+    if (signal?.aborted) {
+      void res.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+    }
     if (!res.ok) {
-      const signal = options?.stream ? init?.signal ?? undefined : undefined;
       const error = await readStreamHttpError(res, signal, readAstraError);
       signal?.throwIfAborted();
       throw new AstraApiError(

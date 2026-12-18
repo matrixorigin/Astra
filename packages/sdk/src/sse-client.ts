@@ -33,7 +33,7 @@ export async function readHttpErrorMessage(response: Response): Promise<string> 
 }
 
 /** A custom transport may ignore cancellation before it returns a response. */
-function waitForStreamHeaders(request: Promise<Response>, signal: AbortSignal): Promise<Response> {
+export function waitForStreamHeaders(request: Promise<Response>, signal: AbortSignal): Promise<Response> {
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal.reason);
     if (signal.aborted) abort();
