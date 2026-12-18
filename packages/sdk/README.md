@@ -378,6 +378,12 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 | `listSkills` | `GET /skills` (maps `skills[]` to `SkillInfo[]`) |
 | §5.5 | `postToolResult`, `postApprovalRespond`, `registerEdge`, `postEdgeHeartbeat` |
 
+`memoryStore(entry)` resolves to `{ id }` for a completed write. It accepts
+the runtime's `memory_id` and the legacy `id`. A pending response (including
+HTTP 202) or an invalid success receipt raises `AstraApiError` with code
+`memory_store_unconfirmed` and `retryable: false`. Check the stored state
+before retrying, since the write may already have taken effect.
+
 ### `AstraWebSocket`
 
 | Method | Description |

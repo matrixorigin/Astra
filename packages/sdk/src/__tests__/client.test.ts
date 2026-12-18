@@ -1067,6 +1067,64 @@ describe("AstraClient — Memory", () => {
     expect(body.content).toBe("hello");
   });
 
+  test.each([
+    [200, { status: "completed", memory_id: "mem-1" }],
+    [201, { memory_id: "mem-1", content: "fact", is_active: true }],
+    [200, { status: "created", memory_id: "mem-1", id: "mem-1" }],
+  ] as const)("memoryStore exposes the record ID from HTTP %i receipt %j", async (status, receipt) => {
+    globalThis.fetch = mockFetch(status, receipt);
+    const result = await createClient().memoryStore({ content: "fact", session_id: "s1" });
+    expect(result.id).toBe("mem-1");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "http://localhost:8000/memory/store",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ content: "fact", session_id: "s1" }) }),
+    );
+  });
+
+  test.each([
+    [202, { status: "completed", memory_id: "provisional" }],
+    [200, { status: "accepted", memory_id: "provisional" }],
+    [200, { status: "queued", id: "provisional" }],
+    [200, { status: "pending" }],
+    [200, { status: "updated", memory_id: "other-operation" }],
+    [200, { status: "completed", success: false, memory_id: "m" }],
+    [200, { status: "completed", error: "synthetic detail", memory_id: "m" }],
+    [200, { skipped: true, memory_id: "m" }],
+    [200, { is_active: false, memory_id: "m" }],
+    [200, { memory_id: "one", id: "two" }],
+    [200, { memory_id: null, id: "m" }],
+    [200, { memory_id: " bad " }],
+    [200, { id: "a\nb" }],
+    [200, { id: ".." }],
+    [200, { status: "completed" }],
+    [204, null],
+    [200, "malformed synthetic detail"],
+  ] as const)("memoryStore does not confirm or replay HTTP %i receipt %j", async (status, receipt) => {
+    globalThis.fetch = mockFetch(status, receipt);
+    const operation = createClient().memoryStore({ content: "fact" });
+    await expect(operation).rejects.toMatchObject({
+      name: "AstraApiError", path: "/memory/store", status, retryable: false,
+      code: "memory_store_unconfirmed",
+      body: expect.stringContaining("before retrying"),
+    });
+    await expect(operation).rejects.not.toThrow("synthetic detail");
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test("memoryStore rejects HTTP 202 without waiting for the body or its cancellation", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const response = new Response(new ReadableStream({ cancel }), { status: 202 });
+    globalThis.fetch = vi.fn().mockResolvedValue(response);
+
+    await expect(createClient().memoryStore({ content: "fact" })).rejects.toMatchObject({
+      name: "AstraApiError", path: "/memory/store", status: 202, retryable: false,
+      code: "memory_store_unconfirmed",
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
   test("memorySearch", async () => {
     globalThis.fetch = mockFetch(200, [
       { id: "m1", content: "hello", score: 0.9 },
