@@ -344,7 +344,7 @@ impl<'de> Deserialize<'de> for EffortLevel {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillComposition {
     /// Whether this skill can be called by other skills.
     #[serde(default)]
@@ -367,7 +367,7 @@ pub struct SkillComposition {
 }
 
 /// A single step in a skill pipeline.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineStep {
     /// Skill name to invoke for this step.
     pub skill: String,

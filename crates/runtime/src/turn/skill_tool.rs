@@ -1226,7 +1226,10 @@ async fn execute_pipeline(
         {
             disposition = result.disposition;
         }
+        // Optional failures may continue. An unknown effect cannot supply
+        // dependable input to the next step, even if the step was optional.
         if skill_ctx.cancelled()
+            || disposition == ToolCallDisposition::Unknown
             || (!passed && step.required)
             || composition_ctx.check_timeout().is_err()
         {
@@ -4124,10 +4127,38 @@ mod tests {
         server.abort();
     }
 
+    #[derive(Default)]
+    struct RecordingFork(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl SkillExecutor for RecordingFork {
+        async fn execute(
+            &self,
+            _skill: &LoadedSkill,
+            context: &SkillExecutionContext,
+        ) -> Result<crate::skills::traits::SkillExecutionResult, crate::skills::traits::SkillError>
+        {
+            if let Some(id) = context.arguments.get("__astra_invocation_id") {
+                self.0.lock().unwrap().push(id.clone());
+            }
+            Ok(crate::skills::traits::SkillExecutionResult {
+                output: "fork completed".into(),
+                tokens_used: 0,
+                turns: 1,
+                duration_ms: 1,
+                success: true,
+                verification_results: Vec::new(),
+                error_category: None,
+            })
+        }
+
+        fn supports(&self, _context: &ExecutionContext) -> bool {
+            true
+        }
+    }
+
     #[tokio::test]
     async fn execute_skill_fork_returns_verification_outcome() {
-        use async_trait::async_trait;
-
         struct ForkResolver {
             skill_dir: String,
             criterion: Value,
@@ -4162,37 +4193,9 @@ mod tests {
             }
         }
 
-        struct StubExecutor;
-
-        #[async_trait]
-        impl SkillExecutor for StubExecutor {
-            async fn execute(
-                &self,
-                _skill: &LoadedSkill,
-                _context: &SkillExecutionContext,
-            ) -> Result<
-                crate::skills::traits::SkillExecutionResult,
-                crate::skills::traits::SkillError,
-            > {
-                Ok(crate::skills::traits::SkillExecutionResult {
-                    output: "fork completed".into(),
-                    tokens_used: 0,
-                    turns: 1,
-                    duration_ms: 1,
-                    success: true,
-                    verification_results: Vec::new(),
-                    error_category: None,
-                })
-            }
-
-            fn supports(&self, _context: &ExecutionContext) -> bool {
-                true
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("output.txt"), "ok").unwrap();
-        let executor: Arc<dyn SkillExecutor> = Arc::new(StubExecutor);
+        let executor: Arc<dyn SkillExecutor> = Arc::new(RecordingFork::default());
         let check = |verifier: Value| {
             serde_json::json!({
                 "id": "acceptance", "description": "Acceptance check",
@@ -5803,6 +5806,44 @@ mod tests {
         );
         assert!(!result.succeeded());
         assert!(result.activation.is_none());
+    }
+
+    #[tokio::test]
+    async fn pipeline_fork_identity_is_stable_and_scoped_to_each_step() {
+        struct Workflow;
+        impl SkillResolver for Workflow {
+            fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                let mut skill = PipelineResolver.resolve(name)?;
+                if name != "pipeline-skill" {
+                    skill.execution_context = ExecutionContext::Fork;
+                }
+                Ok(skill)
+            }
+            fn available_skills(&self) -> Vec<SkillToolInfo> {
+                vec![]
+            }
+        }
+        let recording = Arc::new(RecordingFork::default());
+        let executor: Arc<dyn SkillExecutor> = recording.clone();
+        let mut ctx = SkillContext::default();
+        for id in ["first", "first", "next"] {
+            ctx.set_invocation_id(id);
+            let result = execute_skill(
+                &Workflow,
+                Some(&executor),
+                "pipeline-skill",
+                "run it",
+                None,
+                &ctx,
+            )
+            .await;
+            assert!(result.succeeded(), "{}", result.output);
+        }
+        let ids = recording.0.lock().unwrap();
+        assert_eq!(ids.len(), 6);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[..2], ids[2..4]);
+        assert!(ids[4..].iter().all(|id| !ids[..2].contains(id)));
     }
 
     #[tokio::test]
