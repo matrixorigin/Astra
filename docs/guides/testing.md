@@ -258,10 +258,13 @@ HTTP router over a newly created, uniquely named database. The existing required
 `Test: online (core)` check requires this job to succeed unless a successful
 scope check explicitly excludes it. Rust, deployment and CI routing changes
 retain MOI coverage, as do pushes and unknown diffs. Other script changes run
-workflow lint and the CI script suite without starting MOI. Every PR validates
-repository metadata, the capability reference and the PR template. Lightweight
-PRs run only the capability tests from the CI script suite.
-The MOI job needs no repository secrets or external model service.
+workflow lint and the CI script suite without starting MOI. The MOI job needs
+no repository secrets or external model service.
+
+Every PR validates repository metadata, the capability reference, the PR
+template and release version consistency across Cargo, SDK, Web, citation
+and deployment files. Lightweight PRs run these checks without the rest of
+the CI script suite. Full discovery already includes the same tests.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
 `normal_chat.rs` module share one baseline: Matrixflow `dev` commit
