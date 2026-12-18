@@ -262,8 +262,8 @@ workflow lint and the CI script suite without starting MOI. The MOI job needs
 no repository secrets or external model service.
 
 Every ready PR validates repository metadata, the capability reference, the PR
-template and release version consistency across Cargo, SDK, Web, citation
-and deployment files. Lightweight PRs run these checks without the rest of
+template, draft and merge queue contracts, and release version consistency
+across Cargo, SDK, Web, citation and deployment files. Lightweight PRs run these checks without the rest of
 the CI script suite. Full discovery already includes the same tests.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its

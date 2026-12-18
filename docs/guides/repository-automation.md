@@ -8,18 +8,24 @@ for merge behavior.
 ## Draft pull requests
 
 Drafts validate PR metadata, repository documentation, GitHub Actions workflows
-and Rust formatting. Stale-run cleanup remains active. Test Suite, Static
-Checks and the trusted live regression workflow listen for both Ready and
-Convert to draft. Ready runs normal path
-classification on the current head, even without a push. Converting back uses
-the same per-PR concurrency groups to cancel work. GitHub fork approvals and
-existing harness trust checks still apply. Cleanup of old macOS attempts stays
-active even if the PR is now a draft.
+and Rust formatting. Ready runs normal path classification on the current head,
+even without a push. GitHub fork approvals and existing harness trust checks
+still apply.
+
+Draft and ready runs use separate concurrency groups per PR. An old draft
+approved late cannot supersede ready CI. On conversion to draft the trusted
+controller snapshots active run IDs for the same head repository, branch,
+commit and PR. It rechecks the live draft state before requesting cancellation
+of Test Suite, Static Checks and live regression. Their run titles identify
+the PR even when GitHub omits fork associations. The controller only loads
+base-branch code. Cleanup is best effort, and a subsequent Ready event can
+start new runs on the same commit without being caught by the snapshot.
 
 GitHub accepts skipped jobs for required checks. On drafts individual jobs
-can show as skipped, but the two summaries publish only `Draft: repository checks`
-and `Draft: Rust formatting`. The required `check` and `Test: online (core)`
-results remain outstanding on a new head. On a ready PR these summaries
+can show as skipped. Metadata validation and both summaries use separate
+names (`Draft: PR metadata`, `Draft: repository checks` and `Draft: Rust formatting`).
+The required `Check PR title`, `check` and `Test: online (core)` results remain
+outstanding on a new head. On a ready PR these summaries
 verify the selected static, SDK, web, CLI, macOS, backend and online lanes.
 Returning to draft cannot replace either aggregate failure with a skip.
 A previous successful result can still exist on an unchanged commit.

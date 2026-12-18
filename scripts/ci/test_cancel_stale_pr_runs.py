@@ -53,11 +53,12 @@ def workflow_run(
 class FakeApi:
     def __init__(self, runs: list[dict[str, object]]) -> None:
         self.runs = runs
+        self.get_pr = Mock(side_effect=AssertionError("unexpected PR lookup"))
         self.listed_heads: list[str] = []
         self.cancelled: list[int] = []
         self.finished_before_cancel: set[int] = set()
 
-    def list_runs(self, repository: str, head_sha: str) -> list[dict[str, object]]:
+    def list_runs(self, repository: str, head_sha: str, *, include_target: bool = False) -> list[dict[str, object]]:
         self.listed_heads.append(head_sha)
         return self.runs
 
@@ -296,6 +297,74 @@ class CancelSupersededRunsTests(unittest.TestCase):
         self.assertEqual(api.cancelled, [])
 
 
+class DraftCancellationTests(unittest.TestCase):
+    repo = "matrixorigin/Astra"
+    head = SupersededHead(101, "fix/runtime", OLD_SHA)
+    pr = {"state": "open", "draft": True,
+          "head": {"sha": OLD_SHA, "ref": "fix/runtime", "repo": {"id": 101}}}
+
+    @staticmethod
+    def ready(run_id, name="test", title="Test Suite pr=12 base=abc", event="pull_request", **kwargs):
+        return {**workflow_run(run_id, **kwargs), "event": event,
+                "path": f".github/workflows/{name}.yml", "display_title": title, "pull_requests": []}
+
+    def test_only_prior_ready_runs_for_this_pr_are_cancelled(self):
+        api = FakeApi([
+            self.ready(1),
+            self.ready(2, "static-checks", "Static Checks pr=12"),
+            self.ready(3, "harness-regression", "Harness regression (live) pr=12", "pull_request_target"),
+            self.ready(4, title="Test Suite pr=123 base=abc"),
+            self.ready(5, title="Draft / Test Suite pr=12 base=abc"),
+            self.ready(6, "static-checks", "Draft / Static Checks pr=12"),
+            self.ready(7, "supersede-pr-runs", event="pull_request_target"),
+            self.ready(8, event="push"),
+            self.ready(9, branch="different"),
+            self.ready(10, sha=NEWER_SHA),
+            self.ready(11, repository_id=102),
+            self.ready(12, status="completed"),
+        ])
+        def after_listing(repo, number):
+            self.assertEqual((repo, number), (self.repo, 12))
+            self.assertEqual(api.listed_heads, [OLD_SHA])
+            # A subsequent Ready event on this SHA must not be swept up.
+            api.runs.append(self.ready(13))
+            return self.pr
+
+        api.get_pr = after_listing
+        with redirect_stdout(StringIO()):
+            cancel_superseded_runs(api, self.repo, self.head, draft_pr=12)
+        self.assertEqual(api.cancelled, [1, 2, 3])
+
+    def test_delayed_draft_controller_cannot_cancel_ready_or_changed_pr(self):
+        for change in ({"draft": False}, {"state": "closed"}, {"draft": None},
+                       {"head": {**self.pr["head"], "sha": CURRENT_SHA}},
+                       {"head": {**self.pr["head"], "repo": None}}):
+            with self.subTest(change=change), redirect_stdout(StringIO()):
+                api = FakeApi([self.ready(1)])
+                api.get_pr = Mock(return_value={**self.pr, **change})
+                cancel_superseded_runs(api, self.repo, self.head, draft_pr=12)
+                self.assertEqual(api.cancelled, [])
+
+    def test_synchronize_cancels_both_groups_on_the_previous_head(self):
+        runs = [self.ready(1), self.ready(2, title="Draft / Test Suite pr=12 base=abc"),
+                self.ready(3, "static-checks", "Static Checks pr=12"),
+                self.ready(4, "static-checks", "Draft / Static Checks pr=12"),
+                self.ready(5, "pr-title", "Check PR title"),
+                self.ready(6, "pr-title", "Draft: PR metadata"),
+                self.ready(7, sha=NEWER_SHA)]
+        api = FakeApi(runs)
+        with redirect_stdout(StringIO()):
+            cancel_superseded_runs(api, self.repo, self.head)
+        self.assertEqual(api.cancelled, [1, 2, 3, 4, 5, 6])
+
+    def test_live_state_failure_never_cancels(self):
+        api = FakeApi([self.ready(1)])
+        api.get_pr = Mock(side_effect=RuntimeError("unavailable"))
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            cancel_superseded_runs(api, self.repo, self.head, draft_pr=12)
+        self.assertEqual(api.cancelled, [])
+
+
 class ArgumentContractTests(unittest.TestCase):
     def test_option_shaped_head_ref_remains_a_value(self) -> None:
         args = parse_args(
@@ -325,13 +394,15 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             "persist-credentials: false",
             "github.event.pull_request.head.repo.full_name != github.repository",
             "SUPERSEDED_HEAD_SHA: ${{ github.event.before }}",
+            "github.event.pull_request.head.sha",
+            '--draft-pr="$PR_NUMBER"',
             "python3 scripts/ci/cancel_stale_pr_runs.py",
             '--head-ref="$HEAD_REF"',
         ):
             with self.subTest(required=required):
                 self.assertIn(required, workflow)
         permissions = workflow.partition("permissions:\n")[2].partition("\n\n")[0]
-        self.assertEqual(permissions, "  actions: write\n  contents: read")
+        self.assertEqual(permissions, "  actions: write\n  contents: read\n  pull-requests: read")
         self.assertEqual(workflow.count("uses: actions/checkout@"), 1)
         refs = [
             line.strip()
@@ -381,7 +452,8 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             sorted(pull_request_workflows),
             ["pr-title.yml", "static-checks.yml", "test.yml"],
         )
-        self.assertLessEqual(len(pull_request_workflows), MAX_SUPERSEDED_RUNS)
+        # A rapid Ready transition may leave both groups active on one SHA.
+        self.assertLessEqual(2 * len(pull_request_workflows), MAX_SUPERSEDED_RUNS)
 
     def test_pr_jobs_do_not_resist_workflow_cancellation(self) -> None:
         root = Path(__file__).resolve().parents[2]

@@ -8,12 +8,12 @@ on:
     types: [opened, edited, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 jobs:
   title:
-    name: Check PR title
+    name: "${{ github.event.pull_request.draft && 'Draft: PR metadata' || 'Check PR title' }}"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

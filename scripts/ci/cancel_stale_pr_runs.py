@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cancel active GitHub Actions runs for a superseded pull-request head."""
+"""Cancel CI for superseded PR heads or for a PR that returned to draft."""
 
 from __future__ import annotations
 
@@ -19,10 +19,11 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 ACTIVE_RUN_STATUSES = frozenset(
     {"queued", "in_progress", "pending", "requested", "waiting"}
 )
-# These caps keep the worst-case request path within the workflow's five-minute
-# timeout while leaving headroom over Astra's three pull-request workflows.
+# A superseded head can have three workflows in each of two concurrency
+# groups. Budget for pagination, a PR lookup and conflict polls within 5 min.
 MAX_PAGES = 5
-MAX_SUPERSEDED_RUNS = 5
+MAX_SUPERSEDED_RUNS = 6
+CANCELLATION_REQUEST_TIMEOUT_SECONDS = 8
 REQUEST_TIMEOUT_SECONDS = 10
 TERMINAL_STATUS_POLLS = 3
 TERMINAL_STATUS_POLL_SECONDS = 1
@@ -38,7 +39,9 @@ class SupersededHead:
 
 
 class ActionsApi(Protocol):
-    def list_runs(self, repository: str, head_sha: str) -> list[dict[str, Any]]: ...
+    def list_runs(self, repository: str, head_sha: str, *, include_target: bool = False) -> list[dict[str, Any]]: ...
+
+    def get_pr(self, repository: str, number: int) -> dict[str, Any]: ...
 
     def cancel_run(self, repository: str, run_id: int) -> bool: ...
 
@@ -59,10 +62,12 @@ class RejectRedirects(HTTPRedirectHandler):
 class GitHubApi:
     """Small GitHub REST client with bounded, origin-checked pagination."""
 
-    def __init__(self, token: str, api_url: str = "https://api.github.com") -> None:
+    def __init__(self, token: str, api_url: str = "https://api.github.com",
+                 *, timeout: int = REQUEST_TIMEOUT_SECONDS) -> None:
         if not token:
             raise ValueError("GH_TOKEN is required")
         self._token = token
+        self._timeout = timeout
         self._api_url = api_url.rstrip("/") + "/"
         parsed_api_url = urlsplit(self._api_url)
         if parsed_api_url.scheme.lower() != "https" or not parsed_api_url.netloc:
@@ -91,7 +96,7 @@ class GitHubApi:
         )
         if etag is not None:
             request.add_header("If-None-Match", etag)
-        with self._opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+        with self._opener.open(request, timeout=self._timeout) as response:
             return response.read(), response.headers
 
     def _get_json(self, path: str) -> dict[str, Any]:
@@ -109,10 +114,11 @@ class GitHubApi:
                 return match.group(1)
         return None
 
-    def list_runs(self, repository: str, head_sha: str) -> list[dict[str, Any]]:
-        query = urlencode(
-            {"event": "pull_request", "head_sha": head_sha, "per_page": 100}
-        )
+    def list_runs(self, repository: str, head_sha: str, *, include_target: bool = False) -> list[dict[str, Any]]:
+        params = {"head_sha": head_sha, "per_page": "100"}
+        if not include_target:
+            params["event"] = "pull_request"
+        query = urlencode(params)
         next_url: str | None = f"repos/{repository}/actions/runs?{query}"
         runs: list[dict[str, Any]] = []
         visited: set[str] = set()
@@ -128,6 +134,9 @@ class GitHubApi:
             runs.extend(run for run in page_runs if isinstance(run, dict))
             next_url = self._next_link(headers)
         return runs
+
+    def get_pr(self, repository: str, number: int) -> dict[str, Any]:
+        return self._get_json(f"repos/{repository}/pulls/{number}")
 
     def cancel_run(self, repository: str, run_id: int) -> bool:
         try:
@@ -171,11 +180,43 @@ def select_superseded_runs(
     return [selected[run_id] for run_id in sorted(selected)]
 
 
+def ready_run(run: dict[str, Any], number: int) -> bool:
+    # Fork runs may omit pull_requests. Bind to an exact event, workflow and
+    # PR number in addition to the already verified fork, ref and head SHA.
+    event = run.get("event")
+    path = run.get("path")
+    title = run.get("display_title") or ""
+    if event == "pull_request" and path == ".github/workflows/test.yml":
+        return title.startswith(f"Test Suite pr={number} base=")
+    if event == "pull_request" and path == ".github/workflows/static-checks.yml":
+        return title == f"Static Checks pr={number}"
+    if event == "pull_request_target" and path == ".github/workflows/harness-regression.yml":
+        return title == f"Harness regression (live) pr={number}"
+    return False
+
+
 def cancel_superseded_runs(
-    api: ActionsApi, repository: str, superseded_head: SupersededHead
+    api: ActionsApi, repository: str, superseded_head: SupersededHead, *, draft_pr: int | None = None
 ) -> tuple[int, int]:
-    runs = api.list_runs(repository, superseded_head.sha)
+    # Snapshot run IDs before reading live PR state. A later Ready transition
+    # creates new IDs, which must never be picked up by this controller.
+    runs = api.list_runs(repository, superseded_head.sha, include_target=draft_pr is not None)
     superseded_runs = select_superseded_runs(runs, superseded_head)
+    if draft_pr is not None:
+        superseded_runs = [run for run in superseded_runs if ready_run(run, draft_pr)]
+        if not superseded_runs:
+            return 0, 0
+        pr = api.get_pr(repository, draft_pr)
+        head = pr.get("head") or {}
+        if (
+            pr.get("state") != "open"
+            or pr.get("draft") is not True
+            or head.get("sha") != superseded_head.sha
+            or head.get("ref") != superseded_head.ref
+            or (head.get("repo") or {}).get("id") != superseded_head.repository_id
+        ):
+            print("Draft transition no longer current. Leaving CI untouched.")
+            return 0, 0
     if len(superseded_runs) > MAX_SUPERSEDED_RUNS:
         raise RuntimeError(
             "refusing an unexpectedly large cancellation set "
@@ -222,7 +263,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--head-repository-id", required=True, type=int)
     parser.add_argument("--head-ref", required=True)
     parser.add_argument("--superseded-head-sha", required=True)
+    parser.add_argument("--draft-pr", type=int, help="Cancel ready work only if this PR is still a draft")
     args = parser.parse_args(argv)
+    if args.draft_pr is not None and args.draft_pr <= 0:
+        parser.error("--draft-pr must be positive")
     if not REPOSITORY_PATTERN.fullmatch(args.repository):
         parser.error("--repository must be an owner/repository pair")
     if args.head_repository_id <= 0:
@@ -239,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
     api = GitHubApi(
         os.environ.get("GH_TOKEN", ""),
         os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+        timeout=CANCELLATION_REQUEST_TIMEOUT_SECONDS,
     )
     cancel_superseded_runs(
         api,
@@ -248,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
             ref=args.head_ref,
             sha=args.superseded_head_sha,
         ),
+        draft_pr=args.draft_pr,
     )
     return 0
 

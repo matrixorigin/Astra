@@ -1,4 +1,6 @@
 name: Static Checks
+run-name: >-
+  ${{ github.event.pull_request.draft && 'Draft / ' || '' }}${{ github.event.pull_request.number && format('Static Checks pr={0}', github.event.pull_request.number) || '' }}
 
 permissions:
   contents: read
@@ -11,7 +13,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 env:
@@ -135,7 +137,7 @@ jobs:
           else
             # Name required suites explicitly so a missing module fails the check.
             PYTHONPATH=scripts/ci python3 -m unittest \
-              test_capability_reference test_pr_capability_assessment test_prepare_release_version
+              test_capability_reference test_pr_capability_assessment test_prepare_release_version test_draft_queue
           fi
       - name: Validate Terminal-Bench harness contracts
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.harness == 'true' }}
