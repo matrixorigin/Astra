@@ -193,6 +193,89 @@ async fn permissions_reports_user_mode_and_bad_settings_can_be_repaired() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relative_root_cannot_read_or_write_user_permission_mode() {
+    let mock = start_mock().await;
+    let home = isolated_home();
+    let dir = home.path().join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let initial = r#"{"permission_mode":"deny"}"#;
+    std::fs::write(&path, initial).unwrap();
+    for args in [
+        &["config", "set", "permission_mode", "auto"][..],
+        &["config", "get", "permission_mode"],
+        &["config", "list"],
+        &["permissions"],
+        &["serve", "stdio"],
+    ] {
+        let output = fixture_command(&mock, &home)
+            .env("ASTRA_LOCAL_STATE_ROOT", "state")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr.contains("absolute") && stderr.contains("ASTRA_LOCAL_STATE_ROOT"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+    assert!(mock.received_requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_needs_no_approval_channel_and_never_sends_executor_authority() {
+    for mode in ["prompt", "accept_edits", "danger_full_access", "flag"] {
+        let mock = MockLlmServer::start_with_held_slow_answer(common_routes(), RAW_ROOT_ANSWER)
+            .await
+            .unwrap();
+        mock.release_held_response();
+        let home = isolated_home();
+        let mut cmd = fixture_command(&mock, &home);
+        if mode == "flag" {
+            cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+        } else {
+            std::fs::write(
+                home.path().join(".astra/settings.json"),
+                json!({"permission_mode":mode}).to_string(),
+            )
+            .unwrap();
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            cmd.args(["--print", "Report the saved result."])
+                .stdin(Stdio::null())
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(DISPLAY_ROOT_ANSWER));
+        let requests = mock.received_requests();
+        assert_eq!(requests.len(), 1, "{mode}");
+        let tools = &requests[0]["context"]["edge_tools"];
+        assert!(
+            tools.is_null() || tools.as_array().is_some_and(Vec::is_empty),
+            "{mode}"
+        );
+        assert!(
+            requests[0]["context"]
+                .get(astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY)
+                .is_none(),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_danger_setting_yields_to_explicit_cli_mode() {
     use astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY as MODE;
 

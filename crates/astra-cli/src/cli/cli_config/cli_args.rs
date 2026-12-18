@@ -308,6 +308,10 @@ impl Cli {
         &self,
         user_mode: impl FnOnce() -> Result<Option<PermissionMode>, String>,
     ) -> Result<Option<PermissionMode>, String> {
+        // Print is text-only and never grants executor authority.
+        if self.print {
+            return Ok(None);
+        }
         if self.dangerously_bypass_approvals_and_sandbox {
             return Ok(Some(PermissionMode::DangerFullAccess));
         }
@@ -1641,7 +1645,7 @@ mod tests {
             (vec!["astra"], Some(DangerFullAccess)),
             (vec!["astra", "permissions"], Some(DangerFullAccess)),
             (vec!["astra", "chat"], Some(DangerFullAccess)),
-            (vec!["astra", "--print", "hello"], Some(DangerFullAccess)),
+            (vec!["astra", "--print", "hello"], None),
             (vec!["astra", "serve", "stdio"], Some(DangerFullAccess)),
             (vec!["astra", "serve"], None),
             (vec!["astra", "--yes", "serve", "stdio"], None),

@@ -519,6 +519,9 @@ Set a default in `~/.astra/settings.json` or in `settings.json` under an
 absolute `ASTRA_LOCAL_STATE_ROOT`. The `permission_mode` key accepts `auto`,
 `bypass`, `plan`, `accept_edits`, `prompt`, `deny` and `danger_full_access`.
 Use `astra permissions` to inspect the effective interactive default.
+A relative state root cannot supply or store `permission_mode`. If Astra
+reports a relative path, set `ASTRA_LOCAL_STATE_ROOT` to an absolute path or
+unset it to use the default user directory.
 
 ```bash
 astra config set permission_mode deny
@@ -526,10 +529,12 @@ astra permissions
 ```
 
 Explicit CLI permission options take precedence over the user setting. The
-user setting takes precedence over the saved session mode. With no selection,
-the existing defaults for each command apply. Invalid values fail before
-session startup. Use `astra config set permission_mode prompt` to repair an
-invalid value, or remove the key to restore the original defaults.
+user setting takes precedence over the saved session mode. When switching
+sessions with `/resume`, Astra reapplies the launch choice even if the target
+session has no saved mode. With no selection, the existing defaults for each
+command apply. Invalid permission settings fail before chat startup. Use
+`astra config set permission_mode prompt` to repair an invalid value, or remove
+the key to restore the original defaults.
 
 **Review existing settings before upgrading.** A value saved by an older CLI
 takes effect at the next launch. This example grants local chat and interactive
@@ -542,8 +547,11 @@ sessions unrestricted execution under the current OS account.
 Use a dedicated state root for a gateway that needs separate permissions.
 The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) also
 requires an explicit Danger request on every turn. Restart existing workers
-after changing the setting. Print mode (`--print`) remains text-only with
-tools disabled in every permission mode.
+after changing the setting.
+
+Print mode (`--print`) is text-only. It disables tools, requires no approval
+channel and sends no Danger authorization, regardless of launch options,
+user defaults or saved session permissions.
 
 Project files, runtime `--settings` overlays and saved sessions cannot grant
 Danger. A saved Danger session resumes as `Auto` when no launch mode is

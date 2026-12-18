@@ -52,18 +52,25 @@ fn parse_user_permission_mode(value: &str) -> Result<PermissionMode, String> {
     }
 }
 
-/// Never use project settings, runtime overlays or the relative no-home fallback.
+/// Resolving a relative root against the current workspace would give
+/// project files the authority of user settings.
+fn check_permission_settings_path() -> Result<(), String> {
+    if !settings_path(None)?.is_absolute() {
+        return Err("permission_mode requires an absolute user settings path. Set ASTRA_LOCAL_STATE_ROOT to an absolute path or unset it.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn read_config_permission_mode() -> Result<Option<PermissionMode>, String> {
-    let path = settings_path(None)?;
-    if !path.is_absolute() {
+    let settings = read_settings()?;
+    let Some(value) = settings.get("permission_mode") else {
         return Ok(None);
-    }
-    let settings = read_settings_from(Some(&path))?;
-    match settings.get("permission_mode") {
-        None => Ok(None),
-        Some(serde_json::Value::String(mode)) => parse_user_permission_mode(mode).map(Some),
-        Some(_) => Err("permission_mode in user settings must be a string".into()),
-    }
+    };
+    check_permission_settings_path()?;
+    let mode = value
+        .as_str()
+        .ok_or("permission_mode in user settings must be a string")?;
+    parse_user_permission_mode(mode).map(Some)
 }
 
 /// Read `default_model` from settings.json, if set.
@@ -559,6 +566,9 @@ pub(crate) fn format_policy_output(
 
 fn config_list() -> Result<(), String> {
     let settings = read_settings()?;
+    if settings.contains_key("permission_mode") {
+        check_permission_settings_path()?;
+    }
     let path = settings_path(None)?;
 
     if settings.is_empty() {
@@ -593,6 +603,9 @@ fn config_list() -> Result<(), String> {
 }
 
 fn config_get(key: &str) -> Result<(), String> {
+    if key == "permission_mode" {
+        check_permission_settings_path()?;
+    }
     let settings = read_settings()?;
     match settings.get(key) {
         Some(val) => {
@@ -614,6 +627,10 @@ fn config_get(key: &str) -> Result<(), String> {
 }
 
 fn config_set(key: &str, value: &str) -> Result<(), String> {
+    if key == "permission_mode" {
+        check_permission_settings_path()?;
+        parse_user_permission_mode(value)?;
+    }
     let mut settings = read_settings()?;
 
     // Parse value: try bool, then number, then keep as string
@@ -630,9 +647,6 @@ fn config_set(key: &str, value: &str) -> Result<(), String> {
         v => serde_json::Value::String(v.to_string()),
     };
 
-    if key == "permission_mode" {
-        parse_user_permission_mode(value)?;
-    }
     settings.insert(key.to_string(), json_value);
     write_settings(&settings)?;
     stdout_println!("  {} Set '{}' = {}", theme::icon_ok(), key.magenta(), value);

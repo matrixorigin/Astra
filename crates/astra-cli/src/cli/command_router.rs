@@ -1078,7 +1078,6 @@ fn effective_one_shot_permission_mode(
     explicit_mode: Option<&str>,
     explicit_auto: bool,
     restored_mode: Option<&str>,
-    fallback_auto: bool,
     launch_mode: Option<PermissionMode>,
 ) -> Result<PermissionMode, String> {
     let danger_full_access = launch_mode == Some(PermissionMode::DangerFullAccess);
@@ -1102,11 +1101,7 @@ fn effective_one_shot_permission_mode(
             format!("invalid restored session permission mode '{mode}': {error}")
         });
     }
-    Ok(if fallback_auto {
-        PermissionMode::Auto
-    } else {
-        PermissionMode::Prompt
-    })
+    Ok(PermissionMode::Prompt)
 }
 
 #[cfg(test)]
@@ -1116,14 +1111,8 @@ mod one_shot_permission_mode_tests {
     #[test]
     fn restored_danger_requires_renewed_process_opt_in() {
         assert_eq!(
-            effective_one_shot_permission_mode(
-                None,
-                false,
-                Some("danger_full_access"),
-                false,
-                None,
-            )
-            .unwrap(),
+            effective_one_shot_permission_mode(None, false, Some("danger_full_access"), None,)
+                .unwrap(),
             PermissionMode::Auto
         );
         assert_eq!(
@@ -1131,14 +1120,13 @@ mod one_shot_permission_mode_tests {
                 None,
                 false,
                 Some("danger_full_access"),
-                false,
                 Some(PermissionMode::DangerFullAccess),
             )
             .unwrap(),
             PermissionMode::DangerFullAccess
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, Some("plan"), false, None).unwrap(),
+            effective_one_shot_permission_mode(None, false, Some("plan"), None).unwrap(),
             PermissionMode::Plan
         );
         assert_eq!(
@@ -1146,7 +1134,6 @@ mod one_shot_permission_mode_tests {
                 Some("bypass"),
                 false,
                 Some("danger_full_access"),
-                false,
                 None,
             )
             .unwrap(),
@@ -2148,7 +2135,6 @@ async fn execute_cli_command_impl(
                 None,
                 auto_approve,
                 session_routing.restored_permission_mode(),
-                false,
                 cli_context.permission_mode,
             )?;
             let (mut continuation_messages, deferred_tool_activations) =
@@ -2766,7 +2752,6 @@ async fn execute_cli_command_impl(
                 args.permission_mode.as_deref(),
                 args.auto_approve || auto_approve,
                 session_routing.restored_permission_mode(),
-                false,
                 cli_context.permission_mode,
             )?;
             let (mut continuation_messages, deferred_tool_activations) =
@@ -4841,29 +4826,21 @@ pub(crate) async fn run_print_mode(
     .await?;
     let effective_model = resolved_model.model;
     let effective_offering_id = resolved_model.offering_id;
-    let effective_permission_mode = effective_one_shot_permission_mode(
-        None,
-        false,
-        session_routing.restored_permission_mode(),
-        true,
-        cli_context.permission_mode,
-    )?;
     let (mut continuation_messages, deferred_tool_activations) =
         session_routing.continuation_turn_inputs()?;
     let _pipeline = create_pipeline_modules(api, profile).await;
-    // Print mode is non-interactive. Restored session mode wins when present;
-    // otherwise Auto is the headless fallback.
+    // Print has no tools or approval channel. Keep its headless default
+    // independent of saved session policy and CLI permission settings.
     // Issue #326 P5b: print mode is headless — strip project
     // allow rules so a hostile project file can't quietly enable
     // capabilities the user didn't ask for. Project deny rules
     // still apply (a project can tighten, never loosen, the
     // headless policy).
     let mut pm = PermissionManager::with_load_policy(
-        effective_permission_mode,
+        PermissionMode::Auto,
         &std::env::current_dir().unwrap_or_default(),
         &crate::cli::permission_manager::PermissionLoadPolicy::HeadlessSafe,
     );
-    pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
     // Surface load_errors as exit-1: a corrupt project permissions.json
     // in CI must not silently fall back to "no rules" (issue #326 P0
     // task #12 / scenario #34).
@@ -7577,7 +7554,6 @@ mod one_shot_effective_settings_tests {
                 None,
                 false,
                 Some("bypass"),
-                true,
                 Some(PermissionMode::Deny)
             )
             .unwrap(),
@@ -7588,33 +7564,25 @@ mod one_shot_effective_settings_tests {
     #[test]
     fn effective_one_shot_permission_mode_prefers_explicit_then_auto_then_restored() {
         assert_eq!(
-            effective_one_shot_permission_mode(
-                Some("plan"),
-                true,
-                Some("accept_edits"),
-                false,
-                None,
-            )
-            .unwrap(),
+            effective_one_shot_permission_mode(Some("plan"), true, Some("accept_edits"), None,)
+                .unwrap(),
             PermissionMode::Plan
         );
         assert_eq!(
-            effective_one_shot_permission_mode(Some("bypass"), false, Some("plan"), false, None,)
-                .unwrap(),
+            effective_one_shot_permission_mode(Some("bypass"), false, Some("plan"), None,).unwrap(),
             PermissionMode::Bypass
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, true, Some("plan"), false, None).unwrap(),
+            effective_one_shot_permission_mode(None, true, Some("plan"), None).unwrap(),
             PermissionMode::Auto
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, Some("accept_edits"), false, None,)
-                .unwrap(),
+            effective_one_shot_permission_mode(None, false, Some("accept_edits"), None,).unwrap(),
             PermissionMode::AcceptEdits
         );
         assert_eq!(
-            effective_one_shot_permission_mode(None, false, None, true, None).unwrap(),
-            PermissionMode::Auto
+            effective_one_shot_permission_mode(None, false, None, None).unwrap(),
+            PermissionMode::Prompt
         );
     }
 
@@ -7625,7 +7593,6 @@ mod one_shot_effective_settings_tests {
                 None,
                 false,
                 None,
-                false,
                 Some(PermissionMode::DangerFullAccess)
             )
             .unwrap(),
@@ -7635,7 +7602,6 @@ mod one_shot_effective_settings_tests {
             Some("plan"),
             false,
             Some("danger_full_access"),
-            false,
             Some(PermissionMode::DangerFullAccess),
         )
         .expect_err("an explicit restricted mode must not be overwritten by danger full access");
@@ -7645,32 +7611,19 @@ mod one_shot_effective_settings_tests {
                 None,
                 false,
                 Some("danger_full_access"),
-                false,
                 Some(PermissionMode::DangerFullAccess),
             )
             .unwrap(),
             PermissionMode::DangerFullAccess
         );
         assert_eq!(
-            effective_one_shot_permission_mode(
-                None,
-                false,
-                Some("danger_full_access"),
-                false,
-                None,
-            )
-            .unwrap(),
+            effective_one_shot_permission_mode(None, false, Some("danger_full_access"), None,)
+                .unwrap(),
             PermissionMode::Auto
         );
         assert!(
-            effective_one_shot_permission_mode(
-                Some("danger_full_access"),
-                false,
-                None,
-                false,
-                None,
-            )
-            .is_err()
+            effective_one_shot_permission_mode(Some("danger_full_access"), false, None, None,)
+                .is_err()
         );
     }
 }
