@@ -252,6 +252,13 @@ retain the canonical identity files alongside any isolated cache. A writable
 existing identity preflight reports this prerequisite before turn admission;
 do not delete identity files or login credentials as a repair step.
 
+For `workspace_identity_unavailable`, check the reported path and restore
+the current user's access to the identity directory. Retry in the same
+process after repair. Concurrent callers share the initial executor lookup.
+The CLI runs filesystem work and bounded retries off async workers and
+caches only a successful executor identity. Checkout binding conflicts keep
+their separate `workspace_checkout_binding_mismatch` diagnostic.
+
 `ASTRA_LOCAL_STATE_ROOT` relocates user-level state, including the user
 configuration, permissions and workspace trust, so it must be set in the
 launching shell. The CLI exits with an error when a workspace `.env` supplies it,

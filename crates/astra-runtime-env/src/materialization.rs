@@ -22,11 +22,14 @@ const IDENTITY_CREATE_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// workspace binding problem, not an authentication failure.
 pub const WORKSPACE_CHECKOUT_BINDING_MISMATCH: &str = "workspace_checkout_binding_mismatch";
 
-/// Materialization identity failure with an optional producer-owned code, so
-/// callers can classify it without guessing from the message text.
+/// The local identity store or workspace cannot be used. This includes
+/// filesystem failures, invalid records and conflicting cache mirrors.
+pub const WORKSPACE_IDENTITY_UNAVAILABLE: &str = "workspace_identity_unavailable";
+
+/// Local identity failures are always classified by their owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterializationIdError {
-    code: Option<&'static str>,
+    code: &'static str,
     message: String,
 }
 
@@ -34,14 +37,14 @@ impl MaterializationIdError {
     #[must_use]
     pub fn checkout_binding_mismatch(message: impl Into<String>) -> Self {
         Self {
-            code: Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH),
+            code: WORKSPACE_CHECKOUT_BINDING_MISMATCH,
             message: message.into(),
         }
     }
 
-    /// Stable machine code, when the producer knows the failure category.
+    /// Stable machine code for admission and registration.
     #[must_use]
-    pub fn code(&self) -> Option<&'static str> {
+    pub fn code(&self) -> &'static str {
         self.code
     }
 
@@ -62,7 +65,7 @@ impl std::error::Error for MaterializationIdError {}
 impl From<String> for MaterializationIdError {
     fn from(message: String) -> Self {
         Self {
-            code: None,
+            code: WORKSPACE_IDENTITY_UNAVAILABLE,
             message,
         }
     }
@@ -515,7 +518,7 @@ fn load_or_create_materialization_id_with_resolver(
     // Without UUID evidence the canonical owner is the binding witness: its
     // device/inode mismatch is the same workspace binding problem as a UUID
     // witness mismatch and keeps that code. Alias/cache conflicts and I/O
-    // failures stay uncoded.
+    // failures report local identity unavailability.
     let canonical_owner_error = |error: IdentityFileError| match error {
         IdentityFileError::Mismatch(message) if legacy_validation.is_some() => {
             MaterializationIdError::checkout_binding_mismatch(message)
@@ -661,10 +664,11 @@ mod tests {
             |path| {
                 attempts += 1;
                 if attempts < IDENTITY_CREATE_ATTEMPTS {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "Operation not permitted (os error 1)",
-                    ))
+                    #[cfg(unix)]
+                    let error = std::io::Error::from_raw_os_error(libc::EPERM);
+                    #[cfg(not(unix))]
+                    let error = std::io::ErrorKind::PermissionDenied.into();
+                    Err(error)
                 } else {
                     OpenOptions::new().write(true).create_new(true).open(path)
                 }
@@ -693,10 +697,11 @@ mod tests {
             "workspace checkout binding",
             |_| {
                 attempts += 1;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Operation not permitted (os error 1)",
-                ))
+                #[cfg(unix)]
+                let error = std::io::Error::from_raw_os_error(libc::EACCES);
+                #[cfg(not(unix))]
+                let error = std::io::ErrorKind::PermissionDenied.into();
+                Err(error)
             },
             |delay| waits.push(delay),
         )
@@ -706,7 +711,8 @@ mod tests {
         assert_eq!(waits.len(), (IDENTITY_CREATE_ATTEMPTS - 1) as usize);
         assert!(error.contains("after 3 attempt(s)"));
         assert!(error.contains("kind=PermissionDenied"));
-        assert!(error.contains("raw_os_error="));
+        #[cfg(unix)]
+        assert!(error.contains(&format!("raw_os_error=Some({})", libc::EACCES)));
         assert!(error.contains(&directory.path().display().to_string()));
         assert!(error.contains("OS privacy controls or security software"));
         assert!(!path.exists());
@@ -875,7 +881,7 @@ mod tests {
         // The legacy owner mismatch is the same workspace binding problem as
         // the UUID-backed one: keep the producer code so callers never fall
         // back to text classification (which would report `[auth]`).
-        assert_eq!(error.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
+        assert_eq!(error.code(), WORKSPACE_CHECKOUT_BINDING_MISMATCH);
         assert_ne!(
             astra_core::ClassifiedError::from(error.message().to_owned()).kind,
             astra_core::ErrorKind::Auth,
@@ -893,7 +899,7 @@ mod tests {
             legacy_checkout_identity,
         )
         .unwrap_err();
-        assert_eq!(error.code(), Some(WORKSPACE_CHECKOUT_BINDING_MISMATCH));
+        assert_eq!(error.code(), WORKSPACE_CHECKOUT_BINDING_MISMATCH);
         assert!(
             error
                 .message()
