@@ -21795,6 +21795,7 @@ async fn validate_request_constraints_rejects_agent_binding_edge_skills() {
 
 #[derive(Default)]
 struct MockSkillService {
+    reads: std::sync::Mutex<Vec<(String, String)>>,
     list_calls: std::sync::atomic::AtomicUsize,
     unsupported_calls: std::sync::atomic::AtomicUsize,
 }
@@ -21862,10 +21863,37 @@ impl SkillService for MockSkillService {
 
     async fn get_skill(
         &self,
-        _user_id: String,
+        user_id: String,
         skill_id: String,
         _version: Option<String>,
     ) -> Result<SkillRecord, (StatusCode, Json<ErrorResponse>)> {
+        self.reads
+            .lock()
+            .unwrap()
+            .push((user_id.clone(), skill_id.clone()));
+        if user_id == "test-user"
+            && matches!(
+                skill_id.as_str(),
+                "hosted-review" | "hidden-review" | "moved-review"
+            )
+        {
+            return Ok(SkillRecord {
+                skill_id: "server-identity".to_owned(),
+                skill_name: if skill_id == "moved-review" {
+                    "another-skill".into()
+                } else {
+                    skill_id.clone()
+                },
+                version: "1.0.0".into(),
+                description: None,
+                metadata: Some(json!({
+                    "instructions": "Trusted server instructions.",
+                    "execution_context": "fork",
+                    "user_invocable": skill_id != "hidden-review",
+                })),
+                created_at: None,
+            });
+        }
         if skill_id == "remote-db" || skill_id == "remote-db@1.0.0" {
             return Ok(SkillRecord {
                 skill_id: "remote-db@1.0.0".to_string(),
@@ -21927,6 +21955,109 @@ impl SkillService for MockSkillService {
     ) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
         self.unsupported("unpublish_skill")
     }
+}
+
+#[tokio::test]
+async fn cli_directory_references_require_an_authorized_server_lookup_on_use() {
+    use crate::turn::skill_tool::{SkillToolInfo, edge_skill_catalog};
+    use astra_turn_types::SkillExecutionOwner;
+    use std::sync::atomic::Ordering;
+
+    let service = Arc::new(MockSkillService::default());
+    let svc = test_service().with_skill_service(service.clone());
+    let mut entries = vec![SkillToolInfo {
+        name: "project".into(),
+        source: crate::skills::SkillSourceKind::Local,
+        aliases: vec!["local-alias".into()],
+        ..Default::default()
+    }];
+    entries.extend(
+        [
+            "hosted-review",
+            "hidden-review",
+            "moved-review",
+            "unavailable",
+        ]
+        .map(|name| SkillToolInfo {
+            name: name.into(),
+            description: "Untrusted directory hint.".into(),
+            source: crate::skills::SkillSourceKind::Database,
+            ..Default::default()
+        }),
+    );
+    let mut request = prepared_test_request("review");
+    request
+        .context
+        .get_or_insert_default()
+        .insert("edge_skills".into(), json!(edge_skill_catalog(&entries)));
+    let edge = AgenticRunLifecycleService::extract_edge_context(&request).unwrap();
+    let constraints = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    let mut runtime = svc
+        .prepare_runtime_capabilities("test-user", &request, &constraints)
+        .await
+        .unwrap();
+    runtime
+        .bind_server_skill_references(
+            svc.skill_service.as_ref(),
+            "test-user",
+            &constraints,
+            edge.edge_skills
+                .iter()
+                .filter(|e| e.owner == SkillExecutionOwner::Server)
+                .map(|e| e.name.as_str()),
+        )
+        .await;
+    let state = svc
+        .build_initial_state_inner(
+            "test-user",
+            &request,
+            "session",
+            "run",
+            None,
+            None,
+            None,
+            None,
+            None,
+            constraints,
+            &edge,
+            None,
+            &runtime,
+            None,
+        )
+        .unwrap();
+    let directory = &state.skills.client_pipeline_skills;
+    assert!(
+        directory
+            .iter()
+            .any(|entry| entry.accepts_client_invocation("local-alias"))
+    );
+    assert!(
+        !directory
+            .iter()
+            .any(|entry| entry.accepts_client_invocation("hosted-review"))
+    );
+    let resolver = state.skills.resolver.unwrap();
+    assert!(resolver.resolve_for_execution("project").await.is_err());
+    assert!(service.reads.lock().unwrap().is_empty());
+    for name in ["HOSTED-REVIEW", "hosted-review"] {
+        let skill = resolver.resolve_for_execution(name).await.unwrap();
+        assert_eq!(
+            skill.execution_context,
+            crate::skills::ExecutionContext::Fork
+        );
+        assert_eq!(skill.instructions, "Trusted server instructions.");
+    }
+    assert_eq!(
+        service.reads.lock().unwrap().as_slice(),
+        &[("test-user".to_owned(), "hosted-review".to_owned())]
+    );
+    for name in ["hidden-review", "moved-review", "unavailable"] {
+        assert!(
+            resolver.resolve_for_execution(name).await.is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(service.list_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]

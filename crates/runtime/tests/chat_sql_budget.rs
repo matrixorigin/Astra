@@ -1476,52 +1476,107 @@ async fn post_provider_context_limit_preserves_answer_usage_and_tool_facts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1; provider is scripted localhost HTTP"]
 async fn skill_turns_preserve_results_without_a_selection_projection() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Selection {
+        Explicit,
+        Missing,
+        HostedFork,
+    }
+    const TASK: &str = "Check the draft independently.";
+    const CHILD_ONLY: &str = "Only the isolated reviewer receives these instructions.";
+    const FINDING: &str = "Independent review completed.";
+    const INLINE: &str = "Cleanup probe instructions.";
+
     require_system_e2e_env();
     let capture = SqlCapture::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture.clone()))
         .expect("this integration process owns its SQL subscriber");
-    for present in [true, false] {
+
+    for selection in [
+        Selection::Explicit,
+        Selection::Missing,
+        Selection::HostedFork,
+    ] {
         let b = bootstrap().await;
-        let skill_name = format!("cleanup-probe-{}", b.ctx.suffix);
-        {
-            sqlx::query("INSERT INTO skills_registry (skill_id, skill_name, version, skill_definition, created_by) VALUES (?, ?, '1.0.0', CAST(? AS JSON), ?)")
-                .bind(uuid::Uuid::new_v4().to_string()).bind(&skill_name)
-                .bind(json!({"skill_type":"local", "instructions":"Cleanup probe instructions."}).to_string())
-                .bind(&b.ctx.user_id).execute(&b.ctx.pool).await.unwrap();
-        }
-        let requested_skill = if present {
-            skill_name.clone()
+        let name = format!("review-probe-{}", b.ctx.suffix);
+        let definition = if selection == Selection::HostedFork {
+            json!({"execution_context":"fork", "instructions": CHILD_ONLY})
         } else {
-            format!("missing-{}", b.ctx.suffix)
+            json!({"instructions":INLINE})
         };
+        sqlx::query("INSERT INTO skills_registry (skill_id, skill_name, version, skill_definition, created_by) VALUES (?, ?, '1.0.0', CAST(? AS JSON), ?)")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(&name).bind(definition.to_string())
+            .bind(&b.ctx.user_id).execute(&b.ctx.pool).await.unwrap();
+
+        let target = if selection == Selection::Missing {
+            format!("missing-{}", b.ctx.suffix)
+        } else {
+            name.clone()
+        };
+        let mut chat = json!({
+            "message": TASK, "session_id": b.ctx.session_id,
+            "model_selection":seeded_model_selection(&b.ctx),
+            "execution_policy":{"turn_intent":"fixed_default", "skill_auto_route":"disabled"}
+        });
         let model = format!("mock-{}", b.ctx.suffix);
-        b.ctx.install_native_provider(&b.auth_header, vec![ProviderScript::new(
-            "selected skill and missing skill retain their real results",
-            move |request| request.body["model"] == model && request.body["stream"] == true,
+        let parent = model.clone();
+        let mut scripts = vec![ProviderScript::new(
+            "parent selects a skill and receives one result",
+            move |request| {
+                request.body["model"] == parent
+                    && request.body["stream"] == true
+                    && !request.body["messages"].to_string().contains(CHILD_ONLY)
+            },
             vec![
-                answer(json!({"role":"assistant", "content":"", "tool_calls":[{
-                    "id":"selected-skill", "type":"function", "function":{"name":"skill",
-                    "arguments":json!({"skill_name":requested_skill}).to_string()}
-                }]}), "tool_calls"),
-                answer(json!({"role":"assistant", "content":"Skill round complete."}), "stop"),
+                answer(
+                    json!({"role":"assistant", "content":"", "tool_calls":[{
+                        "id":"selected-skill", "type":"function", "function":{"name":"skill",
+                        "arguments":json!({"skill_name":target}).to_string()}
+                    }]}),
+                    "tool_calls",
+                ),
+                answer(
+                    json!({"role":"assistant", "content":"Skill round complete."}),
+                    "stop",
+                ),
             ],
-        )]).await;
+        )];
+        if selection == Selection::HostedFork {
+            chat["context"] = json!({"edge_skills": cli_server_skill_catalog(&b, &name).await});
+            scripts.push(ProviderScript::new(
+                "isolated reviewer",
+                move |request| {
+                    request.body["model"] == model
+                        && request.body["messages"].to_string().contains(CHILD_ONLY)
+                        && request.body["messages"].to_string().contains(TASK)
+                },
+                vec![answer(
+                    json!({"role":"assistant","content":FINDING}),
+                    "stop",
+                )],
+            ));
+        } else {
+            chat["allow_skills"] = json!([name]);
+        }
+        b.ctx.install_native_provider(&b.auth_header, scripts).await;
+
+        // Background catalog discovery is outside the turn. All selection,
+        // lookup, child execution and settlement costs are inside it.
         prime_chat_pool(&b.ctx).await;
         *capture.0.lock().unwrap() = Some(Vec::new());
-        let request = axum::http::Request::builder().method("POST").uri("/chat/stream")
-            .header("authorization", &b.auth_header).header("content-type", "application/json")
-            .body(axum::body::Body::from(json!({"message":"Use the requested skill.",
-                "session_id": b.ctx.session_id, "model_selection":seeded_model_selection(&b.ctx),
-                "allow_skills":[skill_name],
-                "execution_policy":{"turn_intent":"fixed_default", "skill_auto_route":"disabled"}
-            }).to_string())).unwrap();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/chat/stream")
+            .header("authorization", &b.auth_header)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(chat.to_string()))
+            .unwrap();
         let (status, body) = collect_full_sse_stream(&b.ctx.app, request, 30).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        let events = parse_sse_events(&body);
         assert!(
-            events
+            parse_sse_events(&body)
                 .iter()
-                .any(|event| event["type"] == "run_finished" && event["status"] == "completed"),
+                .any(|e| e["type"] == "run_finished" && e["status"] == "completed"),
             "{body}"
         );
         assert!(
@@ -1535,7 +1590,7 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
         assert!(
             samples
                 .iter()
-                .all(|sample| !sample.sql.contains("skill_selection_events")),
+                .all(|s| !s.sql.contains("skill_selection_events")),
             "neither success nor failure may issue a detached selection write"
         );
         let requests = b.ctx.native_provider_requests().await;
@@ -1543,27 +1598,82 @@ async fn skill_turns_preserve_results_without_a_selection_projection() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|message| {
-                message["role"] == "tool" && message["tool_call_id"] == "selected-skill"
-            })
-            .and_then(|message| message["content"].as_str())
-            .unwrap_or_else(|| panic!("skill result missing: {body}"));
-        if present {
-            assert!(result.contains("Cleanup probe instructions."), "{result}");
-            assert!(result.contains("<skill-loaded"), "{result}");
-        } else {
-            assert!(
-                result.contains(&format!("Unknown skill `{requested_skill}`")),
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "selected-skill")
+            .and_then(|m| m["content"].as_str())
+            .expect("missing parent skill result");
+        assert_eq!(
+            result.contains("<skill-loaded"),
+            selection != Selection::Missing,
+            "{result}"
+        );
+        match selection {
+            Selection::Explicit => assert!(result.contains(INLINE), "{result}"),
+            Selection::Missing => assert!(
+                result.contains(&format!("Unknown skill `{target}`")),
                 "{result}"
-            );
-            assert!(!result.contains("<skill-loaded"), "{result}");
+            ),
+            Selection::HostedFork => {
+                assert!(
+                    result.contains(FINDING) && !result.contains(CHILD_ONLY),
+                    "{result}"
+                );
+                let reads: Vec<_> = samples
+                    .iter()
+                    .filter(|s| s.sql.contains("FROM skills_registry"))
+                    .collect();
+                assert!(
+                    !reads.is_empty()
+                        && reads.len() <= 2
+                        && reads.iter().all(|s| s.sql.contains("definition_json")),
+                    "expected a single authorized lookup, without listing the catalog: {} reads",
+                    reads.len()
+                );
+                eprintln!("cli_server_fork skill_reads={} list_queries=0", reads.len());
+            }
         }
         eprintln!(
-            "skill_selection present={present} total_sql={} retired_projection_sql=0",
+            "skill_selection case={selection:?} total_sql={} retired_projection_sql=0",
             samples.len()
         );
         b.ctx.close().await;
     }
+}
+
+// Read the directory over the CLI transport. Stop serving it before the
+// turn so the Server must resolve the selected entry under its own user.
+async fn cli_server_skill_catalog(
+    b: &BootstrapResult,
+    name: &str,
+) -> Vec<astra_services::EdgeSkillRef> {
+    use astra_runtime::capabilities::RemoteSkillCatalogProvider;
+    use astra_runtime::skills::{SkillResolver, UnifiedSkillRegistry, UnifiedSkillResolver};
+    use astra_runtime::turn::skill_tool::edge_skill_catalog;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = astra_thin_client::ThinClient::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        None,
+    )
+    .unwrap();
+    let app = b.ctx.app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let token = b.auth_header.strip_prefix("Bearer ").unwrap().to_owned();
+    let mut registry = UnifiedSkillRegistry::new();
+    registry.add_provider(Box::new(RemoteSkillCatalogProvider::new(
+        api,
+        Arc::new(move || Some(token.clone())),
+    )));
+    let report = registry.discover_all_report().await.unwrap();
+    server.abort();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let resolver = UnifiedSkillResolver::new(Arc::new(registry));
+    let catalog = edge_skill_catalog(&resolver.available_skills());
+    let entry = catalog
+        .iter()
+        .find(|entry| entry.name == name)
+        .expect("visible skill");
+    assert_eq!(entry.owner, astra_turn_types::SkillExecutionOwner::Server);
+    catalog
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

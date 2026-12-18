@@ -1228,7 +1228,7 @@ fn client_owns_skill_call(state: &AgenticLoopState, tool_call: &Value) -> bool {
         .skills
         .client_pipeline_skills
         .iter()
-        .any(|skill| skill.matches_selector(&target))
+        .any(|skill| skill.accepts_client_invocation(&target))
 }
 
 pub(crate) fn build_skill_context(
@@ -1446,6 +1446,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "fixture".into(),
                 aliases: Vec::new(),
             });
@@ -1456,6 +1457,9 @@ mod tests {
         };
         assert!(client_owns_skill_call(&state, &call("skill")));
         assert!(!client_owns_skill_call(&state, &call("read_file")));
+        state.skills.client_pipeline_skills[0].owner =
+            astra_turn_types::SkillExecutionOwner::Server;
+        assert!(!client_owns_skill_call(&state, &call("skill")));
     }
 
     #[test]

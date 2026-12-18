@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use astra_services::session_journal::ToolCallDisposition;
 use astra_turn_core::section_types::estimate_text_tokens;
+use astra_turn_types::SkillExecutionOwner;
 use serde_json::Value;
 
 use crate::server::header_utils::CONNECTION_HEADER_TOKENS_KEY;
@@ -669,6 +670,31 @@ pub fn extract_skill_name(tool_call: &Value) -> Option<String> {
         .get("skill_name")
         .and_then(Value::as_str)
         .map(String::from)
+}
+
+/// The CLI registry projects the authenticated Server catalog as Database,
+/// including its HOME entries. Other providers execute at the client boundary.
+fn cli_skill_owner(source: &SkillSourceKind) -> SkillExecutionOwner {
+    match source {
+        SkillSourceKind::Database => SkillExecutionOwner::Server,
+        _ => SkillExecutionOwner::Client,
+    }
+}
+
+pub fn edge_skill_catalog(
+    skills: &[SkillToolInfo],
+) -> Vec<astra_services::edge_context::EdgeSkillRef> {
+    skills
+        .iter()
+        .map(|skill| astra_services::edge_context::EdgeSkillRef {
+            owner: cli_skill_owner(&skill.source),
+            name: skill.name.clone(),
+            version: None,
+            description: skill.description.clone(),
+            when_to_use: skill.when_to_use.clone(),
+            aliases: skill.aliases.clone(),
+        })
+        .collect()
 }
 
 pub fn selected_skill_names_from_tool_calls(tool_calls: &[Value]) -> Vec<String> {
@@ -1717,7 +1743,10 @@ async fn resolve_admitted_skill(
         .then_some(skill_ctx.admitted_skill_names.as_ref())
         .flatten();
     if let Some(scope) = public_scope {
-        catalog.retain(|skill| scope.contains(&skill.name));
+        catalog.retain(|skill| {
+            scope.contains(&skill.name)
+                && cli_skill_owner(&skill.source) == SkillExecutionOwner::Client
+        });
     }
     let public_name = skill_name_matches_catalog(skill_name, &catalog);
     let trusted_pipeline_name = matches!(origin, SkillInvocationOrigin::TrustedPipelineStep)
@@ -1741,7 +1770,12 @@ async fn resolve_admitted_skill(
         .resolve_for_execution(skill_name)
         .await
         .map_err(|error| format!("Failed to load skill '{skill_name}': {error}"))?;
-    if public_scope.is_some_and(|scope| !scope.contains(&skill.name)) {
+    // A concurrent refresh can change the provider for the same canonical
+    // name between admission and load. A client receipt cannot change owners.
+    if public_scope.is_some_and(|scope| !scope.contains(&skill.name))
+        || (skill_ctx.admitted_skill_names.is_some()
+            && cli_skill_owner(&skill.source) != SkillExecutionOwner::Client)
+    {
         return Err(format!(
             "Skill `{skill_name}` resolved outside the admitted directory."
         ));
@@ -3108,9 +3142,15 @@ mod tests {
             fn available_skills(&self) -> Vec<SkillToolInfo> {
                 let mut catalog = self.0.available_skills();
                 catalog[0].aliases.push("review".to_string());
+                catalog[0].aliases.push("replaced".to_string());
                 catalog
             }
             fn resolve(&self, name: &str) -> Result<ResolvedSkill, crate::skills::SkillError> {
+                if name == "replaced" {
+                    let mut skill = self.0.resolve("code-review")?;
+                    skill.source = SkillSourceKind::Database;
+                    return Ok(skill);
+                }
                 self.0.resolve(if name == "review" {
                     "test-writer"
                 } else {
@@ -3127,6 +3167,7 @@ mod tests {
             ("code-review", true),
             ("test-writer", false),
             ("review", false),
+            ("replaced", false),
         ] {
             let result = execute_skill_inline(
                 &resolver,

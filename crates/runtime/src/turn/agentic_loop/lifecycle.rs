@@ -2631,18 +2631,7 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 let agent_spawn_available = host
                     .capabilities()
                     .has(astra_turn_core::capability::Capability::AgentSpawner);
-                let edge_skills = full
-                    .iter()
-                    .map(|skill| {
-                        serde_json::json!({
-                            "name": skill.name,
-                            "version": null,
-                            "description": skill.description,
-                            "when_to_use": skill.when_to_use,
-                            "aliases": skill.aliases,
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let edge_skills = crate::turn::skill_tool::edge_skill_catalog(&full);
                 crate::prompts::build_skill_listing_section_with_context_window_and_caps(
                     &full,
                     approximate_context_window_from_effective_input_budget(

@@ -8803,13 +8803,14 @@ impl ServerAgenticLoopHost {
                     || (name == crate::turn::skill_tool::SKILL_TOOL_NAME
                         && resolver.has_dynamic_catalog())
             });
+            let discovery = name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME;
             let client_catalog_ready = self.runtime_declared_tool_names.contains(name)
                 && self.has_client_tool_delivery_lane()
                 && !self.client_executor_is_disconnected()
-                && !state.skills.client_pipeline_skills.is_empty();
-            if name == crate::turn::skill_tool::DISCOVER_SKILLS_TOOL_NAME
-                && !state.skills.client_pipeline_skills.is_empty()
-            {
+                && state.skills.client_pipeline_skills.iter().any(|skill| {
+                    discovery || skill.owner == astra_turn_types::SkillExecutionOwner::Client
+                });
+            if discovery && !state.skills.client_pipeline_skills.is_empty() {
                 // Discovery uses the selected client directory. A server
                 // catalog must not mask a missing client search contract.
                 return Some(client_catalog_ready);
@@ -14692,7 +14693,7 @@ impl ServerAgenticLoopHost {
                 .skills
                 .client_pipeline_skills
                 .iter()
-                .any(|skill| skill.matches_selector(&target))
+                .any(|skill| skill.accepts_client_invocation(&target))
         })
     }
 
@@ -16250,6 +16251,9 @@ impl ServerAgenticLoopHost {
                             json!(
                                 client_pipeline_skills
                                     .iter()
+                                    .filter(|skill| tool_name == "discover_skills"
+                                        || skill.owner
+                                            == astra_turn_types::SkillExecutionOwner::Client)
                                     .map(|skill| &skill.name)
                                     .collect::<Vec<_>>()
                             ),
@@ -27729,6 +27733,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "original-client-skill".into(),
                 aliases: Vec::new(),
             });
@@ -28011,6 +28016,7 @@ mod tests {
             assert_eq!(
                 recovered.client_pipeline_skills,
                 vec![astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
                     name: "original-client-skill".into(),
                     aliases: Vec::new(),
                 }]
@@ -52673,6 +52679,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "analyze-session".into(),
                 aliases: Vec::new(),
             });
@@ -52821,6 +52828,7 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "review-code".into(),
                 aliases: Vec::new(),
             });
@@ -52893,8 +52901,17 @@ mod tests {
             .skills
             .client_pipeline_skills
             .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Client,
                 name: "project-review".into(),
                 aliases: Vec::new(),
+            });
+        state
+            .skills
+            .client_pipeline_skills
+            .push(astra_turn_types::SkillCatalogIdentity {
+                owner: astra_turn_types::SkillExecutionOwner::Server,
+                name: "server-skill".into(),
+                aliases: vec![],
             });
         let client_call = json!({
             "id": "call-client",
@@ -52942,6 +52959,20 @@ mod tests {
         assert!(
             host.client_pipeline_tool_calls(&state, &[unknown_call])
                 .is_empty()
+        );
+        state
+            .skills
+            .client_pipeline_skills
+            .retain(|skill| skill.owner == astra_turn_types::SkillExecutionOwner::Server);
+        assert_eq!(
+            host.dynamic_service_binding_ready("skill", &state),
+            Some(false),
+            "hosted references alone cannot execute without a Server resolver"
+        );
+        assert_eq!(
+            host.dynamic_service_binding_ready("discover_skills", &state),
+            Some(true),
+            "the client can still search its directory"
         );
         state.skills.client_pipeline_skills.clear();
         let search_call = json!({

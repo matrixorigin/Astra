@@ -575,6 +575,18 @@ impl AgenticRunLifecycleService {
                 &constraints,
             )
             .await?;
+        runtime
+            .bind_server_skill_references(
+                self.skill_service.as_ref(),
+                &run.user_id,
+                &constraints,
+                handoff
+                    .client_pipeline_skills
+                    .iter()
+                    .filter(|entry| entry.owner == astra_turn_types::SkillExecutionOwner::Server)
+                    .map(|entry| entry.name.as_str()),
+            )
+            .await;
         // Reuse the original authenticated checkpoint facts, never model-visible
         // schemas. Existing dispatch admission rechecks the live registration.
         runtime.bind_edge_discovery(handoff.authenticated_edge_discovery.clone())?;

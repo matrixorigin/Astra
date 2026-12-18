@@ -400,14 +400,23 @@ index. A refresh publishes that index with the catalog, so cold loads during
 a slow external refresh still use the files selected by the visible catalog.
 Capability Source selection keys retain their own exact matching rules.
 
-When the admitted directory belongs to the client, search uses that directory
-and requires the client's declared search contract. A Server directory does not
-substitute for a missing client contract. Each durable client skill/search request carries
-its admitted canonical names separately from model arguments. Missing or malformed
-authority is rejected; an empty scope denies public activation. Public activation
-checks both the current catalog selector and the resolved canonical identity,
-including before an already-loaded receipt. Trusted composable steps retain their
-manifest and composition admission checks.
+The CLI directory can contain both local skills and Server references. Search
+uses the whole admitted directory and requires the client's search contract.
+Only client-owned entries authorize a client invocation. Each durable request
+carries the appropriate canonical names separately from model arguments.
+Missing or malformed authority is rejected. An empty scope denies public
+activation. The client checks the selector, resolved identity and execution
+owner even for an already-loaded receipt. Trusted composable steps retain
+their manifest and composition admission checks.
+
+A Server reference in `edge_skills` supplies a bounded canonical name for
+routing. It grants no access and supplies no executable content. On first use
+the Server resolves that name through the authenticated lookup used by
+`GET /skills/{name}` and checks public visibility. This reuses the CLI's
+discovery work without another catalog scan. Explicit bindings and scoped
+policies keep their own resolvers. A hosted fork runs in its Server child,
+and the parent receives only the result. A missing resolver never transfers
+execution to a local callback.
 
 ## Skill execution
 

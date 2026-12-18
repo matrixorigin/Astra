@@ -549,6 +549,60 @@ impl SkillProvider for RemoteSkillCatalogProvider {
     }
 }
 
+/// The CLI already fetched the public catalog. Reuse its bounded names as
+/// lookup hints, never as authority or as executable instructions. Only a
+/// selected name incurs the same authenticated lookup as GET /skills/{name}.
+pub(crate) struct ServerSkillReferences {
+    pub user_id: String,
+    pub service: Arc<dyn SkillService>,
+    pub names: Vec<String>,
+}
+
+#[async_trait]
+impl SkillProvider for ServerSkillReferences {
+    fn source_kind(&self) -> SkillSourceKind {
+        SkillSourceKind::Database
+    }
+
+    async fn discover(&self) -> Result<Vec<SkillManifest>, SkillError> {
+        Ok(self
+            .names
+            .iter()
+            .map(|name| SkillManifest {
+                name: name.clone(),
+                source: self.source_kind(),
+                ..Default::default()
+            })
+            .collect())
+    }
+
+    async fn load(&self, name: &str) -> Result<LoadedSkill, SkillError> {
+        let record = crate::skills::catalog::get_server_visible_skill(
+            self.service.clone(),
+            self.user_id.clone(),
+            name.to_owned(),
+            None,
+        )
+        .await
+        .map_err(|(status, _)| {
+            SkillError::LoadFailed(format!(
+                "Server skill unavailable ({status}). Refresh the skill catalog."
+            ))
+        })?;
+        let skill = loaded_skill_from_record(record)?;
+        if !skill.manifest.user_invocable || skill.manifest.name != name {
+            return Err(SkillError::PermissionDenied(
+                "Skill is not publicly invocable by this name.".into(),
+            ));
+        }
+        Ok(skill)
+    }
+
+    async fn refresh(&self) -> Result<(), SkillError> {
+        Ok(())
+    }
+}
+
 pub fn loaded_skill_from_record(record: SkillRecord) -> Result<LoadedSkill, SkillError> {
     let metadata = record.metadata.unwrap_or_else(|| serde_json::json!({}));
     let metadata_obj = metadata.as_object().cloned().unwrap_or_default();
