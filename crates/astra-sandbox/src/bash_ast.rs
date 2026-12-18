@@ -28,27 +28,27 @@ fn single_command_words(command: &str) -> Option<(Vec<CommandWord>, bool)> {
     } else {
         node
     };
-    Some((command_words(body, command)?, redirected))
+    // A conditional has its own AST node, but like a simple command it
+    // reports its own status and cannot dispatch a child shell via argv.
+    let words = if body.kind() == "test_command" {
+        vec![CommandWord::Literal(body.child(0)?.kind().to_owned())]
+    } else {
+        command_words(body, command)?
+    };
+    Some((words, redirected))
 }
 
-/// The literal command name after assignment and redirect prefixes.
-/// Unresolved command names cannot establish shell status propagation.
-pub fn literal_bash_command_name(command: &str) -> Option<String> {
+/// Resolve the command name and any nested script in one parse. Only a
+/// proven non-script invocation may omit the script from a status check.
+pub fn bash_command_for_status(command: &str) -> Option<(String, Option<String>)> {
     let (words, _) = single_command_words(command)?;
-    match words.into_iter().next()? {
-        CommandWord::Literal(name) => Some(name),
-        CommandWord::Dynamic { .. } => None,
-    }
-}
-
-/// Resolve the script executed by a single shell command, including
-/// launchers, redirects and dynamic positional arguments after a literal -c.
-pub fn literal_shell_script(command: &str) -> Option<String> {
-    let (words, _) = single_command_words(command)?;
-    match nested_shell_script(&words) {
+    let name = words.first()?.literal()?;
+    let script = match nested_shell_script(&words) {
+        NestedShellScript::None => None,
         NestedShellScript::Script(script) => Some(script.to_owned()),
-        _ => None,
-    }
+        NestedShellScript::Ambiguous | NestedShellScript::Stdin => return None,
+    };
+    Some((name.to_owned(), script))
 }
 
 /// A redirected command owns its input. Newlines and operators in that
@@ -1074,19 +1074,20 @@ fn nested_shell_script(words: &[CommandWord]) -> NestedShellScript<'_> {
         return NestedShellScript::None;
     }
 
+    // -c selects the first operand after option processing, not necessarily
+    // the very next word (e.g. bash -c -e -- 'script').
+    let mut command_string = false;
     let mut argument_index = index + 1;
     while let Some(word) = words.get(argument_index) {
         let Some(argument) = word.literal() else {
             return NestedShellScript::Ambiguous;
         };
         if argument == "--" || argument == "-" {
-            return match words.get(argument_index + 1) {
-                Some(CommandWord::Dynamic { .. }) => NestedShellScript::Ambiguous,
-                _ => NestedShellScript::None,
-            };
+            argument_index += 1;
+            break;
         }
         if !argument.starts_with('-') && !argument.starts_with('+') {
-            return NestedShellScript::None;
+            break;
         }
 
         if argument.starts_with("--") {
@@ -1124,29 +1125,21 @@ fn nested_shell_script(words: &[CommandWord]) -> NestedShellScript<'_> {
         if argument.starts_with('+') && flags.contains('c') {
             return NestedShellScript::Ambiguous;
         }
-        let option_name_count = flags.matches(['o', 'O']).count();
-        if flags.contains('c') {
-            let mut script_index = argument_index + 1;
-            for _ in 0..option_name_count {
-                script_index = match consume_single_argv(words, script_index) {
-                    Ok(next) => next,
-                    Err(()) => return NestedShellScript::Ambiguous,
-                };
-            }
-            return words
-                .get(script_index)
-                .and_then(CommandWord::literal)
-                .map_or(NestedShellScript::Ambiguous, NestedShellScript::Script);
-        }
+        command_string |= flags.contains('c');
         argument_index += 1;
-        for _ in 0..option_name_count {
+        for _ in 0..flags.matches(['o', 'O']).count() {
             argument_index = match consume_single_argv(words, argument_index) {
                 Ok(next) => next,
                 Err(()) => return NestedShellScript::Ambiguous,
             };
         }
     }
-    NestedShellScript::Stdin
+    match words.get(argument_index) {
+        Some(CommandWord::Literal(script)) if command_string => NestedShellScript::Script(script),
+        Some(CommandWord::Literal(_)) => NestedShellScript::None,
+        None if !command_string => NestedShellScript::Stdin,
+        _ => NestedShellScript::Ambiguous,
+    }
 }
 
 const DESTRUCTIVE_COMMANDS: &[&str] = &[

@@ -117,7 +117,9 @@ An observed exit outside a recognized validation remains an observation in
 turn evaluation. It does not certify a check or clear an earlier failure.
 For explicit checks, a successful tail cannot prove the preceding steps
 succeeded if a builtin could have changed `errexit` or `pipefail`. This
-also applies to commands with assignments or redirections.
+also applies to commands with assignments or redirections. A child shell
+must have a resolvable script for its exit to verify the checks inside it.
+Dynamic arguments after a literal script do not make the script ambiguous.
 Scripts can inspect `ToolCallError.exit_code` for a known command exit. The field
 is absent (`None` in Python) for timeouts and unknown outcomes.
 
