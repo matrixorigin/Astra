@@ -632,6 +632,12 @@ EOF
         std::fs::create_dir(repo.path().join(".worktrees/other")).unwrap();
         let check = |command: &str| crate::check_workspace_removal(command, &root, &root);
         for command in [
+            "rm -rf ../active # generated files".into(),
+            "echo \"$label\"; rm -r ../active; cd ..".into(),
+            "echo \"$(pwd)\"; git -C .. worktree remove other/../active".into(),
+            "cd .. && rm -rf active".into(),
+            "cd \"$dir\" && rm -rf active".into(),
+            "env -C .. rm -rf active".into(),
             format!(
                 "git -C '{}' worktree remove -f .worktrees/active",
                 repo.path().display()
@@ -646,6 +652,10 @@ EOF
             assert!(check(&command).is_err(), "{command}");
         }
         for command in [
+            "rm -rf ../other # generated files",
+            "echo \"$label\"; rm -r ../other; cd ..",
+            "(cd .. && pwd); git worktree remove -f ../other",
+            "git -C .. worktree remove -f other # clean up",
             "git -C ../.. worktree remove --force .worktrees/other",
             "git -C .. worktree remove other",
             "git -C \"$repo\" worktree list",

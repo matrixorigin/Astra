@@ -9951,14 +9951,19 @@ mod workdir_tests {
         let nested = root.join("scratch");
         std::fs::create_dir_all(&nested).unwrap();
         let ctx = crate::ToolContext::test(&root);
-        let command = format!("touch started; r''m -rf -- '{}'", root.display());
-        let result = execute_bash(&ctx, &serde_json::json!({"command":command})).await;
-        assert!(
-            result.is_error && result.output.contains("active workspace"),
-            "{result:?}"
-        );
-        assert!(!root.join("started").exists());
-        assert!(nested.is_dir());
+        for command in [
+            format!("touch started; r''m -rf -- '{}'", root.display()),
+            "touch started; rm -r ../work # cleanup".into(),
+            "touch started; cd .. && rm -r work".into(),
+        ] {
+            let result = execute_bash(&ctx, &serde_json::json!({"command":command})).await;
+            assert!(
+                result.is_error && result.output.contains("active workspace"),
+                "{result:?}"
+            );
+            assert!(!root.join("started").exists());
+            assert!(nested.is_dir());
+        }
         assert!(astra_sandbox::check_workspace_removal("rm -r ..", &root, &nested).is_err());
         assert!(astra_sandbox::check_workspace_removal("echo 'rm -rf ..'", &root, &nested).is_ok());
         let result = execute_bash(&ctx, &serde_json::json!({"command":"rm -r scratch"})).await;

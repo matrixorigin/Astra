@@ -180,7 +180,7 @@ pub fn analyze_prepared_command(
     target_is_inside: Option<&dyn Fn(&Path) -> bool>,
 ) -> Result<Vec<CommandRisk>, String> {
     let analysis = super::bash_ast::analyze_shell(command);
-    super::bash_ast::check_parsed_removals(&analysis, command, workspace_root, execution_dir)?;
+    super::bash_ast::check_parsed_removals(&analysis, workspace_root, execution_dir)?;
     let workspace = WorkspaceResolution {
         // Without a pinned resolver the existing write boundary is the call directory.
         authority_root: execution_dir,

@@ -75,8 +75,11 @@ Git can protect uncommitted work. An authorized cleanup of a different,
 explicitly named checkout still follows the existing Git policy.
 
 This is an accidental deletion guard. It cannot infer arbitrary script effects
-or turn natural-language exclusions into filesystem policy. Resolve relative
-removal targets only when the invocation directory is stable.
+or turn natural-language exclusions into filesystem policy. Checks follow
+command order. Comments and unrelated expansions do not disable them. If an
+earlier directory change or a launcher makes a literal removal target
+ambiguous, use a separate command with an explicit `workdir` or an absolute
+target. A later directory change cannot affect a preceding removal.
 
 ## Trust and audit
 
