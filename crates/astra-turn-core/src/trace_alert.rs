@@ -54,16 +54,6 @@ pub fn evaluate_alerts(
             message,
             turn,
         });
-    } else if turn > 1 && feedback.tokens.cache_read == 0 && feedback.tokens.cache_creation > 0 {
-        alerts.push(TraceAlert {
-            severity: AlertSeverity::Warning,
-            rule: "cache_cold_start".into(),
-            message: format!(
-                "No cache reads reported on turn {turn}. The provider reported {} newly cached tokens. The cause is unknown.",
-                feedback.tokens.cache_creation,
-            ),
-            turn,
-        });
     }
 
     // Recent compaction frequency, without inferring its cause.
@@ -107,12 +97,14 @@ mod tests {
     }
 
     #[test]
-    fn cache_cold_start_alert_on_turn_gt_1() {
-        let f = make_feedback(0, 5000);
-        let stats = PipelineStats::default();
-        let recovery = RecoveryState::default();
-        let alerts = evaluate_alerts(2, &f, &stats, &recovery);
-        assert!(alerts.iter().any(|a| a.rule == "cache_cold_start"));
+    fn child_first_request_does_not_infer_a_miss_from_the_parent_turn() {
+        let alerts = evaluate_alerts(
+            7,
+            &make_feedback(0, 5000),
+            &PipelineStats::default(),
+            &RecoveryState::default(),
+        );
+        assert!(alerts.is_empty());
     }
 
     #[test]
@@ -120,17 +112,8 @@ mod tests {
         let mut f = make_feedback(0, 5000);
         f.cache_break_detected = Some(CacheBreakReason::CacheControlChanged);
         let alerts = evaluate_alerts(3, &f, &PipelineStats::default(), &RecoveryState::default());
-        assert!(alerts.iter().any(|a| a.rule == "prompt_cache_break"));
-        assert!(!alerts.iter().any(|a| a.rule == "cache_cold_start"));
-    }
-
-    #[test]
-    fn no_cache_cold_start_on_turn_1() {
-        let f = make_feedback(0, 5000);
-        let stats = PipelineStats::default();
-        let recovery = RecoveryState::default();
-        let alerts = evaluate_alerts(1, &f, &stats, &recovery);
-        assert!(!alerts.iter().any(|a| a.rule == "cache_cold_start"));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].rule, "prompt_cache_break");
     }
 
     #[test]

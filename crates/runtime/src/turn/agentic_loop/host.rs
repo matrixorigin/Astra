@@ -3960,6 +3960,8 @@ pub struct AgenticLoopState {
     /// Whether the latest physical sample may still floor context pressure.
     /// Canonical replacement invalidates this fact without changing paid usage.
     pub(crate) prompt_measurement_current: bool,
+    /// Warn on entry, not on every preparation in the same pressure interval.
+    pub(crate) pressure_warning_active: bool,
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
     pub consecutive_context_window_errors: u32,
 
@@ -4232,6 +4234,7 @@ impl AgenticLoopState {
             last_composite_snapshot: None,
             last_measured_prompt_tokens: None,
             prompt_measurement_current: false,
+            pressure_warning_active: false,
             consecutive_context_window_errors: 0,
             manual_compaction_requested: false,
             compaction_effectiveness: Default::default(),
@@ -14108,6 +14111,7 @@ pub(crate) mod tests {
             text_result("Done after spill.", 40_000, 500, None),
         ]);
         host.history_artifact_enabled = true;
+        host.summary_error = Some("Invalid summary request.");
         let mut state = make_state();
         state.max_turn_input_tokens = 80_000;
         state.current_session_id = Some(session_id.clone());
@@ -14136,6 +14140,12 @@ pub(crate) mod tests {
             .find(|event| event.kind == CompactionKind::ReactiveBudget)
             .unwrap();
         assert!(reactive.tokens_freed > 0);
+        assert!(
+            reactive
+                .summary
+                .contains("No model summary: Invalid summary request.")
+        );
+        assert!(reactive.summary.contains("history_artifact"));
         assert!(
             super::super::lifecycle::estimate_context_pressure_for_state(&state).0
                 < CompactionTier::pre_turn_trigger(80_000)

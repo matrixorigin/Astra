@@ -18275,6 +18275,14 @@ impl ServerAgenticLoopHost {
                         .get(astra_core::model_wire::responses::CONTINUATION_KEY)
                         .is_some()
                 })) {
+            // Only model_origin::project may introduce a verified foreign
+            // group. A marker already present in canonical input is not proof.
+            let projected_origin = matches!(projected_history, std::borrow::Cow::Owned(_))
+                && !request_history.iter().any(|message| {
+                    message
+                        .get(crate::turn::llm::model_origin::FOREIGN_GROUP)
+                        .is_some()
+                });
             let mut history = projected_history.into_owned();
             if config.responses_reasoning_history
                 == Some(astra_core::model_wire::responses::ReasoningHistory::CurrentTurn)
@@ -18284,30 +18292,14 @@ impl ServerAgenticLoopHost {
                 );
             }
             self.open_authorized_private_responses(&mut history, scope, wire_model)?;
-            let wire = crate::turn::llm::client::consolidate_system_messages_for_protocol(
+            Some(crate::turn::llm::client::project_responses_input(
                 &history,
                 provider,
                 cache_capability,
-                astra_core::model_wire::LlmProviderProtocol::OpenAiResponses,
-            );
-            let mut items = Vec::new();
-            astra_core::model_wire::responses::visit_input_items(
                 wire_model,
-                &wire,
                 scope,
-                |item| items.push(item),
-            )
-            .map_err(|cause| {
-                astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::InvalidRequest,
-                    if cause == astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE {
-                        astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE
-                    } else {
-                        "Model continuation is unavailable; start a new turn"
-                    },
-                )
-            })?;
-            Some(items)
+                projected_origin,
+            )?)
         } else {
             match projected_history {
                 std::borrow::Cow::Borrowed(_) => None,
@@ -23456,36 +23448,30 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         )
         .await;
         accounted_client.settle(state);
-        if let Some(summary_text) = summary_text {
-            let event = self
-                .apply_pre_turn_summary(
-                    state,
-                    pressure,
-                    kind,
-                    &summary_text,
-                    can_recover,
-                    spill_count,
-                )
-                .await;
-            if event.is_none() {
-                tracing::warn!(
-                    target: "astra::pre_turn_compaction",
-                    pressure,
-                    session_id = %self.session_id,
-                    spill_count,
-                    "pre-turn compaction rejected because it did not reduce estimated context tokens"
-                );
-            }
-            Ok(event)
-        } else {
+        let summary_text = summary_text.inspect_err(|reason| {
+            tracing::warn!(target: "astra::pre_turn_compaction", pressure,
+                session_id = %self.session_id, reason = *reason, "pre-turn summary unavailable");
+        })?;
+        let event = self
+            .apply_pre_turn_summary(
+                state,
+                pressure,
+                kind,
+                &summary_text,
+                can_recover,
+                spill_count,
+            )
+            .await;
+        if event.is_none() {
             tracing::warn!(
                 target: "astra::pre_turn_compaction",
                 pressure,
                 session_id = %self.session_id,
-                "pre-turn LLM compaction produced no summary"
+                spill_count,
+                "pre-turn compaction rejected because it did not reduce estimated context tokens"
             );
-            Err("The model did not return a usable context summary.")
         }
+        Ok(event)
     }
 
     fn valid_tool_names(&self) -> &HashSet<String> {

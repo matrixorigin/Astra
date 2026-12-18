@@ -2037,6 +2037,177 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_rejection_keeps_provider_slots_and_executes_only_admitted_calls_once() {
+        use crate::turn::agentic::headless_round::{
+            HeadlessToolRoundCtx, run_agentic_headless_tool_round,
+        };
+        use crate::turn::agentic::tool_interception::{
+            admit_tool_calls, try_prepare_intercepted_tool_round,
+        };
+        use crate::turn::agentic_loop::host::{
+            HostTurnResult, RejectedToolCall, tests::make_state,
+        };
+        use astra_pipeline::step_protocol::{SlotState, StepEventType};
+
+        for rejected_index in 0..3 {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut h = PipelineHarness::new();
+            h.session_id = format!("mixed-rejection-{rejected_index}");
+            h.valid_tool_names.insert("read_file".into());
+            let executor = server_executor_for_test_workspace(workspace.path(), &h.session_id);
+            let calls: Vec<_> = ["a", "b", "c"]
+                .into_iter()
+                .map(|id| {
+                    std::fs::write(workspace.path().join(id), format!("contents-{id}")).unwrap();
+                    json!({"id":id, "type":"function", "function":{
+                        "name":"read_file", "arguments":json!({"path":id}).to_string()
+                    }})
+                })
+                .collect();
+            let mut admission = admit_tool_calls(&calls, None);
+            let denied = admission.admitted.remove(rejected_index);
+            let mut state = make_state();
+            state.step_recorder.begin_turn(0);
+            let turn = HostTurnResult {
+                accum: astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum {
+                    has_tool_calls: true,
+                    tool_calls: calls.clone(),
+                    ..Default::default()
+                },
+                ttft_ms: None,
+                error_kind: None,
+            };
+            let prepared = try_prepare_intercepted_tool_round(
+                &mut state,
+                &turn,
+                vec![],
+                &admission.admitted,
+                false,
+                vec![RejectedToolCall {
+                    invocation: denied,
+                    result: json!({"error":"policy denied"}).to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+            h.step_recorder = state.step_recorder;
+            h.tool_call_records = state.stall.tool_call_records;
+            let outcome = Box::pin(run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+                turn_index: 0,
+                session_turn: 1,
+                quiet: true,
+                api: &h.api,
+                token: "",
+                current_user_id: Some("test-user"),
+                current_session_id: Some(&h.session_id),
+                current_run_id: Some(&h.run_id),
+                current_turn_chain_id: Some(&h.turn_chain_id),
+                durable_dispatch_admission: None,
+                delegation_model_admissions: None,
+                physical_tool_calls: &prepared.physical_tool_calls,
+                logical_tool_calls: &prepared.logical_tool_calls,
+                deferred_activations_by_call_id: &prepared.deferred_activations_by_call_id,
+                runtime_control_calls_by_id: &prepared.runtime_control_calls_by_id,
+                edge_tool_round: &prepared.edge_tool_round,
+                assistant_content: "",
+                reasoning_content: "",
+                reasoning_signature: "",
+                provider_continuation: None,
+                canonical_result_budget: 100_000,
+                round_records_start: 0,
+                messages: &mut h.messages,
+                tool_results: &mut h.tool_results,
+                valid_tool_names: &h.valid_tool_names,
+                deferred_tool_names: &h.deferred_tool_names,
+                restricted_tools: &mut h.restricted_tools,
+                turn_guard: &mut h.turn_guard,
+                step_recorder: &mut h.step_recorder,
+                idempotency_cache: &mut h.idempotency_cache,
+                semantic_dedup: &mut h.semantic_dedup,
+                call_counts: &mut h.call_counts,
+                max_identical_calls: 2,
+                max_tools_per_turn: 15,
+                max_consecutive_empty_name: 3,
+                tool_call_records: &mut h.tool_call_records,
+                tool_event_hooks: &h.tool_event_hooks,
+                client_skill_execution: None,
+                term: &mut h.term,
+                mailbox: None,
+                permission_context: h.permission_context.as_ref(),
+                progress_emitter: None,
+                pre_resolved_results: &prepared.pre_resolved_results,
+                runtime_tool_executor: Some(&executor),
+                turn_start: None,
+                llm_round: 0,
+                plan_mode_active: false,
+            }))
+            .await;
+            assert_eq!(outcome.action_admission_error, None);
+            let events = tool_trace_events(&h);
+            assert_eq!(events.len(), 6);
+            assert_eq!(h.tool_call_records.len(), 3);
+            assert_eq!(h.call_counts.len(), 2);
+            assert!(h.call_counts.values().all(|count| *count == 1));
+            let slots = &h
+                .step_recorder
+                .current_step()
+                .unwrap()
+                .execution
+                .cursor
+                .slots;
+            for (idx, call) in calls.iter().enumerate() {
+                let id = call["id"].as_str().unwrap();
+                let denied = idx == rejected_index;
+                let records: Vec<_> = h
+                    .tool_call_records
+                    .iter()
+                    .filter(|r| r.tool_call_id.as_deref() == Some(id))
+                    .collect();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].was_executed(), !denied);
+                if !denied {
+                    assert!(
+                        records[0]
+                            .result_full
+                            .as_deref()
+                            .unwrap()
+                            .contains(&format!("contents-{id}"))
+                    );
+                }
+                assert_eq!(slots[idx].call_id, id);
+                assert_eq!(
+                    slots[idx].state,
+                    if denied {
+                        SlotState::Failed
+                    } else {
+                        SlotState::Completed
+                    }
+                );
+                let pair: Vec<_> = events
+                    .iter()
+                    .filter_map(|(kind, payload)| {
+                        let payload = payload.as_ref()?;
+                        (payload["call_id"] == id)
+                            .then_some((kind, payload["slot_index"].as_u64()?))
+                    })
+                    .collect();
+                let terminal = if denied {
+                    StepEventType::ToolCallFailed
+                } else {
+                    StepEventType::ToolCallCompleted
+                };
+                assert_eq!(
+                    pair,
+                    [
+                        (&StepEventType::ToolCallStarted, idx as u64),
+                        (&terminal, idx as u64)
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn concurrent_batch_records_tool_starts_before_terminal_events() {
         let journal = tempfile::tempdir().unwrap();
         let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());

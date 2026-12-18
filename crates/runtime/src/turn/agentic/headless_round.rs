@@ -198,6 +198,34 @@ struct HeadlessPreparedRound<'a> {
     consumed_edge: Vec<bool>,
 }
 
+/// Admission may already have settled rejected calls. Preserve their slots and
+/// ACT result count when the same provider batch reaches the executor.
+pub(super) fn ensure_headless_tool_slots(recorder: &mut StepRecorder, calls: &[Value]) {
+    if !calls.is_empty()
+        && recorder.current_step().is_some_and(|step| {
+            let slots = &step.execution.cursor.slots;
+            slots.len() == calls.len()
+                && slots.iter().zip(calls).all(|(slot, call)| {
+                    call.get("id").and_then(Value::as_str) == Some(slot.call_id.as_str())
+                })
+        })
+    {
+        return;
+    }
+    let slots = (0..calls.len())
+        .map(|idx| {
+            let slot = resolve_headless_tool_slot(idx, calls);
+            ExecutionSlotSpec {
+                args_preview: make_args_preview(&slot.name, &slot.args),
+                tool_name: slot.name,
+                call_id: slot.id,
+                idempotency_key: None,
+            }
+        })
+        .collect();
+    recorder.begin_act_with_slots(slots);
+}
+
 async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
     permission_context: Option<&PermissionSyncHandle>,
     physical_tool_calls: &'a [Value],
@@ -257,24 +285,7 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
         tool_results.push(tr);
     }
 
-    let slot_specs = opening
-        .indices
-        .iter()
-        .map(|idx| {
-            let slot = resolve_headless_tool_slot(*idx, logical_tool_calls);
-            ExecutionSlotSpec {
-                args_preview: make_args_preview(&slot.name, &slot.args),
-                tool_name: slot.name,
-                call_id: slot.id,
-                idempotency_key: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    if slot_specs.is_empty() {
-        step_recorder.begin_act(opening.tool_count);
-    } else {
-        step_recorder.begin_act_with_slots(slot_specs);
-    }
+    ensure_headless_tool_slots(step_recorder, logical_tool_calls);
     let step_deadline =
         HeadlessStepDeadline::from_scheduling_timeout_ms(step_recorder.scheduling().timeout_ms);
 

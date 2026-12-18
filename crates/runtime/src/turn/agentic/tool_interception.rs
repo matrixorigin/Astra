@@ -841,12 +841,6 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             ))
         })
         .collect::<HashMap<_, _>>();
-    let rejected_logical_tool_calls = rejected_tool_calls
-        .iter()
-        .map(|rejected| rejected.invocation.logical_target_call().clone())
-        .collect::<Vec<_>>();
-    let (rejected_calls, mut pre_resolved_results) =
-        record_pre_execution_rejections(state, rejected_tool_calls);
     // Rejoin admission dispositions to the original provider order. History
     // and prompt-cache identity are ordered evidence, not an admitted/rejected
     // partition. Each entry has both a physical provider call and its logical
@@ -854,16 +848,14 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
     // view's sequence.
     let mut physical_by_id = HashMap::<&str, Value>::new();
     let mut logical_by_id = HashMap::<&str, Value>::new();
-    for call in admitted_tool_calls {
+    for call in admitted_tool_calls.iter().chain(
+        rejected_tool_calls
+            .iter()
+            .map(|rejected| &rejected.invocation),
+    ) {
         if let Some(id) = call.provider_call_id() {
             physical_by_id.insert(id, call.physical_provider_call().clone());
             logical_by_id.insert(id, call.logical_target_call().clone());
-        }
-    }
-    for (physical, logical) in rejected_calls.iter().zip(&rejected_logical_tool_calls) {
-        if let Some(id) = physical.get("id").and_then(Value::as_str) {
-            physical_by_id.insert(id, physical.clone());
-            logical_by_id.insert(id, logical.clone());
         }
     }
     let provider_order = turn_result
@@ -892,6 +884,14 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
     // canonical rejection still gets a terminal tool result, but never an
     // executable slot. Valid provider batches (including carriers) must be
     // fully represented in the ordered views above.
+    if !rejected_tool_calls.is_empty() {
+        super::headless_round::ensure_headless_tool_slots(
+            &mut state.step_recorder,
+            &logical_tool_calls,
+        );
+    }
+    let (_, mut pre_resolved_results) = record_pre_execution_rejections(state, rejected_tool_calls);
+
     // Edge callbacks are already execution evidence. Preserve even conflicting
     // identities for the headless custody owner to resolve or reject.
     let pending_tool_calls = admitted_tool_calls

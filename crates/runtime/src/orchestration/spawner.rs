@@ -1051,13 +1051,24 @@ fn direct_child_result_fingerprint(
             error,
             finish_reason,
             partial_result,
-        } => serde_json::to_writer(
-            &mut writer,
-            &(
-                ("failed", error, finish_reason, partial_result),
-                applied_user_intents,
-            ),
-        ),
+        } => {
+            // Live failures use the status as their reason; recovery can refine it
+            // to an error code. Hash the same delivery identity in both paths,
+            // including replay against checkpointed notifications. If no error
+            // was supplied, the reason itself may be the only new evidence.
+            let reason = if error.trim().is_empty() {
+                finish_reason.as_deref()
+            } else {
+                Some(astra_core::STATUS_FAILED)
+            };
+            serde_json::to_writer(
+                &mut writer,
+                &(
+                    ("failed", error, reason, partial_result),
+                    applied_user_intents,
+                ),
+            )
+        }
         AgentStatus::Waiting { reason } => {
             serde_json::to_writer(&mut writer, &(("waiting", reason), applied_user_intents))
         }
@@ -1551,16 +1562,26 @@ impl FanoutParentAdmission {
                 DirectChildSlot::Consumed {
                     run_id,
                     status_fingerprint,
-                    ..
+                    result,
                 } if authoritative_correction
                     && state.status.is_terminal()
-                    && *run_id == state.run_id
-                    && *status_fingerprint
-                        != direct_child_result_fingerprint(
+                    && *run_id == state.run_id =>
+                {
+                    if *status_fingerprint
+                        == direct_child_result_fingerprint(
                             &state.status,
                             &state.applied_user_intents,
-                        ) =>
-                {
+                        )
+                    {
+                        // Make a refined failure code available to get_result without
+                        // reopening delivery or interrupting an active parent round.
+                        if let Some(retained) = result
+                            && retained.status != state.status
+                        {
+                            Arc::make_mut(retained).status.clone_from(&state.status);
+                        }
+                        return;
+                    }
                     *slot = DirectChildSlot::Pending {
                         child: DirectChildCompletion {
                             agent_id: state.agent_id.clone(),
@@ -11263,6 +11284,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn direct_child_failure_refinement_preserves_delivery_but_new_evidence_reopens_it() {
+        for consumed in [false, true] {
+            let spawner = DynamicAgentSpawner::new(mock_router());
+            let parent = spawner.fanout_parent("root");
+            let mut child = completed_test_state(999);
+            child.parent_run_id = "root".into();
+            let live = project_subrun_status_to_spawn(
+                astra_core::STATUS_FAILED,
+                Some("bad request".into()),
+            );
+            child.status = AgentStatus::Failed {
+                error: live.error.unwrap(),
+                finish_reason: Some(live.finish_reason),
+                partial_result: String::new(),
+            };
+            parent.register_direct_child(&child);
+            let initial = parent.pending_direct_children()[0].notification(1024);
+            if consumed {
+                assert_eq!(parent.take_completed_direct_children().len(), 1);
+            }
+            let mut durable = durable_run(&child.run_id, 1, astra_core::STATUS_FAILED);
+            durable.error_message = Some("bad request".into());
+            durable.error_code = Some("invalid_request".into());
+            child.status = durable_agent_status(&durable);
+            parent.publish_direct_child(&child, true);
+            assert_eq!(
+                parent.take_completed_direct_children().len(),
+                usize::from(!consumed)
+            );
+            let retained = parent
+                .retained_direct_child_result(&child.agent_id)
+                .unwrap();
+            assert_eq!(retained.status, child.status);
+            assert_eq!(
+                retained.notification(1024)["status_fingerprint"],
+                initial["status_fingerprint"]
+            );
+            for (error, partial) in [
+                ("bad request", "late output"),
+                ("different failure", "late output"),
+            ] {
+                child.status = AgentStatus::Failed {
+                    error: error.into(),
+                    finish_reason: Some("invalid_request".into()),
+                    partial_result: partial.into(),
+                };
+                parent.publish_direct_child(&child, true);
+                assert_eq!(
+                    parent.take_completed_direct_children()[0].status,
+                    child.status
+                );
+                parent.publish_direct_child(&child, true);
+                assert!(!parent.has_pending_direct_children());
+            }
+        }
+    }
+
+    #[test]
     fn direct_child_status_fingerprint_covers_result_beyond_display_preview() {
         let prefix = "x".repeat(4096);
         let first = AgentStatus::Completed {
@@ -11322,10 +11401,10 @@ pub(crate) mod tests {
             (
                 AgentStatus::Failed {
                     error: text.clone(),
-                    finish_reason: Some(text.clone()),
+                    finish_reason: Some("failed".into()),
                     partial_result: String::new(),
                 },
-                json!(["failed", text, text, ""]),
+                json!(["failed", text, "failed", ""]),
             ),
             (
                 AgentStatus::Waiting {

@@ -1693,7 +1693,7 @@ impl PreparedStrReplace {
         }
         if !allow_structural_change {
             validate_structural_edit(&path, &content, &new_content, anchor, &replacement)
-                .map_err(ToolResult::error)?;
+                .map_err(replacement_no_effect)?;
         }
         new_content = normalize_content_before_write(&path, &new_content);
         if new_content == content {
@@ -2009,7 +2009,7 @@ impl PreparedMultiEdit {
             }
             if !allow_structural_change {
                 validate_structural_edit(&path, &working, &next, anchor, &replacement)
-                    .map_err(ToolResult::error)?;
+                    .map_err(replacement_no_effect)?;
             }
             working = next;
         }
@@ -5421,16 +5421,32 @@ mod tests {
             "new_str": "/// One\n/// Three\npub fn thing() {}\n"
         });
 
-        let result = str_replace(tmp.path(), &args);
-
-        assert!(result.is_error, "doc-comment loss should be rejected");
-        assert!(
-            result.output.contains("comment/doc-comment"),
-            "got: {}",
-            result.output
-        );
-        let content = std::fs::read_to_string(tmp.path().join("lib.rs")).unwrap();
-        assert_eq!(content, original);
+        let batch = serde_json::json!({"path":"lib.rs", "edits":[
+            {"old_str":"thing", "new_str":"renamed"},
+            {"old_str":"/// Two\n", "new_str":""}
+        ]});
+        for edit in [&args, &batch] {
+            let result = str_replace(tmp.path(), edit);
+            assert!(result.is_error, "doc-comment loss should be rejected");
+            assert!(
+                result.output.contains("comment/doc-comment"),
+                "{}",
+                result.output
+            );
+            let metadata = result.metadata.unwrap();
+            let evidence: astra_core::ToolFailureEvidence =
+                serde_json::from_value(metadata["recovery_evidence"].clone()).unwrap();
+            assert_eq!(evidence.kind, astra_core::ErrorKind::ToolInvalidArgs);
+            assert_eq!(
+                evidence.recovery_actions,
+                vec![astra_core::ToolRecoveryAction::CorrectArguments]
+            );
+            assert_eq!(metadata["workspace_mutation_applied"], false);
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join("lib.rs")).unwrap(),
+                original
+            );
+        }
     }
 
     #[test]

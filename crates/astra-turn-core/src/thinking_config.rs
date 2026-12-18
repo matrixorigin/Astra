@@ -121,32 +121,34 @@ impl From<&ThinkingConfig> for astra_turn_types::ReasoningRequirement {
 }
 
 impl ThinkingConfig {
-    /// Prefer suppression, then low effort, only when the admitted contract
-    /// supports that control. Low effort does not guarantee an output budget.
+    /// Prefer low effort on Responses: disabling reasoning is itself an explicit
+    /// effort (none), not omission of a switch. Other protocols prefer suppression.
+    /// Low effort does not guarantee an output budget.
     pub fn bounded_auxiliary(
         provider: &str,
         capability: Option<&str>,
         protocol: astra_core::model_wire::thinking::ThinkingProtocol,
         supported_efforts: Option<&[String]>,
     ) -> Self {
-        if protocol == astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning
-            && supported_efforts.is_none()
-        {
-            return Self::ModelDefault;
-        }
-        [
-            Self::Off,
-            Self::Adaptive {
-                effort: ThinkingEffort::Low,
-            },
-            Self::ModelDefault,
-        ]
-        .into_iter()
-        .find(|config| {
-            config.is_supported_by(provider, capability, protocol)
-                && config.is_within_declared_efforts(supported_efforts)
-        })
-        .expect("model default is always admissible")
+        let low = Self::Adaptive {
+            effort: ThinkingEffort::Low,
+        };
+        let candidates = match protocol {
+            astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning => {
+                if supported_efforts.is_none() {
+                    return Self::ModelDefault;
+                }
+                [low, Self::Off, Self::ModelDefault]
+            }
+            _ => [Self::Off, low, Self::ModelDefault],
+        };
+        candidates
+            .into_iter()
+            .find(|config| {
+                config.is_supported_by(provider, capability, protocol)
+                    && config.is_within_declared_efforts(supported_efforts)
+            })
+            .expect("model default is always admissible")
     }
 
     /// A gateway's exact effort inventory narrows its general protocol capability.
@@ -898,6 +900,22 @@ mod tests {
         use astra_core::model_wire::thinking::ThinkingProtocol;
         let high_only = vec!["high".to_string()];
         let with_off = vec!["none".to_string(), "high".to_string()];
+        let responses = |efforts: &[String]| {
+            super::ThinkingConfig::bounded_auxiliary(
+                "openai",
+                Some("both"),
+                ThinkingProtocol::ResponsesReasoning,
+                Some(efforts),
+            )
+        };
+        assert_eq!(responses(&with_off), super::ThinkingConfig::Off);
+        assert_eq!(responses(&high_only), super::ThinkingConfig::ModelDefault);
+        assert_eq!(
+            responses(&["none".into(), "low".into()]),
+            super::ThinkingConfig::Adaptive {
+                effort: super::ThinkingEffort::Low
+            }
+        );
         assert!(super::ThinkingConfig::Off.is_supported_by(
             "openai",
             Some("both"),

@@ -335,7 +335,18 @@ at most 100). For general recall the tool requests one candidate window of
 up to twice that limit, capped at 100. It validates the full response, keeps
 one hit per ID and puts exact ID and complete text matches first. Additional
 IDs with the same complete text, type and subject (also session for working
-notes) fill spare slots after distinct matches. Otherwise backend order wins.
+notes) fill spare slots after distinct matches. For cross-project previews with
+a valid runtime Git hint, exact matches are followed by that
+Git subject, then unscoped profiles, then other candidates. A matching name
+alone does not qualify. Backend order wins within each tier. No hint adds a
+filter or another read. Full and explicitly project-filtered reads do not use
+these hints.
+
+A cross-project preview can mark `previously_recalled_id: true` when that ID
+was in the preceding live selection for the same known owner and session.
+This is not evidence of an unchanged version, an opening excerpt, or text
+still in context. Returning the latest text takes precedence over suppressing
+repeats; an ID match alone never hides or demotes a correction.
 Only returned IDs enter the selection. Strict session recall keeps its original
 request limit and order so unranked additions never displace ranked hits.
 The default overview includes up to 280 characters of each note. Compact uses 96. Longer

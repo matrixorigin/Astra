@@ -2053,11 +2053,14 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
         .compaction_effectiveness
         .record_compaction(total_freed);
     if outcome.total_tokens_freed > 0 {
-        let descriptions = outcome
+        let mut descriptions: Vec<_> = outcome
             .layer_results
             .iter()
             .map(|(name, r)| format!("{}: ~{} tokens", name, r.estimated_tokens_freed))
             .collect();
+        if let Some(reason) = summary_error {
+            descriptions.push(format!("No model summary: {reason}"));
+        }
         let event = CompactionEvent::new(
             kind,
             pressure,
@@ -2069,6 +2072,11 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
             descriptions,
         );
         record_context_compaction(host, state, event, outcome.layer_results.len() as u32);
+    }
+    // A rewrite can leave the warning interval before the next request.
+    if total_freed > 0 && state.pressure_warning_active {
+        state.pressure_warning_active = estimate_context_pressure_with_measurement(state).0
+            >= CompactionTier::pre_turn_warning(max_tokens);
     }
     if total_freed > 0 && kind == CompactionKind::ReactiveBudget {
         if let Some(ref mut sess) = state.pipeline_session {
@@ -2575,7 +2583,8 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
     let requested = std::mem::take(&mut state.manual_compaction_requested);
     if requested || turn_index > 0 || state.messages.len() > 1 {
         let (pressure, tokens) = estimate_context_pressure_with_measurement(state);
-        if pressure >= CompactionTier::pre_turn_warning(state.max_turn_input_tokens) {
+        let warning = pressure >= CompactionTier::pre_turn_warning(state.max_turn_input_tokens);
+        if warning && !state.pressure_warning_active {
             host.on_compaction(CompactionEvent::new(
                 CompactionKind::PressureWarning,
                 pressure,
@@ -2587,6 +2596,7 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 vec![],
             ));
         }
+        state.pressure_warning_active = warning;
         if requested || pressure >= CompactionTier::pre_turn_trigger(state.max_turn_input_tokens) {
             let kind = if requested {
                 CompactionKind::Manual
@@ -2683,6 +2693,28 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn pressure_warning_rearms_only_after_leaving_the_warning_interval() {
+        let mut host = MockHost::new(Vec::new());
+        let mut state = make_state();
+        state.messages = vec![json!({"role":"user", "content":"continue"})];
+        state.max_turn_input_tokens = 100_000;
+        let high = (CompactionTier::pre_turn_warning(100_000) * 100_000.0) as u64 + 100;
+        for (measured, expected) in [(high, 1), (high + 1, 1), (100, 1), (high, 2)] {
+            state.last_measured_prompt_tokens = Some(measured);
+            state.prompt_measurement_current = true;
+            prepare_turn_iteration(&mut host, &mut state, 1)
+                .await
+                .unwrap();
+            assert_eq!(host.compaction_events.len(), expected);
+            assert!(
+                host.compaction_events
+                    .iter()
+                    .all(|e| e.kind == CompactionKind::PressureWarning && e.tokens_freed == 0)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn exact_duplicates_relieving_pressure_do_not_write_a_history_artifact() {
