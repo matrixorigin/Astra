@@ -3847,6 +3847,8 @@ pub struct ServerAgenticLoopHost {
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
     /// Consumed before the first provider attempt, including on failure.
     pub(super) opening_memory: Option<Arc<astra_tools::memoria::OpeningMemoryHealth>>,
+    // The host spans one user turn. Keep only the diagnostic across provider requests.
+    opening_memory_issue: Option<String>,
     /// Immutable, request-local evidence shared by this command's tool rounds.
     organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
@@ -6815,6 +6817,7 @@ impl ServerAgenticLoopHostBuilder {
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
             opening_memory: None,
+            opening_memory_issue: None,
             organization_input: None,
             memoria_client: self
                 .memoria_client
@@ -8812,10 +8815,18 @@ impl ServerAgenticLoopHost {
         }
 
         let requires = astra_turn_core::tool::registry::meta::tool_meta(name)?.requires;
+        // A configured port can be temporarily unavailable. Only the
+        // binding affects the prompt. Check grants and health on use.
+        if requires.contains(&Capability::MemoryService) && self.memoria_client.is_none() {
+            return Some(false);
+        }
         let needs_dynamic_binding = requires.iter().any(|capability| {
             matches!(
                 capability,
-                Capability::ReflectService | Capability::WorkPlanning | Capability::WorkLifecycle
+                Capability::MemoryService
+                    | Capability::ReflectService
+                    | Capability::WorkPlanning
+                    | Capability::WorkLifecycle
             )
         });
         if !needs_dynamic_binding {
@@ -20939,7 +20950,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 || self.current_deferred_tool_contract_schemas(state).iter()
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
-            executor.opening_memory(&health).await
+            let (profile, issue) = executor.opening_memory(&health).await;
+            self.opening_memory_issue = issue;
+            profile
         } else {
             Vec::new()
         };
@@ -21104,6 +21117,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             final_pipeline_tool_schemas = rerun.tool_schemas;
             final_manifest_trace = rerun.manifest_trace;
         }
+        final_system_prompt_breakdown.memory_opening_issue.clone_from(&self.opening_memory_issue);
         // The active Work contract must be selected against the same
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
@@ -21216,6 +21230,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
+        if let Some(input) = &self.organization_input {
+            input.record_excerpts(&llm_messages, &mut final_system_prompt_breakdown);
+            if let Some(context) = final_manifest_trace.runtime_manifest.as_mut()
+                .and_then(|manifest| manifest.get_mut("memory_context"))
+            {
+                let count = final_system_prompt_breakdown.admitted_memories().map(|entries| entries.len());
+                context["prompt_entry_count"] = json!(count);
+                context["delivery"] = json!("organization_snapshot");
+            }
+        }
         // ── 3. Call LLM ─────────────────────────────────────────────────
         // A text-only settlement keeps the provider-visible schema prefix.
         // Marker/uncached protocols also receive their native no-tool choice;
@@ -24482,12 +24506,15 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn opening_profile_is_optional_scoped_and_read_once() {
+    async fn mock_llm_receives_scoped_opening_memory_once() {
         use crate::server::provider_test_support::{
             ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
             loop_state, server_host_builder,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
+        const PREFERENCE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const PREFERENCE: &str = "For release announcements, start with customer impact and timing, \
+            keep background short, and finish with a link to the migration guide.";
         struct ProfilePort {
             url: String,
             grants: AtomicUsize,
@@ -24551,15 +24578,16 @@ mod tests {
                     {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
                     {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
                     {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
-                    {"user_id":"provider-fixture-user","memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
-                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})))
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE},
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE}
+                ],"next_cursor":PREFERENCE_ID})))
             }
         )).with_state(profiles.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
             |request| request.body["model"] == "ordinary-model",
-            (0..8).map(|_| ProviderResponse::OpenAi(json!({
+            (0..9).map(|_| ProviderResponse::OpenAi(json!({
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }))).collect(),
@@ -24594,8 +24622,9 @@ mod tests {
         host.prepare_model_selection(&mut state).await.unwrap();
         // Initial request, retry, restriction, denial, stalled grant, then
         // a 503, timeout and cooldown on just the profile endpoint.
-        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6].into_iter().enumerate() {
-            if index != 1 {
+        // The last request continues the turn without another read or excerpt.
+        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6, 6].into_iter().enumerate() {
+            if !matches!(index, 1 | 8) {
                 host.opening_memory = Some(Arc::clone(&health));
             }
             if index == 2 {
@@ -24609,16 +24638,52 @@ mod tests {
                 .expect("memory is not required to chat");
             assert_eq!(result.accum.full_text, "Done.");
             assert_eq!(port.grants.load(Ordering::Relaxed), grants);
+            let breakdown = result.accum.system_prompt_breakdown.as_ref().unwrap();
+            assert_eq!(breakdown["memory_admission_recorded"], true);
+            let excerpts = breakdown["repository_memories"].as_array().unwrap();
+            if index == 0 {
+                assert_eq!(excerpts.len(), 3);
+                let saved = excerpts
+                    .iter()
+                    .find(|note| note["memory_id"] == PREFERENCE_ID)
+                    .unwrap();
+                // The picker caps its preview. The cost covers the full
+                // delivered note and excludes the optional cursor guidance.
+                assert_eq!(
+                    saved["tokens"],
+                    astra_turn_core::section_types::estimate_text_tokens(PREFERENCE)
+                );
+                assert!(saved["content_preview"].as_str().unwrap().ends_with('…'));
+            }
+            assert_eq!(
+                excerpts
+                    .iter()
+                    .any(|note| note["content_preview"] == "Audit migrations in pairs."),
+                matches!(index, 0 | 5..=7)
+            );
+            assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 3);
+            if index >= 5 {
+                assert!(
+                    breakdown["memory_opening_issue"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Preferences")
+                );
+            }
             let requests = gateway.requests.lock().await;
             let messages = requests[index].body["messages"].to_string();
             assert_eq!(
                 messages.contains("Saved preference excerpt: Use a saffron heading."),
                 index == 0
             );
+            assert_eq!(
+                messages.matches(PREFERENCE_ID).count(),
+                usize::from(index == 0)
+            );
             assert_eq!(messages.contains("More preferences available"), index == 0);
             assert_eq!(
-                messages.contains("Saved project excerpt (Juniper): Audit migrations in pairs."),
-                index == 0 || index >= 5
+                messages.contains("Saved project (Juniper): Audit migrations in pairs."),
+                matches!(index, 0 | 5..=7)
             );
             assert!(!messages.contains("Foreign preference"));
             assert!(!messages.contains("Other session progress"));
@@ -24626,17 +24691,29 @@ mod tests {
                 messages.contains("Persistent memory is disabled"),
                 index == 2
             );
-            let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
-            // This must be visible before tool selection, even with no saved
-            // profile or when the optional opening read fails.
+            let cue = astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION;
+            let tools = &requests[index].body["tools"];
+            let memory = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "memory");
+            assert!(!messages.contains(astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION));
+            assert_eq!(memory.is_some(), index != 2, "request {index}");
+            if let Some(memory) = memory {
+                assert_eq!(memory["function"]["description"], cue);
+                assert_eq!(
+                    memory["function"]["parameters"]["properties"]["action"]["enum"],
+                    json!(["remember", "recall", "expand", "profile"])
+                );
+                assert_eq!(
+                    tools, &requests[0].body["tools"],
+                    "a failed or empty opening read must not change the tool prefix"
+                );
+                assert!(messages.contains("Current requests take precedence"));
+            }
             assert_eq!(
-                messages.matches(cue).count(),
-                usize::from(index != 2),
-                "request {index}"
-            );
-            assert!(!requests[index].body["tools"].to_string().contains(cue));
-            assert_eq!(
-                messages.contains("Astra reviews: check the rollout plan."),
+                messages.contains(&format!("Saved preference: {PREFERENCE}")),
                 index == 0
             );
             assert!(!messages.contains("private-fixture"));
@@ -35393,7 +35470,7 @@ mod tests {
             .build();
 
         let names = schema_names(&host.tool_schemas);
-        for expected in ["bash", "read_file", "tool_search"] {
+        for expected in ["bash", "read_file", "tool_search", "memory"] {
             assert!(
                 names.contains(expected),
                 "{expected} should be visible in the composed server+edge surface: {names:?}"
@@ -35404,7 +35481,7 @@ mod tests {
             );
         }
         let deferred = schema_names(&host.deferred_tool_schemas);
-        for expected in ["session", "web_search", "memory", "notify"] {
+        for expected in ["session", "web_search", "notify"] {
             assert!(
                 deferred.contains(expected),
                 "{expected} should remain available through deferred discovery: {deferred:?}"
@@ -37490,8 +37567,9 @@ mod tests {
             "{visible} should remain visible because it runs on the server"
         );
         assert!(
-            schema_names(&host.deferred_tool_schemas).contains("memory"),
-            "memory remains server-owned but deferred while the edge is offline"
+            names.contains("memory")
+                && schema_names(&host.deferred_tool_schemas).contains("memory"),
+            "server memory remains available for direct calls and selection while the edge is offline"
         );
         let deferred_names = schema_names(&host.deferred_tool_schemas);
         assert!(
@@ -52418,6 +52496,11 @@ mod tests {
 
         let visible = host.visible_turn_tools(&mut state);
         let names = astra_turn_core::tool::schema::tool_names_from_schemas(&visible);
+        assert!(raw_names.contains("memory"));
+        assert!(!names.contains("memory"));
+        assert!(
+            !schema_names(&host.current_deferred_tool_contract_schemas(&state)).contains("memory")
+        );
         assert!(
             !names.contains("reflect"),
             "executor readiness must not widen the default wire surface: {names:?}"

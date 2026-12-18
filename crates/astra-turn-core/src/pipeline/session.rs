@@ -10,13 +10,10 @@
 use crate::cache_diagnostics::{CacheBreakDetector, CacheBreakDetectorState, PromptStateSnapshot};
 use crate::compaction_types::CompactionTier;
 use crate::context_feedback::{ContextFeedback, RuntimeFeedbackFrame};
-use crate::context_optimizer::ContextOptimized;
 use crate::context_pipeline::{
     AdaptivePipelineRunInput, ContextPipeline, HistoryOptimizationOwner, PipelineAbort,
-    PipelineExplain, PipelineRunInput, PipelineRunMetrics, PipelineRunOutput,
+    PipelineRunInput, PipelineRunOutput,
 };
-use crate::context_planner::ContextPlan;
-use crate::context_serializer::SerializedProviderRequest;
 use crate::context_sources::{
     AgentContext, ContextSources, ExternalSources, SessionContext, StaticSections, TurnState,
 };
@@ -53,14 +50,7 @@ pub struct AdaptiveTurnInput<'a> {
     pub query_source: &'a str,
 }
 
-/// Output from a successful pipeline turn.
-pub struct TurnOutput {
-    pub plan: ContextPlan,
-    pub optimized: ContextOptimized,
-    pub serialized: SerializedProviderRequest,
-    pub explain: PipelineExplain,
-    pub metrics: PipelineRunMetrics,
-}
+pub use crate::context_pipeline::PipelineRunOutput as TurnOutput;
 
 /// Session-scoped pipeline orchestrator.
 ///
@@ -277,20 +267,6 @@ impl PipelineSession {
         model_id: &str,
         output: PipelineRunOutput,
     ) -> Result<TurnOutput, PipelineAbort> {
-        let PipelineRunOutput {
-            plan,
-            optimized,
-            serialized,
-            explain,
-            metrics,
-        } = output;
-        let output = TurnOutput {
-            plan,
-            optimized,
-            serialized,
-            explain,
-            metrics,
-        };
         // A new pipeline request supersedes any orphaned observation
         // aggregation left by a prior request that failed after dispatch but
         // before runtime feedback. Host-internal physical retries and

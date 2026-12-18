@@ -199,12 +199,17 @@ contract for custom topic, depth, horizon, source policy, context inclusion or
 format; these advanced options remain supported without repeating their schemas
 in every request.
 
-`memory`, `reflect`, and `notify` use existing deferred activation by default;
-their execution and authorization contracts remain unchanged. `introspect`
-stays resident for immediate execution and artifact recovery. This allocation
-keeps complete delegation controls within the unchanged 8 KiB default schema
-budget. It adds activation when a utility is first needed; it does not imply
-that every workload is cheaper. Explicitly pinned utility tools remain supported.
+`memory` exposes a compact schema for ordinary reads and saves when admitted.
+Select the full contract for corrections, deletion or advanced options.
+`reflect` and `notify` remain deferred by default. `introspect` stays resident
+for immediate execution and artifact recovery.
+
+Regression tests measure the serialized default tool list after provider
+conversion, with limits of 12,544 bytes for native action unions and 10 KiB
+for the fallback format. On providers supporting action unions, shared value constraints
+live on the parent object. Each branch specifies its action, allowed fields,
+and required arguments without repeating nested schemas and instructions.
+The runtime validates calls against the admitted contract.
 
 ## Relationship
 

@@ -275,6 +275,19 @@ After moving a checkout, use `/memory` to find an older note.
 Turning memory off keeps existing records and chat history. You can still
 manage entries explicitly with `/memory`.
 
+Use `/memory context` or choose **Last prompt** from the **Tab** menu to
+see which saved excerpts Astra added to the last request of the completed turn,
+including the session notes supplied to `/memory organize`.
+If the opening memory check failed, its reason stays visible for that turn
+even after subsequent tool calls.
+This local view makes no service or model request. Select an excerpt and
+press **Enter** to prepare `/memory show`. Submit it to check the current
+record with your current permissions. It may have changed or been deleted.
+“No memory excerpts added” means Astra supplied no fresh excerpts for this
+request. Earlier notes may still appear in chat history or tool results.
+“Memory details unavailable” means the record cannot confirm what was included, for example with an older server.
+Use `/memory search <topic>` to look further.
+
 Use `/memory organize` after settling a lasting preference or project decision.
 The current model compares recent conversation excerpts with saved notes
 from this session. It can look up related notes, save a new decision, correct

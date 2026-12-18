@@ -88,12 +88,27 @@ Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
 background extraction queue or discovery scan.
 
-When the deferred catalog includes `memory` and has room after listing
-the tools, its session-stable footer carries the same short reminder as
-the selected and pinned tool. It asks for explicit lasting preferences and
-decisions, excluding one-off instructions and inferred traits. It starts no
-retrieval or write. A model can decide to use the tool while working.
-If the catalog is full, the reminder yields to tool names.
+When memory is enabled and admitted, the model can directly call `recall`,
+`expand`, `profile`, or `remember` on its first request. Use available context
+first. An opening excerpt has an ID for reading missing detail. An explicit
+save or lookup can return its receipt on the next model request without a
+separate tool discovery round. No call is required on ordinary turns.
+Direct saves accept content, memory type and project. Use `profile` for
+preferences, `semantic` for lasting facts and `working` for session notes.
+Only `recall` accepts `scope=session` or `view`. Use `cursor` for `profile`
+pagination and `level` for `expand` depth on the full contract.
+The same compact tool definition stays visible after an empty or unavailable
+opening read. It grants no additional read or write permissions. A server
+without a memory binding offers neither the direct tool nor its full contract.
+Checking the binding makes no network or authorization request.
+
+For edits, deletion or advanced fields, select the full `memory` contract with
+`tool_search`. When a lookup is needed, the model can request it in the same
+batch as selection. Inspect the results before applying the change with
+`invoke_tool`. Selection and snapshot checks still apply. An explicit `-memory` in
+`tool_surface.pinned_tools` defers the entire tool. In that case the catalog
+includes a short cue if space permits. Disabling memory removes the tool from
+both paths.
 
 ### Organizing the current conversation
 
@@ -143,15 +158,54 @@ the existing snapshot and write authorization checks. No scan guarantees a
 complete comparison. A no-op can finish in one model request. Reads and
 changes can add rounds.
 
+### Inspecting saved excerpts
+
+The view covers excerpts supplied for the current request. It excludes prior
+cache snapshots and tool results retained as history. During organization,
+the runtime also reports the saved notes from the bounded command snapshot
+when the complete snapshot survives final assembly. If it cannot verify the
+snapshot, the view reports that details are unavailable.
+
+The context binder records previews in the order selected after deduplication
+and budgeting. It keeps the highest-ranked entry for each saved ID and
+deduplicates anonymous entries by content. Different saved IDs remain
+independently expandable even when their excerpts match.
+The section budget includes the heading, evidence markers
+and separators. Excerpt counts estimate the admitted note text before
+display truncation, excluding runtime guidance and formatting.
+Only admitted text with a memory ID and type is eligible.
+If the budget fits only a marker and introductory guidance, the binder skips
+that entry and tries the next note. Trailing pagination guidance is included
+only when it fits in full.
+Inventory warnings remain visible to the model and do not count as notes. When
+volatile delivery is suppressed the prompt report has no such entries.
+The existing context event carries the result and any opening read failure
+to the CLI. Only a breakdown with `memory_admission_recorded: true` confirms
+which excerpts were included. Earlier producers used `repository_memories`
+for candidates. A new root context event replaces the previous breakdown,
+even when the new event omits it. Progress events can be lost, so the CLI
+keeps the breakdown at settlement only when its request ID matches the
+terminal request ID. Late progress cannot replace the settled prompt.
+Missing evidence leaves the preview unavailable.
+The opening read failure category stays visible across tool rounds in the
+same turn. It carries no backend response text or excerpts from earlier requests.
+`/memory context` reads the completed turn’s local trace. The view describes
+assembly only. It cannot establish that a note influenced the answer.
+Both `/memory context` and `/context` hide prompt excerpts when memory is off
+or the current session and turn cannot be verified. Historical traces can
+still supply usage and compaction diagnostics. Reading the current note
+uses the usual authorized route.
+
 ### Opening hints
 
 On a fresh interactive chat the runtime can read up to five unscoped profile
 excerpts and up to three matching Git project excerpts. Each read requests
 up to twice its display limit (ten profiles or six project records), then
-filters before selecting excerpts. This tolerates a full window of excluded
-records without another query. Older notes can still require explicit recall.
-The project page
-requires an exact local Git subject and excludes working notes. The CLI
+validates the entire page before counting each eligible ID once in page order.
+Conflicting copies invalidate the page. This tolerates a full window of
+excluded records without another query. Older notes can still require
+explicit recall. The project page requires an exact local Git subject and
+excludes working notes. The CLI
 derives the subject in the existing branch query, using the repository
 name and a digest of the absolute Git common directory. Linked worktrees
 share it. Different paths with the same basename produce different subjects.
@@ -173,10 +227,16 @@ No retry runs on later model rounds, continuation turns or recovery.
 Headless runs, delegated agents, Work, manual compaction and providers
 that suppress optional context skip this read.
 
-The context binder budgets the 96-character excerpts outside the stable
-instruction prefix. Treat them as leads. Current instructions win. The
-model can recall by topic or expand an ID when details matter. The client
-stores no copy of the pages.
+Opening notes share a budget of 768 source characters. Each selected note
+gets up to 96 characters first. Spare space can finish notes of up to 280
+characters in page order. Longer records and partial results remain
+excerpts. The context binder budgets labels, IDs, ellipses and note text
+together outside the stable instruction prefix. It marks any further cut
+to a note with an ellipsis.
+
+The model can use relevant saved guidance directly. It can expand an
+excerpt by ID or recall a missing topic if that would affect the answer.
+Current instructions win. The client stores no copy of the pages.
 
 ### Compaction and restore
 
@@ -185,9 +245,18 @@ session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
 and can be recalled when relevant, subject to the available context budget.
-Oversized records are omitted so smaller complete records can still fit. The
-notice does not trigger reads beyond the existing
-retrieval bound or guarantee automatic inclusion. Session restore uses the
+Retrieval reserves space using the history estimator. The binder measures
+rendered text with the section estimator without charging the reservation again.
+When no full record fits the retrieval budget, a bounded prefix can still
+reach the binder alongside the notice. The prefix uses the same token estimator
+as retrieval, including for mixed-language notes. Freshness labels precede
+the note body. Both stages mark clipped working notes with an ellipsis.
+If the final prompt budget first causes an omission, the binder adds the
+same notice. The binder reserves space for the complete notice if it fits,
+then selects complete records. If none fits after the notice, the binder
+includes a prefix of the highest-ranked working note that can show saved
+text. The notice does not trigger reads beyond the existing retrieval bound
+or guarantee automatic inclusion. Session restore uses the
 canonical conversation without waiting for optional memory. A model-selected
 memory operation can add a tool round trip, and its actual work is subject to
 the configured backend's capacity. Session deletion removes local session data
@@ -239,8 +308,9 @@ reads, a continuation cursor must be a 32-digit hexadecimal ID matching
 the final record. Memoria returns IDs in descending order, so each new cursor
 must be strictly smaller than the previous one. An inconsistent page cannot
 offer another page or a deletion action.
-Opening hints use the last displayed profile ID for continuation when more
-records are available and that ID is a valid cursor. Neither path
+Opening hints offer the last profile ID as a cursor only when more records
+are available, the ID is valid, and the selected preferences and the complete
+hint all fit in the prompt. A cursor must not skip a preference omitted by ranking. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
 project and topic in the query, then expand the relevant IDs. Project names
 guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`
@@ -356,9 +426,7 @@ Memory is not training data by default. Learning artifacts require consent, reda
 
 A memory retention request alone does not establish a durable Work task. A turn
 that prohibits tools must not create Work through automatic admission. Ordinary
-conversation-only acknowledgment needs no lookup or storage caveat. The compact
-resident memory surface supports remember, recall, profile and expand. Select
-the full memory contract and use its invocation carrier for forget or update.
+conversation-only acknowledgment needs no lookup or storage caveat.
 
 ## MOI request identity bridge
 
