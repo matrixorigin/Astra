@@ -518,6 +518,46 @@ describe("AstraClient — Runs", () => {
     }
   });
 
+  test.each(["abort", "idle"])("run replay releases a stalled header wait on %s", async reason => {
+    vi.useFakeTimers();
+    let respond!: (response: Response) => void;
+    globalThis.fetch = vi.fn().mockReturnValue(new Promise<Response>(resolve => { respond = resolve; }));
+    const caller = new AbortController();
+    const rejected = vi.fn();
+    const pending = createClient().getRunEvents("r1", 0, { signal: caller.signal }).catch(rejected);
+    try {
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(rejected).not.toHaveBeenCalled();
+      if (reason === "abort") caller.abort(new Error("left replay"));
+      await vi.advanceTimersByTimeAsync(reason === "idle" ? 1 : 0);
+      expect(rejected).toHaveBeenCalledOnce();
+      expect(rejected.mock.calls[0][0].message).toContain(
+        reason === "idle" ? "made no progress" : "left replay",
+      );
+      expect(vi.getTimerCount()).toBe(0);
+
+      const cancel = vi.fn();
+      respond(new Response(new ReadableStream({ cancel })));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+    } finally {
+      respond(new Response(null));
+      await pending;
+      vi.useRealTimers();
+    }
+  });
+
+  test("run replay skips a request already cancelled by its caller", async () => {
+    globalThis.fetch = mockFetch(200, "data: [DONE]\n\n");
+    const reason = new Error("left replay");
+    const client = new AstraClient({ baseUrl: "http://localhost:8000" });
+    await expect(client.getRunEventReplay("r1", 0, {
+      signal: AbortSignal.abort(reason),
+    })).rejects.toBe(reason);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
   test.each([
     [200, "abort"], [200, "idle"], [429, "abort"], [429, "idle"],
   ] as const)("run replay releases a stalled HTTP %i body on %s", async (status, reason) => {
