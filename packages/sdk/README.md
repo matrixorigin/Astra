@@ -366,7 +366,9 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 |--------|-------------|
 | `register(username, password, options?)` | Register; optional `email`, `displayName` |
 | `login` / `logout` / `getMe` | Auth (`logout` posts `refresh_token`) |
-| `createSession` / `getSession` / `listSessions` / `deleteSession` | Sessions |
+| `createSession` / `getSession` / `deleteSession` | Sessions |
+| `listSessions()` | Follows all session pages in server order. A failed page or invalid continuation rejects the call. Concurrent activity can change the order between requests. |
+| `listRuntimeSessions(params?)` | Reads one page with raw metadata and `next_cursor`. Pass it as `params.cursor` to resume. |
 | `updateSession` / `closeSession` / `resumeSession` / `cancelSession` | `PUT` / `POST` under `/sessions/{id}` |
 | `getSessionActivity` | `GET /sessions/{id}/activity` |
 | `getSessionAudit` | `GET …/audit/summary` → `SessionAuditSummary` |
