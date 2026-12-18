@@ -224,8 +224,11 @@ def classify(paths: list[str], *, pull_request: bool = True) -> dict[str, bool]:
             continue
         if path.startswith("web/"):
             _enable(result, "web")
-            # Only browser_session_next_db_it runs this driver. Vitest excludes e2e.
-            if path == "web/e2e/browser-session-recovery.mjs":
+            # browser_session_next_db_it drives both sides of the browser fixture.
+            if (
+                path.startswith("web/app/e2e/browser-session/")
+                or path == "web/e2e/browser-session-recovery.mjs"
+            ):
                 _enable(result, "online_integration")
             continue
         if path.startswith("scripts/tui-reflow/"):

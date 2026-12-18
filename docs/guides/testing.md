@@ -258,8 +258,9 @@ HTTP router over a newly created, uniquely named database. The existing required
 `Test: online (core)` check requires this job to succeed unless a successful
 scope check explicitly excludes it. Rust, deployment and CI routing changes
 retain MOI coverage, as do pushes and unknown diffs. Other script changes run
-workflow lint and the CI script suite without starting MOI. Repository metadata
-validation stays on for every PR.
+workflow lint and the CI script suite without starting MOI. Every PR validates
+repository metadata, the capability reference and the PR template. Lightweight
+PRs run only the capability tests from the CI script suite.
 The MOI job needs no repository secrets or external model service.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
@@ -569,8 +570,9 @@ that job's checkout, and installs Playwright's Chromium headless shell. The real
 browser checks recovery from an unreadable session, retry and explicit sign-in.
 Web and SDK changes run this lane on push and on PRs that also select backend
 checks. Client-only PRs run Web typechecking, tests and build, plus SDK checks
-when the SDK changes. Changes to `web/e2e/browser-session-recovery.mjs` always
-run integration because the Rust browser test drives that script directly.
+when the SDK changes. The Rust browser test drives both the Next fixture under
+`web/app/e2e/browser-session/` and `web/e2e/browser-session-recovery.mjs`.
+Changing either selects integration even on a Web-only PR.
 The shared SDK error-kind manifest selects its Rust and CI diagnostic contracts.
 Node-version changes always select integration. Unselected
 required online checks report a no-op without starting services or Rust builds.

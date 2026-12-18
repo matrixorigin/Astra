@@ -110,8 +110,9 @@ jobs:
           GOTOOLCHAIN: local
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Test CI contracts
-        if: env.RUN_CI_CONTRACTS == 'true'
-        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+        env:
+          TEST_PATTERN: ${{ env.RUN_CI_CONTRACTS == 'true' && 'test_*.py' || 'test_*capability*.py' }}
+        run: python3 -m unittest discover -s scripts/ci -p "$TEST_PATTERN"
       - name: Validate Terminal-Bench harness contracts
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.harness == 'true' }}
         run: |

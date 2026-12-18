@@ -287,6 +287,8 @@ class CiScopeTests(unittest.TestCase):
             ([web], {"web"}),
             ([sdk, web, "docs/guide.md"], {"sdk", "web"}),
             (["web/e2e/browser-session-recovery.mjs"], {"web", "online_integration"}),
+            (["web/app/e2e/browser-session/page.tsx"], {"web", "online_integration"}),
+            (["web/app/e2e/chat-view/page.tsx"], {"web"}),
             ([web, "scripts/render_readme_diagrams.py"], {"web", "ci_contracts"}),
             (["packages/sdk/src/explain-analyze-error-kinds.json"], {"sdk", "web", "test_core", "ci_contracts"}),
         ):
