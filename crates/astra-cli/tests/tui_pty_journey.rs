@@ -4456,6 +4456,68 @@ async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sending_keeps_composer_editable_during_workspace_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    let _journey = pty_journey_lock().lock().await;
+    let mock =
+        astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(axum::Router::new())
+            .await
+            .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    seed_trusted_workspace(root);
+    PtyAstra::seed_standalone_profile(root);
+    let git = root.join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+if [ "$3" = "--git-common-dir" ]; then
+    touch "$HOME/probing"
+    n=0
+    while [ ! -f "$HOME/release" ] && [ "$n" -lt 300 ]; do
+        sleep 0.05
+        n=$((n+1))
+    done
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned()).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    let mut astra = PtyAstra::spawn_with_env(
+        root,
+        &mock.base_url,
+        "pty-journey-token",
+        &["--model", "mock-model"],
+        &[("PATH", &path)],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("first request");
+    astra.wait_for_screen("pending Git probe", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Sending") && root.join("probing").exists()
+    });
+    astra.write(b"next drafx");
+    astra.wait_for("next drafx", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x7ft");
+    astra.wait_for("next draft", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+    std::fs::write(root.join("release"), "").unwrap();
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert!(astra.current_screen().contains("next draft"));
+    assert_eq!(mock.received_requests()[0]["message"], "first request");
+    astra.write(b"\x15");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 fn spawn_with_clipboard(
     home: &std::path::Path,
     api_url: &str,
