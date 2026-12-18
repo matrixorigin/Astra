@@ -256,7 +256,7 @@ type ChatAction =
   | { type: "SET_ERROR"; error: string | null | ((previous: string | null) => string | null) }
   | { type: "SET_STREAMING"; isStreaming: boolean }
   | { type: "FINISH_RESPONSE" }
-  | { type: "SET_CONNECTION_STATE"; state: ConnectionState | "idle" }
+  | { type: "SET_CONNECTION_STATE"; state: ConnectionState | "idle"; onlyIfStreaming?: boolean }
   | {
       type: "SET_MESSAGES";
       messages: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[]);
@@ -330,6 +330,7 @@ function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ? { ...state, isStreaming: false, connectionState: "idle", messages: finishLastAssistant(state.messages) }
         : state;
     case "SET_CONNECTION_STATE":
+      if (action.onlyIfStreaming && !state.isStreaming) return state;
       if (action.state === "disconnected" && state.isStreaming) {
         return {
           ...state, connectionState: action.state, isStreaming: false,
@@ -432,6 +433,16 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
   const rootRunIdRef = useRef<string | undefined>(undefined);
   const usageRef = useRef<TokenUsage>({ ...emptyUsage });
   const turnUsageBaseRef = useRef<TokenUsage>({ ...emptyUsage });
+
+  // Unmount ends local observation without requesting cancellation of the run.
+  useEffect(() => () => {
+    const controller = controllerRef.current;
+    if (!controller || controller.signal.aborted) return;
+    streamGenerationRef.current += 1;
+    controller.abort();
+    // React can retain this state while an Activity is hidden.
+    dispatch({ type: "SET_CONNECTION_STATE", state: "disconnected", onlyIfStreaming: true });
+  }, []);
 
   // Reset on session change
   useEffect(() => {

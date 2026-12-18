@@ -1,7 +1,8 @@
 /**
  * @vitest-environment jsdom
  */
-import { renderHook, act, waitFor } from "@testing-library/react";
+import { render, renderHook, act, waitFor } from "@testing-library/react";
+import { Activity, createElement } from "react";
 import { useAstraChat, useAstraRun } from "../hooks";
 import { AstraClient } from "../client";
 import type { SSEClient } from "../sse-client";
@@ -1170,6 +1171,80 @@ describe("useAstraChat", () => {
     expect(result.current.messages.at(-1)?.contextNotSaved).toBe(observation ?? null);
     expect(result.current.runId).toBe("root");
     expect(result.current.runStatus).toBe("cancelled");
+  });
+
+  test("unmount releases the current chat reader after a session switch", async () => {
+    const firstCancel = vi.fn();
+    const secondCancel = vi.fn();
+    const first = new ReadableStream<Uint8Array>({ cancel: firstCancel });
+    const second = new ReadableStream<Uint8Array>({ cancel: secondCancel });
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(first))
+      .mockResolvedValueOnce(new Response(second));
+    const client = new AstraClient({ baseUrl: "https://example.test" });
+    const { result, rerender, unmount } = renderHook(
+      (sessionId) => useAstraChat({ client, offeringId: "fixture", sessionId }),
+      { initialProps: "first", reactStrictMode: true },
+    );
+    try {
+      act(() => result.current.sendMessage("one"));
+      await waitFor(() => expect(first.locked).toBe(true));
+      rerender("second");
+      await waitFor(() => expect(first.locked).toBe(false));
+      act(() => result.current.sendMessage("two"));
+      await waitFor(() => expect(second.locked).toBe(true));
+      const signal = fetch.mock.calls[1][1]?.signal;
+      rerender("second");
+      expect(signal?.aborted).toBe(false);
+      unmount();
+      expect(signal?.aborted).toBe(true);
+      await waitFor(() => expect(second.locked).toBe(false));
+      expect(firstCancel).toHaveBeenCalledTimes(1);
+      expect(secondCancel).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  test.each(["active", "completed", "paused"] as const)("restoring an Activity with a %s chat", phase => {
+    const { client, streamChatMock } = createMockClient();
+    const events: StreamEvent[] = [
+      { type: "session_info", session_id: "s1", run_id: "r1" },
+      { type: "text_delta", content: "partial" },
+    ];
+    if (phase === "completed") {
+      events.push(
+        { type: "run_finished", run_id: "r1", owner_generation: 1, status: "completed" },
+        { type: "turn_complete", continuation_owner: "server", assistant_text: "final" },
+      );
+    }
+    if (phase === "paused") events.push({ type: "run_paused", run_id: "r1" });
+    const close = mockStreamEvents(streamChatMock, events, true);
+    let chat!: ReturnType<typeof useAstraChat>;
+    function Consumer() {
+      chat = useAstraChat({ client, offeringId: "fixture", sessionId: "s1" });
+      return null;
+    }
+    const tree = (mode: "hidden" | "visible") =>
+      createElement(Activity, { mode }, createElement(Consumer));
+    const { rerender, unmount } = render(tree("visible"), { reactStrictMode: true });
+    act(() => chat.sendMessage("one"));
+    expect(chat.isStreaming).toBe(phase === "active");
+    expect(chat.connectionState).toBe(phase === "active" ? "connected" : "idle");
+    rerender(tree("hidden"));
+    rerender(tree("visible"));
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(chat.connectionState).toBe(phase === "active" ? "disconnected" : "idle");
+    expect(chat.isStreaming).toBe(false);
+    expect(chat.runId).toBe("r1");
+    expect(chat.runStatus).toBe(phase === "active" ? null : phase);
+    expect(chat.messages.at(-1)).toMatchObject({
+      content: phase === "completed" ? "final" : "partial", streaming: false,
+    });
+    if (phase === "active") expect(chat.error).toContain("before its owner outcome was confirmed");
+    else expect(chat.error).toBeNull();
+    unmount();
   });
 
   test("stop() aborts stream and finalizes", () => {
