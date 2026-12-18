@@ -135,6 +135,24 @@ class MockOpenAiServerTests(unittest.TestCase):
         finally:
             server.close()
 
+    def test_configured_error_status_need_not_be_an_httpstatus_member(self) -> None:
+        for expected, stream in ((499, False), (599, True)):
+            with self.subTest(status=expected):
+                args = mock.build_parser().parse_args(["--status", str(expected)])
+                mock.validate_args(args)
+                server = RunningServer(self.config(status=args.status, error_code="upstream_error"))
+                try:
+                    status, body = server.request("POST", "/chat/completions", {"stream": stream})
+                    self.assertEqual(status, expected)
+                    error = json.loads(body)["error"]
+                    self.assertEqual(error["status"], expected)
+                    self.assertEqual(error["code"], "upstream_error")
+                    _, metrics = server.request("GET", "/metrics")
+                    self.assertIn(f'status="{expected}"', metrics)
+                    self.assertNotIn('status="400"', metrics)
+                finally:
+                    server.close()
+
     def test_model_yaml_points_astra_model_loader_at_mock_base_url(self) -> None:
         text = mock.model_yaml(self.config(), "http://127.0.0.1:18080")
         self.assertIn("- name: capacity-mock", text)
