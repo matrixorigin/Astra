@@ -760,6 +760,22 @@ impl ExecutionDeadlineAuthority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "version", deny_unknown_fields)]
 pub enum DurableExecutionRestrictions {
+    #[serde(rename = "3")]
+    ScopedTools {
+        allow_tools: Vec<String>,
+        enabled_tools: Vec<String>,
+        execution_budget: ExecutionBudget,
+        execution_deadline_unix_ms: u64,
+        execution_work_deadline_unix_ms: u64,
+    },
+    /// A closed mode encodes empty tool and skill sets and disabled memory.
+    /// Older workers reject the version instead of applying Edge defaults.
+    #[serde(rename = "2")]
+    ModelOnly {
+        execution_budget: ExecutionBudget,
+        execution_deadline_unix_ms: u64,
+        execution_work_deadline_unix_ms: u64,
+    },
     #[serde(rename = "1")]
     V1 {
         #[serde(deserialize_with = "deserialize_required_option")]
@@ -789,11 +805,36 @@ where
 
 impl DurableExecutionRestrictions {
     fn validate(&self) -> Result<(), &'static str> {
-        let Self::V1 {
-            execution_deadline_unix_ms: total,
-            execution_work_deadline_unix_ms: work,
-            ..
-        } = self;
+        let (work, total) = match self {
+            Self::V1 {
+                execution_deadline_unix_ms,
+                execution_work_deadline_unix_ms,
+                ..
+            } => (
+                *execution_work_deadline_unix_ms,
+                *execution_deadline_unix_ms,
+            ),
+            Self::ScopedTools {
+                execution_budget,
+                execution_deadline_unix_ms,
+                execution_work_deadline_unix_ms,
+                ..
+            }
+            | Self::ModelOnly {
+                execution_budget,
+                execution_deadline_unix_ms,
+                execution_work_deadline_unix_ms,
+            } => {
+                validate_external_budget(*execution_budget)?;
+                if *execution_deadline_unix_ms == 0 {
+                    return Err("invalid external execution deadline");
+                }
+                (
+                    Some(*execution_work_deadline_unix_ms),
+                    Some(*execution_deadline_unix_ms),
+                )
+            }
+        };
         match (work, total) {
             (None, None) => Ok(()),
             (Some(work), Some(total)) if work <= total => Ok(()),
@@ -805,6 +846,38 @@ impl DurableExecutionRestrictions {
         if request.execution_time_budget.is_some() != request.admitted_execution_deadline.is_some()
         {
             return Err("execution time budget has no matching admitted deadline".into());
+        }
+        if request.execution_policy.external_invocation.is_some() {
+            request.validate_external_invocation()?;
+            let deadline = request
+                .admitted_execution_deadline
+                .ok_or("missing external execution deadline")?;
+            let restrictions = if request.execution_policy.external_invocation
+                == Some(ExternalInvocation::ScopedToolsV1)
+            {
+                Self::ScopedTools {
+                    allow_tools: request.allow_tools.clone().ok_or("missing granted tools")?,
+                    enabled_tools: request
+                        .enabled_tools
+                        .clone()
+                        .ok_or("missing enabled tools")?,
+                    execution_budget: request
+                        .execution_budget
+                        .ok_or("missing external execution budget")?,
+                    execution_deadline_unix_ms: deadline.deadline_unix_ms,
+                    execution_work_deadline_unix_ms: deadline.work_deadline_unix_ms,
+                }
+            } else {
+                Self::ModelOnly {
+                    execution_budget: request
+                        .execution_budget
+                        .ok_or("missing external execution budget")?,
+                    execution_deadline_unix_ms: deadline.deadline_unix_ms,
+                    execution_work_deadline_unix_ms: deadline.work_deadline_unix_ms,
+                }
+            };
+            restrictions.validate()?;
+            return Ok(restrictions);
         }
         let execution_deadline_unix_ms = request
             .admitted_execution_deadline
@@ -824,12 +897,37 @@ impl DurableExecutionRestrictions {
 
     pub fn execution_deadline_unix_ms(&self) -> Option<u64> {
         match self {
+            Self::ScopedTools {
+                execution_deadline_unix_ms,
+                ..
+            }
+            | Self::ModelOnly {
+                execution_deadline_unix_ms,
+                ..
+            } => Some(*execution_deadline_unix_ms),
             Self::V1 {
                 execution_deadline_unix_ms,
                 ..
             } => *execution_deadline_unix_ms,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalInvocation {
+    ModelOnlyV1,
+    ScopedToolsV1,
+}
+
+fn validate_external_budget(budget: ExecutionBudget) -> Result<(), &'static str> {
+    let Some(limit @ 1..) = budget.hard_turn_limit else {
+        return Err("external invocation requires a positive hard turn limit");
+    };
+    if budget.initial_turns.is_some_and(|n| n == 0 || n > limit) {
+        return Err("invalid external initial turn count");
+    }
+    Ok(())
 }
 
 /// Request-scoped execution controls.
@@ -850,6 +948,8 @@ impl DurableExecutionRestrictions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionPolicyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_invocation: Option<ExternalInvocation>,
     #[serde(
         default,
         skip_serializing_if = "astra_turn_types::model_routing::ModelRoutingMode::is_explicit"
@@ -1501,6 +1601,103 @@ pub struct ChatRequestData {
     pub explain: bool,
     pub interaction_mode: Option<RequestedTurnInteractionMode>,
     pub interactive_client: bool,
+}
+
+impl ChatRequestData {
+    /// Recheck the effective ceiling after request normalization and before persistence.
+    pub fn validate_external_invocation(&self) -> Result<(), &'static str> {
+        let Some(mode) = self.execution_policy.external_invocation else {
+            return Ok(());
+        };
+        let scoped = mode == ExternalInvocation::ScopedToolsV1;
+        let prompt = scoped
+            && self.interactive_client
+            && self.interaction_mode == Some(RequestedTurnInteractionMode::Prompt);
+        let deny = !self.interactive_client
+            && self.interaction_mode == Some(RequestedTurnInteractionMode::Deny);
+        if scoped {
+            let allowed = self.allow_tools.as_ref().ok_or("missing scoped tools")?;
+            if self
+                .enabled_tools
+                .as_ref()
+                .is_none_or(|enabled| enabled.iter().any(|tool| !allowed.contains(tool)))
+                || self
+                    .workspace_binding
+                    .as_ref()
+                    .is_none_or(|w| w.kind != WorkspaceBindingRequestKind::EdgeWorkspace)
+                || self.executor_binding.as_ref().is_none_or(|e| {
+                    e.kind != ExecutorBindingRequestKind::EdgeAgent
+                        || e.transport != Some(ToolTransportKindRequest::EdgeLedger)
+                })
+                || self.context.as_ref().is_none_or(|ctx| {
+                    !ctx.contains_key("edge_profile")
+                        || ctx.keys().any(|key| {
+                            !matches!(key.as_str(), "edge_profile" | "edge_tools" | "thinking")
+                        })
+                })
+            {
+                return Err("scoped invocation requires the selected Edge and bounded tools");
+            }
+        } else if self.workspace_binding.is_some()
+            || self.executor_binding.is_some()
+            || self.edge_executor_id.is_some()
+            || !self.capabilities.is_empty()
+            || !self.allow_tools.as_ref().is_some_and(Vec::is_empty)
+            || !self.enabled_tools.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err("model-only invocation cannot bind tools or providers");
+        }
+        if !self
+            .run_start_idempotency
+            .as_ref()
+            .is_some_and(|id| id.kind() == RunStartIdempotencyKind::ChatAction)
+            || self.provider_runtime_authorized
+            || self.session_id.is_none()
+            || self
+                .model_selection
+                .as_ref()
+                .is_none_or(|m| m.offering_id.trim().is_empty())
+            || !self.execution_policy.model_routing.is_explicit()
+            || self.model_selection_mode != ModelSelectionMode::ExplicitOffering
+            || self.execution_policy.turn_intent != TurnIntentExecutionPolicy::FixedDefault
+            || self.execution_policy.skill_auto_route != SkillAutoRouteExecutionPolicy::Disabled
+            || !(deny || prompt)
+        {
+            return Err(
+                "external invocation requires a bound action, fixed Offering and explicit interaction policy",
+            );
+        }
+        if [&self.allow_skills, &self.allow_skill_sources]
+            .iter()
+            .any(|set| !set.as_ref().is_some_and(Vec::is_empty))
+            || self.capability_descriptors.is_some()
+            || self.agent_id.is_some()
+            || self.agent_binding.is_some()
+            || !self.agent_bindings.is_empty()
+            || self.runtime_profile.is_some()
+            || self.runtime_auth.is_some()
+            || self.runtime_skill_binding.is_some()
+            || !self.runtime_mcp_bindings.is_empty()
+            || self.work_binding.is_some()
+            || self.completion_checks.is_some()
+            || self.explain
+            || self.skill_search.is_some()
+        {
+            return Err("external invocation cannot inherit skills or additional runtime bindings");
+        }
+        validate_external_budget(
+            self.execution_budget
+                .ok_or("missing external execution budget")?,
+        )?;
+        let seconds = self
+            .execution_time_budget
+            .ok_or("missing external time budget")?
+            .remaining_seconds;
+        if seconds == 0 || seconds.checked_mul(1000).is_none() {
+            return Err("invalid external time budget");
+        }
+        Ok(())
+    }
 }
 
 fn redacted_forward_header_names(headers: &std::collections::HashMap<String, String>) -> Vec<&str> {
@@ -15666,10 +15863,17 @@ impl DatabaseRunStateStore {
             let restrictions: DurableExecutionRestrictions =
                 serde_json::from_value(restrictions.clone()).map_err(|_| rejected())?;
             restrictions.validate().map_err(|_| rejected())?;
-            let DurableExecutionRestrictions::V1 {
-                execution_work_deadline_unix_ms: work_deadline,
-                ..
-            } = restrictions;
+            let work_deadline = match restrictions {
+                DurableExecutionRestrictions::V1 {
+                    execution_work_deadline_unix_ms,
+                    ..
+                } => execution_work_deadline_unix_ms,
+                DurableExecutionRestrictions::ScopedTools {
+                    execution_work_deadline_unix_ms,
+                    ..
+                } => Some(execution_work_deadline_unix_ms),
+                DurableExecutionRestrictions::ModelOnly { .. } => return Err(rejected()),
+            };
             execution_work_deadline_unix_ms = work_deadline;
             if require_live_budget && work_deadline.is_some_and(|deadline| deadline <= now_unix_ms)
             {

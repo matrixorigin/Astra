@@ -400,7 +400,7 @@ pub(crate) struct LoginArgs {
 
 #[derive(Args, Debug)]
 #[command(
-    after_help = "Examples:\n  astra serve\n  astra serve http --host 127.0.0.1 --port 17001\n  astra serve stdio\n\nModes:\n  http   Starts the Axum HTTP API server. This is also the default when no mode is provided.\n  stdio  Starts a long-lived app-server over stdin/stdout JSON-RPC. A parent process sends requests on stdin and reads events/responses from stdout, allowing one child process to keep session and turn state across requests. In stdio mode stdout is reserved for protocol messages; diagnostics must go to stderr or a log file."
+    after_help = "Examples:\n  astra serve\n  astra serve http --host 127.0.0.1 --port 17001\n  astra serve stdio --caller-profile reviewer\n\nModes:\n  http   Starts the Axum HTTP API server. This is also the default when no mode is provided.\n  stdio  Starts a long-lived app-server over stdin/stdout JSON-RPC. A parent process sends requests on stdin and reads events/responses from stdout, allowing one child process to keep session and turn state across requests. In stdio mode stdout is reserved for protocol messages; diagnostics must go to stderr or a log file."
 )]
 pub(crate) struct ServeArgs {
     /// Serve mode. Defaults to `http` for backwards compatibility.
@@ -422,7 +422,14 @@ pub(crate) enum ServeMode {
     #[command(
         after_help = "This mode speaks newline-delimited JSON-RPC on stdin/stdout. The parent process writes requests to stdin, reads responses and notifications from stdout, and may keep the child alive for multiple turns. Do not print human-readable output to stdout in this mode; use stderr or ASTRA_LOG_FILE for diagnostics."
     )]
-    Stdio,
+    Stdio {
+        /// Trusted configuration under ~/.astra/callers/<name>.json
+        #[arg(long)]
+        caller_profile: String,
+        /// Pin this process to a previously issued Server Session.
+        #[arg(long)]
+        bound_thread: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]

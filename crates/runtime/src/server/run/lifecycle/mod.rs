@@ -7653,11 +7653,13 @@ impl AgenticRunLifecycleService {
                 "allow_skill_sources",
             )?,
         );
-        constraints.memory_disabled = request
-            .context
-            .as_ref()
-            .and_then(|context| context.get("edge_profile")?.as_object())
-            .is_some_and(RequestConstraints::memory_restricted);
+        request.validate_external_invocation()?;
+        constraints.memory_disabled = request.execution_policy.external_invocation.is_some()
+            || request
+                .context
+                .as_ref()
+                .and_then(|context| context.get("edge_profile")?.as_object())
+                .is_some_and(RequestConstraints::memory_restricted);
         constraints.delegated_model_requirements = delegated_model_requirements;
         Ok(constraints)
     }
@@ -10418,6 +10420,13 @@ impl AgenticRunLifecycleService {
         user_id: &str,
         mut request: ChatRequestData,
     ) -> Result<ChatRequestData, (StatusCode, Json<ErrorResponse>)> {
+        request.validate_external_invocation().map_err(|reason| {
+            error_response_coded(
+                StatusCode::BAD_REQUEST,
+                reason,
+                "external_invocation_invalid",
+            )
+        })?;
         if let Some(checks) = request.completion_checks.as_ref() {
             astra_turn_core::stop_hooks::validate_completion_check_declarations(checks).map_err(
                 |error| {

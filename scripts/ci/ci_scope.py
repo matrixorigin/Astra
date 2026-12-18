@@ -214,6 +214,12 @@ def classify(paths: list[str]) -> dict[str, bool]:
             # fallback. Keep downstream Rust lanes without unrelated Node tests.
             _enable(result, *RUST_SCOPES)
             continue
+        if path.startswith("packages/python/") and not _is_lightweight(path):
+            # The CLI job exercises both Python suites. Node uses the same peer.
+            _enable(result, "test_cli")
+            if path == "packages/python/fixture_stdio.py":
+                _enable(result, "sdk")
+            continue
         if path.startswith("packages/sdk/"):
             # Web consumes the SDK; real Next/runtime tests run in integration.
             _enable(result, "sdk", "web", "online_integration")

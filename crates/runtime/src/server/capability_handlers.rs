@@ -5,6 +5,7 @@ use super::*;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct RuntimeCapabilitiesResponse {
+    external_invocation: [astra_services::runs::ExternalInvocation; 2],
     tools: Vec<OptionalToolAvailability>,
 }
 
@@ -33,6 +34,10 @@ pub(crate) async fn runtime_capabilities_handler(
         .await;
 
     Ok(Json(RuntimeCapabilitiesResponse {
+        external_invocation: [
+            astra_services::runs::ExternalInvocation::ModelOnlyV1,
+            astra_services::runs::ExternalInvocation::ScopedToolsV1,
+        ],
         tools: providers_by_tool
             .into_iter()
             .map(|(name, providers)| OptionalToolAvailability {

@@ -1,0 +1,157 @@
+import { fileURLToPath } from 'node:url';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { StdioClient, type Pending } from '../stdio';
+
+const executable = fileURLToPath(new URL('../../../python/fixture_stdio.py', import.meta.url));
+
+beforeEach(() => {
+  const dir = mkdtempSync(join(tmpdir(), 'astra-peer-'));
+  vi.stubEnv('ASTRA_STDIO_FIXTURE_DIR', dir);
+  return () => {
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  };
+});
+
+it.each(['31', '32', '33', '80', '80-mixed', '24-mixed-tools5', '0-mixed-tools65', '0-mixed-after-tools65', '24-mixed-after-tools1024'])('keeps approvals and completion after %s deltas', async count => {
+  const deltas: string[] = [];
+  const tools: string[] = [];
+  const approve = vi.fn(async () => true);
+  const client = new StdioClient({
+    profile: 'burst-' + count,
+    executable,
+    async save() {}, approve,
+    async event({ method, params }) {
+      if (method === 'item/started' || method === 'item/completed') tools.push(method + params.item.id);
+      if (method === 'item/agentMessage/delta') deltas.push(params.delta);
+    },
+  });
+  const result = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
+  expect(result).toMatchObject({ status: 'completed' });
+  expect(approve).toHaveBeenCalledOnce();
+  const calls = Number(count.split('-tools')[1] ?? 0);
+  expect(tools).toEqual(Array.from({length: calls}, (_, i) => ['item/started' + i, 'item/completed' + i]).flat());
+  if (count.includes('-mixed')) expect(deltas.every(d => d === 'x')).toBe(true);
+  else expect(deltas.join('')).toBe('x'.repeat(Number(count)));
+});
+
+it('retains the original key when the control backlog exceeds the hard limit', async () => {
+  const saved: Pending[] = [];
+  const client = new StdioClient({
+    profile: 'burst-0-mixed-after-tools1025', executable,
+    async save(record) { saved.push(record); },
+    async approve() { return true; },
+  });
+  const result = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
+  expect(result).toMatchObject({ pending: { key: saved[0].key } });
+});
+
+it.each([1, 0, -1])('checks the encoded UTF-8 frame at limit offset %i', async offset => {
+  const save = vi.fn(async () => {});
+  const client = new StdioClient({ profile: 'bridge', save, executable });
+  const id = '0'.repeat(36);
+  const params = {
+    input: [{ type: 'text', text: '界' }], actionScope: 'scope', threadId: 'thread-' + id, actionId: id,
+  };
+  const overhead = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, method: 'turn/start', params }));
+  const text = '界' + 'x'.repeat(8 * 1024 * 1024 - overhead + offset);
+  const result = client.run({ request: { input: [{ type: 'text', text }] } }, 0);
+  if (offset > 0) {
+    await expect(result).rejects.toThrow('frame too large');
+    expect(save).not.toHaveBeenCalled();
+  } else {
+    await expect(result).resolves.toMatchObject({ status: 'completed' });
+  }
+});
+
+it.each(['prompt', 'recover', 'stale'])('handles %s with a stable action key', async profile => {
+  const saved: Pending[] = [];
+  const client = new StdioClient({
+    profile,
+    executable,
+    async save(record) { saved.push(record); },
+    async approve(approval) { return approval.id === 'approval'; },
+  });
+  const receipt = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } });
+  expect(receipt).toMatchObject({
+    actionId: saved[0].key.actionId,
+    runId: 'run',
+    output: [{ type: 'text', text: 'turn/start' }],
+  });
+  expect(saved[0].admitted).toBe(false);
+  expect(saved.at(-1)).toMatchObject({ admitted: true, runId: 'run' });
+});
+
+it('propagates approval rejections other than approval_closed', async () => {
+  const client = new StdioClient({
+    profile: 'denied',
+    executable,
+    async save() {},
+    async approve() { return true; },
+  });
+  await expect(client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }))
+    .rejects.toMatchObject({ error: { data: { code: 'scope_denied' } } });
+});
+
+it('rejects unsafe structured integers before callbacks see a rounded result', async () => {
+  const events: string[] = [];
+  const client = new StdioClient({
+    profile: 'unsafe',
+    executable,
+    async save() {},
+    async event(frame) { events.push(frame.method); },
+  });
+  await expect(client.run({ request: {
+    input: [{ type: 'text', text: 'number' }], outputSchema: { type: 'integer' },
+  } })).rejects.toThrow(RangeError);
+  expect(events).not.toContain('turn/completed');
+});
+
+it.each(['start-denied', 'observe-denied'])('identifies which RPC was rejected for %s', async profile => {
+  const client = new StdioClient({
+    profile,
+    executable,
+    async save() {},
+  });
+  await expect(client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }))
+    .rejects.toMatchObject({ method: profile === 'start-denied' ? 'turn/start' : 'turn/observe' });
+});
+
+it('rejects unsafe schema integers before saving or starting an action', async () => {
+  const saved: Pending[] = [];
+  const client = new StdioClient({
+    profile: 'unsafe',
+    async save(record) { saved.push(record); },
+  });
+  await expect(client.run({ request: {
+    input: [{ type: 'text', text: 'hello' }],
+    outputSchema: { type: 'integer', enum: [Number.MAX_SAFE_INTEGER + 1] },
+  } })).rejects.toThrow(RangeError);
+  expect(saved).toEqual([]);
+});
+
+it.each([true, false])('only a committed Stop survives disconnect (save fails: %s)', async fail => {
+  const saved: Pending[] = [];
+  let attempted = false;
+  const client = new StdioClient({
+    profile: 'stop-loss',
+    executable,
+    async save(record) {
+      if (fail && record.stopPending) throw new Error('disk full');
+      saved.push(record);
+    },
+    async event(frame) {
+      if (attempted || frame.method !== 'turn/runBound') return;
+      attempted = true;
+      if (fail) await expect(client.interrupt()).rejects.toThrow('disk full');
+      else await expect(client.interrupt()).rejects.toBeInstanceOf(Error); // peer exits before the reply
+    },
+  });
+  const result = await client.run({ request: { input: [{ type: 'text', text: 'wait' }] } });
+  expect(attempted).toBe(true);
+  expect(saved.at(-1)?.stopPending).toBe(!fail);
+  expect(result).toMatchObject({ status: fail ? 'completed' : 'cancelled' });
+});

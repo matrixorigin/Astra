@@ -181,6 +181,16 @@ impl AgenticRunLifecycleService {
         let admission = admitted_run
             .original_admission_data()
             .map_err(|_| invalid_resume("invalid original admission"))?;
+        if matches!(
+            admitted_run
+                .execution_restrictions()
+                .map_err(|_| invalid_resume("invalid execution restrictions"))?,
+            Some(astra_services::runs::DurableExecutionRestrictions::ScopedTools { .. })
+        ) {
+            return Err(invalid_resume(
+                "scoped tools require the original CLI provider",
+            ));
+        }
         let original_selection: ModelSelection = admission_field(admission, "model_selection")?;
         let original_resolved: ResolvedModelSelection =
             admission_field(admission, "resolved_model_selection")?;
@@ -480,6 +490,37 @@ impl AgenticRunLifecycleService {
         let (bindings, _) =
             crate::server::run::binding_resolution::durable_run_execution_contract(run)
                 .map_err(invalid_resume)?;
+        if let Some(astra_services::runs::DurableExecutionRestrictions::ModelOnly {
+            execution_budget,
+            execution_deadline_unix_ms,
+            execution_work_deadline_unix_ms,
+        }) = run
+            .execution_restrictions()
+            .map_err(|_| invalid_resume("invalid execution restrictions"))?
+        {
+            let original: ModelSelection = admission_field(admission, "model_selection")?;
+            let limit = handoff.original_facts.agentic_turn_budget.hard_turn_limit;
+            if selection != original
+                || applied.is_some()
+                || interactive
+                || interaction_mode != RequestedTurnInteractionMode::Deny
+                || bindings.workspace.kind != WorkspaceBindingKind::None
+                || handoff.authenticated_edge_discovery.is_some()
+                || !handoff.edge_provider_tool_schemas.is_empty()
+                || !handoff.tool_schemas.is_empty()
+                || !handoff.deferred_tool_schemas.is_empty()
+                || !handoff.client_pipeline_skills.is_empty()
+                || handoff.execution_deadline.is_none_or(|d| {
+                    d.deadline_unix_ms > execution_deadline_unix_ms
+                        || d.work_deadline_unix_ms > execution_work_deadline_unix_ms
+                })
+                || !matches!((limit,execution_budget.hard_turn_limit), (Some(current),Some(max)) if current.get() <= max as usize)
+            {
+                return Err(invalid_resume(
+                    "model-only handoff exceeds the original grant",
+                ));
+            }
+        }
         if let Some(discovery) = &handoff.authenticated_edge_discovery {
             PreparedRuntimeCapabilities::validate_edge_discovery_binding(
                 discovery,

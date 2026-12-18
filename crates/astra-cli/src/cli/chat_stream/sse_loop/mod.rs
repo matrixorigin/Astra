@@ -635,14 +635,19 @@ async fn stream_chat_sse_inner(
         ));
     }
 
-    let completion_checks =
-        load_completion_check_declarations(&project_root).map_err(|error| crate::TurnFailure {
-            error,
-            partial: crate::PartialTurnData {
-                session_id: p.session_id.map(str::to_string),
-                ..Default::default()
-            },
-        })?;
+    let external = p.cli_context.is_some_and(|ctx| ctx.external.is_some());
+    let completion_checks = (if external {
+        Ok(Default::default())
+    } else {
+        load_completion_check_declarations(&project_root)
+    })
+    .map_err(|error| crate::TurnFailure {
+        error,
+        partial: crate::PartialTurnData {
+            session_id: p.session_id.map(str::to_string),
+            ..Default::default()
+        },
+    })?;
 
     // Bind the turn to the shared registry without taking ownership of
     // discovery. Interactive startup converges external providers in a
@@ -695,7 +700,11 @@ async fn stream_chat_sse_inner(
         skills: RemoteTurnSkills {
             resolver: skill_resolver,
             listing_message: None,
-            session_event_hooks: astra_skills::hooks::load_session_event_hooks(&project_root),
+            session_event_hooks: if external {
+                Default::default()
+            } else {
+                astra_skills::hooks::load_session_event_hooks(&project_root)
+            },
         },
         applied_user_intents: Vec::new(),
         remote_guidance_projection: None,

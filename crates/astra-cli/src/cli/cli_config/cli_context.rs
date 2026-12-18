@@ -4,6 +4,7 @@ pub(crate) const NO_TOOLS_POLICY_MARKER: &str = "__astra_internal_no_tools__";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CliContext {
+    pub(crate) external: Option<crate::cli::app_server::wire::Grant>,
     /// Caller intent, distinct from the resolved/default model used for UI and budgets.
     pub(crate) requested_model_policy: Option<astra_turn_types::RequestedModelPolicy>,
     pub(crate) no_journal_content: bool,
@@ -61,6 +62,7 @@ impl CliContext {
         }
 
         Ok(Self {
+            external: None,
             requested_model_policy: None,
             no_journal_content,
             allowed_tools: resolve_tool_list(allowed_tools, "ASTRA_CLI_ALLOWED_TOOLS"),
