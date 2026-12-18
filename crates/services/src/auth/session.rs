@@ -28,6 +28,21 @@ pub const PROVIDER_SCOPE_METADATA_KEYS: [&str; 3] = [
     PROVIDER_MEMORY_SCOPE_PROOF_KEY,
 ];
 
+/// MOI 将执行工作区 ID 映射为 Trace 租户 ID，采用规范小写 UUID 格式，不限定版本。
+/// 只接受已验签 owner 中的规范值，服务级 scope 和其他 provider 不参与分享。
+pub(crate) fn trace_tenant_id<'a>(
+    user_id: &str,
+    owner: &'a crate::runs::ProviderRunOwner,
+) -> Option<&'a str> {
+    let scope = owner.provider_scope_id.as_str();
+    // 仅请求签名认证产生该命名空间。Runner 终端和旧用户令牌也有 provider 上下文。
+    (user_id.starts_with("provider_authorized:moi:")
+        && owner.provider_id == "moi"
+        && scope.len() == 36
+        && uuid::Uuid::try_parse(scope).is_ok_and(|id| id.to_string() == scope))
+    .then_some(scope)
+}
+
 fn has_provider_scope_metadata(metadata: &serde_json::Map<String, serde_json::Value>) -> bool {
     PROVIDER_SCOPE_METADATA_KEYS
         .iter()
@@ -763,6 +778,7 @@ impl DatabaseSessionService {
         };
         let has_web_identity = web_session_id.is_some();
         let session_id = web_session_id.unwrap_or(session_id);
+        let tenant_id = provider_scope.and_then(|owner| trace_tenant_id(&user_id, owner));
         if let Some(scope) = provider_scope {
             let encryptor = self.scope_encryptor.as_ref().ok_or_else(|| {
                 error_response_coded(
@@ -847,9 +863,18 @@ impl DatabaseSessionService {
 
         if let Some((payload_hash, quota)) = &provider_creation {
             let existing = query(
-                "SELECT provider_creation_hash FROM agent_sessions WHERE session_id = ? AND user_id = ? LIMIT 1",
+                "SELECT provider_creation_hash, tenant_id FROM agent_sessions WHERE session_id = ? AND user_id = ? LIMIT 1",
             ).bind(&session_id).bind(&user_id).fetch_optional(&mut *tx).await.map_err(internal_error)?;
             if let Some(existing) = existing {
+                let stored_tenant: Option<String> =
+                    existing.try_get("tenant_id").map_err(internal_error)?;
+                if stored_tenant.as_deref() != tenant_id {
+                    return Err(error_response_coded(
+                        StatusCode::FORBIDDEN,
+                        "provider session scope cannot be verified",
+                        "provider_session_scope_unverified",
+                    ));
+                }
                 let existing_hash: Option<String> = existing
                     .try_get("provider_creation_hash")
                     .map_err(internal_error)?;
@@ -872,7 +897,8 @@ impl DatabaseSessionService {
                 // Replaying the same deterministic creation intent may read
                 // an older unbound Session, but must never backfill its scope.
                 if let Some(scope) = provider_scope
-                    && record.metadata.contains_key(PROVIDER_SCOPE_PROOF_KEY)
+                    && (tenant_id.is_some()
+                        || record.metadata.contains_key(PROVIDER_SCOPE_PROOF_KEY))
                 {
                     let valid = record
                         .metadata
@@ -918,17 +944,19 @@ impl DatabaseSessionService {
             crate::resource_governor::enforce_session_create_quota(&quota)?;
         }
 
-        query(
+        query(astra_core::matrixone_statement_with_null_shape(
             "INSERT INTO agent_sessions \
-             (session_id, user_id, agent_id, title, status, event_count, created_at, updated_at, last_active_at, `metadata`, provider_creation_hash) \
-             VALUES (?, ?, ?, ?, 'active', 0, NOW(), NOW(), NOW(), ?, ?)",
-        )
+             (session_id, user_id, agent_id, title, status, event_count, created_at, updated_at, last_active_at, `metadata`, provider_creation_hash, tenant_id) \
+             VALUES (?, ?, ?, ?, 'active', 0, NOW(), NOW(), NOW(), ?, ?, ?)",
+            [request.agent_id.is_some(), provider_creation.is_some(), tenant_id.is_some()],
+        ))
         .bind(&session_id)
         .bind(&user_id)
         .bind(&request.agent_id)
         .bind(&title)
         .bind(metadata)
         .bind(provider_creation.as_ref().map(|(hash, _)| hash.as_str()))
+        .bind(tenant_id)
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
@@ -1949,6 +1977,34 @@ mod tests {
                 runner_terminal: None,
             },
         )
+    }
+
+    #[test]
+    fn trace_tenant_requires_a_canonical_moi_execution_scope() {
+        let tenant = "f943c084-407d-09bd-710c-e58280727456";
+        for (provider, scope, expected) in [
+            ("moi", tenant, Some(tenant)),
+            ("other", tenant, None),
+            ("moi", "moi-service", None),
+            ("moi", "f943c084407d09bd710ce58280727456", None),
+            ("moi", "f943c084-407d-09bd-710c-e58280727456 ", None),
+        ] {
+            let owner = crate::runs::ProviderRunOwner {
+                provider_id: provider.into(),
+                provider_scope_id: scope.into(),
+            };
+            assert_eq!(
+                trace_tenant_id("provider_authorized:moi:user", &owner),
+                expected
+            );
+            for user in [
+                "external_authorized:moi:user",
+                "external_authorized:moi-terminal:user",
+                "local",
+            ] {
+                assert_eq!(trace_tenant_id(user, &owner), None);
+            }
+        }
     }
 
     #[test]

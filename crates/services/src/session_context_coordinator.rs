@@ -1002,7 +1002,7 @@ impl DatabaseSessionContextCoordinator {
             "SELECT r.run_id, r.context_recovery_bytes AS stored_bytes,
                 r.context_input_bytes AS input_bytes
              FROM agent_runs r FORCE INDEX (idx_agent_runs_context_recovery)
-             JOIN agent_runs current_run FORCE INDEX (PRIMARY)
+             JOIN agent_runs current_run FORCE INDEX (uq_agent_runs_owner_run)
                 ON current_run.user_id = ? AND current_run.run_id = ?
                 AND current_run.session_id = ?
              WHERE r.user_id = ? AND r.session_id = ? AND r.context_recovery_scope = ?

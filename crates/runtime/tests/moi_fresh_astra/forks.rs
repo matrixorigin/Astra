@@ -226,6 +226,176 @@ impl ReviewFixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "需要独立 MatrixOne 服务及 ASTRA_TEST_DB_IT=1"]
+async fn signed_moi_trace_tenant_is_inherited_by_runs_events_and_forks() {
+    use astra_services::events::{
+        DatabaseEventService, EventCreateRequestData, EventIngestionSource, EventService,
+    };
+    use astra_turn_core::trace_event::{TraceEvent, TraceEventWriter};
+
+    let fixture = ReviewFixture::new().await;
+    let shared = fixture.state.shared_pool.as_ref().unwrap();
+    let trace_writer = astra_runtime::DatabaseTraceEventWriter::new(shared.settings().clone())
+        .with_pool(shared.clone());
+    let event_service =
+        DatabaseEventService::new(shared.settings().clone()).with_pool(shared.clone());
+    let pool = shared.get();
+    let a = Uuid::new_v4().to_string();
+    let b = Uuid::new_v4().to_string();
+    let mut sessions = Vec::new();
+    for (workspace, other) in [(&a, &b), (&b, &a)] {
+        let create = json!({
+            "client_session_ref": "same-ref",
+            "metadata": {"tenant_id": other, "workspace_id": other}
+        })
+        .to_string();
+        let mut req = signed_in_scope("POST", "/sessions", "/sessions", &create, workspace);
+        for name in ["x-tenant-id", "x-workspace-id"] {
+            req.headers_mut().insert(name, other.parse().unwrap());
+        }
+        let (status, value) = response(&fixture.app, req).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let session = value["session_id"].as_str().unwrap();
+        let (status, replay) = response(
+            &fixture.app,
+            signed_in_scope("POST", "/sessions", "/sessions", &create, workspace),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["session_id"], session);
+        sessions.push(session.to_owned());
+
+        let mut payload = fixture.moi.payload("TRACE-TENANT");
+        payload["session_id"] = json!(session);
+        let reply = fixture
+            .app
+            .clone()
+            .oneshot(signed_in_scope(
+                "POST",
+                "/chat/stream",
+                "/chat/stream",
+                &payload.to_string(),
+                workspace,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+        let frames = events(std::str::from_utf8(&bytes).unwrap());
+        let run = frames.iter().find(|e| e["type"] == "run_finished").unwrap()["run_id"]
+            .as_str()
+            .unwrap();
+        let owner: String = sqlx::query_scalar(
+            "SELECT s.user_id FROM agent_sessions s JOIN agent_runs r
+             ON r.user_id=s.user_id AND r.session_id=s.session_id AND r.tenant_id=s.tenant_id
+             WHERE s.session_id=? AND r.run_id=? AND s.tenant_id=? AND r.terminal_at IS NOT NULL",
+        )
+        .bind(session)
+        .bind(run)
+        .bind(workspace)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(owner, "provider_authorized:moi:moi-contract-user");
+        // 简单对话不保证产生可选 Trace。Run 结束后通过实际事件服务写入无 Run 的点事件。
+        let event = EventCreateRequestData {
+            ingestion_source: EventIngestionSource::Client,
+            event_id: Some(Uuid::new_v4().to_string()),
+            session_id: session.to_owned(),
+            event_type: "trace_span".into(),
+            content: "point".into(),
+            agent_id: None,
+            agent_version: None,
+            parent_event_id: None,
+            parent_event_ids: None,
+            causal_chain_id: None,
+            metadata: Some(json!({"tenant_id": other, "workspace_id": other})),
+        };
+        for replay in [false, true] {
+            let result = event_service
+                .create_event(owner.clone(), event.clone())
+                .await
+                .unwrap();
+            assert_eq!(result.idempotent_replay, replay);
+        }
+        let stored: String = sqlx::query_scalar(
+            "SELECT tenant_id FROM agent_events WHERE user_id=? AND session_id=? AND event_id=? AND run_id IS NULL",
+        ).bind(&owner).bind(session).bind(&event.event_id).fetch_one(pool).await.unwrap();
+        assert_eq!(&stored, workspace);
+
+        // 终态后的 Trace 仍按原 Run 归属入库。误用另一工作区的会话不能抢占事件 ID。
+        let mut late = TraceEvent::new(
+            Uuid::new_v4().to_string(),
+            session,
+            &owner,
+            "trace_span",
+            "runtime",
+        );
+        late.run_id = Some(run.to_owned());
+        if workspace == &b {
+            let mut wrong = late.clone();
+            wrong.session_id = sessions[0].clone();
+            assert!(trace_writer.write(wrong).await.is_err());
+        }
+        trace_writer.write(late.clone()).await.unwrap();
+        trace_writer.write(late.clone()).await.unwrap();
+        let saved: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT session_id, run_id, tenant_id FROM agent_events WHERE user_id=? AND event_id=?",
+        )
+        .bind(&owner)
+        .bind(&late.event_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            [(session.to_owned(), run.to_owned(), workspace.clone())]
+        );
+
+        let (status, cursor) = response(
+            &fixture.app,
+            signed_in_scope(
+                "GET",
+                &format!("/sessions/{session}/runs/{run}/cursor"),
+                "/sessions/{session_id}/runs/{run_id}/cursor",
+                "",
+                workspace,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cursor}");
+        let fork = json!({"idempotency_key":"fork-trace","expected_parent_cursor":cursor,"reason":"trace"}).to_string();
+        let request = |scope: &str| {
+            signed_in_scope(
+                "POST",
+                &format!("/sessions/{session}/forks"),
+                "/sessions/{session_id}/forks",
+                &fork,
+                scope,
+            )
+        };
+        assert_eq!(
+            response(&fixture.app, request(other)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, manifest) = response(&fixture.app, request(workspace)).await;
+        assert_eq!(status, StatusCode::OK, "{manifest}");
+        let child = manifest["child_key"]["session_id"].as_str().unwrap();
+        let inherited: String = sqlx::query_scalar(
+            "SELECT tenant_id FROM agent_sessions WHERE user_id=? AND session_id=?",
+        )
+        .bind(&owner)
+        .bind(child)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(&inherited, workspace);
+    }
+    assert_ne!(sessions[0], sessions[1]);
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real disposable MatrixOne; provider run stream and cancel scope"]
 async fn provider_fork_review_rejects_cross_workspace_run_stream_and_cancel() {
     use astra_runtime::server::run::engine::RunStartContext;

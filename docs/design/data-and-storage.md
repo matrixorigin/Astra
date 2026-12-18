@@ -262,6 +262,31 @@ The standalone Agent configuration catalog and its CRUD service are retired.
 Edge registration, heartbeat, AgentBindings and Run execution retain their
 canonical owners; no replacement Agent metadata projection is stored.
 
+### Trace 租户归属
+
+从新库契约 `2026-12-16-v141` 开始，`agent_sessions`、`agent_runs` 和
+`agent_events` 用可空的 `tenant_id VARCHAR(36)` 标记发起执行的租户。
+MOI 将执行工作区 ID 映射为 `tenant_id`。该值与 MatrixOne 内部的数值
+`account_id` 含义不同，不能用来推断订阅账号或授予读取权限。
+
+创建会话时，Astra 从已验签的 MOI provider scope 读取规范的小写 UUID，与 scope proof
+一同写入。原生会话、Runner 终端、旧用户令牌、服务级 scope 和其他 provider 保留 `NULL`。
+请求头、事件内容、Agent 来源和沙箱路径均不能设置或修改归属。会话权限仍由 owner 和签名证据确定。
+
+Fork 先校验父会话与 provider owner，再复制父会话归属。创建 Run 及子 Run、重试时
+从锁定的会话继承，租约与状态更新保留原始归属和创建时间。同步与后台事件复用事务内
+的会话归属。对于已绑定租户的会话，带 Run ID 的事件必须能核对同一用户、会话和租户。
+无 Run 事件仍继承会话归属。原生 CLI 仅在本地存在的 Run 可以记录事件，租户保持为空。
+
+两张事实表按 `(tenant_id, created_at)` 聚簇。事件唯一键为 `(user_id, event_id)`，
+Run 唯一键为 `(user_id, run_id)` 和 `(run_id)`。这些键不包含租户，重放不能改变
+已存事件的归属。启动时检查聚簇顺序、唯一约束和列定义。
+
+分享查询必须以目标租户过滤事实表，按 `(user_id, session_id, tenant_id)`
+关联会话并要求 `delete_requested_at IS NULL`。删除标记提交后，新快照立即隐藏该会话的
+Run 和事件。分享查询只投影约定的分析字段，正文、原始 JSON、推理、工具输入输出及
+错误详情仍通过原有会话鉴权读取。分享沿用源表保留期限。
+
 ## Optional database projections
 
 Fresh schema contract `2026-11-27-v128` removes the model request metric

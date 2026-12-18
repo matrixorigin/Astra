@@ -2916,6 +2916,11 @@ pub trait PreparedSpawn: Send {
         None
     }
 
+    /// 本地执行器无需等待持久化。服务端将这次提交留到子 Run 准入成功后。
+    fn schedule_spawn_trace(&mut self, submit: Box<dyn FnOnce() + Send>) {
+        submit();
+    }
+
     /// Consume the prepared request and register controls synchronously at the
     /// spawner's atomic handle boundary. No I/O starts before the returned
     /// execution future is polled by the child supervisor.
@@ -6633,16 +6638,18 @@ impl DynamicAgentSpawner {
         format!("trace:{kind}:{hash}")
     }
 
-    async fn write_trace_event(&self, event: TraceEvent) {
-        let Some(writer) = self.trace_writer.as_ref() else {
-            return;
-        };
+    fn write_trace_event(&self, event: TraceEvent) {
+        if let Some(writer) = &self.trace_writer {
+            Self::dispatch_trace_event(Arc::clone(writer), event);
+        }
+    }
+
+    fn dispatch_trace_event(writer: Arc<dyn TraceEventWriter>, event: TraceEvent) {
         // Trace persistence is observational. It must not sit between an
         // accepted child state and installation of its cancellation handle,
         // or a slow database can make the child impossible for a group
         // deadline to seize. Keep the write bounded and off the lifecycle
         // critical path.
-        let writer = Arc::clone(writer);
         tokio::spawn(async move {
             match tokio::time::timeout(AGENT_TRACE_WRITE_TIMEOUT, writer.write(event)).await {
                 Ok(Ok(())) => {}
@@ -6677,14 +6684,15 @@ impl DynamicAgentSpawner {
         }
     }
 
-    async fn emit_agent_spawned_trace(
+    fn schedule_agent_spawned_trace(
         &self,
+        preparation: &mut dyn PreparedSpawn,
         state: &SpawnedAgentState,
         model_configuration: &serde_json::Value,
         workspace_mutation: astra_config::user_profile::WorkspaceMutationIntent,
         workspace_mutation_source: &str,
     ) {
-        let Some(trace) = state.trace_context.as_ref() else {
+        let (Some(trace), Some(writer)) = (&state.trace_context, &self.trace_writer) else {
             return;
         };
         let mut event = TraceEvent::new(
@@ -6718,10 +6726,12 @@ impl DynamicAgentSpawner {
         });
         Self::merge_execution_metadata(&mut metadata, state.execution_metadata.as_ref());
         event.metadata = metadata;
-        self.write_trace_event(event).await;
+        let writer = Arc::clone(writer);
+        preparation
+            .schedule_spawn_trace(Box::new(move || Self::dispatch_trace_event(writer, event)));
     }
 
-    async fn emit_agent_terminal_trace(
+    fn emit_agent_terminal_trace(
         &self,
         state: &SpawnedAgentState,
         status: &str,
@@ -6760,7 +6770,7 @@ impl DynamicAgentSpawner {
         });
         Self::merge_execution_metadata(&mut metadata, state.execution_metadata.as_ref());
         event.metadata = metadata;
-        self.write_trace_event(event).await;
+        self.write_trace_event(event);
     }
     /// Check if an executor is configured.
     pub fn has_executor(&self) -> bool {
@@ -7521,7 +7531,7 @@ impl DynamicAgentSpawner {
         context: &SpawnContext,
         parent: Arc<FanoutParentAdmission>,
         reservation_owner_id: Option<&str>,
-        preparation: Box<dyn PreparedSpawn>,
+        mut preparation: Box<dyn PreparedSpawn>,
         launch_handoff_owned: Arc<std::sync::atomic::AtomicBool>,
         execution_deadline: Option<astra_services::runs::ExecutionDeadlineAuthority>,
     ) -> Result<SpawnAgentOutput, SpawnError> {
@@ -8149,13 +8159,13 @@ impl DynamicAgentSpawner {
             model_configuration["prepared_execution"] = serde_json::to_value(identity)
                 .expect("prepared execution is credential-free structured evidence");
         }
-        self.emit_agent_spawned_trace(
+        self.schedule_agent_spawned_trace(
+            preparation.as_mut(),
             &spawned_state_for_trace,
             &model_configuration,
             workspace_mutation,
             workspace_mutation_source,
-        )
-        .await;
+        );
         self.publish_background_agent(&spawned_state_for_trace);
 
         // 6b. Reconstruct the inherited prefix payload for the
@@ -9840,15 +9850,13 @@ impl DynamicAgentSpawner {
                         tracing::warn!(target: "fanout", %agent_id, "child settlement journal exceeded its local bound")
                     }
                 }
-                spawner
-                    .emit_agent_terminal_trace(
-                        &state,
-                        &status,
-                        finish_reason.as_deref(),
-                        output.as_deref(),
-                        error.as_deref(),
-                    )
-                    .await;
+                spawner.emit_agent_terminal_trace(
+                    &state,
+                    &status,
+                    finish_reason.as_deref(),
+                    output.as_deref(),
+                    error.as_deref(),
+                );
             };
             let parent_transport = async {
                 if let Some(addr) = messaging_address {
@@ -10171,7 +10179,7 @@ impl DynamicAgentSpawner {
                 .and_then(|state| state.execution_metadata.as_ref()),
         );
         event.metadata = metadata;
-        self.write_trace_event(event).await;
+        self.write_trace_event(event);
     }
 
     /// Wait for a background agent to complete. Returns immediately if

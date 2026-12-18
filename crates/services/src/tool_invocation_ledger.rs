@@ -536,8 +536,18 @@ impl DatabaseToolInvocationLedger {
         // pool.
         let mut connection = CancellationSafePoolConnection::acquire(self.pool.get()).await?;
         let mut tx = connection.begin().await?;
-        crate::storage::admit_session_event_write(&mut tx, session_id, user_id, false).await?;
-        let run_status = lock_terminal_run(&mut tx, user_id, session_id, run_id).await?;
+        let session = crate::storage::admit_session_event_write_with_facts(
+            &mut tx, session_id, user_id, false,
+        )
+        .await?;
+        let (run_status, tenant_id) =
+            lock_terminal_run(&mut tx, user_id, session_id, run_id).await?;
+        if session.tenant_id() != tenant_id.as_deref() {
+            return Err(sqlx::Error::Protocol(
+                "terminal Run tenant differs from its session".into(),
+            )
+            .into());
+        }
         let completion_source = ToolInvocationCompletionSource::run_closure(&run_status)?;
         let result = ToolInvocationResultPayload::new(
             serde_json::json!({
@@ -659,11 +669,13 @@ impl DatabaseToolInvocationLedger {
                     "content": content, "metadata": metadata,
                 }),
             );
-            let insert = sqlx::query(
+            let insert = sqlx::query(astra_core::matrixone_statement_with_null_shape(
                 "INSERT INTO agent_events
-                 (event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
-                 VALUES (?, ?, ?, ?, 'tool_invocation_run_reconciled', ?, ?, ?, ?, NOW(6))",
-            )
+                 (tenant_id, event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, 'tool_invocation_run_reconciled', ?, ?, ?, ?, NOW(6))",
+                [tenant_id.is_some()],
+            ))
+            .bind(&tenant_id)
             .bind(&event_id)
             .bind(session_id)
             .bind(user_id)
@@ -720,11 +732,13 @@ impl DatabaseToolInvocationLedger {
                         "content": content, "metadata": metadata,
                     }),
                 );
-                sqlx::query(
+                sqlx::query(astra_core::matrixone_statement_with_null_shape(
                     "INSERT INTO agent_events
-                     (event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
-                     VALUES (?, ?, ?, ?, 'tool_invocation_compaction_deferred', ?, ?, ?, ?, NOW(6))",
-                )
+                     (tenant_id, event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
+                     VALUES (?, ?, ?, ?, ?, 'tool_invocation_compaction_deferred', ?, ?, ?, ?, NOW(6))",
+                    [tenant_id.is_some()],
+                ))
+                .bind(&tenant_id)
                 .bind(&event_id)
                 .bind(session_id)
                 .bind(user_id)
@@ -883,8 +897,9 @@ impl DatabaseToolInvocationLedger {
             "encodedBytes": content_json.len(),
             "contentHash": content_hash,
         });
+        // MatrixOne 将无符号列的加法提升为 DECIMAL，显式保持分片序号的 i64 读取契约。
         let chunk_index: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(chunk_index), 0) + 1
+            "SELECT CAST(COALESCE(MAX(chunk_index), 0) + 1 AS SIGNED)
              FROM tool_invocation_archive_chunks
              WHERE user_id = ? AND session_id = ? AND run_id = ?",
         )
@@ -1981,9 +1996,9 @@ async fn lock_terminal_run(
     user_id: &str,
     session_id: &str,
     run_id: &str,
-) -> Result<String, ToolInvocationLedgerStoreError> {
+) -> Result<(String, Option<String>), ToolInvocationLedgerStoreError> {
     let row = sqlx::query(
-        "SELECT session_id, status FROM agent_runs
+        "SELECT session_id, status, tenant_id FROM agent_runs
          WHERE user_id = ? AND run_id = ? FOR UPDATE",
     )
     .bind(user_id)
@@ -2011,7 +2026,7 @@ async fn lock_terminal_run(
             status,
         });
     }
-    Ok(status)
+    Ok((status, row.try_get("tenant_id")?))
 }
 
 fn select_record_query(

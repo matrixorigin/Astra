@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-11-v140";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-16-v141";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -174,6 +174,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     run_id VARCHAR(64) NOT NULL,
     user_id VARCHAR(128) NOT NULL,
     session_id VARCHAR(64) NOT NULL,
+    tenant_id VARCHAR(36) NULL,
     parent_run_id VARCHAR(64) NULL,
     root_run_id VARCHAR(64) NOT NULL,
     ancestor_path VARCHAR(2048) NOT NULL,
@@ -241,7 +242,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
         (work_id IS NOT NULL AND work_item_id IS NOT NULL
          AND work_item_revision > 0 AND work_item_attempt_id IS NOT NULL)
     ),
-    PRIMARY KEY (user_id, run_id),
+    UNIQUE KEY uq_agent_runs_owner_run (user_id, run_id),
     UNIQUE KEY uq_agent_runs_run_id (run_id),
     INDEX idx_agent_runs_user_updated_run (user_id, updated_at, run_id),
     INDEX idx_agent_runs_user_session_status_updated (user_id, session_id, status, updated_at),
@@ -259,7 +260,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
         user_id, work_id, work_branch_id, work_item_id, work_item_revision,
         parent_run_id, created_at, run_id
     )
-)";
+) CLUSTER BY (tenant_id, created_at)";
 const AGENT_RUNS_RUNTIME_AUTHORITY_COLUMNS: &[&str] = &[
     "model_offering_id",
     "resolved_model_name",
@@ -280,6 +281,7 @@ const AGENT_RUNS_PRESERVED_COLUMNS: &[&str] = &[
     "run_id",
     "user_id",
     "session_id",
+    "tenant_id",
     "parent_run_id",
     "root_run_id",
     "ancestor_path",
@@ -469,6 +471,7 @@ fn agent_events_create_sql() -> String {
             event_id VARCHAR({AGENT_EVENT_ID_LEN}) NOT NULL,
             session_id VARCHAR(64) NOT NULL,
             user_id VARCHAR(128) NOT NULL,
+            tenant_id VARCHAR(36) NULL,
             agent_id VARCHAR(255) NULL,
             agent_version VARCHAR(32) NULL,
             event_type VARCHAR(64) NOT NULL,
@@ -500,7 +503,7 @@ fn agent_events_create_sql() -> String {
             ingestion_write_id VARCHAR(64) NOT NULL,
             server_received_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, event_id),
+            UNIQUE KEY uq_agent_events_owner_event (user_id, event_id),
             INDEX idx_agent_events_owner_session_created (user_id, session_id, created_at),
             INDEX idx_agent_events_owner_session_type_created (user_id, session_id, event_type, created_at),
             INDEX idx_agent_events_owner_session_model_created (user_id, session_id, llm_model_used, created_at DESC),
@@ -515,7 +518,7 @@ fn agent_events_create_sql() -> String {
             INDEX idx_agent_events_run (user_id, session_id, run_id, created_at),
             INDEX idx_agent_events_parent_run (user_id, session_id, parent_run_id, created_at),
             INDEX idx_agent_events_tool_call (user_id, session_id, tool_call_id)
-        )"
+        ) CLUSTER BY (tenant_id, created_at)"
     )
 }
 
@@ -949,10 +952,65 @@ where
 /// They are deliberately not a process-wide cache: the row lock held by the
 /// admission transaction is what makes the snapshot safe to reuse.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SessionWriteAdmissionFacts {
+pub struct SessionWriteAdmissionFacts {
     pub(crate) user_id: String,
     pub(crate) session_id: String,
     pub(crate) last_event_id: Option<String>,
+    tenant_id: Option<String>,
+}
+
+impl SessionWriteAdmissionFacts {
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+}
+
+/// 一批事件共用一次 Run 归属读取。Run ID 全局唯一，不能用事件提供的 ID
+/// 给会话分配租户，只能用它核对已经锁定的会话。
+pub struct EventRunTenants {
+    runs: HashMap<String, (String, String, Option<String>)>,
+}
+
+impl EventRunTenants {
+    pub async fn load<'a>(
+        tx: &mut sqlx::Transaction<'_, MySql>,
+        run_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, sqlx::Error> {
+        let ids = run_ids.into_iter().collect::<BTreeSet<_>>();
+        let mut runs = HashMap::with_capacity(ids.len());
+        if !ids.is_empty() {
+            let mut query = QueryBuilder::<MySql>::new(
+                "SELECT run_id, user_id, session_id, tenant_id FROM agent_runs WHERE run_id IN (",
+            );
+            let mut values = query.separated(", ");
+            for id in ids {
+                values.push_bind(id);
+            }
+            query.push(")");
+            for row in query.build().fetch_all(&mut **tx).await? {
+                runs.insert(
+                    row.try_get("run_id")?,
+                    (
+                        row.try_get("user_id")?,
+                        row.try_get("session_id")?,
+                        row.try_get("tenant_id")?,
+                    ),
+                );
+            }
+        }
+        Ok(Self { runs })
+    }
+
+    pub fn matches(&self, session: &SessionWriteAdmissionFacts, run_id: Option<&str>) -> bool {
+        let Some(id) = run_id else { return true };
+        let Some((user, session_id, tenant)) = self.runs.get(id) else {
+            // 原生 CLI 日志可携带仅本地存在的 Run ID，这类事件始终没有分享归属。
+            return session.tenant_id.is_none();
+        };
+        user == &session.user_id
+            && session_id == &session.session_id
+            && tenant == &session.tenant_id
+    }
 }
 
 /// Transaction-local identity and status protected by lifecycle -> Session
@@ -1016,6 +1074,8 @@ async fn lock_session_write_row<T: TransactionConnection>(
         crate::session_fork_coordinator::push_provider_session_scope(
             &mut query, user_id, session_id,
         );
+    } else {
+        query.push(", tenant_id");
     }
     query
         .push(" FROM agent_sessions WHERE user_id = ")
@@ -1037,7 +1097,7 @@ async fn lock_session_write_row<T: TransactionConnection>(
 /// The unit-returning wrapper above remains the default for callers that do
 /// not need the fact. Transaction boundaries that immediately inspect the
 /// same row should use this variant to avoid a duplicate `FOR UPDATE` read.
-pub(crate) async fn admit_session_event_write_with_facts<T>(
+pub async fn admit_session_event_write_with_facts<T>(
     tx: &mut T,
     session_id: &str,
     user_id: &str,
@@ -1051,6 +1111,7 @@ where
             user_id: row.try_get("user_id")?,
             session_id: row.try_get("session_id")?,
             last_event_id: row.try_get("last_event_id")?,
+            tenant_id: row.try_get("tenant_id")?,
         });
     }
     if !allow_lazy_create {
@@ -1060,8 +1121,8 @@ where
         Ok(()) | Err(sqlx::Error::RowNotFound) => {}
         Err(error) => return Err(error),
     }
-    let created: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT user_id, session_id, last_event_id FROM agent_sessions
+    let created = sqlx::query(
+        "SELECT user_id, session_id, last_event_id, tenant_id FROM agent_sessions
          WHERE user_id = ? AND session_id = ? AND status <> 'deleting'
          LIMIT 1 FOR UPDATE",
     )
@@ -1069,11 +1130,12 @@ where
     .bind(session_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((user_id, session_id, last_event_id)) = created {
+    if let Some(row) = created {
         Ok(SessionWriteAdmissionFacts {
-            user_id,
-            session_id,
-            last_event_id,
+            user_id: row.try_get("user_id")?,
+            session_id: row.try_get("session_id")?,
+            last_event_id: row.try_get("last_event_id")?,
+            tenant_id: row.try_get("tenant_id")?,
         })
     } else {
         Err(sqlx::Error::RowNotFound)
@@ -2248,7 +2310,7 @@ async fn verify_agent_runs_canonical_schema(
         .collect::<Vec<_>>();
 
     let expected_indexes: &[(&str, &[&str])] = &[
-        ("PRIMARY", &["user_id", "run_id"]),
+        ("uq_agent_runs_owner_run", &["user_id", "run_id"]),
         (
             "idx_agent_runs_context_recovery",
             &[
@@ -3129,6 +3191,7 @@ async fn ensure_core_schema_while_leased(
         "CREATE TABLE IF NOT EXISTS agent_sessions (
             session_id VARCHAR(64) NOT NULL,
             user_id VARCHAR(128) NOT NULL,
+            tenant_id VARCHAR(36) NULL,
             agent_id VARCHAR(255) NULL,
             title VARCHAR(255) NULL,
             status VARCHAR(20) NOT NULL DEFAULT 'active',
@@ -4434,6 +4497,20 @@ async fn ensure_core_schema_while_leased(
     Ok(())
 }
 
+fn verify_trace_clustering(table: &str, ddl: &str) -> Result<(), sqlx::Error> {
+    // MatrixOne 在 SHOW CREATE TABLE 中返回有序聚簇键，STATISTICS 只包含逻辑索引。
+    let normalized = ddl
+        .trim_end()
+        .replace(['`', ' ', '\n', '\t', '\r'], "")
+        .to_ascii_lowercase();
+    if !normalized.ends_with("clusterby(tenant_id,created_at)") {
+        return Err(sqlx::Error::Protocol(format!(
+            "{table} requires CLUSTER BY (tenant_id, created_at); recreate the database"
+        )));
+    }
+    Ok(())
+}
+
 async fn verify_core_schema_shape(
     pool: &sqlx::Pool<MySql>,
     database: &str,
@@ -4452,6 +4529,31 @@ async fn verify_core_schema_shape(
     .map(|row| {
         let table: String = row.try_get("TABLE_NAME")?;
         let column: String = row.try_get("COLUMN_NAME")?;
+        if matches!(
+            table.as_str(),
+            "agent_sessions" | "agent_runs" | "agent_events"
+        ) {
+            if column == "tenant_id"
+                && (!row
+                    .try_get::<String, _>("DATA_TYPE")?
+                    .eq_ignore_ascii_case("varchar")
+                    || row.try_get::<String, _>("IS_NULLABLE")? != "YES"
+                    || row.try_get::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")? != Some(36))
+            {
+                return Err(sqlx::Error::Protocol(format!(
+                    "{table}.tenant_id must be nullable VARCHAR(36)"
+                )));
+            }
+            if (matches!(column.as_str(), "user_id" | "session_id")
+                || (table == "agent_runs" && column == "run_id")
+                || (table == "agent_events" && column == "event_id"))
+                && row.try_get::<String, _>("IS_NULLABLE")? != "NO"
+            {
+                return Err(sqlx::Error::Protocol(format!(
+                    "{table}.{column} must be NOT NULL"
+                )));
+            }
+        }
         if table == "user_llm_models"
             && matches!(column.as_str(), "api_key_encrypted" | "connection_id")
         {
@@ -4547,12 +4649,15 @@ async fn verify_core_schema_shape(
         (
             "agent_sessions",
             &[
+                "tenant_id",
                 "delete_requested_at",
                 "provider_creation_hash",
                 "project_id",
                 "project_retention_policy",
             ][..],
         ),
+        ("agent_events", &["tenant_id", "session_id"][..]),
+        ("agent_runs", &["tenant_id"][..]),
         ("session_context_heads", &["fork_base_json"][..]),
         (
             "conversation_manifest_nodes",
@@ -4646,6 +4751,18 @@ async fn verify_core_schema_shape(
     {
         let table: String = row.try_get("TABLE_NAME")?;
         let index: String = row.try_get("INDEX_NAME")?;
+        if matches!(
+            (table.as_str(), index.as_str()),
+            (
+                "agent_runs",
+                "uq_agent_runs_run_id" | "uq_agent_runs_owner_run"
+            ) | ("agent_events", "uq_agent_events_owner_event")
+        ) && row.try_get::<i64, _>("NON_UNIQUE")? != 0
+        {
+            return Err(sqlx::Error::Protocol(format!(
+                "{table}.{index} must be unique"
+            )));
+        }
         if table == "auth_refresh_tokens"
             && matches!(
                 index.as_str(),
@@ -4822,7 +4939,7 @@ async fn verify_core_schema_shape(
     ensure_index_shape(
         &indexes,
         "agent_events",
-        "PRIMARY",
+        "uq_agent_events_owner_event",
         &["user_id", "event_id"],
     )?;
     for (index, expected_columns) in [
@@ -4870,6 +4987,13 @@ async fn verify_core_schema_shape(
         ensure_index_shape(&indexes, "agent_events", index, expected_columns)?;
     }
     crate::workspace_records::verify_workspace_record_tables(pool).await?;
+    for (table, statement) in [
+        ("agent_events", "SHOW CREATE TABLE agent_events"),
+        ("agent_runs", "SHOW CREATE TABLE agent_runs"),
+    ] {
+        let row = query(statement).fetch_one(pool).await?;
+        verify_trace_clustering(table, &row.try_get::<String, _>(1)?)?;
+    }
     verify_agent_runs_canonical_schema(pool, database).await?;
     fail_if_required_columns_missing_or_nullable(
         pool,
@@ -6223,6 +6347,23 @@ mod tests {
             TOOL_INVOCATION_LEDGER_REQUIRED_VARCHAR_WIDTHS,
             &[("identity_key", 71)]
         );
+    }
+
+    #[test]
+    fn trace_clustering_requires_the_exact_tenant_time_order() {
+        for ddl in [AGENT_RUNS_CREATE_SQL, &agent_events_create_sql()] {
+            verify_trace_clustering("trace", ddl).unwrap();
+            for wrong in [
+                "created_at, tenant_id",
+                "tenant_id",
+                "tenant_id, created_at, user_id",
+            ] {
+                assert!(
+                    verify_trace_clustering("trace", &ddl.replace("tenant_id, created_at", wrong))
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]
