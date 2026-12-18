@@ -38,10 +38,12 @@ repair. Required Work still supplies its initial graph and lifecycle mutations.
 
 The auxiliary judge shares a 4,000-character preview across the previous
 exchange. The reply uses at most 2,000 characters so a short reply leaves
-room for more of the request. A clipped request carries `user_truncated`.
-For ordinary continuations, that partial source leaves the mutation obligation
-and scope unknown. The primary conversation and tool output budgets are
-independent of this preview.
+room for more of the request. When the previous request is clipped
+(`user_truncated`), the same judgment can identify whether the latest
+message itself specifies a change or a read-only review. That explicit
+instruction survives a continuation. An ordinary continuation that relies
+on partial history leaves the mutation obligation and scope unknown.
+The primary conversation and tool output budgets are independent of this preview.
 
 | Layer | Purpose |
 | --- | --- |
