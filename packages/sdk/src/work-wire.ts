@@ -542,7 +542,9 @@ function utcTimestampSortKey(value: string): string {
     /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/u,
   );
   if (!match) throw new TypeError("timestamp was not validated before ordering");
-  return `${match[1]}.${(match[2] ?? "").padEnd(9, "0")}`;
+  // Fractional trailing zeros do not change the instant or a cursor boundary.
+  const fraction = (match[2] ?? "").replace(/0+$/u, "");
+  return `${match[1]}.${fraction}`;
 }
 
 function nullableTimestamp(value: unknown, path: string): string | null {
@@ -1195,6 +1197,16 @@ function decodeWorkCatalogEntry(value: unknown, index: number): WorkCatalogEntry
   };
 }
 
+/** Work pages descend by creation time, then by Work ID for equal timestamps. */
+export function isOlderWorkCatalogEntry(
+  entry: WorkCatalogEntryV1,
+  before: WorkCatalogCursorV1,
+): boolean {
+  const time = utcTimestampSortKey(entry.created_at);
+  const boundary = utcTimestampSortKey(before.created_at);
+  return time < boundary || (time === boundary && entry.work_id < before.work_id);
+}
+
 /** Strict decoder for one owner-scoped, keyset-paginated Work catalog page. */
 export function decodeWorkCatalogPageV1(value: unknown): WorkCatalogPageV1 {
   const path = "work_catalog";
@@ -1209,12 +1221,7 @@ export function decodeWorkCatalogPageV1(value: unknown): WorkCatalogPageV1 {
   for (let index = 1; index < entries.length; index += 1) {
     const previous = entries[index - 1]!;
     const current = entries[index]!;
-    const previousTime = utcTimestampSortKey(previous.created_at);
-    const currentTime = utcTimestampSortKey(current.created_at);
-    if (
-      previousTime < currentTime ||
-      (previousTime === currentTime && previous.work_id <= current.work_id)
-    ) {
+    if (!isOlderWorkCatalogEntry(current, previous)) {
       throw new TypeError(`${path}.entries are not in canonical creation order`);
     }
   }

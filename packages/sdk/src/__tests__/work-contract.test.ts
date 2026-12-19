@@ -259,6 +259,51 @@ test("listWorks sends a stable keyset cursor and decodes server-owned attention"
   expect(init.cache).toBe("no-store");
 });
 
+test("listWorks rejects a repeated page instead of handing back the same cursor", async () => {
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  globalThis.fetch = vi.fn().mockImplementation(async () => response(200, workCatalogPage));
+  const first = await client.listWorks();
+  await expect(client.listWorks({ cursor: first.next_cursor! })).rejects.toThrow(
+    "requested cursor",
+  );
+});
+
+test("listWorks enforces the exclusive cursor at sub-millisecond precision", async () => {
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  globalThis.fetch = vi.fn().mockImplementation(async () => response(200, workCatalogPage));
+  const created_at = "2026-08-01T02:00:00.000002000Z";
+  await expect(
+    client.listWorks({
+      cursor: { created_at: "2026-08-01T02:00:00.0000020000Z", work_id: "work-2" },
+    }),
+  ).rejects.toThrow("requested cursor");
+  for (const work_id of ["work-2", "work-1"]) {
+    await expect(client.listWorks({ cursor: { created_at, work_id } })).rejects.toThrow(
+      "requested cursor",
+    );
+  }
+  await expect(
+    client.listWorks({ cursor: { created_at, work_id: "work-3" } }),
+  ).resolves.toEqual(workCatalogPage);
+  await expect(
+    client.listWorks({
+      cursor: { created_at: "2026-08-01T02:00:00.000003Z", work_id: "work-1" },
+    }),
+  ).resolves.toEqual(workCatalogPage);
+});
+
+test("listWorks honors a smaller requested limit and accepts an empty final page", async () => {
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const empty = { schema_version: 1, entries: [], next_cursor: null };
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(response(200, workCatalogPage))
+    .mockResolvedValueOnce(response(200, empty));
+  await expect(client.listWorks({ limit: 1 })).rejects.toThrow("requested limit");
+  await expect(
+    client.listWorks({ cursor: workCatalogPage.next_cursor, limit: 1 }),
+  ).resolves.toEqual(empty);
+});
+
 test("Work catalog rejects invalid ordering and unbounded input", async () => {
   const unboundedDecisions = structuredClone(workCatalogPage);
   unboundedDecisions.entries[0]!.pending_decision_count = 9;

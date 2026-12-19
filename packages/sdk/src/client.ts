@@ -208,6 +208,7 @@ import {
   decodeWorkObservationReportV1,
   decodeWorkArchivedBranchPageV1,
   decodeWorkCatalogPageV1,
+  isOlderWorkCatalogEntry,
   decodeWorkBranchAttachmentV1,
   decodeWorkBranchControlOperationV2,
   decodeWorkBranchCreationOperationV1,
@@ -944,28 +945,30 @@ export class AstraClient {
   async listWorks(
     options: { cursor?: WorkCatalogCursorV1; limit?: number; signal?: AbortSignal } = {},
   ): Promise<WorkCatalogPageV1> {
+    const { limit } = options;
+    const cursor = options.cursor === undefined ? undefined : { ...options.cursor };
     if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 50)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
     ) {
       throw new TypeError("limit must be a safe integer between 1 and 50");
     }
-    if (options.cursor !== undefined) {
-      workPath(options.cursor.work_id);
+    if (cursor !== undefined) {
+      workPath(cursor.work_id);
       if (
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(
-          options.cursor.created_at,
+          cursor.created_at,
         ) ||
-        !Number.isFinite(Date.parse(options.cursor.created_at))
+        !Number.isFinite(Date.parse(cursor.created_at))
       ) {
         throw new TypeError("cursor.created_at must be an RFC 3339 UTC timestamp");
       }
     }
     const raw = await this.fetch<unknown>(
       `${PATH_WORKS}${buildQueryString({
-        before_created_at: options.cursor?.created_at,
-        before_work_id: options.cursor?.work_id,
-        limit: options.limit,
+        before_created_at: cursor?.created_at,
+        before_work_id: cursor?.work_id,
+        limit,
       })}`,
       {
         cache: "no-store",
@@ -973,7 +976,16 @@ export class AstraClient {
         signal: options.signal,
       },
     );
-    return decodeWorkCatalogPageV1(raw);
+    const page = decodeWorkCatalogPageV1(raw);
+    if (limit !== undefined && page.entries.length > limit) {
+      throw new TypeError("Work catalog page exceeds the requested limit");
+    }
+    // The decoder has already verified ordering within the page.
+    const first = page.entries[0];
+    if (cursor && first && !isOlderWorkCatalogEntry(first, cursor)) {
+      throw new TypeError("Work catalog page does not advance past the requested cursor");
+    }
+    return page;
   }
 
   /** Atomically start one Work with a server-owned branch and conversation. */
