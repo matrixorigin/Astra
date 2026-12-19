@@ -12399,14 +12399,44 @@ consumer_filters:
     }
 
     #[test]
-    fn provider_prompt_cache_read_ratio_excludes_configured_warmup() {
+    fn shipped_cache_matrix_measures_warm_reuse_independently_of_cold_input() {
+        let case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/cache_provider_matrix_regression.yaml"),
+        )
+        .unwrap();
         let cold = cache_request_outcome("r1", "t1", &[(10_000, 0, 2_000)]);
-        let warm = cache_request_outcome("r2", "t2", &[(200, 9_800, 0)]);
-        let next = cache_request_outcome("r3", "t3", &[(200, 9_800, 0)]);
-        let result = cache_ratio(&[&cold, &warm, &next], 0.98, 1, 0);
-        assert!(result.passed, "{result:?}");
-        assert!(result.detail.contains("98.00%"), "{}", result.detail);
-        assert!(result.detail.contains("turns=2"), "{}", result.detail);
+        let evaluate = |warm: &RunOutcome| {
+            evaluate_with_primary_executions(
+                &case.criteria,
+                &RunOutcome::new("aggregate"),
+                None,
+                &[&cold, warm],
+            )
+            .into_iter()
+            .find(|r| matches!(r.criterion, Criterion::ProviderPromptCacheReadRatio { .. }))
+            .expect("the warm reuse diagnostic is independent of hard gates")
+        };
+        for (read, passes) in [(8_000, true), (7_999, false)] {
+            let mut warm = cache_request_outcome("r2", "t2", &[(10_000 - read, read, 0)]);
+            let result = evaluate(&warm);
+            assert_eq!(result.severity, CriterionSeverity::Soft);
+            assert_eq!(result.passed, passes, "{result:?}");
+            // A provider may report inclusive prompt input and cached reads only.
+            for event in &mut warm.explain_capture.as_mut().unwrap().events {
+                if event.kind == astra_turn_types::ExplainAnalyzeNodeKindV1::ProviderAttempt
+                    && let Some(usage) = &mut event.usage
+                {
+                    usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+                    usage.measured_input_tokens = Some(10_000);
+                    usage.cache_creation_tokens = None;
+                    usage.fresh_input_tokens = None;
+                }
+            }
+            let partial = evaluate(&warm);
+            assert_eq!(partial.passed, passes, "{partial:?}");
+            assert_eq!(partial.detail, result.detail);
+        }
     }
 
     #[test]

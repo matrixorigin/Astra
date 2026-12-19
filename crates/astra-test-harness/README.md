@@ -326,7 +326,7 @@ requiring an obsolete hard-coded provider version.
 | `parallel_readonly_batching` | Simple tools: three repository reads, same-batch judgement |
 | `task_agent_profile_callable` | Delegation: one completed child and actual result adoption |
 | `recovered_validation_user_facing_completion` | Medium: failing baseline, edit, successful validation, user-facing delivery |
-| `cache_provider_matrix_regression` | Four turns: stable-prefix/cache diagnostics (the optional cache-ratio check is not a hard cache-hit guarantee) |
+| `cache_provider_matrix_regression` | Four turns check observed reuse and pipeline alerts. A separate advisory reports token-weighted cache reads below 80% after the first turn or incomplete usage evidence. |
 | `flash_missing_child_model_fail_closed` | Unhappy: rejected unavailable model, zero children, no silent substitution |
 | `same_model_fanout_handoff` | Medium: two children using the parent model, exact slot identities, real child results and parent adoption |
 | `file_edit_prepared_bytes` | File creation, localized edit, read-back and exact on-disk bytes |
@@ -1333,8 +1333,9 @@ summary replacements fails the pressure requirement even with a correct answer.
 Each diagnostic step must read its own four files successfully within that run.
 Revisiting another group’s files is allowed. The session-wide check rejects
 paths outside the twelve logs. The handoff run must
-recover session history and write the answer without reading files. Submission
-and writing must each occur once across the session.
+retrieve the original submission receipt from session history before writing
+that same receipt in a later tool round, without reading files. Submission and
+writing must each occur once across the session.
 The ledger and JSON fixture check the original receipt, site, quota and latest
 requirements. A step-level LLM judge scores the explanation of the correction
 and the expired exception. It cannot override incorrect recorded facts. The text report shows each step’s
