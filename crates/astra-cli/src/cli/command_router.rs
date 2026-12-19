@@ -380,10 +380,13 @@ async fn fresh_access_token_or_error(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Result<String, String> {
-    session_runtime::fresh_access_token(api, profile)
+    session_runtime::presented_access_token(api, profile)
         .await
-        .ok_or_else(|| {
-            "Unable to obtain a valid access token; run `astra login` and retry.".to_string()
+        .map_err(|miss| {
+            format!(
+                "Unable to obtain a valid access token. {}",
+                miss.startup_warning()
+            )
         })
 }
 
@@ -1558,7 +1561,7 @@ mod token_refresh_error_tests {
             .await
             .unwrap_err();
         assert!(
-            err.contains("Unable to obtain a valid access token"),
+            err.contains("Unable to obtain a valid access token") && err.contains("astra login"),
             "cloud-backed slash commands should fail before running half-wired: {err}"
         );
 

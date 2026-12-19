@@ -2224,7 +2224,7 @@ fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
             | "idempotency_mismatch",
         ) => "The session changed. Run `/resume` to refresh it before retrying `/compact`.",
         Some("context_compaction_failed") => {
-            "The Server did not complete context compaction. Check the session before retrying."
+            "Compaction did not complete. Check /context, then continue chatting or retry /compact. If it persists, switch models with /model."
         }
         Some("session_unavailable" | "session_not_found") => {
             "The session is unavailable. Run `/resume` to choose a session."

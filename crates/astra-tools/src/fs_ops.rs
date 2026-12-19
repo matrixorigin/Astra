@@ -911,7 +911,7 @@ pub fn bounded_numbered_source(
             for complete_lines in (1..=idx).rev() {
                 let last = start_line + complete_lines - 1;
                 let suffix = format!(
-                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. Continue with start_line={}.]",
+                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. Search this file for specific names. Continue with start_line={} for sequential reading.]",
                     last + 1
                 );
                 if output.len() + suffix.len() <= safe_bytes
