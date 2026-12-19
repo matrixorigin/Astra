@@ -23,6 +23,11 @@ from typing import Any
 
 RESULT_RE = re.compile(r"^CLEANUP_PRESSURE_RESULT\s+({.*})$", re.MULTILINE)
 
+# db_cleanup_expired_pressure_probe parses i64 and needs more than one
+# QUEUE_CLEANUP_BATCH_LIMIT (1,000) to exercise multiple cleanup batches.
+MIN_QUEUE_ROWS = 1_001
+MAX_QUEUE_ROWS = 2**63 - 1
+
 PROFILE_DEFAULTS = {
     "smoke": {
         "queue_rows": 2_005,
@@ -69,7 +74,7 @@ def profile_defaults(profile: str) -> dict[str, int]:
 
 def build_commands(args: argparse.Namespace) -> list[ProbeCommand]:
     defaults = profile_defaults(args.profile)
-    queue_rows = args.queue_rows or defaults["queue_rows"]
+    queue_rows = defaults["queue_rows"] if args.queue_rows is None else args.queue_rows
     base = safe_database_name(args.database_base)
 
     common_env = {
@@ -150,14 +155,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default="astra_runtime_test_cleanup_pressure",
         help="base MatrixOne database name; must contain 'test' or 'smoke'",
     )
-    parser.add_argument("--queue-rows", type=int, help="expired agent_message_queue rows")
+    parser.add_argument(
+        "--queue-rows", type=int,
+        help=f"expired agent_message_queue rows (minimum {MIN_QUEUE_ROWS})",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
         help="directory for logs and summary; defaults under tmp/cleanup-pressure/",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.queue_rows is not None and not MIN_QUEUE_ROWS <= args.queue_rows <= MAX_QUEUE_ROWS:
+        parser.error(f"--queue-rows must be between {MIN_QUEUE_ROWS} and {MAX_QUEUE_ROWS}")
+    return args
 
 
 def main(argv: list[str]) -> int:
