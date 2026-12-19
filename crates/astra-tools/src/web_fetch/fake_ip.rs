@@ -4,10 +4,10 @@
 //! Fake-IP DNS (Clash/mihomo, Surge, sing-box) answers every lookup with an
 //! address from `198.18.0.0/15` and routes the connection by hostname. The
 //! SSRF guard cannot judge such an answer, so it blocks it by default. When
-//! the user opts in through the user-level `[web_fetch]` configuration, the
+//! allowed by a user policy or the local CLI execution mode, the
 //! fetch goes to the fake address and the VPN resolves and picks the real
-//! destination. Astra cannot observe that destination. In screened mode a DNS-over-HTTPS lookup
-//! screens out hosts whose public answer is private; it is not proof of where
+//! destination. Astra cannot observe that destination. A DNS-over-HTTPS lookup
+//! in screened mode rejects hosts with private answers but cannot prove where
 //! the VPN connects, because a host may answer the resolver and the VPN
 //! differently.
 //!
@@ -59,8 +59,8 @@ enum DestinationCheck {
 }
 
 impl FakeIpPolicy {
-    /// Build the policy selected by configuration. `Ok(None)` means the user
-    /// has not opted in.
+    /// An explicit block yields no policy. An omitted mode starts blocked
+    /// and can follow the local CLI permission on each invocation.
     pub fn from_config(config: &WebFetchConfig) -> Result<Option<Self>, String> {
         if config.fake_ip == FakeIpMode::Block {
             return Ok(None);
@@ -74,9 +74,11 @@ impl FakeIpPolicy {
                 .map(|raw| parse_fake_ip_range(raw))
                 .collect::<Result<_, _>>()?
         };
-        if config.fake_ip == FakeIpMode::TrustLocalVpn {
+        if config.fake_ip == FakeIpMode::Inherit {
             if !config.doh_resolvers.is_empty() {
-                return Err("trust_local_vpn cannot be combined with doh_resolvers".into());
+                return Err(
+                    "doh_resolvers requires web_fetch.fake_ip = \"allow_doh_screened\"".into(),
+                );
             }
             return Ok(Some(Self {
                 ranges,
@@ -133,7 +135,7 @@ impl FakeIpPolicy {
             DestinationCheck::Doh(resolvers) => resolvers,
             DestinationCheck::LocalVpn { authorized: true } => return Ok(()),
             DestinationCheck::LocalVpn { authorized: false } => {
-                return Err(SsrfBlockReason::LocalVpnNotAuthorized);
+                return Err(SsrfBlockReason::FakeIpNotEnabled);
             }
         };
         let mut name = Name::from_ascii(host).map_err(|_| SsrfBlockReason::FakeIpNoDohAnswer)?;
@@ -172,13 +174,13 @@ impl FakeIpPolicy {
 }
 
 impl super::FetchNetwork {
-    /// Scope the user's explicit VPN choice to this CLI invocation. Never
+    /// Apply the default network policy for this CLI invocation. Never
     /// promote a shared policy or carry a parent invocation's authorization.
     pub fn for_cli_invocation(&self, danger_full_access: bool) -> Self {
         let mut network = self.clone();
         if network.transport == super::FetchTransport::LocalEnvironment
             && let Ok(Some(policy)) = &mut network.fake_ip
-            && matches!(policy.check, DestinationCheck::LocalVpn { .. })
+            && matches!(policy.check, DestinationCheck::LocalVpn { authorized } if authorized != danger_full_access)
         {
             Arc::make_mut(policy).check = DestinationCheck::LocalVpn {
                 authorized: danger_full_access,
@@ -869,8 +871,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_vpn_requires_both_user_consent_and_current_cli_authority() {
-        let settings = config(FakeIpMode::TrustLocalVpn, &["198.18.0.0/24"], &[]);
+    async fn only_local_cli_danger_can_trust_inherited_fake_ip_answers() {
+        let settings = WebFetchConfig {
+            fake_ip_ranges: vec!["198.18.0.0/24".into()],
+            ..Default::default()
+        };
         let local = FetchNetwork::local_environment(
             FakeIpPolicy::from_config(&settings).map(|opt| opt.map(Arc::new)),
         );
@@ -888,11 +893,14 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(reason(error), SsrfBlockReason::LocalVpnNotAuthorized);
+            assert_eq!(reason(error), SsrfBlockReason::FakeIpNotEnabled);
         }
         for network in [
             FetchNetwork::direct_pinned(),
-            FetchNetwork::local_environment(Ok(None)),
+            FetchNetwork::local_environment(
+                FakeIpPolicy::from_config(&config(FakeIpMode::Block, &[], &[]))
+                    .map(|opt| opt.map(Arc::new)),
+            ),
         ] {
             let scoped = network.for_cli_invocation(true);
             let error = validate_resolved_addrs(
@@ -955,14 +963,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn danger_preserves_screening_and_rejects_conflicting_settings() {
+    async fn danger_preserves_screening_and_rejects_incomplete_settings() {
         let bad = config(
-            FakeIpMode::TrustLocalVpn,
+            FakeIpMode::Inherit,
             &[],
             &["https://resolver.example/dns-query"],
         );
         assert!(FakeIpPolicy::from_config(&bad).is_err());
-        let bad = config(FakeIpMode::TrustLocalVpn, &["10.0.0.0/8"], &[]);
+        let bad = config(FakeIpMode::Inherit, &["10.0.0.0/8"], &[]);
         assert!(FakeIpPolicy::from_config(&bad).is_err());
         let resolver = doh(ResponseCode::NoError, &["10.0.0.1"], &[]).await;
         let screened = FetchNetwork::local_environment(Ok(Some(Arc::new(policy(&[&resolver])))))

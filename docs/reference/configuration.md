@@ -390,12 +390,28 @@ automatic extraction or session-end memory maintenance.
 
 ### Local `web_fetch` behind fake-IP DNS
 
-Edge/CLI `web_fetch` and `web_search` block destinations that resolve to a
-known private or reserved address, including `198.18.0.0/15`. Local VPN/proxy tools
-in fake-IP mode (Clash/mihomo, Surge, sing-box) answer every lookup from that
-range, so every fetch is blocked. Users on such a network can relax the
-private-network boundary for fake-IP answers in the user-level
-`~/.astra/config/runtime.toml`:
+Local VPNs such as Clash/mihomo, Surge and sing-box can return synthetic
+addresses in `198.18.0.0/15` for public websites. The VPN chooses the real
+destination. Astra cannot verify it and the VPN may route to private services.
+
+**Local CLI in [DangerFullAccess](cli-commands.md#approval-and-sandbox-flags).**
+If you already run the CLI in this mode, `web_fetch` and `web_search` use the
+local VPN for eligible answers automatically. No resolver or additional option
+is required. This trusts the network even if a VPN is absent. Use this mode
+only with trusted routing and a trusted workspace. It also disables local
+file and command restrictions.
+
+The exception requires a multi-label hostname, HTTPS on port 443 and exclusively
+synthetic IPv4 answers in the allowed range. IP literals receive no exception.
+Astra rechecks redirects and skips the shared web response cache for these
+invocations. Other modes, including ordinary approval bypass, read-only
+execution and standalone Edge, continue to block synthetic addresses by default.
+
+**User overrides.** Set `fake_ip = "block"` under `[web_fetch]` in
+`~/.astra/config/runtime.toml` to block these addresses even in DangerFullAccess.
+Existing saved values of `block` remain effective. To require DNS-over-HTTPS
+screening across local modes, use the following configuration. A failed screen
+always blocks the request, including in DangerFullAccess.
 
 ```toml
 [web_fetch]
@@ -422,41 +438,6 @@ and errors name a resolver only by its position and host.
 The `0.0.0.0/8` this-network range is also blocked, including when embedded in
 IPv4-mapped or NAT64 IPv6 addresses.
 
-**CLI only, trusted local VPN.** If the VPN enforces your destination policy
-and you already use [DangerFullAccess](cli-commands.md#approval-and-sandbox-flags),
-you can explicitly delegate destination selection to that VPN without sending
-hostnames to a DoH resolver. To opt in for one launch without updating
-your user file, run the following from a trusted workspace.
-
-```bash
-astra --dangerously-bypass-approvals-and-sandbox \
-  --settings '{"web_fetch":{"fake_ip":"trust_local_vpn","doh_resolvers":[]}}'
-```
-
-To persist the network choice, replace the screening settings in the user
-file and restart the CLI. Remove any `doh_resolvers` entries. You can retain
-`fake_ip_ranges` to restrict the synthetic IPv4 pool.
-
-```toml
-[web_fetch]
-fake_ip = "trust_local_vpn"
-```
-
-**This grants the VPN control over the final address, including potential
-access to private services.** Astra cannot verify the VPN's routing or detect
-a network change that makes this trust unsafe. Use this only on a network you
-trust and reset `fake_ip` to `block` before leaving it. DangerFullAccess also
-removes local file and command sandbox protections. Do not enable it solely
-to fix DNS.
-
-The CLI checks permission on each tool invocation. The setting alone, ordinary
-approval bypass, read-only execution, and standalone Edge all leave fake
-answers blocked. DangerFullAccess alone preserves the configured policy,
-including the default block and any DoH checks. The exception only covers
-HTTPS on port 443 for multi-label hostnames with exclusively in-range synthetic
-IPv4 answers. IP literals receive no exception. Every redirect is checked
-again and these invocations skip the shared web response cache.
-
 Only IPv4 fake answers are supported. IPv6 fake-IP ranges (for example
 `2001:2::/48`, used in sing-box's documented configuration) and answers that mix
 fake addresses with real ones, such as an IPv4 fake address next to a public
@@ -475,8 +456,9 @@ cannot set `ASTRA_LOCAL_STATE_ROOT` or a missing `HOME`, which locate the
 user-level file. Server
 `web_fetch` never reads the section. An invalid resolver or fake-IP range
 keeps the default block and reports the configuration error when a fake-IP
-host is fetched. A syntactically invalid user file is rejected as a whole;
-use `--diagnostic-log` to see the configuration-loader warning.
+host is fetched. An invalid or unreadable user file keeps synthetic
+answers blocked. Use `--diagnostic-log` to see the configuration warning.
+If you specify `doh_resolvers`, also select `allow_doh_screened`.
 
 Screening does not bind the VPN's destination. A hostname that answers the
 resolver with a public address and the VPN's DNS with a private one (DNS

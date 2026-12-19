@@ -7383,20 +7383,19 @@ pub(crate) mod tests {
     #[ignore = "requires local IPv4 fake-IP DNS and live HTTPS access to example.com and Bing"]
     async fn live_local_vpn_web_tools_follow_cli_invocation_permissions() {
         use crate::cli::permission_manager::PermissionMode;
-        use astra_config::runtime_config::{FakeIpMode, WebFetchConfig};
+        use astra_config::runtime_config::WebFetchConfig;
         use astra_tools::web_fetch::FakeIpPolicy;
 
         let (_root, mut executor) = temp_executor();
-        let policy = FakeIpPolicy::from_config(&WebFetchConfig {
-            fake_ip: FakeIpMode::TrustLocalVpn,
-            ..Default::default()
-        })
-        .unwrap()
-        .map(std::sync::Arc::new);
+        let policy = FakeIpPolicy::from_config(&WebFetchConfig::default())
+            .unwrap()
+            .map(std::sync::Arc::new);
         executor.default_executor = executor.default_executor.with_local_network(Ok(policy));
         executor.set_current_visible_tool_schemas(&all_tool_schemas());
         executor.apply_runtime_permission_sandbox(PermissionMode::DangerFullAccess);
         let restricted = executor.invocation_scoped(PermissionMode::Bypass);
+        let mut read_only = executor.invocation_scoped(PermissionMode::DangerFullAccess);
+        read_only.set_read_only_execution();
         for (tool, args) in [
             (
                 "web_fetch",
@@ -7414,7 +7413,8 @@ pub(crate) mod tests {
             assert_eq!(body["status"], 200);
             assert!(!body["content"].as_str().unwrap().is_empty());
             let blocked = restricted.execute_with_metadata(tool, &args).await;
-            assert!(blocked.is_error && blocked.output.contains("trust_local_vpn"));
+            assert!(blocked.is_error && blocked.output.contains("SSRF blocked"));
+            assert!(read_only.execute_with_metadata(tool, &args).await.is_error);
         }
         executor.apply_runtime_permission_sandbox(PermissionMode::Auto);
         let blocked = executor
@@ -7423,7 +7423,7 @@ pub(crate) mod tests {
                 &serde_json::json!({"url":"https://example.com/"}),
             )
             .await;
-        assert!(blocked.is_error && blocked.output.contains("trust_local_vpn"));
+        assert!(blocked.is_error && blocked.output.contains("SSRF blocked"));
     }
 
     fn function_schema(name: &str) -> serde_json::Value {

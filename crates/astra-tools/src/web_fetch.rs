@@ -137,7 +137,6 @@ enum SsrfBlockReason {
     PrivateAddress,
     /// Every address is in the fake-IP range and the user has not opted in.
     FakeIpNotEnabled,
-    LocalVpnNotAuthorized,
     LocalVpnRequiresHttps,
     FakeIpInvalidConfiguration(String),
     /// The answer looks like fake-IP DNS but is not purely IPv4 fake
@@ -177,13 +176,9 @@ impl std::fmt::Display for SsrfBlock {
                  do not change their configuration on their behalf.",
                 range = fake_ip::FAKE_IP_RANGE,
             ),
-            SsrfBlockReason::LocalVpnNotAuthorized => write!(
-                f,
-                "SSRF blocked: trust_local_vpn is configured for {host} but only applies to a local CLI DangerFullAccess invocation. Do not change permissions on the user's behalf."
-            ),
             SsrfBlockReason::LocalVpnRequiresHttps => write!(
                 f,
-                "SSRF blocked: trust_local_vpn requires HTTPS on port 443 for {host}."
+                "SSRF blocked: local fake-IP routing requires HTTPS on port 443 for {host}."
             ),
             SsrfBlockReason::FakeIpInvalidConfiguration(detail) => write!(
                 f,

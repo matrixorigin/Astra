@@ -104,12 +104,13 @@ pub fn strip_user_only_settings(value: &mut toml::Value) -> Vec<&'static str> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WebFetchConfig {
-    /// `block` (default) treats fake-IP answers like any reserved address.
+    /// Omission follows the execution boundary. Explicit `block` applies
+    /// even in a local CLI DangerFullAccess invocation.
     /// `allow_doh_screened` relaxes the private-network boundary for them:
     /// the fetch goes to the fake address, and the VPN chooses the real
     /// destination. `doh_resolvers` only screen out hosts whose public DNS
     /// answer is private; they cannot confirm where the VPN connects.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "FakeIpMode::is_inherited")]
     pub fake_ip: FakeIpMode,
     /// IPv4 CIDRs the local DNS uses for fake answers. Empty means
     /// `198.18.0.0/15`; entries must lie inside that range.
@@ -124,12 +125,19 @@ pub struct WebFetchConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FakeIpMode {
+    /// Absence must survive config overlays and save/reload. This is not
+    /// a user-selectable value, so lower-layer restrictions cannot be reset.
     #[default]
+    #[serde(skip)]
+    Inherit,
     Block,
     AllowDohScreened,
-    /// Trust the VPN's destination for HTTPS in an explicitly authorized
-    /// local CLI DangerFullAccess invocation. No DNS screening is performed.
-    TrustLocalVpn,
+}
+
+impl FakeIpMode {
+    fn is_inherited(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
 }
 
 /// Human-readable Explain Analyze report formats.
@@ -1338,33 +1346,40 @@ impl RuntimeConfig {
         CACHED.get_or_init(Self::load)
     }
 
+    fn load_user_config(path: &std::path::Path) -> Self {
+        let mut config = Self::default();
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                match RuntimeConfigLayer::from_toml(&content)
+                    .and_then(|layer| layer.apply_to(&config))
+                {
+                    Ok(user) => return user,
+                    Err(_) => {
+                        tracing::warn!(path = %path.display(), "invalid user runtime.toml; skipping this configuration layer")
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return config,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot read user runtime.toml")
+            }
+        }
+        // A damaged user file may have explicitly disabled fake-IP routing.
+        // Do not turn a load failure into permission to trust the local VPN.
+        config.web_fetch.fake_ip = FakeIpMode::Block;
+        config
+    }
+
     /// 1. Built-in defaults
     /// 2. ~/.astra/config/runtime.toml
     /// 3. .astra/config/runtime.toml
     /// 4. Environment variables
     /// 5. CLI `--settings` overlay (see [`set_cli_overlay`])
     pub fn load() -> Self {
-        let mut config = Self::default();
-
-        // User-level config. External process orchestrators can redirect the
-        // complete Astra-local namespace without rewriting HOME.
-        if let Some(user_config) = user_runtime_config_path()
-            && let Ok(content) = std::fs::read_to_string(&user_config)
-        {
-            match RuntimeConfigLayer::from_toml(&content).and_then(|layer| layer.apply_to(&config))
-            {
-                Ok(user) => config = user,
-                Err(err) => {
-                    // Malformed TOML silently falling back to defaults
-                    // was the #1 footgun in the P1 review — now logged.
-                    tracing::warn!(
-                        path = %user_config.display(),
-                        error = %err,
-                        "invalid user runtime.toml; skipping this configuration layer"
-                    );
-                }
-            }
-        }
+        let mut config = user_runtime_config_path()
+            .as_deref()
+            .map(Self::load_user_config)
+            .unwrap_or_default();
 
         // Project-level config
         let project_config = PathBuf::from(".astra/config/runtime.toml");
@@ -2301,28 +2316,46 @@ mod tests {
     }
 
     #[test]
-    fn trusted_vpn_is_an_explicit_user_setting() {
-        let text = r#"[web_fetch]
-fake_ip = "trust_local_vpn"
-"#;
-        let user = RuntimeConfigLayer::from_toml(text)
-            .unwrap()
-            .apply_to(&RuntimeConfig::default())
-            .unwrap();
-        assert_eq!(user.web_fetch.fake_ip, FakeIpMode::TrustLocalVpn);
-        let project = project_layer_from_toml(text)
-            .unwrap()
-            .apply_to(&RuntimeConfig::default())
-            .unwrap();
-        assert_eq!(project.web_fetch.fake_ip, FakeIpMode::Block);
+    fn fake_ip_omission_and_explicit_block_survive_layers_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.toml");
+        assert_eq!(
+            RuntimeConfig::load_user_config(&path).web_fetch.fake_ip,
+            FakeIpMode::Inherit
+        );
+        for (text, expected) in [
+            ("", FakeIpMode::Inherit),
+            ("web_fetch.fake_ip = 'block'", FakeIpMode::Block),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let user = RuntimeConfig::load_user_config(&path);
+            let merged = project_layer_from_toml("web_fetch.fake_ip = 'allow_doh_screened'")
+                .unwrap()
+                .apply_to(&user)
+                .unwrap();
+            let snapshot = toml::to_string(&merged).unwrap();
+            std::fs::write(&path, snapshot).unwrap();
+            assert_eq!(
+                RuntimeConfig::load_user_config(&path).web_fetch.fake_ip,
+                expected
+            );
+        }
+        std::fs::write(&path, "[web_fetch").unwrap();
+        assert_eq!(
+            RuntimeConfig::load_user_config(&path).web_fetch.fake_ip,
+            FakeIpMode::Block
+        );
+        assert_eq!(
+            RuntimeConfig::load_user_config(dir.path())
+                .web_fetch
+                .fake_ip,
+            FakeIpMode::Block
+        );
     }
 
     #[test]
-    fn web_fetch_policy_defaults_off_and_rejects_unknown_fields() {
-        assert_eq!(
-            RuntimeConfig::default().web_fetch.fake_ip,
-            FakeIpMode::Block
-        );
+    fn web_fetch_policy_rejects_unknown_fields_and_internal_modes() {
+        assert!(RuntimeConfigLayer::from_json(r#"{"web_fetch":{"fake_ip":"inherit"}}"#).is_err());
         assert!(
             RuntimeConfigLayer::from_toml("[web_fetch]\nfake_ip_validation = \"doh\"\n").is_err()
         );
