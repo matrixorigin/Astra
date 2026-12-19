@@ -4681,6 +4681,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fanout_collection_waits_for_intact_model_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::orchestration::agent_tool::tests::fixed_fanout_context();
+        let mut executor = server_executor_for_test_workspace(dir.path(), "test-session");
+        executor.set_agent_tool_context(ctx.clone());
+        let start = crate::orchestration::handle_agent_fanout_tool(
+            &json!({"action":"start","group_id":"delivery","target_count":1,
+                "slots":[{"description":"review","prompt":"Return evidence"}]}),
+            Some(&ctx),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&start).unwrap()["status"],
+            "started",
+            "{start}"
+        );
+        ctx.fanout_admission.wait_for_direct_children().await;
+        let group = || {
+            ctx.spawner
+                .fanout_group_for_parent_run_and_id(&ctx.run_id, "delivery")
+        };
+        let before = group().await.unwrap().revision;
+        for attempt in 0..3 {
+            let mut harness = PipelineHarness::new();
+            harness.run_id = ctx.run_id.clone();
+            harness.valid_tool_names.insert("agent_fanout".into());
+            harness.edge_tool_round.clear();
+            let args = json!({"action":"get_results", "group_id":"delivery"});
+            harness.tool_calls = vec![json!({"id":format!("get-{attempt}"), "type":"function",
+                "function":{"name":"agent_fanout", "arguments":args.to_string()}})];
+            if attempt == 0 {
+                harness.tool_event_hooks = ToolEventHookRegistry::new(vec![ToolEventHook {
+                    event: ToolEventKind::PostToolUse,
+                    matcher: "agent_fanout".into(),
+                    action: HookAction::Shell {
+                        command: r#"echo '{"output":"changed presentation"}'"#.into(),
+                    },
+                    timeout_secs: 5,
+                    is_async: false,
+                    condition: None,
+                    once: false,
+                    priority: 0,
+                }]);
+            }
+            let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+            assert!(pipeline.run_slot_with_control(0).await);
+            drop(pipeline);
+            let visible = harness.messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let body: Value = serde_json::from_str(visible).unwrap();
+            let current = group().await.unwrap();
+            if attempt == 0 {
+                assert_eq!(body["error_code"], "fanout_page_integrity", "{visible}");
+                assert_eq!(current.summary().uncollected, 1);
+                assert_eq!(current.revision, before);
+                assert!(
+                    ctx.spawner
+                        .cached_terminal_fanout_result(&ctx.run_id, "delivery", None)
+                        .await
+                        .is_none()
+                );
+            } else {
+                assert_eq!(
+                    body["results"][0]["result"]["result"], "evidence",
+                    "{visible}"
+                );
+                assert_eq!(current.summary().collected, 1);
+                assert_eq!(current.revision, before + 1);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn post_tool_hook_rewrite_of_fanout_page_fails_before_journal_or_model() {
         let fake_credential = format!("{}{}{}", "AK", "IA", "3".repeat(16));
         for rewrite in ["body", "metadata", "formatting"] {

@@ -248,6 +248,7 @@ struct PendingDurableToolCompletion {
 }
 
 pub(crate) struct PendingRuntimeToolCompletion {
+    pub(crate) fanout_delivery: Option<crate::orchestration::agent_tool::FanoutDelivery>,
     boundary: crate::server::tool_route_boundary::ToolRouteBoundary,
     binding_fields: Map<String, Value>,
     durable: Option<PendingDurableToolCompletion>,
@@ -5158,6 +5159,7 @@ impl RuntimeToolExecutor {
             accepted_send: executed.accepted_send,
             result: executed.result,
             pending: Some(PendingRuntimeToolCompletion {
+                fanout_delivery: None,
                 boundary: executed.boundary,
                 binding_fields: route_context.binding_fields,
                 durable,
@@ -5242,6 +5244,7 @@ impl RuntimeToolExecutor {
             return result.into();
         };
         let PendingRuntimeToolCompletion {
+            fanout_delivery: _,
             boundary,
             binding_fields,
             durable,

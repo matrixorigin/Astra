@@ -75,23 +75,31 @@ pub(crate) async fn execute_tool_pure(
                     run_id,
                     turn_chain_id,
                 } => {
-                    let deferred = executor
-                        .execute_invocation_before_governance(
-                            run_id,
-                            turn_chain_id,
-                            &execution.id,
-                            &execution.name,
-                            &execution.args,
-                            resolved_provider_policy,
-                            permission_grant,
-                            durable_dispatch_admission,
-                            delegation_model_admission,
-                            runtime_control_kind,
-                            false,
-                            None,
-                            batch,
-                        )
-                        .await;
+                    let dispatch = executor.execute_invocation_before_governance(
+                        run_id,
+                        turn_chain_id,
+                        &execution.id,
+                        &execution.name,
+                        &execution.args,
+                        resolved_provider_policy,
+                        permission_grant,
+                        durable_dispatch_admission,
+                        delegation_model_admission,
+                        runtime_control_kind,
+                        false,
+                        None,
+                        batch,
+                    );
+                    let deferred = if execution.name == "agent_fanout" {
+                        let (mut deferred, delivery) =
+                            crate::orchestration::agent_tool::stage_fanout_delivery(dispatch).await;
+                        if let Some(pending) = &mut deferred.pending {
+                            pending.fanout_delivery = delivery;
+                        }
+                        deferred
+                    } else {
+                        dispatch.await
+                    };
                     dispatch_control = deferred.dispatch_control;
                     execution.pending_runtime_completion = deferred.pending;
                     execution.confirmed_invocation = deferred.confirmed_invocation;

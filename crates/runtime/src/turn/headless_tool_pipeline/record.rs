@@ -1071,8 +1071,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // failed tool cannot leak the very credential the model could not see.
         let initial_sanitized =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&execution.result_str);
-        let memory_redacted =
-            execution.name == "memory" && initial_sanitized.content != execution.result_str;
+        // Governance may compact JSON without changing any memory evidence.
+        let memory_rewritten = execution.name == "memory"
+            && initial_sanitized.content != execution.result_str
+            && !matches!(
+                (
+                    serde_json::from_str::<Value>(&execution.result_str),
+                    serde_json::from_str::<Value>(&initial_sanitized.content)
+                ),
+                (Ok(source), Ok(presented)) if source == presented
+            );
         let runtime_work_establishment_receipt = if !is_err {
             work_establishment_receipt(&execution.name, &initial_sanitized.content)
         } else {
@@ -1227,6 +1235,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 ).and_then(|edge| edge.work_attribution()).cloned()
             }).flatten())
             .unwrap_or_default();
+        let delivery = execution
+            .pending_runtime_completion
+            .as_mut()
+            .and_then(|p| p.fanout_delivery.take());
         let finalized = if let Some(pending) = execution.pending_runtime_completion.take() {
             let executor = self
                 .ctx
@@ -1863,14 +1875,17 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             )
         };
 
-        // A bulk reference covers exactly the rows delivered by its producer.
-        // Keep governed output visible, but retire the reference on loss or rewrite.
-        if execution.name == "memory"
-            && (is_err
-                || memory_redacted
+        // Selection and organization must agree on delivery. A governed body
+        // remains visible but cannot prove inspection, duplication or a write.
+        // Keep intact structured errors available for argument correction.
+        let inline = journal_result.artifact.is_none() && !journal_result.delivery_unavailable;
+        let memory_delivery_lost = execution.name == "memory"
+            && (memory_rewritten
+                || post_tool_modified
                 || model_result_str != cache_observation
-                || journal_result.artifact.is_some()
-                || journal_result.delivery_unavailable)
+                || !inline);
+        if execution.name == "memory"
+            && (is_err || memory_delivery_lost)
             && let (Some(session), Some(run)) =
                 (self.ctx.current_session_id, self.ctx.current_run_id)
         {
@@ -1889,8 +1904,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         if let Some(record) = self.ctx.tool_call_records.last_mut() {
             // A delivered rejection is an observation too. Its status stays
             // failed. Never promote a missing delivery or an error preview.
-            let inline = journal_result.artifact.is_none() && !journal_result.delivery_unavailable;
-            let complete = if is_err {
+            let complete = if memory_delivery_lost {
+                false
+            } else if is_err {
                 inline && record.was_executed() && model_result_str == cache_observation
             } else {
                 inline
@@ -1963,6 +1979,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         self.ctx.messages.push(tool_msg);
         self.ctx.tool_results.push(tr);
+        if let Some(delivery) = delivery
+            && matches!(fanout, FanoutPageGuard::Page)
+            && !journal_result.delivery_unavailable
+            && model_result_str == journal_result_inline
+        {
+            delivery.await;
+        }
     }
 }
 

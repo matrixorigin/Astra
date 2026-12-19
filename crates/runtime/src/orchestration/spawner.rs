@@ -6567,30 +6567,34 @@ impl DynamicAgentSpawner {
         }
     }
 
+    // A retained direct child can outlive its archive without ever having a
+    // group. Only a matching slot and run can prove duplicate collection.
     async fn mark_fanout_result_collected(
         &self,
         parent_run_id: &str,
         agent_id: &str,
         child_run_id: &str,
-    ) {
+    ) -> Option<bool> {
         // The parent's group and slot identities outlive the bounded agent archive.
         let parent = self.fanout_parent(parent_run_id);
         let mut groups = self.fanout_groups.write().await;
         let mut parent = astra_core::sync_poison::recover_mutex_lock(&parent.state);
-        let Some(group) = parent
+        let group = parent
             .group_id
             .as_ref()
             .and_then(|id| groups.get_mut(id))
             .filter(|group| group.parent_run_id.as_deref() == Some(parent_run_id))
-            .or(parent.retired_group.as_mut())
-        else {
-            return;
-        };
+            .or(parent.retired_group.as_mut())?;
         let revision = group.revision;
-        if group.mark_result_collected(agent_id, child_run_id) && group.revision != revision {
+        if !group.mark_result_collected(agent_id, child_run_id) {
+            return None;
+        }
+        let changed = group.revision != revision;
+        if changed {
             group.touch();
             self.publish_fanout_group(group);
         }
+        Some(changed)
     }
 
     /// Enable journal persistence for agent lifecycle events.
@@ -10217,13 +10221,16 @@ impl DynamicAgentSpawner {
     }
 
     pub(super) async fn record_agent_result_collected(&self, collection: PendingCollection) {
-        if collection.fanout {
-            self.mark_fanout_result_collected(
-                &collection.parent_run_id,
-                &collection.agent_id,
-                &collection.run_id,
-            )
-            .await;
+        if collection.fanout
+            && let Some(false) = self
+                .mark_fanout_result_collected(
+                    &collection.parent_run_id,
+                    &collection.agent_id,
+                    &collection.run_id,
+                )
+                .await
+        {
+            return;
         }
         if let Some(event) = collection.event {
             self.write_trace_event(event);

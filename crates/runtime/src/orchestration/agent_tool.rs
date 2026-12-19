@@ -2107,6 +2107,26 @@ fn bounded_fanout_error(message: &str) -> String {
     }
 }
 
+// One live dispatch owns the receipt. Do not serialize it into tool metadata:
+// hook output, replay and cache hits must never acquire collection authority.
+pub(crate) type FanoutDelivery =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>;
+
+tokio::task_local! {
+    static PAGE_DELIVERY: std::cell::Cell<Option<FanoutDelivery>>;
+}
+
+pub(crate) async fn stage_fanout_delivery<T>(
+    dispatch: impl std::future::Future<Output = T>,
+) -> (T, Option<FanoutDelivery>) {
+    PAGE_DELIVERY
+        .scope(Default::default(), async {
+            let result = dispatch.await;
+            (result, PAGE_DELIVERY.with(std::cell::Cell::take))
+        })
+        .await
+}
+
 async fn render_agent_fanout_results(
     ctx: &AgentToolContext,
     group_id: &str,
@@ -2442,19 +2462,39 @@ async fn render_agent_fanout_results(
         Ok(page) => page,
         Err(error) => return error,
     };
-    for pending in collections {
-        ctx.spawner.record_agent_result_collected(pending).await;
-    }
-    if cacheable && updated.is_terminal() && incomplete_result_count == 0 {
-        ctx.spawner
-            .cache_terminal_fanout_result(
-                owner_run_id,
-                group_id,
-                observer.then_some((ctx.run_id.as_str(), updated.revision)),
-                result_generation,
-                rendered.clone(),
-            )
-            .await;
+    let cache = (cacheable && updated.is_terminal() && incomplete_result_count == 0).then(|| {
+        (
+            owner_run_id.to_owned(),
+            group_id.to_owned(),
+            observer.then(|| (ctx.run_id.clone(), updated.revision)),
+            rendered.clone(),
+        )
+    });
+    if !collections.is_empty() || cache.is_some() {
+        let spawner = ctx.spawner.clone();
+        let mut delivery: Option<FanoutDelivery> = Some(Box::pin(async move {
+            for pending in collections {
+                spawner.record_agent_result_collected(pending).await;
+            }
+            if let Some((owner, group, observer, page)) = cache {
+                spawner
+                    .cache_terminal_fanout_result(
+                        &owner,
+                        &group,
+                        observer.as_ref().map(|(run, rev)| (run.as_str(), *rev)),
+                        result_generation,
+                        page,
+                    )
+                    .await;
+            }
+        }));
+        // Direct consumers have no downstream presentation pipeline.
+        if PAGE_DELIVERY
+            .try_with(|slot| slot.set(delivery.take()))
+            .is_err()
+        {
+            delivery.expect("direct delivery").await;
+        }
     }
     rendered
 }
@@ -5196,6 +5236,15 @@ pub(crate) mod tests {
             .outcome,
             astra_turn_core::orchestration::agent_result_wire::AgentToolWireOutcomeKind::NoChange
         );
+    }
+
+    pub(crate) fn fixed_fanout_context() -> AgentToolContext {
+        test_spawn_context(
+            test_spawner(Arc::new(FixedOutputExecutor {
+                output: "evidence".into(),
+            })),
+            Some("MiniMax-M2.7"),
+        )
     }
 
     pub(crate) fn test_spawner_without_executor() -> Arc<DynamicAgentSpawner> {

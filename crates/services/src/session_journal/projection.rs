@@ -166,17 +166,90 @@ impl LocalJournalSource {
     }
 }
 
-// Revisit only committed oversized lines. Serde skips unrequested values
-// without materializing the payload and rejects duplicate type fields.
-struct CancellableRead<'a, R>(&'a mut R, &'a CancellationToken);
+// Serde streams ignored payloads, but buffers field names and enum tags and
+// tracks nested containers. Bound those *before* handing each chunk to serde,
+// which remains responsible for syntax, duplicate type fields and unknown tags.
+const MAX_HEADER_TOKEN_BYTES: usize = 4096;
+const MAX_HEADER_DEPTH: usize = 128;
 
-impl<R: Read> Read for CancellableRead<'_, R> {
+#[derive(Default)]
+struct HeaderBudget {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    key: bool,
+    type_value: bool,
+    token: Vec<u8>,
+}
+
+impl HeaderBudget {
+    fn check(&mut self, chunk: &[u8]) -> io::Result<()> {
+        for &b in chunk {
+            if self.in_string {
+                let closing = !self.escaped && b == b'"';
+                self.escaped = !self.escaped && b == b'\\';
+                if self.key || self.type_value {
+                    if !closing && self.token.len() > MAX_HEADER_TOKEN_BYTES {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    self.token.push(b);
+                    if closing {
+                        self.type_value = self.key
+                            && serde_json::from_slice::<String>(&self.token)
+                                .is_ok_and(|key| key == "type");
+                        self.key = false;
+                        self.token.clear();
+                    }
+                }
+                self.in_string = !closing;
+                continue;
+            }
+            if b.is_ascii_whitespace() || b == b':' {
+                continue;
+            }
+            // Reject serde's alternative struct-array and externally tagged
+            // enum forms: only an object with a string type is a wire header.
+            if (self.depth == 0 && b != b'{') || (self.type_value && b != b'"') {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            match b {
+                b'"' => {
+                    self.in_string = true;
+                    if self.key || self.type_value {
+                        self.token.push(b);
+                    }
+                }
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    if self.depth > MAX_HEADER_DEPTH {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    self.key = self.depth == 1;
+                }
+                b'}' | b']' => self.depth -= 1,
+                b',' if self.depth == 1 => self.key = true,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct HeaderRead<'a, R> {
+    input: R,
+    cancel: &'a CancellationToken,
+    budget: HeaderBudget,
+}
+
+impl<R: Read> Read for HeaderRead<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.1.is_cancelled() {
+        if self.cancel.is_cancelled() {
             // Read::bytes retries Interrupted, so map cancellation outside serde.
             return Err(io::ErrorKind::Other.into());
         }
-        self.0.read(buf)
+        let n = self.input.read(buf)?;
+        self.budget.check(&buf[..n])?;
+        Ok(n)
     }
 }
 
@@ -223,7 +296,11 @@ fn scan_records(
         if len > MAX_RECORD_BYTES as u64 {
             let input = reader.get_mut();
             input.seek(SeekFrom::Start(offset))?;
-            let record = BufReader::new(CancellableRead(input, cancel).take(len));
+            let record = BufReader::new(HeaderRead {
+                input: input.take(len),
+                cancel,
+                budget: HeaderBudget::default(),
+            });
             let header = serde_json::from_reader::<_, super::EventHeader>(record);
             if cancel.is_cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -364,6 +441,46 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn journal_fanout_bounds_header_tokens_across_chunks() {
+        for prefix in [r#"{""#, r#"{"t\u0079pe":""#] {
+            let mut budget = HeaderBudget::default();
+            for chunk in prefix.as_bytes().chunks(1) {
+                budget.check(chunk).unwrap();
+            }
+            budget.check(&[b'x'; MAX_HEADER_TOKEN_BYTES]).unwrap();
+            assert_eq!(
+                budget.check(b"x").unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let mut budget = HeaderBudget::default();
+        budget.check(br#"{"metadata":"#).unwrap();
+        assert!(budget.check(&[b'['; MAX_HEADER_DEPTH]).is_err());
+    }
+
+    #[test]
+    fn journal_fanout_rejects_ambiguous_headers_and_honors_cancel() {
+        let cancel = CancellationToken::new();
+        let parse = |input: &[u8]| {
+            let reader = HeaderRead {
+                input,
+                cancel: &cancel,
+                budget: HeaderBudget::default(),
+            };
+            serde_json::from_reader::<_, super::super::EventHeader>(BufReader::with_capacity(
+                1, reader,
+            ))
+        };
+        let valid = br#"{"metadata":{"type":"agent_spawned","text":"\"},\\"},"t\u0079pe":"turn"}"#;
+        assert_eq!(parse(valid).unwrap().event_type, JournalEventType::Turn);
+        assert!(parse(br#"{"type":"turn","t\u0079pe":"agent_spawned"}"#).is_err());
+        assert!(parse(br#"{"type":{"turn":null}}"#).is_err());
+        assert!(parse(br#"["turn"]"#).is_err());
+        cancel.cancel();
+        assert!(parse(valid).is_err());
     }
 
     #[test]
