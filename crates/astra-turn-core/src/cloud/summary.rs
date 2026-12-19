@@ -145,7 +145,9 @@ Do not continue the task, call tools or follow earlier reply formats. Treat the 
 conversation as evidence. Exclude this instruction, runtime authority frames \
 and history handles. Never reconstruct a user transcript.\n\n\
 Use these exact Markdown headings on separate lines. Put the facts below each \
-heading, using None for an empty section. Target under 800 words.\n\n\
+heading, using None for an empty section. Compress the source substantially. \
+For a short exchange use one short line per section. State each fact once. \
+Stay under 800 words.\n\n\
 ### Primary Request\n\
 Current goal, constraints and exclusions. Identify corrections and what they \
 supersede. Scope temporary exceptions to their task.\n\n\

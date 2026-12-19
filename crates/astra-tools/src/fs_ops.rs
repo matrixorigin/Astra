@@ -626,7 +626,7 @@ fn should_skip_path_identity_dir(path: &Path) -> bool {
     )
 }
 
-pub const LARGE_FILE_GUIDANCE: &str = "For specific names, use grep on this path if available. Read matching lines with start_line/end_line. Use outline=true for signatures.";
+pub const LARGE_FILE_GUIDANCE: &str = "For text or references, use grep with context_lines on this file if allowed. Read matching ranges with start_line/end_line. Use outline=true for declarations only.";
 
 pub fn read_file(workspace_root: &Path, args: &Value) -> ToolResult {
     inline_lookup(read_file_with_discovery(
@@ -1014,7 +1014,7 @@ pub fn bounded_numbered_source(
             for complete_lines in (1..=idx).rev() {
                 let last = start_line + complete_lines - 1;
                 let suffix = format!(
-                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. Search this file for specific names. Continue with start_line={} for sequential reading.]",
+                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. If allowed, use grep with context_lines on this file for targeted reads. Continue with start_line={} for sequential reading.]",
                     last + 1
                 );
                 if output.len() + suffix.len() <= safe_bytes
