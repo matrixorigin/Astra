@@ -15178,15 +15178,19 @@ pub(crate) async fn run_tui_session(
                                                     primary_usage.observed && !primary_usage.complete
                                                 }),
                                             tools: turn_tool_count,
-                                            cumulative_tokens: turn_usage.map(|_| {
-                                                state
-                                                    .total_prompt_tokens
-                                                    .saturating_add(state.total_completion_tokens)
-                                                    .saturating_add(
-                                                        state.total_cache_creation_tokens,
-                                                    )
-                                                    .saturating_add(state.total_cache_read_tokens)
-                                            }),
+                                            // Session counters sum only disjoint lanes. A
+                                            // measured input can cover this turn without
+                                            // making that cumulative subtotal comparable.
+                                            cumulative_tokens: turn_usage
+                                                .and_then(|usage| usage.qualified_usage)
+                                                .and_then(|usage| usage.total_tokens())
+                                                .map(|_| {
+                                                    state
+                                                        .total_prompt_tokens
+                                                        .saturating_add(state.total_completion_tokens)
+                                                        .saturating_add(state.total_cache_creation_tokens)
+                                                        .saturating_add(state.total_cache_read_tokens)
+                                                }),
                                             cumulative_cost_usd: turn_usage
                                                 .and(state.total_session_cost),
                                         };

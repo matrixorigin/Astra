@@ -277,10 +277,8 @@ pub(crate) fn project_primary_usage(
 /// accounted usage carries the same normalized disjoint lanes the runtime
 /// bills, so it is used as a lower bound instead of dropping the segment.
 ///
-/// The fallback never invents completeness: `complete` and `measured_input_tokens`
-/// are derived from lane presence alone. An unknown write bucket therefore
-/// keeps the cache percentage off while the token count stays visible with
-/// `≥` and the cache read lane still renders as a measured count.
+/// An inclusive input measurement can prove the denominator even when the
+/// provider omitted the write split. Otherwise show only known subtotals.
 pub(crate) fn project_turn_usage(
     attribution: &UsageAttribution,
     raw_usage_observed: bool,
@@ -300,16 +298,14 @@ pub(crate) fn project_turn_usage(
     let cache_read_tokens = accounted.cached_input_tokens();
     let cache_creation_tokens = accounted.cache_creation_tokens();
     let output_tokens = accounted.output_tokens();
-    let measured_input_tokens = fresh_input_tokens
-        .zip(cache_read_tokens)
-        .zip(cache_creation_tokens)
-        .and_then(|((fresh, read), write)| fresh.checked_add(read)?.checked_add(write));
+    let measured_input_tokens = accounted.measured_input_tokens();
     PrimaryUsageProjection {
         fresh_input_tokens,
         cache_read_tokens,
         cache_creation_tokens,
         output_tokens,
-        observed: fresh_input_tokens.is_some()
+        observed: measured_input_tokens.is_some()
+            || fresh_input_tokens.is_some()
             || cache_read_tokens.is_some()
             || cache_creation_tokens.is_some()
             || output_tokens.is_some()
@@ -849,6 +845,23 @@ mod tests {
         assert!(!projection.complete);
         assert_eq!(projection.measured_input_tokens, None);
         assert_eq!(projection.cache_read_tokens, Some(90_000));
+    }
+
+    #[test]
+    fn turn_usage_without_explain_uses_measured_input_without_inventing_a_write_split() {
+        let accounted = serde_json::from_value(serde_json::json!({
+            "measured_input_tokens": 8508, "cached_input_tokens": 1024, "output_tokens": 33
+        }))
+        .unwrap();
+        let projection = project_turn_usage(&Default::default(), true, Some(accounted));
+        assert_eq!(projection.total_tokens(), Some(8541));
+        assert_eq!(projection.cache_creation_tokens, None);
+        assert_eq!(projection.fresh_input_tokens, None);
+        assert!(projection.complete);
+        assert_eq!(
+            projection.summary().as_deref(),
+            Some("8.5k tokens · 12% cached")
+        );
     }
 
     #[test]

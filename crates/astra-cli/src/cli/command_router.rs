@@ -4630,12 +4630,17 @@ fn final_json_output_with_context(
     trace_id: Option<String>,
     request_id: Option<String>,
 ) -> serde_json::Value {
-    let total_prompt_tokens = astra_turn_types::NormalizedPromptCacheUsage::new(
-        sr.prompt_tokens,
-        sr.cache_read_tokens,
-        sr.cache_creation_tokens,
-    )
-    .total_input_tokens();
+    let total_prompt_tokens = sr
+        .qualified_usage
+        .and_then(astra_turn_types::CanonicalTokenUsage::measured_input_tokens)
+        .unwrap_or_else(|| {
+            astra_turn_types::NormalizedPromptCacheUsage::new(
+                sr.prompt_tokens,
+                sr.cache_read_tokens,
+                sr.cache_creation_tokens,
+            )
+            .total_input_tokens()
+        });
     let tool_result_class_counts = if !sr
         .tool_ledger_aggregate
         .is_complete_for(sr.tool_calls_count)
@@ -7327,6 +7332,21 @@ mod final_json_output_tests {
         ] {
             assert!(output.get(field).is_some(), "missing {field}");
         }
+    }
+
+    #[test]
+    fn final_json_preserves_inclusive_input_when_only_cache_reads_are_itemized() {
+        let mut sr = stream_result_for_json();
+        sr.prompt_tokens = 0;
+        sr.cache_creation_tokens = 0;
+        let measured = serde_json::json!({
+            "measured_input_tokens":100, "cached_input_tokens":2, "output_tokens":3
+        });
+        sr.qualified_usage = Some(serde_json::from_value(measured.clone()).unwrap());
+        let output = final_json_output_with_context(&sr, ExitCode::Success, None, None);
+        assert_eq!(output["prompt_tokens"], 100);
+        assert_eq!(output["cache"]["read_tokens"], 2);
+        assert_eq!(output["qualified_usage"], measured);
     }
 
     #[test]

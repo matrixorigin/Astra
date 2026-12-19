@@ -3,7 +3,7 @@
 //! Shape:
 //!
 //! ```text
-//!   16s total · ttft 1.8s · 23.6k tokens · 2 tools (145.0k overall · $0.014 spent)
+//!   16s total · ttft 1.8s · 23.6k tokens · 2 tools (≥145.0k overall · $0.014 spent)
 //! ```
 //!
 //! The summary intentionally stays in product language rather than
@@ -182,7 +182,9 @@ impl TurnSummaryCell {
         let cumulative_tokens = self
             .cumulative_tokens
             .filter(|c| *c > provider_tokens.unwrap_or(0))
-            .map(|c| Span::styled(format_usage_count(c, true), value));
+            // An older or resumed turn can have missing lanes. The running
+            // counters prove only a lower bound across the whole session.
+            .map(|c| Span::styled(format_usage_count(c, false), value));
 
         if let Some(cost) = self.cumulative_cost_usd
             && cost > 0.0
@@ -445,7 +447,7 @@ mod tests {
         let out = render(cell, 120);
         assert!(out.contains("100.0k tokens"), "{out}");
         assert!(out.contains("90% cached"), "{out}");
-        assert!(out.contains("145.0k overall"), "{out}");
+        assert!(out.contains("≥145.0k overall"), "{out}");
     }
 
     #[test]
@@ -501,7 +503,7 @@ mod tests {
         assert!(out.contains("100.0k tokens"), "{out}");
         assert!(out.contains("90% cached"), "{out}");
         assert!(out.contains("3 tools"), "{out}");
-        assert!(out.contains("145.0k overall"), "{out}");
+        assert!(out.contains("≥145.0k overall"), "{out}");
     }
 
     #[test]
