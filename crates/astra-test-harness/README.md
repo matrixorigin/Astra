@@ -960,6 +960,10 @@ run. The private sidecar also retains the typed Server run tree and Reflect
 response. Its `children` list specifies the complete direct-child set. Every
 child requires an exact model and offering on its completed canonical Run,
 and its result bytes adopted before the same parent finalization.
+The semantic judge receives each verified child's terminal status and content
+alongside the original invocation records. An earlier running or launch receipt
+describes that moment only. The judge still checks the assignment, actual
+answers and parent report independently.
 Bounded notifications and explicit result reads record byte ranges and hashes
 through the same dependency boundary. Explicit reads count only when present in
 the final request of a successful provider turn. The harness verifies each range
