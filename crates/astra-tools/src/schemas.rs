@@ -2320,7 +2320,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "path": {"type": "string", "description": "File path relative to project root"},
                         "start_line": {"type": "integer", "minimum": 1, "description": "1-based first line of an inclusive range."},
                         "end_line": {"type": "integer", "minimum": 1, "description": "1-based final line of an inclusive range. Omit to read to end."},
-                        "outline": {"type": "boolean", "description": "Return only function/class/struct signatures with line numbers"}
+                        "outline": {"type": "boolean", "description": "Return only declarations starting in the requested lines, with absolute line numbers"}
                     },
                     "required": ["path"]
                 }

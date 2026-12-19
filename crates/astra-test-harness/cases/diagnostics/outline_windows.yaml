@@ -1,0 +1,39 @@
+name: outline_windows
+description: |
+  In an empty disposable workspace, check that two distant outline windows
+  actually deliver their declarations. A correct answer recovered via another
+  tool must not hide an outline that returned the same prefix twice.
+capability: tool_use
+debug_log: true
+timeout_seconds: 180
+setup_cmd: |
+  python3 - <<'PY'
+  import random
+  rng = random.Random(17)
+  with open("routing.rs", "x") as source:
+      for _ in range(2500):
+          source.write(f"pub fn branch_{rng.getrandbits(40):x}() {{}}\n\n")
+  PY
+prompt: >-
+  Compare the declarations starting within lines 1831-1835 and 4213-4217 of routing.rs.
+  Use read_file with outline=true for each of these ranges. Report just the line numbers
+  and names. Avoid reading function bodies.
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: final_state, expect: completed}
+  - type: journal_tool_call_count
+    name: read_file
+    document: arguments
+    path: /outline
+    equals: true
+    min: 2
+    max: 2
+    ok: true
+  - {type: journal_tool_json_contains, name: read_file, ok: true, document: result, path: "", contains: "L1835:"}
+  - {type: journal_tool_json_contains, name: read_file, ok: true, document: result, path: "", contains: "L4217:"}
+  - {type: text_contains, needle: branch_7de80aa634}
+  - {type: text_contains, needle: branch_e5760d43bb}
+  - {type: text_contains, needle: branch_dbfdb5e5da}
+  - {type: text_contains, needle: branch_d8c0c35fb9}
+  - {type: text_contains, needle: branch_d9acac802a}
+  - {type: text_contains, needle: branch_4c77f67cd8}
