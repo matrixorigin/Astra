@@ -110,7 +110,10 @@ tool grants or client history in this request.
 
 The existing Run admission fence checks the Session, cursor and model. An exact
 replay attaches to that Run. A busy Session, stale attachment or pending
-interrupted input must be resolved before a new action. The operation bypasses
+interrupted input must be resolved before a new action. An opening with no text
+or images carries the Context grant but does not enter the input recovery index.
+A failed compaction can therefore be retried with a new action ID. Interrupted
+text and image-only requests still require continuation first. The operation bypasses
 the automatic pressure threshold and skips the normal agent loop. It performs
 exact deduplication and can request one complete-input summary with tools
 disabled. The same dependency and pairing rules govern automatic and manual

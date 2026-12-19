@@ -16791,7 +16791,7 @@ impl AgenticRunLifecycleService {
                     return Err(error_response_coded(
                         StatusCode::CONFLICT,
                         "Continue the interrupted conversation before compacting it.",
-                        "context_compaction_pending_input",
+                        PreSpawnFailureCode::ContextCompactionPendingInput.as_str(),
                     ));
                 }
                 if !plan.is_empty() {
@@ -17534,11 +17534,14 @@ impl AgenticRunLifecycleService {
             }),
             Err(error) => {
                 let generation = execution_owner_generation;
-                let repair_code = PreSpawnFailureCode::SessionContextNeedsRepair;
-                let needs_context_repair =
-                    error.1.0.error_code.as_deref() == Some(repair_code.as_str());
-                let weighted_admission_rejected =
-                    error.1.0.error_code.as_deref() == Some(WEIGHTED_SESSION_ADMISSION_REJECTED);
+                let failure_code = [
+                    PreSpawnFailureCode::SessionContextNeedsRepair,
+                    PreSpawnFailureCode::ContextCompactionPendingInput,
+                    PreSpawnFailureCode::WeightedSessionAdmissionRejected,
+                ]
+                .into_iter()
+                .find(|code| error.1.0.error_code.as_deref() == Some(code.as_str()))
+                .unwrap_or(PreSpawnFailureCode::PreSpawnFailure);
                 // A heartbeat can lose ownership before preparation reaches
                 // final activation. That producer must not settle the run;
                 // leave its durable row and workspace to fenced recovery.
@@ -17548,13 +17551,7 @@ impl AgenticRunLifecycleService {
                     } else {
                         let mut events = pre_spawn_failure_terminal_events(
                             &error.1.0.detail,
-                            if needs_context_repair {
-                                repair_code
-                            } else if weighted_admission_rejected {
-                                PreSpawnFailureCode::WeightedSessionAdmissionRejected
-                            } else {
-                                PreSpawnFailureCode::PreSpawnFailure
-                            },
+                            failure_code,
                             empty_pre_admission_terminal(),
                         );
                         super::stamp_run_finished_owner_generation(&mut events, generation);
