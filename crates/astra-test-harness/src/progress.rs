@@ -275,6 +275,7 @@ fn execution_diagnostic(
         "interruption_kind":outcome.interruption_kind.as_deref().map(interruption),
         "error_kind":outcome.error_kind.as_deref().map(error_kind),
         "error_code":outcome.error_code.as_deref().map(error_code),
+        "observed_provider_errors":crate::explain_capture::observed_provider_failures(outcome),
         "server_admission_not_dispatched":outcome.server_admission_not_dispatched,
         "stream":stream, "journal":journal,
     })

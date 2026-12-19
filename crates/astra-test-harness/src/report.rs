@@ -796,6 +796,16 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
             ));
         }
         if let Some(ref class) = run.failure_class {
+            let errors = physical_executions(run)
+                .into_iter()
+                .flat_map(crate::explain_capture::observed_provider_failures)
+                .collect::<std::collections::BTreeSet<_>>();
+            if !errors.is_empty() {
+                s.push_str(&format!(
+                    "    observed provider errors: {}\n",
+                    errors.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
             s.push_str(&format!(
                 "    class: {} → {}\n",
                 class,
@@ -1518,6 +1528,62 @@ mod tests {
             render(&report, Format::Text, false)
                 .contains("mean-primary-request-cache-read=unknown")
         );
+    }
+
+    #[test]
+    fn timeout_reports_observed_provider_errors_without_promoting_partial_evidence() {
+        use astra_turn_types::{
+            ExplainAnalyzeDecisionDetailV1, ExplainAnalyzeNodeKindV1, ExplainAnalyzeOutcomeV1,
+            ExplainAnalyzeTransitionV1,
+        };
+
+        let mut report = mk_report_passed();
+        let run = &mut report.runs[0];
+        run.status = CaseRunStatus::Failed;
+        run.outcome = crate::exec::test_support::cache_outcome("run", 10, 0)
+            .with_exit_code(124)
+            .with_final_state("interrupted")
+            .with_interruption_kind("timeout");
+        run.outcome.turn_rounds = 1;
+        let capture = run.outcome.explain_capture.as_mut().unwrap();
+        capture.snapshot_pending = true;
+        let receipt = capture
+            .events
+            .iter_mut()
+            .find(|e| {
+                e.kind == ExplainAnalyzeNodeKindV1::ProviderAttempt
+                    && e.transition == ExplainAnalyzeTransitionV1::Finished
+            })
+            .unwrap();
+        let original = receipt.clone();
+        receipt.usage = None;
+        receipt.outcome = Some(ExplainAnalyzeOutcomeV1::Failed);
+        receipt.decision_detail = Some(ExplainAnalyzeDecisionDetailV1::Failure {
+            error_kind: astra_core::ErrorKind::RateLimit,
+        });
+        assert!(receipt.is_valid());
+        assert!(capture.canonical_graph().is_none());
+
+        let class = crate::classify::classify(&run.outcome, &[]);
+        assert_eq!(
+            class,
+            crate::classify::FailureClass::EfficiencyBoundsExceeded
+        );
+        run.failure_class = Some(class);
+        let signal = "observed provider errors: rate_limit";
+        assert!(render(&report, Format::Text, false).contains(signal));
+
+        report.runs[0].outcome.run_id = Some("other".into());
+        assert!(!render(&report, Format::Text, false).contains(signal));
+        report.runs[0].outcome.run_id = Some("run".into());
+        report.runs[0]
+            .outcome
+            .explain_capture
+            .as_mut()
+            .unwrap()
+            .events
+            .push(original);
+        assert!(!render(&report, Format::Text, false).contains(signal));
     }
 
     #[test]

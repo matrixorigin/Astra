@@ -1140,6 +1140,10 @@ The harness runs cases × models with configurable concurrency
   (timeout, spawn error, rate limit) abort the remaining queue.
   Prevents burning provider credits on a broken server; every abandoned
   planned item is emitted as an explicit `cancelled` terminal row.
+- **Rate limits** are classified from the failed execution's typed error or
+  interruption, including a failed follow-up. Provider errors seen before a
+  timeout appear separately in the text report and progress diagnostics.
+  Earlier attempts do not establish a cause for the deadline or permit a replay.
 - **Cancellation**: serial and semaphore-queued parallel work re-check the
   cancellation flag immediately before execution, so a permit becoming free
   cannot start work after cancellation.

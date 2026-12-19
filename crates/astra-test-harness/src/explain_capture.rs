@@ -39,12 +39,16 @@ impl ExplainCapture {
         {
             return None;
         }
+        Some(self.observed_graph())
+    }
+
+    fn observed_graph(&self) -> astra_turn_types::ExplainAnalyzeGraphV1 {
         let mut graph = astra_turn_types::ExplainAnalyzeGraphV1::default();
         for event in &self.events {
             graph.apply(event.clone());
         }
         graph.finish_ingest();
-        Some(graph)
+        graph
     }
 
     pub(crate) fn diagnose(&mut self, code: &str) {
@@ -145,6 +149,36 @@ impl ExplainCapture {
             self.diagnose("unverified_run_scope");
         }
     }
+}
+
+/// A timeout can leave the final snapshot pending. Individual verified errors
+/// still explain delays, but cannot certify coverage or authorize a replay.
+pub(crate) fn observed_provider_failures(
+    outcome: &crate::runner::RunOutcome,
+) -> std::collections::BTreeSet<&'static str> {
+    use astra_turn_types::{ExplainAnalyzeDecisionDetailV1::Failure, ExplainAnalyzeNodeKindV1};
+
+    let mut failures = std::collections::BTreeSet::new();
+    let Some(capture) = outcome.explain_capture.as_ref().filter(|capture| {
+        capture.identity_verified
+            && capture.events.iter().any(|event| {
+                event.kind == ExplainAnalyzeNodeKindV1::ProviderAttempt
+                    && matches!(event.decision_detail, Some(Failure { .. }))
+            })
+    }) else {
+        return failures;
+    };
+    for node in capture.observed_graph().nodes() {
+        if node.kind == ExplainAnalyzeNodeKindV1::ProviderAttempt
+            && Some(node.run_id.as_str()) == outcome.run_id.as_deref()
+            && node.terminal_observed
+            && !node.conflicted
+            && let Some(Failure { error_kind }) = &node.decision_detail
+        {
+            failures.insert(error_kind.as_str());
+        }
+    }
+    failures
 }
 
 /// Preserve trusted subprocess order; never infer ordering from clock IDs.
