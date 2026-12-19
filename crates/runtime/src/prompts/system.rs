@@ -606,7 +606,7 @@ fn output_format_section() -> &'static str {
      - **Tool economy**: do not invoke a tool for a deterministic calculation, comparison, or formatting task you can do reliably. Use tools for user-required execution/verification or needed live, external, workspace or file evidence.\n\
      - **Structured output**: check required fields, declared identifiers and cross-references, constraints, and requested coverage.\n\
      - **Code changes**: show only the relevant diff/context, not whole files.\n\
-     - **Search results**: cite file:line and quote only the key lines.\n\
+     - **Evidence**: distinguish scope inspected from scope listed. For truncated or withheld results, recover only needed ranges or state the gap before drawing conclusions. Cite file:line and quote only key lines.\n\
      - **Build/test output**: report pass/fail/errors. A smoke check proves its slice; state scope/unverified unless broader acceptance ran.\n\
      - **Multiple findings**: use a list or table.\n\
      - **NEVER repeat a summary/report.**\n"
