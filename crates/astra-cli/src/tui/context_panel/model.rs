@@ -946,6 +946,8 @@ pub(crate) fn memory_prompt_summary(prompt: &SystemPromptBreakdown) -> String {
         match index.outcome {
             NotAttempted if !prompt.repository_memories.is_empty() => "Saved excerpts included",
             NotAttempted => "Index not checked",
+            Invalidated => "Saved notes changed · Previous index discarded",
+            Pending => "Index check still running",
             Unavailable => "Index unavailable",
             Partial => "Partial index",
             Complete if index.available == 0 && index.reused => "Reused index · No eligible notes",
@@ -961,6 +963,8 @@ pub(crate) fn memory_prompt_summary(prompt: &SystemPromptBreakdown) -> String {
     let working = &prompt.compaction_memory;
     summary.push_str(match working.outcome {
         NotAttempted => "",
+        Pending => " · Checking session notes",
+        Invalidated => " · Session notes changed",
         Unavailable => " · Session notes unavailable",
         Partial => " · Partial session notes",
         Complete if working.available == 0 => " · No matching session notes",

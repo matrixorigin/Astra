@@ -446,21 +446,45 @@ impl Input {
         }) {
             return true;
         }
-        // A previous batch in this command may have added the same note
-        // after the snapshot. Never treat a proposal as an executed write.
-        records.iter().enumerate().rev().any(|(i, record)| {
-            record.name == "memory"
-                && record.ok
-                && record.execution_succeeded()
-                && arguments(record).is_some_and(|prior| {
-                    prior["action"] == "remember"
-                        && prior["content"] == content
-                        && scope(&prior) == scope(args)
-                })
-                && observation(record).is_some_and(|receipt| {
-                    written_id(&receipt).is_some_and(|id| current(id, &records[i + 1..]))
-                })
-        })
+        // Corrections inherit the original scope, even when the backend
+        // replaces the ID. Only confirmed writes can advance that identity.
+        let mut ids: std::collections::HashSet<String> = self
+            .notes
+            .iter()
+            .filter(|note| {
+                !note.different_project_scope
+                    && (note.memory_type.as_str(), note.project.as_deref()) == scope(args)
+            })
+            .map(|note| note.memory_id.clone())
+            .collect();
+        for (i, record) in records.iter().enumerate() {
+            if record.name != "memory" || !record.ok || !record.execution_succeeded() {
+                continue;
+            }
+            let (Some(prior), Some(receipt)) = (arguments(record), observation(record)) else {
+                continue;
+            };
+            let Some(id) = written_id(&receipt) else {
+                continue;
+            };
+            match prior["action"].as_str() {
+                Some("remember") if scope(&prior) == scope(args) => {}
+                Some("update") => {
+                    let Some(old) = prior["memory_id"].as_str() else {
+                        continue;
+                    };
+                    if (old != id && receipt["replaces_memory_id"] != old) || !ids.remove(old) {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            if prior["content"] == content && current(id, &records[i + 1..]) {
+                return true;
+            }
+            ids.insert(id.to_owned());
+        }
+        false
     }
 
     fn inspected(&self, records: &[ToolCallRecord], id: &Value) -> bool {
@@ -607,6 +631,34 @@ mod tests {
                 profile_cursor: false,
             }],
         }
+    }
+
+    #[test]
+    fn corrections_preserve_scope_for_later_remember() {
+        let input = saved_note_fixture();
+        let remember = json!({"action":"remember","content":"edited","memory_type":"profile"});
+        let edit = |old: &str, id: &str, content: &str| ToolCallRecord {
+            name: "memory".into(),
+            ok: true,
+            runtime_args_full: Some(
+                json!({"action":"update","memory_id":old,"content":content}).to_string(),
+            ),
+            runtime_model_result_full: Some(
+                json!({"status":"completed","memory_id":id,"replaces_memory_id":old}).to_string(),
+            ),
+            ..Default::default()
+        };
+        let edits = [
+            edit("old", "new", "intermediate"),
+            edit("new", "next", "edited"),
+        ];
+        assert!(input.already_saved(&edits, &remember));
+        assert!(input.already_saved(&[edit("old", "old", "edited")], &remember));
+        assert!(!input.already_saved(
+            &edits,
+            &json!({"content":"edited","memory_type":"semantic"})
+        ));
+        assert!(!input.already_saved(&[edit("unknown", "new", "edited")], &remember));
     }
 
     #[test]

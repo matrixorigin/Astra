@@ -47,6 +47,8 @@ pub const SESSION_SCOPED_TYPE: &str = "working";
 pub enum MemoryRetrievalOutcome {
     #[default]
     NotAttempted,
+    Pending,
+    Invalidated,
     Complete,
     Partial,
     Unavailable,
@@ -58,11 +60,11 @@ impl MemoryRetrievalOutcome {
         use MemoryRetrievalOutcome::{Complete, NotAttempted, Partial, Unavailable};
         match (self, other) {
             (NotAttempted, value) | (value, NotAttempted) => value,
+            (Self::Pending, Self::Pending) => Self::Pending,
+            (Self::Invalidated, Self::Invalidated) => Self::Invalidated,
             (Complete, Complete) => Complete,
             (Unavailable, Unavailable) => Unavailable,
-            (Partial, _) | (_, Partial) | (Complete, Unavailable) | (Unavailable, Complete) => {
-                Partial
-            }
+            _ => Partial,
         }
     }
 
@@ -75,6 +77,8 @@ impl MemoryRetrievalOutcome {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotAttempted => "not_attempted",
+            Self::Pending => "pending",
+            Self::Invalidated => "invalidated",
             Self::Complete => "complete",
             Self::Partial => "partial",
             Self::Unavailable => "unavailable",

@@ -196,7 +196,9 @@ snapshot survives final assembly.
 
 The context event distinguishes the automatic index, working notes after
 compaction and existing tool results in history. `memory_index` reports
-availability, reuse and the lookup outcome. `compaction_memory` reports the
+availability, reuse and the lookup outcome. A read still in flight at dispatch
+is `pending`. A snapshot retired by a write is `invalidated`. Neither condition
+waits for a refresh or implies a service outage. `compaction_memory` reports the
 working-note lookup separately, so a successful index cannot mask its failure.
 A complete result with zero eligible entries covers only the checked window.
 `memory_history` counts retained memory tool results, including failures, and

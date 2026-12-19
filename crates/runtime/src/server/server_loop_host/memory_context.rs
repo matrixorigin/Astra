@@ -33,15 +33,23 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    fn unavailable(reason: impl ToString) -> Self {
+    fn skipped(outcome: MemoryRetrievalOutcome, reason: impl ToString) -> Self {
         Self {
             issue: Some(reason.to_string()),
             trace: PromptMemoryLookup {
-                outcome: MemoryRetrievalOutcome::Unavailable,
+                outcome,
                 ..Default::default()
             },
             ..Default::default()
         }
+    }
+
+    fn failed(reason: IndexError) -> Self {
+        let outcome = match reason {
+            IndexError::Changed => MemoryRetrievalOutcome::Invalidated,
+            _ => MemoryRetrievalOutcome::Unavailable,
+        };
+        Self::skipped(outcome, reason)
     }
 
     pub fn is_current(&self) -> bool {
@@ -59,7 +67,7 @@ impl Snapshot {
     ) {
         if !self.is_current() {
             remove_projection(messages);
-            let changed = Self::unavailable(IndexError::Changed);
+            let changed = Self::failed(IndexError::Changed);
             prompt.memory_opening_issue = changed.issue;
             prompt.memory_index = changed.trace;
         }
@@ -68,7 +76,7 @@ impl Snapshot {
     fn from_index(result: Result<OpeningIndex, IndexError>) -> Self {
         let index = match result {
             Ok(index) => index,
-            Err(reason) => return Self::unavailable(reason),
+            Err(reason) => return Self::failed(reason),
         };
         let issue = index
             .partial
@@ -212,12 +220,13 @@ impl ServerAgenticLoopHost {
         };
         let reused = read.peek().is_some();
         let Some(mut snapshot) = read.clone().now_or_never() else {
-            return Snapshot::unavailable(
+            return Snapshot::skipped(
+                MemoryRetrievalOutcome::Pending,
                 "Memory check still in progress. This request continued without it.",
             );
         };
         if !snapshot.is_current() {
-            return Snapshot::unavailable(IndexError::Changed);
+            return Snapshot::failed(IndexError::Changed);
         }
         snapshot.trace.reused |= reused && snapshot.index.is_some();
         snapshot
@@ -240,7 +249,7 @@ fn schedule_read(
         let _permit = permit;
         Snapshot::from_index(read.await)
     }));
-    task.map(|result| result.unwrap_or_else(|_| Snapshot::unavailable(IndexError::Unavailable)))
+    task.map(|result| result.unwrap_or_else(|_| Snapshot::failed(IndexError::Unavailable)))
         .boxed()
         .shared()
 }
@@ -391,6 +400,9 @@ mod tests {
         drop(released);
         let denied = schedule_read(&CAPACITY, async { Err(IndexError::Access) }).await;
         assert_eq!(denied.trace.outcome, MemoryRetrievalOutcome::Unavailable);
+        let changed = schedule_read(&CAPACITY, async { Err(IndexError::Changed) }).await;
+        assert_eq!(changed.trace.outcome, MemoryRetrievalOutcome::Invalidated);
+        assert!(changed.index.is_none());
         assert_eq!(CAPACITY.available_permits(), 1);
     }
 
