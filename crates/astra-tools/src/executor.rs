@@ -151,6 +151,7 @@ pub struct DefaultToolExecutor {
     approval_gate: Option<Arc<dyn ToolApprovalGate>>,
     progress_callback: Option<Arc<dyn ToolProgressCallback>>,
     bash_preflight: Option<crate::shell_ops::BashPreflight>,
+    local_rtk: bool,
     protected_write_workspace: Option<Arc<std::fs::File>>,
     danger_full_access: Arc<AtomicBool>,
 
@@ -166,6 +167,7 @@ impl DefaultToolExecutor {
             approval_gate: None,
             progress_callback: None,
             bash_preflight: None,
+            local_rtk: false,
             protected_write_workspace: None,
             danger_full_access: Arc::new(AtomicBool::new(false)),
 
@@ -223,6 +225,20 @@ impl DefaultToolExecutor {
         self
     }
 
+    /// Enable optional host RTK discovery only for user-owned execution.
+    /// Server and shared executor constructors leave host tools alone.
+    pub fn with_local_rtk(mut self) -> Self {
+        self.local_rtk = true;
+        self
+    }
+
+    fn bash_options(&self) -> crate::shell_ops::BashOptions {
+        crate::shell_ops::BashOptions {
+            danger_full_access: self.danger_full_access(),
+            local_rtk: self.local_rtk,
+        }
+    }
+
     /// Pin the Runner workspace used for a later one-time write approval.
     pub fn with_protected_write_workspace(mut self, root: Arc<std::fs::File>) -> Self {
         self.protected_write_workspace = Some(root);
@@ -250,7 +266,7 @@ impl DefaultToolExecutor {
             self.bash_preflight,
             approval,
             self.protected_write_workspace.as_deref(),
-            self.danger_full_access(),
+            self.bash_options(),
         )
         .await
     }
@@ -749,7 +765,7 @@ impl DefaultToolExecutor {
                 self.bash_preflight,
                 approval,
                 self.protected_write_workspace.as_deref(),
-                self.danger_full_access(),
+                self.bash_options(),
             ).await,
             "grep" => crate::shell_ops::grep(&self.ctx, args).await,
             "glob" => crate::shell_ops::glob(&self.ctx, args).await,

@@ -218,7 +218,10 @@ impl OwnedShellInvocation {
                     (&terminal.end, terminal.status)
                 {
                     self.renderer.render_bash_outcome(
-                        &self.config.command,
+                        self.args
+                            .get("command")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&self.config.command),
                         std::process::Output {
                             status,
                             stdout: stdout_preview,

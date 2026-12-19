@@ -1165,9 +1165,15 @@ pub(crate) async fn execute_bash_with_environment(
         preflight,
         approval,
         approved_root,
-        false,
+        BashOptions::default(),
     )
     .await
+}
+
+#[derive(Default)]
+pub(crate) struct BashOptions {
+    pub danger_full_access: bool,
+    pub local_rtk: bool,
 }
 
 pub(crate) async fn execute_bash_with_environment_with_access(
@@ -1177,7 +1183,7 @@ pub(crate) async fn execute_bash_with_environment_with_access(
     preflight: Option<BashPreflight>,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
-    danger_full_access: bool,
+    options: BashOptions,
 ) -> ToolResult {
     if args.get("run_in_background").is_some()
         || args.get("ready_check").is_some()
@@ -1188,12 +1194,15 @@ pub(crate) async fn execute_bash_with_environment_with_access(
                 .to_string(),
         );
     }
-    let workdir =
-        match resolve_bash_workdir_with_access(&ctx.workspace_root, args, None, danger_full_access)
-        {
-            Ok(workdir) => workdir,
-            Err(error) => return ToolResult::error(error.to_string()),
-        };
+    let workdir = match resolve_bash_workdir_with_access(
+        &ctx.workspace_root,
+        args,
+        None,
+        options.danger_full_access,
+    ) {
+        Ok(workdir) => workdir,
+        Err(error) => return ToolResult::error(error.to_string()),
+    };
     execute_bash_with_environment_at_workdir(
         ctx,
         args,
@@ -1202,7 +1211,7 @@ pub(crate) async fn execute_bash_with_environment_with_access(
         preflight,
         approval,
         approved_root,
-        danger_full_access,
+        options,
     )
     .await
 }
@@ -1216,7 +1225,7 @@ pub(crate) async fn execute_bash_with_environment_at_workdir(
     preflight: Option<BashPreflight>,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
-    danger_full_access: bool,
+    options: BashOptions,
 ) -> ToolResult {
     let Some(preflight) = preflight else {
         return ToolResult::error(
@@ -1296,7 +1305,7 @@ pub(crate) async fn execute_bash_with_environment_at_workdir(
         preflight,
         approval,
         approved_root,
-        danger_full_access,
+        options,
     )
     .await;
     attach_bash_workdir_evidence(&mut result, &ctx.workspace_root, workdir, args);
@@ -1434,8 +1443,9 @@ async fn execute_bash_inner(
     preflight: BashPreflight,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
-    danger_full_access: bool,
+    options: BashOptions,
 ) -> ToolResult {
+    let danger_full_access = options.danger_full_access;
     let workspace_root = ctx.workspace_root.as_path();
     let command = match args.get("command").and_then(|v| v.as_str()) {
         Some(c) if !c.trim().is_empty() => c,
@@ -1530,6 +1540,40 @@ async fn execute_bash_inner(
             .unwrap_or(None);
         }
     }
+    let mut launch = command.to_owned();
+    #[cfg(unix)]
+    if options.local_rtk
+        && approval.is_none()
+        && environment.is_empty()
+        && !explicit_source_artifacts
+        && !crate::rpc_bridge::is_run_script_rpc_dispatch()
+        && let Some(filtered) = crate::rtk::local_bash_command(
+            command,
+            &[workspace_root.to_owned(), workdir.path().to_owned()],
+            |candidate| {
+                validate_bash_launch(
+                    candidate,
+                    workdir,
+                    preflight,
+                    workspace_root,
+                    None,
+                    false,
+                    danger_full_access,
+                )
+                .is_ok()
+            },
+        )
+        .await
+    {
+        launch = filtered;
+    }
+    if ctx
+        .cancel_token
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        return crate::cancelled_tool_result("bash", false);
+    }
     let launch_check = if danger_full_access {
         workdir.verified_path().map(|_| ())
     } else {
@@ -1549,7 +1593,7 @@ async fn execute_bash_inner(
     if should_enable_pipefail(command) {
         bash_args.extend(["-o".to_string(), "pipefail".to_string()]);
     }
-    bash_args.extend(["-c".to_string(), command.to_string()]);
+    bash_args.extend(["-c".to_string(), launch]);
     let (mut cmd, foreground_owner) = {
         let (mut command, owner) =
             match astra_sandbox::BashInvocationOwner::prepare("bash", &bash_args) {
@@ -10014,7 +10058,7 @@ mod workdir_tests {
             Some(allow_test_bash_preflight),
             None,
             None,
-            false,
+            BashOptions::default(),
         )
         .await;
 

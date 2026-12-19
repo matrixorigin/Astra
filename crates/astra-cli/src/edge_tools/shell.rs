@@ -4325,6 +4325,22 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
+        #[cfg(unix)]
+        if !nested_in_run_script
+            && args.get("stdin").and_then(Value::as_bool) != Some(true)
+            && args.get("yield_time_ms").is_none()
+            && args
+                .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
+                .is_none()
+            && let Some(launch) =
+                astra_tools::rtk::local_bash_command(&command, &custody_roots, |candidate| {
+                    self.validate_bash_path_boundary(candidate, &workdir)
+                        .is_ok()
+                })
+                .await
+        {
+            config.command = launch;
+        }
         config.workdir = Some(workdir.clone());
         let output_limit = self.scaled_output_limit_for("bash");
         // Captured streams belong to the executor, not the user's source tree.
@@ -6084,6 +6100,7 @@ mod tests {
     }
 
     include!("shell_workdir_tests.rs");
+    include!("shell_rtk_tests.rs");
 
     fn test_executor_in(dir: &std::path::Path) -> ToolExecutor {
         ToolExecutor::new(dir)
