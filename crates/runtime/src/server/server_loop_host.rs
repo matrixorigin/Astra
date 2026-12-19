@@ -17240,6 +17240,7 @@ impl ServerAgenticLoopHost {
                 manifest_trace,
                 compactions,
                 visible_tools,
+                self.current_deferred_tool_names.len(),
             ),
         );
     }

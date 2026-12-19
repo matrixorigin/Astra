@@ -673,6 +673,7 @@ pub(crate) fn context_meta_event_with_tool_surface(
     context_manifest_trace: Option<&Value>,
     compactions: &[astra_turn_core::chat_turn_sse_dispatch::ContextCompactionObservation],
     visible_tools: &[Value],
+    deferred_available: usize,
 ) -> Value {
     let mut event =
         context_meta_event_with_compactions(breakdown, context_manifest_trace, compactions);
@@ -684,6 +685,7 @@ pub(crate) fn context_meta_event_with_tool_surface(
     let mut seen = HashSet::new();
     names.retain(|name| seen.insert(name.clone()));
     event["visible_tools"] = json!(names);
+    event["deferred_available"] = json!(deferred_available);
     event["visible_tool_actions"] = json!(visible_tool_action_surface(visible_tools));
     event
 }
@@ -5295,8 +5297,10 @@ mod context_cache_contract_tests {
                 tool("agent"),
                 action_tool,
             ],
+            9,
         );
 
+        assert_eq!(event["deferred_available"], 9);
         assert_eq!(
             event["visible_tools"],
             json!(["start_work", "agent", "agent_fanout"])

@@ -23,6 +23,22 @@ It does not own raw trace schema, which belongs to [observation-plane.md](observ
 A session should be explainable from durable projections and structured facts.
 ```
 
+## Reading tool observations
+
+The first selection report describes the tools offered on the initial
+request. The context assembly trace follows the latest observed provider
+request. It records visible tools and the runtime's deferred count, keeping
+the CLI's manifest preparation time and budget omissions. A reported zero
+is distinct from an absent count.
+
+For an ordinary previous run, use a consistent terminal tool ledger for
+aggregate outcomes. Its unresolved count measures calls still missing a
+terminal result. A failed command with a confirmed result counts as failed
+and resolved. The bounded event window reports the number of individual
+`tool_call_end` events observed and retained. Without such events it omits
+per-event failure counts. Historical tool requests and approval requests
+carry identities without their input payloads. Neither proves execution.
+
 ## Stream closure and execution outcome
 
 Only the run owner publishes a settled run outcome. A root-scoped

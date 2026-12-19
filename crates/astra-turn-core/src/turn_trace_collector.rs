@@ -191,6 +191,33 @@ impl TurnTraceCollector {
         state.tools = Some(trace);
     }
 
+    /// Replace the Edge estimate with the observed provider surface. Preparing
+    /// the Edge manifest has its own latency and omissions, even after a merge.
+    pub fn record_provider_tool_surface(
+        &self,
+        surface: &crate::chat_turn_sse_dispatch::ProviderToolSurface,
+        cost: impl Fn(&str) -> u32,
+    ) {
+        let visible_tools = surface
+            .visible_tools
+            .iter()
+            .map(|name| crate::context_assembly_trace::VisibleTool {
+                tool_name: name.clone(),
+                tokens: cost(name),
+            })
+            .collect::<Vec<_>>();
+        let mut state = recover_rwlock_write(&self.inner);
+        let tools = state.tools.get_or_insert_default();
+        tools.tools_available = visible_tools.len().min(u32::MAX as usize) as u32;
+        tools
+            .deferred_active_tools
+            .retain(|name| surface.visible_tools.contains(name));
+        tools.visible_tools = visible_tools;
+        if let Some(count) = surface.deferred_available {
+            tools.deferred_available = count;
+        }
+    }
+
     /// Replace the observed CLI admission input. Local group ordinals are
     /// not canonical session-turn identities; no compaction is inferred.
     pub fn set_history_retained(&self, turns: &[crate::context_assembly_trace::TurnRetention]) {
@@ -511,6 +538,24 @@ mod tests {
             vec!["github".to_string()]
         );
         assert_eq!(trace.tools.surface_latency_ms, 11);
+
+        for (reported, expected) in [(None, 5), (Some(3), 3), (Some(0), 0)] {
+            collector.record_provider_tool_surface(
+                &crate::chat_turn_sse_dispatch::ProviderToolSurface {
+                    visible_tools: vec!["start_work".into()],
+                    deferred_available: reported,
+                },
+                |_| 120,
+            );
+            let tools = collector.finalize().tools;
+            assert_eq!(tools.tools_available, 1);
+            assert_eq!(tools.visible_tools[0].tool_name, "start_work");
+            assert_eq!(tools.visible_tools[0].tokens, 120);
+            assert_eq!(tools.deferred_available, expected);
+            assert!(tools.deferred_active_tools.is_empty());
+            assert_eq!(tools.surface_latency_ms, 11);
+            assert_eq!(tools.deferred_omitted_tools, ["github"]);
+        }
     }
 
     #[test]

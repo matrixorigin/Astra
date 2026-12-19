@@ -247,6 +247,13 @@ pub struct RecordedRunOutput {
     pub usage: Option<(u64, u64)>,
 }
 
+/// Observed together on one Server request. This is telemetry, not admission.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderToolSurface {
+    pub visible_tools: Vec<String>,
+    pub deferred_available: Option<u32>,
+}
+
 /// State collected from one `/chat/turn` SSE stream (excluding edge executor bookkeeping).
 #[derive(Debug, Clone, Default)]
 pub struct ChatTurnSseAccum {
@@ -338,7 +345,9 @@ pub struct ChatTurnSseAccum {
     /// the runtime. Thin clients assemble only the Edge-owned portion of the
     /// request, so their preflight report is not authoritative after the
     /// server merges server-owned tools such as the Work lifecycle surface.
-    pub provider_visible_tools: Option<Vec<String>>,
+    pub first_provider_visible_tools: Option<Vec<String>>,
+    /// The context trace follows the latest surface, unlike first selection.
+    pub latest_provider_tools: Option<ProviderToolSurface>,
     /// Distinct compactions observed while assembling or retrying this request.
     pub context_compactions: Vec<ContextCompactionObservation>,
     /// Per-turn injection-channel fingerprints captured from the
@@ -2233,17 +2242,27 @@ fn apply_one_event(
                 }
             }
             accum.context_manifest_trace = manifest.cloned();
-            if accum.provider_visible_tools.is_none()
-                && let Some(tools) = event.get("visible_tools").and_then(Value::as_array)
-            {
-                let mut names = tools
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                let mut seen = std::collections::HashSet::new();
-                names.retain(|name| seen.insert(name.clone()));
-                accum.provider_visible_tools = Some(names);
+            if let Some(tools) = event.get("visible_tools").and_then(Value::as_array) {
+                let latest = accum.latest_provider_tools.get_or_insert_default();
+                latest.deferred_available = event
+                    .get("deferred_available")
+                    .and_then(Value::as_u64)
+                    .and_then(|count| u32::try_from(count).ok());
+                // The surface normally stays identical over many tool rounds.
+                let names = tools.iter().filter_map(Value::as_str);
+                if !names
+                    .clone()
+                    .eq(latest.visible_tools.iter().map(String::as_str))
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    latest.visible_tools = names
+                        .filter(|&name| seen.insert(name))
+                        .map(str::to_owned)
+                        .collect();
+                }
+                accum
+                    .first_provider_visible_tools
+                    .get_or_insert_with(|| latest.visible_tools.clone());
             }
             if let Some(compactions) = event.get("compactions").and_then(Value::as_array) {
                 for value in compactions {
@@ -6964,24 +6983,27 @@ mod context_manifest_trace_sse_tests {
     }
 
     #[test]
-    fn context_meta_sse_captures_first_exact_provider_tool_surface() {
+    fn context_meta_keeps_first_selection_separate_from_latest_tool_surface() {
         let mut accum = ChatTurnSseAccum::default();
         let mut effects = Vec::new();
         dispatch_chat_turn_sse_event_block(
-            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"start_work\",\"agent\",\"agent\"]}\n\n",
+            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"start_work\",\"agent\",\"agent\"],\"deferred_available\":7}\n\n",
             &mut accum,
             &mut effects,
         );
         dispatch_chat_turn_sse_event_block(
-            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"bash\"]}\n\n",
+            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"bash\"],\"deferred_available\":0}\n\n",
             &mut accum,
             &mut effects,
         );
 
         assert_eq!(
-            accum.provider_visible_tools,
+            accum.first_provider_visible_tools,
             Some(vec!["start_work".to_string(), "agent".to_string()])
         );
+        let latest = accum.latest_provider_tools.unwrap();
+        assert_eq!(latest.visible_tools, ["bash"]);
+        assert_eq!(latest.deferred_available, Some(0));
     }
 
     #[test]
