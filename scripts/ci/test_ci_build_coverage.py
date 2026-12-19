@@ -510,7 +510,7 @@ bar = { path = "local/bar" }
         self.assertIn("target: dependency-inputs", job)
         self.assertIn("push: false", job)
         check = workflow.split("\n  check:\n", 1)[1].split("\n  lint:", 1)[0]
-        self.assertIn("needs: [scope, lint, docker-dependencies]", check)
+        self.assertIn("needs: [scope, lint, docker-dependencies, desktop]", check)
         lint = workflow.split("\n  lint:\n", 1)[1].split("\n    steps:", 1)[0]
         self.assertIn("needs: scope", lint)
         self.assertNotIn("docker-dependencies", lint)
@@ -523,10 +523,28 @@ bar = { path = "local/bar" }
                     with self.subTest(lint=lint, docker=docker, required=required):
                         result = subprocess.run(["bash", "-c", script], env={
                             **os.environ, "LINT_RESULT": lint, "DOCKER_RESULT": docker,
-                            "DOCKER_REQUIRED": str(required).lower(),
+                            "DOCKER_REQUIRED": str(required).lower(), "DESKTOP_RESULT": "skipped",
+                            "DESKTOP_REQUIRED": "false",
                         }, capture_output=True, text=True)
                         success = lint == "success" and (docker == "success" or (not required and docker == "skipped"))
                         self.assertEqual(result.returncode == 0, success)
+
+    def test_required_check_rejects_an_unsuccessful_desktop_gate(self):
+        workflow = (ROOT / ".github/workflows/static-checks.yml").read_text()
+        desktop = workflow.split("\n  desktop:\n", 1)[1]
+        self.assertIn("needs.scope.outputs.desktop == 'true'", desktop)
+        self.assertIn("runs-on: macos-15", desktop)
+        script = workflow_run_script(".github/workflows/static-checks.yml", "Require static gates")
+        for desktop_result in ("success", "failure", "cancelled", "skipped"):
+            for required in (True, False):
+                with self.subTest(result=desktop_result, required=required):
+                    result = subprocess.run(["bash", "-c", script], env={
+                        **os.environ, "LINT_RESULT": "success", "DOCKER_RESULT": "skipped",
+                        "DOCKER_REQUIRED": "false", "DESKTOP_RESULT": desktop_result,
+                        "DESKTOP_REQUIRED": str(required).lower(),
+                    }, capture_output=True, text=True)
+                    success = desktop_result == "success" or (not required and desktop_result == "skipped")
+                    self.assertEqual(result.returncode == 0, success)
 
 
 if __name__ == "__main__":
