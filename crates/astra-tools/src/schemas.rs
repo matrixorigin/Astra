@@ -3120,7 +3120,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "block": {
                             "type": "boolean",
-                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout leaves the task running. Default false."
+                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout keeps the task running and normally returns status only. Use a snapshot for progress. Default false."
                         },
                         "wake_on_output": {
                             "type": "boolean",

@@ -1863,6 +1863,32 @@ async fn signalled_task_output_does_not_expose_incomplete_credential() {
 }
 
 #[tokio::test]
+async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them() {
+    let (_workspace, executor) = fixture();
+    let id = launch(&executor, "printf ready; sleep 60", false, 60.0).await;
+    wait_for_live_bytes(&executor, &id, 5).await;
+    for _ in 0..2 {
+        let wait = call(
+            &executor,
+            "task_output",
+            json!({
+                "task_id":id, "block":true, "timeout_ms":100
+            }),
+        )
+        .await;
+        let body: Value = serde_json::from_str(&wait.output).unwrap();
+        assert_eq!(body["wait_result"], "timeout", "{body}");
+        assert_eq!(body["terminal"], false);
+        assert_eq!(body["status"], "running");
+        assert!(body.get("output").is_none());
+        assert!(body["controls"].is_object());
+    }
+    let snapshot = call(&executor, "task_output", json!({"task_id":id})).await;
+    let _ = call(&executor, "task_stop", json!({"task_id":id})).await;
+    assert!(snapshot.output.contains("ready"), "{snapshot:?}");
+}
+
+#[tokio::test]
 async fn task_output_timeout_does_not_stop_an_interactive_process() {
     let (_workspace, executor) = fixture();
     let id = launch(&executor, "cat", true, 10.0).await;

@@ -103,9 +103,11 @@ succeed even when the task fails. Structured shell output omits the task title,
 which can contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
 terminal event. Independent observations may run concurrently. Input,
-cancellation and approval boundaries preserve ordering. Near a normal shell
-wait's deadline, the CLI attempts one bounded snapshot within the remaining
-time. A timeout can include recent output and leaves the task running.
+cancellation and approval boundaries preserve ordering. Ordinary completion
+waits return status on timeout and leave the task running. For interactive
+shells or explicit tail requests, the CLI can also sample recent output
+within the remaining wait budget. A separate snapshot can still read
+progress without consuming it.
 
 An execution timeout ends the command's budget. Omitting Bash `timeout`
 uses the same command-class default at admission and execution, subject to

@@ -6033,16 +6033,10 @@ pub(crate) fn cache_waste_advisory_message(
 
 fn update_turn_trace_collector(state: &mut AgenticLoopState, turn_result: &HostTurnResult) {
     if let Some(ref collector) = state.telemetry.turn_trace_collector {
-        if let Some(spt) = turn_result.accum.system_prompt_tokens {
-            collector.set_system_prompt_tokens(spt);
-        }
-        if let Some(ref breakdown_json) = turn_result.accum.system_prompt_breakdown
-            && let Ok(breakdown) = serde_json::from_value::<
-                astra_turn_core::context_assembly_trace::SystemPromptBreakdown,
-            >(breakdown_json.clone())
-        {
-            collector.record_system_prompt(breakdown);
-        }
+        collector.record_system_prompt(
+            turn_result.accum.system_prompt_tokens,
+            turn_result.accum.system_prompt_breakdown.as_ref(),
+        );
     }
 }
 

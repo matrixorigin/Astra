@@ -3868,10 +3868,12 @@ impl ToolExecutor {
                 } => "output",
                 _ = interrupted.released() => "released",
                 _ = async {
-                    // Sample only near a normal wait's deadline. Fast completions
-                    // avoid an extra read. A busy capture cannot extend the wait
-                    // or delay a terminal signal or user interruption.
-                    if !wake_on_output && requested_offset.is_none() {
+                    // Ordinary completion waits need no capture read on timeout.
+                    // Preserve interactive prompts and explicitly requested tails.
+                    if !wake_on_output && requested_offset.is_none()
+                        && (args.get("max_bytes").is_some()
+                            || shell.as_ref().is_some_and(|task| task.stdin_available()))
+                    {
                         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                         let reserve = (remaining / 10).min(Duration::from_millis(50));
                         tokio::time::sleep_until(deadline - reserve).await;

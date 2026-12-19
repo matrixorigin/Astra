@@ -4415,8 +4415,7 @@ fn bind_execution_owner_generation(state: &mut AgenticLoopState, owner_generatio
 pub(crate) use persistence::{
     CanonicalLoopAppend, CanonicalTerminalSettlement, PostLoopPersistContext, TranscriptInput,
     TranscriptPersistItem, TranscriptPersistPayload,
-    append_session_transcript_items_admitted_in_tx,
-    build_run_turn_complete_event_with_interruption, materialize_server_run_transcript_evidence,
+    append_session_transcript_items_admitted_in_tx, materialize_server_run_transcript_evidence,
     persist_server_loop_canonical_append, persist_server_loop_canonical_terminal_settlement,
     restore_step_checkpoint_runtime_state, server_trace_context, trace_context_from_subrun_context,
 };
@@ -15957,53 +15956,17 @@ impl AgenticRunLifecycleService {
                         }
                     }
 
-                    // `turn_complete` carries successful assistant reconciliation data.
+                    // Completed and paused turns both reconcile accepted model items.
                     // Failed/cancelled/waiting turns terminate via their run lifecycle
                     // event (`run_error`, `run_finished`, `run_waiting`) instead.
                     if publish_stream_terminal
                         && should_emit_stream_turn_complete(&persisted_status)
                     {
-                        let mut completion_facts =
-                            astra_turn_core::complete::TurnCompletionFacts::from_tool_signatures(
-                                &state.stall.turn_sigs,
-                            );
-                        completion_facts.stall_detected |= !state.stall.events.is_empty();
-                        let tools_used = state
-                            .telemetry
-                            .all_tools_used
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let tool_ledger_receipt = state
-                            .tool_ledger_receipt
-                            .receipt(&bg_run_id, execution_owner_generation);
-                        let mut terminal = build_run_turn_complete_event_with_interruption(
-                            state.total_tool_calls,
-                            state.total_observation_tool_calls,
-                            &tools_used,
-                            state.step_recorder.provider_requests(),
-                            &tool_ledger_receipt,
-                            state.token_usage_coverage(),
-                            &state.final_text,
-                            state.interruption.as_ref(),
-                            &completion_facts,
-                            state
-                                .pipeline_session
-                                .as_ref()
-                                .and_then(|session| session.latest_runtime_feedback()),
+                        let terminal = persistence::stream_turn_complete(
+                            &state,
+                            &bg_run_id,
+                            execution_owner_generation,
                         );
-                        if state.interruption.is_none()
-                            && !state.user_intents.applied_user_intents().is_empty()
-                        {
-                            let replies = astra_turn_core::complete::guidance_replies(
-                                &state.messages,
-                                &bg_run_id,
-                                state.final_text_model_item_id.as_deref(),
-                            );
-                            if !replies.is_empty() {
-                                terminal["guidance_replies"] = json!(replies);
-                            }
-                        }
                         let _ = event_tx.send(terminal).await;
                     }
                 }
