@@ -8,8 +8,9 @@ use serde_json::Value;
 use astra_turn_core::headless_tool_assembly::HeadlessPreResolvedToolResult;
 use astra_turn_core::sse_stream_host::EdgeToolExecResult;
 use astra_turn_core::tool::deferred_activation::{
-    CanonicalToolInvocation, DeferredToolActivation, DeferredToolInvocationError,
-    RuntimeControlInvocationKind,
+    CanonicalToolInvocation, DEFERRED_TOOL_INVOCATION_CARRIER, DeferredToolActivation,
+    DeferredToolInvocation, DeferredToolInvocationError, RuntimeControlInvocationKind,
+    parse_deferred_tool_invocation,
 };
 
 use super::super::agentic_loop::host::{
@@ -295,14 +296,21 @@ fn carrier_rejection(
     }
 }
 
-/// Only an entire batch rejected for the same missing selection consumes
-/// one attempt. The arguments here were canonicalized by provider admission.
-/// Never infer this condition from an executor's output or error prose.
+fn carrier_target(invocation: &CanonicalToolInvocation) -> Option<DeferredToolInvocation> {
+    use astra_turn_core::tool::args::shape::{parse_tool_call_arguments, tool_call_name};
+    let call = invocation.physical_provider_call();
+    if tool_call_name(call)? != DEFERRED_TOOL_INVOCATION_CARRIER {
+        return None;
+    }
+    parse_deferred_tool_invocation(&parse_tool_call_arguments(call).ok()?).ok()
+}
+
+/// Match the target as admission interpreted it, without changing the physical
+/// provider call used for history and replay. Only a whole rejected batch counts.
 fn unselected_carrier_batch(
     admission: &ToolCallAdmission,
 ) -> Option<(astra_turn_core::stall::StallSignature, Value)> {
-    use astra_turn_core::tool::deferred_activation::DEFERRED_TOOL_INVOCATION_CARRIER;
-    let first = admission.rejected.first()?;
+    let (first, rest) = admission.rejected.split_first()?;
     if !admission.admitted.is_empty() || first.logical_name() != DEFERRED_TOOL_INVOCATION_CARRIER {
         return None;
     }
@@ -310,18 +318,16 @@ fn unselected_carrier_batch(
     if result["reason"] != TARGET_NOT_SELECTED || result["executed"] != false {
         return None;
     }
-    let function = &first.invocation.physical_provider_call()["function"];
-    if !admission.rejected.iter().all(|call| {
-        call.result == first.result
-            && call.invocation.physical_provider_call()["function"] == *function
+    let mut target = carrier_target(&first.invocation)?;
+    if !rest.iter().all(|call| {
+        call.result == first.result && carrier_target(&call.invocation).as_ref() == Some(&target)
     }) {
         return None;
     }
+    target.arguments.sort_all_objects();
+    let key = serde_json::to_vec(&(target.name, target.arguments)).ok()?;
     Some((
-        astra_turn_core::stall::StallSignature::new(
-            DEFERRED_TOOL_INVOCATION_CARRIER,
-            function["arguments"].as_str()?.as_bytes(),
-        ),
+        astra_turn_core::stall::StallSignature::new(DEFERRED_TOOL_INVOCATION_CARRIER, &key),
         result,
     ))
 }
@@ -374,26 +380,8 @@ where
             retained.push(invocation);
             continue;
         }
-        let resident_target = if astra_turn_core::tool::args::shape::tool_call_name(
-            invocation.physical_provider_call(),
-        ) == Some(
-            astra_turn_core::tool::deferred_activation::DEFERRED_TOOL_INVOCATION_CARRIER,
-        ) {
-            astra_turn_core::tool::args::shape::parse_tool_call_arguments(
-                invocation.physical_provider_call(),
-            )
-            .ok()
-            .and_then(|args| {
-                astra_turn_core::tool::deferred_activation::parse_deferred_tool_invocation(&args)
-                    .ok()
-            })
-            .map(|target| (target.name, target.arguments))
-        } else {
-            None
-        };
-        if resident_target
-            .as_ref()
-            .is_some_and(|(name, arguments)| resident_tool_is_current(name, arguments))
+        if carrier_target(&invocation)
+            .is_some_and(|target| resident_tool_is_current(&target.name, &target.arguments))
         {
             match astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::resident_from_carrier(
                 invocation.physical_provider_call(),

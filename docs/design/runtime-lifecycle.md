@@ -632,8 +632,10 @@ request rejected before execution with `reason=target_not_selected`, the
 last round records `retryable=false` for each call and ends the turn as
 `execution_incomplete` with reason `tool_not_selected`. The first two rounds
 allow the model to select the tool or change approach. The runtime counts
-a batch once, ignores provider retries, and resets the streak on a different
-request, another rejection cause or an admitted sibling. Same-execution
+a batch once and compares the parsed target name and arguments. Provider
+retries and background notifications do not consume or reset attempts.
+A different request, another rejection cause, an admitted sibling or a new
+user instruction applied mid-run resets the streak. Same-execution
 handoff retains the count and argument digest. No tool restriction is
 inherited by a new turn.
 

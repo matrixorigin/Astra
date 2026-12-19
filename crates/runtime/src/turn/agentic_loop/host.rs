@@ -9101,6 +9101,90 @@ pub(crate) mod tests {
         astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
     }
 
+    #[tokio::test]
+    async fn unselected_carrier_compares_parsed_targets_across_rounds_and_batches() {
+        let mut padded = unselected_carrier_call(1, "a");
+        padded["function"]["arguments"] =
+            json!(r#"{"arguments":{"content":"test","path":"a"},"name":" write_file "}"#);
+        let (mut state, mut host) = carrier_loop_fixture(vec![
+            unselected_carrier_turn(0, "a"),
+            server_tool_result(
+                vec![padded, unselected_carrier_call(2, "a")],
+                Vec::new(),
+                100,
+                20,
+                Some(50),
+            ),
+            unselected_carrier_turn(3, "a"),
+            text_result("unexpected continuation", 100, 20, Some(50)),
+        ]);
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .interruption
+                .as_ref()
+                .and_then(|record| record.public_projection().reason)
+                .as_deref(),
+            Some("tool_not_selected")
+        );
+        astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unselected_carrier_retries_restart_only_for_new_user_guidance() {
+        use crate::turn::agentic::tool_interception::bound_unselected_carrier_retries;
+        use crate::turn::agentic_loop::execution_phase::apply_acknowledged_user_intents;
+        use crate::turn::run_control::{QueuedUserIntent, runtime_notification_input};
+
+        for (input, new_turn) in [
+            (json!({"content":"Try writing the same file again"}), true),
+            (
+                runtime_notification_input("Background work finished"),
+                false,
+            ),
+        ] {
+            let (mut state, mut host) = carrier_loop_fixture(vec![
+                unselected_carrier_turn(2, "a"),
+                text_result("changed approach", 100, 20, Some(50)),
+            ]);
+            for index in 0..2 {
+                let calls = [unselected_carrier_call(index, "a")];
+                let admitted = host.admit_tool_calls(&calls, Some("tool_calls"));
+                let mut batch = host.canonicalize_deferred_tool_admission(&state, admitted);
+                assert!(!bound_unselected_carrier_retries(
+                    &mut state.error_recovery,
+                    &mut batch
+                ));
+            }
+            let guidance = QueuedUserIntent {
+                intent_id: "next-instruction".into(),
+                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                status: astra_turn_types::UserIntentStatus::Applied,
+                event_index: 1,
+                input,
+            };
+            apply_acknowledged_user_intents(&mut host, &mut state, &[guidance]);
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            if new_turn {
+                assert_eq!(state.final_text, "changed approach");
+                assert!(state.interruption.is_none());
+            } else {
+                assert_eq!(
+                    state
+                        .interruption
+                        .as_ref()
+                        .and_then(|record| record.public_projection().reason)
+                        .as_deref(),
+                    Some("tool_not_selected")
+                );
+            }
+        }
+    }
+
     #[test]
     fn unselected_carrier_counts_batches_across_handoff_without_storing_arguments() {
         use crate::turn::agentic::tool_interception::bound_unselected_carrier_retries;
