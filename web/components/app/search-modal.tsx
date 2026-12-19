@@ -14,7 +14,7 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
   const router = useRouter();
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
-  const [page, setPage] = useState<{ query: string; results: SearchResponse } | null>(null);
+  const [page, setPage] = useState<{ query: string; results: SearchResponse | null } | null>(null);
 
   useEffect(() => {
     if (!open) {
@@ -29,7 +29,7 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
       })
       .catch(() => {
         if (!cancelled) {
-          setPage({ query: debounced, results: { projects: [], chats: [] } });
+          setPage({ query: debounced, results: null });
         }
       });
     return () => {
@@ -38,8 +38,10 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
   }, [debounced, open]);
 
   // The server also matches descriptions and message previews, not just these row labels.
-  const results = page?.query === query ? page.results : null;
-  const emptyText = !results ? 'Searching...'
+  const currentPage = page?.query === query ? page : null;
+  const results = currentPage?.results;
+  const emptyText = !currentPage ? 'Searching...'
+    : !results ? 'Workspace search is unavailable. Try again.'
     : query.trim() ? `No results for "${query.trim()}"` : 'No recent chats or projects';
 
   function go(href: string) {
