@@ -507,6 +507,11 @@ astra skill status [--per-group 50]
 local CLI session. It selects `DangerFullAccess`, skipping tool approval prompts
 and disabling executor sandbox restrictions, including sensitive-path guards.
 Use it only when unrestricted local file and command access is intended.
+In this mode, local `web_fetch` and `web_search` automatically trust the
+local network to route eligible HTTPS requests with synthetic IPv4 DNS
+answers. The VPN can route to private services. To retain blocking, explicitly
+set `web_fetch.fake_ip = "block"`. Existing DNS-over-HTTPS checks still apply.
+See [fake-IP DNS](configuration.md#local-web_fetch-behind-fake-ip-dns).
 
 This is broader than `-y`/`--yes` (or `chat --auto-approve`), which skips ordinary
 approval prompts but retains executor sandbox restrictions and hard safety
