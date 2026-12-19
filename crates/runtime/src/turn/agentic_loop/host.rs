@@ -2631,6 +2631,9 @@ pub struct ErrorRecoveryState {
     /// Consecutive turns where the same error category dominated.
     /// Reset when a turn succeeds or a different error category appears.
     pub consecutive_same_error: u32,
+    /// Only the argument digest and count survive an execution handoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) unselected_carrier: Option<(astra_turn_core::stall::StallSignature, u32)>,
     /// The error category from the last turn (for streak detection).
     #[serde(deserialize_with = "astra_turn_types::deserialize_required_option")]
     pub last_error_category: Option<astra_turn_core::error_recovery::ErrorCategory>,
@@ -6644,6 +6647,7 @@ pub(crate) mod tests {
         pub(crate) rendered_compaction_summaries: Vec<String>,
         quiet: bool,
         interaction_mode: TurnInteractionMode,
+        deferred_schemas: Vec<Value>,
         pub(crate) injected_schemas: Vec<Value>,
         pub(crate) rendered_final_text: Vec<String>,
         pub(crate) final_output_ready: Vec<String>,
@@ -6717,6 +6721,7 @@ pub(crate) mod tests {
                 rendered_compaction_summaries: Vec::new(),
                 quiet: true,
                 interaction_mode: TurnInteractionMode::NonInteractive,
+                deferred_schemas: Vec::new(),
                 injected_schemas: Vec::new(),
                 rendered_final_text: Vec::new(),
                 final_output_ready: Vec::new(),
@@ -6844,6 +6849,10 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl AgenticLoopHost for MockHost {
+        fn deferred_tool_contract_schemas(&self) -> &[Value] {
+            &self.deferred_schemas
+        }
+
         fn context_history_artifacts_available(&self, _state: &AgenticLoopState) -> bool {
             self.history_artifact_enabled
         }
@@ -9016,6 +9025,152 @@ pub(crate) mod tests {
                     .is_some_and(|content| content.contains("cannot find module"))
         }));
         assert_eq!(state.final_text, "The build could not find the module.");
+    }
+
+    fn unselected_carrier_call(index: usize, path: &str) -> Value {
+        let args = json!({"name":"write_file","arguments":{"path":path,"content":"test"}});
+        json!({"id":format!("carrier-{index}"), "type":"function",
+            "function":{"name":"invoke_tool","arguments":args.to_string()}})
+    }
+
+    fn unselected_carrier_turn(index: usize, path: &str) -> ScriptedTurn {
+        server_tool_result(
+            vec![unselected_carrier_call(index, path)],
+            Vec::new(),
+            100,
+            20,
+            Some(50),
+        )
+    }
+
+    fn carrier_loop_fixture(turns: Vec<ScriptedTurn>) -> (AgenticLoopState, MockHost) {
+        let mut state = make_state();
+        state.max_turns = 20;
+        state.remaining_turns = 20;
+        state
+            .messages
+            .push(json!({"role":"user","content":"Write the file"}));
+        let mut host = MockHost::new(turns).with_valid_tools(&["invoke_tool"]);
+        host.deferred_schemas
+            .push(json!({"type":"function","function":{"name":"write_file",
+            "parameters":{"type":"object","properties":{}}}}));
+        (state, host)
+    }
+
+    #[tokio::test]
+    async fn unselected_carrier_rejections_stop_before_another_provider_round() {
+        let (mut state, mut host) = carrier_loop_fixture(
+            (0..6)
+                .map(|index| unselected_carrier_turn(index, "a"))
+                .chain(std::iter::once(text_result(
+                    "unexpected continuation",
+                    100,
+                    20,
+                    Some(50),
+                )))
+                .collect(),
+        );
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        let outcomes = state
+            .stall
+            .tool_call_records
+            .iter()
+            .map(|record| {
+                assert_eq!(
+                    record.effective_disposition(),
+                    astra_services::session_journal::ToolCallDisposition::Rejected
+                );
+                let result: Value =
+                    serde_json::from_str(record.result_full.as_deref().unwrap()).unwrap();
+                assert_eq!(result["executed"], false);
+                assert_eq!(result["error_kind"], "deferred_tool_activation_invalid");
+                result["retryable"].clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, [json!(true), json!(true), json!(false)]);
+        assert_eq!(
+            state.interruption.as_ref().unwrap().kind,
+            astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete
+        );
+        let interruption = state.interruption.as_ref().unwrap().public_projection();
+        assert_eq!(interruption.reason.as_deref(), Some("tool_not_selected"));
+        assert!(interruption.resume_restricted_tools.is_empty());
+        assert_ne!(state.final_text, "unexpected continuation");
+        astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
+    }
+
+    #[test]
+    fn unselected_carrier_counts_batches_across_handoff_without_storing_arguments() {
+        use crate::turn::agentic::tool_interception::bound_unselected_carrier_retries;
+        let (state, mut host) = carrier_loop_fixture(Vec::new());
+        let mut recovery = ErrorRecoveryState::default();
+        for (round, exhausted) in [(0, false), (1, false), (2, true)] {
+            let calls = [2 * round, 2 * round + 1]
+                .map(|index| unselected_carrier_call(index, "fixture-path"));
+            let admitted = host.admit_tool_calls(&calls, Some("tool_calls"));
+            let mut batch = host.canonicalize_deferred_tool_admission(&state, admitted);
+            assert_eq!(
+                bound_unselected_carrier_retries(&mut recovery, &mut batch),
+                exhausted
+            );
+            for call in batch.rejected {
+                let result: Value = serde_json::from_str(&call.result).unwrap();
+                assert_eq!(result["reason"], "target_not_selected");
+                assert_eq!(result["retryable"], !exhausted);
+            }
+            let checkpoint = serde_json::to_string(&recovery).unwrap();
+            assert!(!checkpoint.contains("fixture-path"));
+            recovery = serde_json::from_str(&checkpoint).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unselected_carrier_changed_arguments_allow_recovery() {
+        let (mut state, mut host) = carrier_loop_fixture(vec![
+            unselected_carrier_turn(0, "a"),
+            unselected_carrier_turn(1, "a"),
+            unselected_carrier_turn(2, "b"),
+            unselected_carrier_turn(3, "b"),
+            text_result("changed approach", 100, 20, Some(50)),
+        ]);
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        assert!(state.interruption.is_none());
+        assert_eq!(state.final_text, "changed approach");
+    }
+
+    #[tokio::test]
+    async fn unselected_carrier_mixed_round_resets_the_rejection_streak() {
+        let mut mixed = edge_tool_result(
+            vec![make_edge_tool("read_file", "file contents")],
+            100,
+            20,
+            Some(50),
+        );
+        mixed.accum.tool_calls.push(unselected_carrier_call(2, "a"));
+        let (mut state, mut host) = carrier_loop_fixture(vec![
+            unselected_carrier_turn(0, "a"),
+            unselected_carrier_turn(1, "a"),
+            mixed,
+            unselected_carrier_turn(3, "a"),
+            unselected_carrier_turn(4, "a"),
+            text_result("used the read result", 100, 20, Some(50)),
+        ]);
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        assert!(state.interruption.is_none());
+        assert_eq!(state.final_text, "used the read result");
+        assert!(
+            state
+                .stall
+                .tool_call_records
+                .iter()
+                .any(|record| record.name == "read_file" && record.was_executed() && record.ok)
+        );
     }
 
     #[tokio::test]

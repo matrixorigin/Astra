@@ -8,7 +8,8 @@ use serde_json::Value;
 use astra_turn_core::headless_tool_assembly::HeadlessPreResolvedToolResult;
 use astra_turn_core::sse_stream_host::EdgeToolExecResult;
 use astra_turn_core::tool::deferred_activation::{
-    CanonicalToolInvocation, DeferredToolActivation, RuntimeControlInvocationKind,
+    CanonicalToolInvocation, DeferredToolActivation, DeferredToolInvocationError,
+    RuntimeControlInvocationKind,
 };
 
 use super::super::agentic_loop::host::{
@@ -272,6 +273,84 @@ where
     )
 }
 
+const TARGET_NOT_SELECTED: &str = "target_not_selected";
+
+fn carrier_rejection(
+    invocation: CanonicalToolInvocation,
+    error: DeferredToolInvocationError,
+) -> RejectedToolCall {
+    let mut result = serde_json::json!({
+        "status": "rejected",
+        "error_kind": "deferred_tool_activation_invalid",
+        "retryable": true,
+        "executed": false,
+        "error": error.as_str(),
+    });
+    if error == DeferredToolInvocationError::NotActivated {
+        result["reason"] = Value::from(TARGET_NOT_SELECTED);
+    }
+    RejectedToolCall {
+        invocation,
+        result: result.to_string(),
+    }
+}
+
+/// Only an entire batch rejected for the same missing selection consumes
+/// one attempt. The arguments here were canonicalized by provider admission.
+/// Never infer this condition from an executor's output or error prose.
+fn unselected_carrier_batch(
+    admission: &ToolCallAdmission,
+) -> Option<(astra_turn_core::stall::StallSignature, Value)> {
+    use astra_turn_core::tool::deferred_activation::DEFERRED_TOOL_INVOCATION_CARRIER;
+    let first = admission.rejected.first()?;
+    if !admission.admitted.is_empty() || first.logical_name() != DEFERRED_TOOL_INVOCATION_CARRIER {
+        return None;
+    }
+    let result: Value = serde_json::from_str(&first.result).ok()?;
+    if result["reason"] != TARGET_NOT_SELECTED || result["executed"] != false {
+        return None;
+    }
+    let function = &first.invocation.physical_provider_call()["function"];
+    if !admission.rejected.iter().all(|call| {
+        call.result == first.result
+            && call.invocation.physical_provider_call()["function"] == *function
+    }) {
+        return None;
+    }
+    Some((
+        astra_turn_core::stall::StallSignature::new(
+            DEFERRED_TOOL_INVOCATION_CARRIER,
+            function["arguments"].as_str()?.as_bytes(),
+        ),
+        result,
+    ))
+}
+
+pub(crate) fn bound_unselected_carrier_retries(
+    recovery: &mut super::super::agentic_loop::host::ErrorRecoveryState,
+    admission: &mut ToolCallAdmission,
+) -> bool {
+    const MAX_UNSELECTED_ROUNDS: u32 = 3;
+    let Some((signature, mut result)) = unselected_carrier_batch(admission) else {
+        recovery.unselected_carrier = None;
+        return false;
+    };
+    let rounds = match &recovery.unselected_carrier {
+        Some((previous, count)) if previous == &signature => count.saturating_add(1),
+        _ => 1,
+    };
+    recovery.unselected_carrier = Some((signature, rounds));
+    if rounds < MAX_UNSELECTED_ROUNDS {
+        return false;
+    }
+    result["retryable"] = Value::Bool(false);
+    let terminal = result.to_string();
+    for rejected in &mut admission.rejected {
+        rejected.result.clone_from(&terminal);
+    }
+    true
+}
+
 /// Resolve the one carrier protocol against either explicit deferred
 /// selection evidence or a currently visible resident tool. Resident targets
 /// are still re-admitted by the ordinary logical-tool path; this only avoids
@@ -320,17 +399,7 @@ where
                 invocation.physical_provider_call(),
             ) {
                 Ok(resolved) => retained.push(resolved),
-                Err(error) => admission.rejected.push(RejectedToolCall {
-                    invocation,
-                    result: serde_json::json!({
-                        "status": "rejected",
-                        "error_kind": "deferred_tool_activation_invalid",
-                        "retryable": true,
-                        "executed": false,
-                        "error": error.as_str(),
-                    })
-                    .to_string(),
-                }),
+                Err(error) => admission.rejected.push(carrier_rejection(invocation, error)),
             }
             continue;
         }
@@ -354,17 +423,7 @@ where
                 .to_string(),
             }),
             Ok(None) => retained.push(invocation),
-            Err(error) => admission.rejected.push(RejectedToolCall {
-                invocation,
-                result: serde_json::json!({
-                    "status": "rejected",
-                    "error_kind": "deferred_tool_activation_invalid",
-                    "retryable": true,
-                    "executed": false,
-                    "error": error.as_str(),
-                })
-                .to_string(),
-            }),
+            Err(error) => admission.rejected.push(carrier_rejection(invocation, error)),
         }
     }
     admission.admitted = retained;

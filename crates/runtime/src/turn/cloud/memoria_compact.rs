@@ -1400,7 +1400,11 @@ mod tests {
         .await;
 
         assert!(result.boundary.is_some());
-        assert_eq!(result.messages.last(), msgs.last());
+        assert_eq!(result.messages[2], msgs[2]);
+        assert_eq!(
+            astra_turn_core::compression_types::duplicate_output_targets(&result.messages)[4],
+            Some(2)
+        );
         assert_eq!(result.retrieved_memory_entries.len(), 1);
         assert_eq!(
             result.retrieved_memory_entries[0].memory_id.as_deref(),
@@ -1655,10 +1659,10 @@ mod tests {
         let duplicate = result
             .messages
             .iter()
-            .position(|m| m["tool_call_id"] == "middle-2")
+            .position(|m| m["tool_call_id"] == "middle-3")
             .unwrap();
         let target = &result.messages[targets[duplicate].expect("retained duplicate must resolve")];
-        assert_eq!(target["tool_call_id"], "middle-3");
+        assert_eq!(target["tool_call_id"], "middle-2");
         assert_eq!(target["content"], body);
         assert!(
             result
@@ -1716,7 +1720,11 @@ mod tests {
             );
             assert_eq!(summary.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
             assert!(result.history_summary.is_none());
-            assert_eq!(result.messages.last(), history.last());
+            assert_eq!(result.messages[2], history[2]);
+            assert_eq!(
+                astra_turn_core::compression_types::duplicate_output_targets(&result.messages)[4],
+                changed.then_some(2)
+            );
         }
     }
 

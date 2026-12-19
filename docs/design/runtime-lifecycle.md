@@ -626,6 +626,17 @@ completion obligation. Old execution snapshots containing the retired renewal
 protocol are unsupported; no history migration or compatibility decoder is
 provided.
 
+Deferred-tool admission has a separate bound for a missing selection. If
+three consecutive tool rounds consist entirely of the same `invoke_tool`
+request rejected before execution with `reason=target_not_selected`, the
+last round records `retryable=false` for each call and ends the turn as
+`execution_incomplete` with reason `tool_not_selected`. The first two rounds
+allow the model to select the tool or change approach. The runtime counts
+a batch once, ignores provider retries, and resets the streak on a different
+request, another rejection cause or an admitted sibling. Same-execution
+handoff retains the count and argument digest. No tool restriction is
+inherited by a new turn.
+
 Repeated tool signatures establish a repeated request pattern, not unchanged
 results or lack of progress. Signature-only advice must preserve legitimate
 verification, pagination, evidence recovery and authorized waiting. It must
