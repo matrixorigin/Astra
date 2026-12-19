@@ -132,6 +132,10 @@ jobs:
           lint-workflows: ${{ env.RUN_CI_CONTRACTS }}
       - name: Test CI contracts
         run: |
+          # Both paths exercise the YAML-based draft and merge queue contracts.
+          python3 -m venv "$RUNNER_TEMP/ci-contracts"
+          source "$RUNNER_TEMP/ci-contracts/bin/activate"
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: -r scripts/ci/requirements.txt
           if [[ "$RUN_CI_CONTRACTS" == "true" ]]; then
             python3 -m unittest discover -s scripts/ci -p 'test_*.py'
           else

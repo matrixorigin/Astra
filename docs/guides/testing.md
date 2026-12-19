@@ -251,6 +251,32 @@ execution, real model/skill HTTP, and canonical SSE projection. They do not
 exercise inbound HTTP authentication or persistent Session creation/admission;
 those boundaries require the real database consumer journey below.
 
+## CI contract tests
+
+Every ready PR validates repository metadata, the capability reference, the PR
+template, draft and merge queue contracts, and release version consistency
+across Cargo, SDK, Web, citation and deployment files. Both test paths use
+the same pinned PyYAML dependency in an isolated environment. This includes
+documentation-only changes and edits to the Mergify configuration.
+
+Run the lightweight checks from the repository root in a fresh environment.
+
+```bash
+ci_venv="$(mktemp -d)/ci-contracts"
+python3 -m venv "$ci_venv"
+source "$ci_venv/bin/activate"
+python3 -m pip install --only-binary=:all: -r scripts/ci/requirements.txt
+PYTHONPATH=scripts/ci python3 -m unittest \
+  test_capability_reference test_pr_capability_assessment test_prepare_release_version test_draft_queue
+```
+
+Full discovery includes the lightweight checks. Run it in the same environment
+when changing workflows or CI scripts.
+
+```bash
+python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+```
+
 ## MOI consumer compatibility with a fresh Astra database
 
 `Test: MOI fresh-Astra compatibility` starts real MatrixOne and the real Astra
@@ -260,11 +286,6 @@ scope check explicitly excludes it. Rust, deployment and CI routing changes
 retain MOI coverage, as do pushes and unknown diffs. Other script changes run
 workflow lint and the CI script suite without starting MOI. The MOI job needs
 no repository secrets or external model service.
-
-Every ready PR validates repository metadata, the capability reference, the PR
-template, draft and merge queue contracts, and release version consistency
-across Cargo, SDK, Web, citation and deployment files. Lightweight PRs run these checks without the rest of
-the CI script suite. Full discovery already includes the same tests.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
 `normal_chat.rs` module share one baseline: Matrixflow `dev` commit
