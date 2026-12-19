@@ -2128,9 +2128,7 @@ pub struct StallTrackingState {
     /// is advisory only: long investigations retain full execution authority.
     /// One-shot per user turn so feedback cannot accumulate under load.
     pub work_evidence_advisory_emitted: bool,
-    /// Whether a parallel-batching advisory was emitted this loop. Set
-    /// when the model has produced a long streak of consecutive single-tool
-    /// rounds despite the soft prompt-layer nudge. One-shot per turn.
+    /// Whether this turn already offered the optional batching observation.
     pub parallel_batching_advisory_emitted: bool,
     /// Monotonic count of circuit-breaker introspection (self-check) prompts
     /// injected this turn. Used for post-turn telemetry so operators can see

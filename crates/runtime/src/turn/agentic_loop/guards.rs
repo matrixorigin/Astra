@@ -258,9 +258,7 @@ fn check_work_evidence_sufficiency(
     }
 }
 
-/// Surface batching evidence when the model has produced a long streak of
-/// single-tool rounds despite prompt-layer guidance. Catches the
-/// "exploratory churn" failure mode (sessions 6566d6a8, bbae8641, 6da9cf8f).
+/// At most one suggestion for sustained single-call rounds without an active wait.
 fn check_parallel_batching_advisory(
     state: &mut AgenticLoopState,
     cfg: &GuardConfig,
@@ -272,7 +270,7 @@ fn check_parallel_batching_advisory(
     }
     state.stall.parallel_batching_advisory_emitted = true;
     let streak = crate::prompts::trailing_single_tool_round_streak(&state.messages);
-    let msg = parallel_batching_advisory_message(streak, &state.message);
+    let msg = parallel_batching_advisory_message();
     tracing::warn!(
         target: "astra::loop_guard",
         tier = "parallel_batching_advisory",

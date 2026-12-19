@@ -958,11 +958,7 @@ fn resolve_threshold_with_cap(value: u32, default: u32, floor: u32, cap: u32) ->
     resolve_threshold(value, default, floor).min(cap)
 }
 
-/// Minimum admitted value for `parallel_batching_force_streak` (global and
-/// per-model). Mirrors `PARALLEL_BATCHING_NUDGE_THRESHOLD` (=6) in the
-/// runtime: the hard corrective MUST fire strictly later than the prompt
-/// nudge, so the floor is `nudge + 1 = 7`. Both `effective_*` and
-/// `apply_profile` use this constant — they MUST stay in lockstep.
+/// Minimum single-call streak before the optional batching advisory.
 pub const MIN_PARALLEL_BATCHING_FORCE_STREAK: u32 = 7;
 /// Default value for `parallel_batching_force_streak`.
 ///
@@ -1016,10 +1012,7 @@ fn model_profile_matches(pattern: &str, model_lower: &str) -> bool {
 /// - `max_tools_per_turn` floor 5 — prevents pathological starvation.
 /// - `max_consecutive_empty_name` floor 1 — 0 would abort on the very first
 ///   empty-name call.
-/// - `parallel_batching_force_streak` floor 5
-///   ([`MIN_PARALLEL_BATCHING_FORCE_STREAK`]) — must stay strictly above the
-///   prompt-layer nudge threshold so the soft→hard cascade is preserved even
-///   when a user configures a too-small per-model override.
+/// - `parallel_batching_force_streak` uses the same floor as the global policy.
 fn apply_profile(base: EffectiveToolPolicy, profile: &ModelPolicyProfile) -> EffectiveToolPolicy {
     EffectiveToolPolicy {
         max_identical_tool_calls: if profile.max_identical_tool_calls > 0 {
@@ -1798,8 +1791,6 @@ mod tests {
 
     #[test]
     fn parallel_batching_force_streak_default_and_floor() {
-        // 0 → relaxed default. The floor remains lower than the default, but
-        // still above the runtime prompt-side nudge threshold.
         let cfg = ToolPolicyConfig::default();
         assert_eq!(
             cfg.effective_parallel_batching_force_streak(),
@@ -1820,8 +1811,6 @@ mod tests {
             MAX_PARALLEL_BATCHING_FORCE_STREAK
         );
         // pathological override 1 floors to MIN_PARALLEL_BATCHING_FORCE_STREAK
-        // (strictly above PARALLEL_BATCHING_NUDGE_THRESHOLD=6 to preserve
-        // the soft→hard cascade).
         let cfg = ToolPolicyConfig {
             parallel_batching_force_streak: 1,
             ..Default::default()
@@ -1830,7 +1819,6 @@ mod tests {
             cfg.effective_parallel_batching_force_streak(),
             MIN_PARALLEL_BATCHING_FORCE_STREAK
         );
-        // any value at or below the runtime nudge threshold (6) is clamped up
         for low in 2..=6 {
             let cfg = ToolPolicyConfig {
                 parallel_batching_force_streak: low,
@@ -1839,7 +1827,7 @@ mod tests {
             assert_eq!(
                 cfg.effective_parallel_batching_force_streak(),
                 MIN_PARALLEL_BATCHING_FORCE_STREAK,
-                "force-streak override {low} must clamp above the nudge threshold"
+                "force-streak override {low} must respect the configured floor"
             );
         }
     }
@@ -1858,9 +1846,6 @@ mod tests {
             MIN_PARALLEL_BATCHING_FORCE_STREAK
         );
 
-        // Mid-range pathological overrides must also clamp — a profile that
-        // sets force at/below the nudge threshold would let the hard corrective
-        // fire on the same round the prompt-layer first nudges.
         for low in 2..=6 {
             let mut cfg = ToolPolicyConfig::default();
             cfg.model_profiles.push(ModelPolicyProfile {
@@ -1871,7 +1856,7 @@ mod tests {
             let policy = cfg.resolve_for_model(Some("deepseek-v4-flash"));
             assert_eq!(
                 policy.parallel_batching_force_streak, MIN_PARALLEL_BATCHING_FORCE_STREAK,
-                "per-profile force-streak override {low} must clamp above the nudge threshold"
+                "per-profile force-streak override {low} must respect the configured floor"
             );
         }
 
@@ -1888,9 +1873,6 @@ mod tests {
         );
     }
 
-    /// Cross-crate invariant: the per-profile floor MUST equal the global
-    /// floor, otherwise a user can configure one path below the nudge
-    /// threshold and silently invert the soft→hard cascade.
     #[test]
     fn global_and_profile_floors_for_parallel_batching_force_agree() {
         let global = ToolPolicyConfig {

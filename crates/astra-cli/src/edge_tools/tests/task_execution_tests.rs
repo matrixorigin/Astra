@@ -1524,6 +1524,10 @@ async fn interactive_wait_can_follow_new_activity_without_replaying_old_prompt()
     .await
     .expect("first prompt activity settles");
     assert!(!no_change.is_error, "{no_change:?}");
+    let idle: Value = serde_json::from_str(&no_change.output).unwrap();
+    assert_eq!(idle["output"], "");
+    assert_eq!(idle["output_revision"], revision);
+    assert_eq!(idle["terminal"], false);
     assert_eq!(
         no_change.tool_result_fields.as_ref().unwrap()["wait_result"],
         "timeout"
@@ -1682,6 +1686,24 @@ async fn live_output_keeps_both_streams_visible_after_a_noisy_stream() {
         let id = launch(&executor, command, true, 10.0).await;
         stdin_ready(&executor, &id).await;
         wait_for_live_bytes(&executor, &id, 12_000 * "warning\n".len() + "READY:".len()).await;
+        let preview = call(
+            &executor,
+            "task_output",
+            json!({
+                "task_id":id,"block":true,"wake_on_output":true,"timeout_ms":1000
+            }),
+        )
+        .await;
+        let tail = output_chunk(&preview);
+        assert!(
+            tail.contains("READY:") && tail.contains("warning"),
+            "{preview:?}"
+        );
+        assert!(
+            tail.len() <= 1200,
+            "interactive preview replayed {} bytes",
+            tail.len()
+        );
         let output = call(
             &executor,
             "task_output",
@@ -1690,6 +1712,10 @@ async fn live_output_keeps_both_streams_visible_after_a_noisy_stream() {
         .await;
         assert!(!output.is_error, "{output:?}");
         let chunk = output_chunk(&output);
+        assert!(
+            chunk.len() > 8192,
+            "explicit window was limited to a preview"
+        );
         assert!(chunk.contains("READY:"), "missing prompt after {command}");
         assert!(
             chunk.contains("warning"),
