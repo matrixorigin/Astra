@@ -597,6 +597,17 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .find(|schema| tool_schema_name(schema) == Some(name))
             .expect("schema")
     }
+    let grep = find(&resident, "grep");
+    for (lines, valid) in [(0, true), (10, true), (11, false), (-1, false)] {
+        let args = json!({"pattern":"needle","context_lines":lines});
+        assert_eq!(
+            astra_tools::schemas::validate_tool_arguments_against_schema("grep", &args, grep,)
+                .is_ok(),
+            valid,
+            "{args}"
+        );
+    }
+
     let bash = find(&resident, "bash");
     let bash_properties = bash["function"]["parameters"]["properties"]
         .as_object()

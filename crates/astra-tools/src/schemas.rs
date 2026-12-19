@@ -2453,6 +2453,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "case_sensitive": {"type": "boolean", "description": "Case-sensitive search."},
                         "fixed_strings": {"type": "boolean", "description": "Treat pattern as a literal string."},
                         "max_matches": {"type": "integer", "description": "Max matches per file"},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": crate::shell_ops::MAX_GREP_CONTEXT_LINES, "description": "Nearby lines before and after each match in content mode. Default 0."},
                         "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content, files_with_matches, or count."}
                     },
                     "required": ["pattern"]

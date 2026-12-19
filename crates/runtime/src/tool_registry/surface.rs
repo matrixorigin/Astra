@@ -462,7 +462,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         ),
         "read_file" => (
             &["path", "start_line", "end_line", "outline"][..],
-            "Read inclusive lines or declaration signatures (outline=true).",
+            "Inclusive lines. outline=true: signatures.",
         ),
         "list_dir" => (&["path", "depth"][..], "List."),
         "grep" => (
@@ -473,20 +473,18 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "case_sensitive",
                 "fixed_strings",
                 "max_matches",
+                "context_lines",
                 "output_mode",
             ][..],
-            "Search one file or directory by regex.",
+            "Regex in file/dir.",
         ),
         "glob" => (
             &["pattern", "path", "sort_by", "offset", "head_limit"][..],
-            "Match workspace files by glob.",
+            "File glob.",
         ),
         "write_file" => (&["path", "content", "delete"][..], "Write/delete."),
-        "skill" => (
-            &["skill_name", "task"][..],
-            "Run a listed skill for work this agent owns.",
-        ),
-        "tool_search" => (&["names"][..], "Load full schemas by exact listed name."),
+        "skill" => (&["skill_name", "task"][..], "Run a skill for work you own."),
+        "tool_search" => (&["names"][..], "Full schemas by exact name."),
         "notify" => (&["message", "notification_type"][..], "Notify."),
         "start_work" => (
             &["goal", "activation", "tasks"][..],

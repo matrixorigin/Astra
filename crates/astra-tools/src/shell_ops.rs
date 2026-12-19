@@ -24,6 +24,7 @@ use crate::{ToolResult, per_tool_output_limit, truncate_output};
 
 const GREP_TIMEOUT: Duration = Duration::from_secs(20);
 const GREP_MAX_RENDERED_LINE_CHARS: usize = 1_200;
+pub(crate) const MAX_GREP_CONTEXT_LINES: u64 = 10;
 
 pub fn background_task_tool_pseudo_call_error(command: &str) -> Option<String> {
     if !command.to_ascii_lowercase().contains("task_") {
@@ -2007,20 +2008,14 @@ async fn grep_at_authorized_path_with_rg(
         .get("word_match")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let context_lines = args
-        .get("context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize);
-    let before_context_lines = args
-        .get("before_context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize)
-        .or(context_lines);
-    let after_context_lines = args
-        .get("after_context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize)
-        .or(context_lines);
+    let context = |field: &str| {
+        args.get(field)
+            .and_then(Value::as_u64)
+            .map(|lines| lines.min(MAX_GREP_CONTEXT_LINES) as usize)
+    };
+    let context_lines = context("context_lines");
+    let before_context_lines = context("before_context_lines").or(context_lines);
+    let after_context_lines = context("after_context_lines").or(context_lines);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -6877,57 +6872,42 @@ printf 'probe.txt\0%s\n' '1:needle'
     }
 
     #[tokio::test]
-    async fn grep_before_and_after_context_lines_are_independent() {
+    async fn grep_context_lines_bound_neighboring_evidence_on_both_backends() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        std::fs::write(
-            dir.path().join("sample.txt"),
-            "zero\none\nneedle\ntwo\nthree\nfour\n",
-        )
-        .unwrap();
-
-        let result = grep(
-            &ctx,
-            &serde_json::json!({
-                "pattern": "needle",
-                "path": ".",
-                "before_context_lines": 1,
-                "after_context_lines": 2
-            }),
-        )
-        .await;
-
-        assert!(!result.is_error, "grep should succeed: {}", result.output);
-        assert!(
-            result.output.contains("sample.txt-2-one"),
-            "expected one line of leading context, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt:3:needle"),
-            "expected match line, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt-4-two"),
-            "expected first trailing context line, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt-5-three"),
-            "expected second trailing context line, got: {}",
-            result.output
-        );
-        assert!(
-            !result.output.contains("sample.txt-1-zero"),
-            "should not include extra leading context: {}",
-            result.output
-        );
-        assert!(
-            !result.output.contains("sample.txt-6-four"),
-            "should not include extra trailing context: {}",
-            result.output
-        );
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "zero\none\nneedle\ntwo\nthree\nfour\n").unwrap();
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for (mut args, visible) in [
+                (serde_json::json!({}), 3..=3),
+                (serde_json::json!({"context_lines":1}), 2..=4),
+                (
+                    serde_json::json!({"before_context_lines":1, "after_context_lines":2}),
+                    2..=5,
+                ),
+                (serde_json::json!({"context_lines":10}), 1..=6),
+            ] {
+                args["path"] = "sample.txt".into();
+                args["pattern"] = "needle".into();
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+                let text = &result.output;
+                assert!(
+                    !result.is_error && text.contains("sample.txt:3:needle"),
+                    "{text}"
+                );
+                for line in [1, 2, 4, 5, 6] {
+                    assert_eq!(
+                        text.contains(&format!("sample.txt-{line}-")),
+                        visible.contains(&line),
+                        "args={args}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

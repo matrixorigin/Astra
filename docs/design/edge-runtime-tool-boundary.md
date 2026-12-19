@@ -298,7 +298,9 @@ redaction and session-owned artifact handling remain in force.
 The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
-a narrow scope or inspect a smaller source. Content-mode grep keeps a bounded
+a narrow scope or inspect a smaller source. Content-mode grep accepts
+`context_lines` from 0 to 10 on each side of a match, defaulting to 0.
+It keeps a bounded
 window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
