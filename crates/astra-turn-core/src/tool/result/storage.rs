@@ -1271,9 +1271,15 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 /// taking the first bytes alone therefore turns a recoverable result into an
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
-fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
+pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
     let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
-        return truncate_preview(persisted, budget);
+        return if tool_name == "task_output" {
+            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                persisted, budget,
+            )
+        } else {
+            truncate_preview(persisted, budget)
+        };
     };
     // Keep observation controls ahead of the unbounded log, regardless of
     // the JSON map's key order. The artifact retains the original document.
@@ -1283,6 +1289,18 @@ fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
         // A delegated task title can itself be longer than the preview.
         // The ID identifies the task and the title remains in the artifact.
         object.remove("title");
+        // The terminal error often repeats the captured log. Keep its typed
+        // facts and a bounded explanation before allocating space to output.
+        if let Some(Value::String(error)) = object
+            .get_mut("execution")
+            .and_then(|execution| execution.get_mut("error"))
+            && error.chars().count() > budget / 5
+        {
+            *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                error,
+                budget / 5,
+            );
+        }
         let controls = Value::Object(object).to_string();
         let header = format!("{controls}\nOutput preview:\n");
         let remaining = budget.saturating_sub(header.chars().count());
@@ -1292,7 +1310,7 @@ fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
             &output,
             remaining.saturating_sub(64),
         );
-        return if sample.chars().count() <= remaining {
+        return if remaining > 0 && sample.chars().count() <= remaining {
             format!("{header}{sample}")
         } else {
             truncate_preview(&controls, budget)

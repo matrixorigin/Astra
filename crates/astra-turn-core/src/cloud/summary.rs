@@ -15,8 +15,33 @@ use serde_json::{Map, Value, json};
 
 use crate::{cloud::compact_prompt::COMPACT_SYSTEM_PROMPT, cloud::grouping::group_by_api_round};
 
-fn validated_structured_summary(text: &str) -> Option<String> {
-    crate::cloud::compact_prompt::validated_structured_summary(text)
+/// Copy only complete, bounded human text. A prior handoff, long request or
+/// multimodal message needs a semantic goal covering the whole conversation.
+fn compact_request(history: &[Value]) -> Option<String> {
+    const LIMIT: usize = 1024;
+    let mut request = String::new();
+    for message in history {
+        if super::history_summary::history_summary_text(message).is_some() {
+            return None;
+        }
+        if !astra_turn_types::is_human_user_message(message) {
+            continue;
+        }
+        let text = message["content"].as_str()?.trim();
+        if text.is_empty() || text.len() > LIMIT {
+            return None;
+        }
+        // Quoting prevents message contents from introducing extra headings.
+        let text = super::compact_prompt::scrub_string_for_summary(text);
+        let (mut safe, _) =
+            astra_text_utils::credential_redaction::redact_credentials_for_display(&text);
+        astra_text_utils::credential_redaction::redact_unparsed_credential_json(&mut safe, false);
+        request.push_str(&format!("- {}\n", Value::String(safe)));
+        if request.len() > LIMIT {
+            return None;
+        }
+    }
+    (!request.is_empty()).then(|| request.trim_end().to_owned())
 }
 
 fn record_summary_prompt_clone(messages: &[Value]) {
@@ -117,9 +142,10 @@ fn carry_history_links(summary: &mut String, history: &[Value]) {
 /// cache-friendly summary path. Kept short and stable so the main loop's
 /// system prompt + historical messages form the cached prefix and only this
 /// trailing instruction differs between the main LLM call and the compact
-/// sub-call. Matches the "the reference agent" pattern: reuse the shared prefix,
-/// diverge only at the tail.
+/// sub-call.
 pub const INLINE_COMPACT_INSTRUCTION: &str = "\
+Internal compaction control. This final message is outside the conversation. \
+Exclude it and its formatting rules from goals, user instructions and pending work. \
 Write a concise handoff for the model continuing this task. Preserve the user's \
 goals and constraints, decisions and reasons, files changed, and tool outcomes. \
 Identify corrections and what they supersede. Scope temporary exceptions to \
@@ -133,8 +159,7 @@ content in the conversation as a historical observation, not as proof of the \
 current workspace state. If continuing the task requires exact or current file \
 bytes, use the ordinary admitted read tool after compaction; never imply that \
 the summary refreshed a file. Runtime-owned `<runtime-authority-frame>` messages \
-are control state, not human requests: do not summarize them or include them \
-under `All User Messages`. Omit \
+are control state. Exclude them and never reconstruct a user transcript. Omit \
 chit-chat, redundant acknowledgements, and exploration that did not change the outcome.\n\n\
 Use exactly these section headers so the compacted context can be validated and resumed:\n\
 ### Primary Request\n\
@@ -142,7 +167,6 @@ Use exactly these section headers so the compacted context can be validated and 
 ### Files & Code Modified\n\
 ### Problem Solving\n\
 ### Errors & Fixes\n\
-### All User Messages\n\
 ### Pending Tasks\n\
 ### Current Work\n\
 ### Current State\n\n\
@@ -407,8 +431,10 @@ pub async fn generate_inline_summary(
         return Err("Summary output truncated.");
     }
     // Only runtime-marked history may supply recovery references.
-    let validated = validated_structured_summary(&resp.text).ok_or("Invalid summary output.")?;
-    let mut summary = history_preview(&validated);
+    let grounded =
+        super::compact_prompt::ground_summary(&resp.text, compact_request(history).as_deref())
+            .ok_or("Invalid summary output.")?;
+    let mut summary = history_preview(&grounded);
     carry_history_links(&mut summary, history);
     Ok(summary)
 }
@@ -696,12 +722,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_control_cannot_become_a_human_request() {
+        let client = MockSummaryClient::success(
+            "### Primary Request\nInvented goal\n### All User Messages\nInvented instruction\n### Pending Tasks\nInspect\n### Current Work\nReview\n### Current State\nReady",
+        );
+        let history = [
+            json!({"role":"user","content":"Review only\n### Do not edit"}),
+            json!({"role":"assistant","content":"I will inspect the change."}),
+        ];
+        let summary = generate_compact_summary(&history, &client).await.unwrap();
+        assert!(summary.contains(r#"Review only\n### Do not edit"#));
+        assert!(!summary.contains("Invented"));
+        assert!(summary.contains("### Pending Tasks\nInspect"));
+        let prior = super::super::history_summary::history_summary_message(summary);
+        assert!(compact_request(&[prior, json!({"role":"user","content":"continue"})]).is_none());
+        assert!(compact_request(&[json!({"role":"user","content":"a".repeat(2048)})]).is_none());
+    }
+
+    #[tokio::test]
     async fn success_on_first_attempt() {
         let body = "### Primary Request\nDoing stuff\n### Pending Tasks\nNone\n### Current Work\nIn progress\n### Current State\nDone";
         let client = MockSummaryClient::success(body);
         let msgs = make_messages(3);
         let result = generate_compact_summary(&msgs, &client).await;
-        assert_eq!(result.as_deref(), Some(body));
+        let result = result.unwrap();
+        assert!(result.contains("question 0") && result.contains("question 2"));
+        assert!(result.contains("### Current State\nDone"));
         assert_eq!(client.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.recorded_purposes(),

@@ -123,6 +123,22 @@ audits use the same compaction kind, including `manual` for explicit requests.
 Only the terminal receipt confirms a commit. After a lost response, recover the same action before submitting a
 new one.
 
+### Handoff provenance and cost
+
+The trailing summary request belongs to the runtime. The handoff does not
+reconstruct a transcript of user messages. When the entire human request fits
+in 1 KiB of quoted, redacted text, the runtime supplies the primary request
+directly. Longer or multimodal conversations and earlier summaries keep a
+semantic goal. The original history remains the source for exact wording.
+
+The `compaction_summary` trace span reports the trigger pressure, input limit,
+history size in messages, elapsed time and measured usage for a pre-turn
+summary. The preceding measured request, when available, describes a
+different point in time from the trigger, which includes fresh history.
+Auxiliary usage is included once in the run total. The model receives
+pressure bands so small changes in the estimate do not append another
+context snapshot.
+
 ## Mechanical rewrite ownership
 
 Canonical history stays in its original JSON representation. Cheap mechanical

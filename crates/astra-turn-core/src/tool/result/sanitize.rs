@@ -128,6 +128,16 @@ fn truncate_tool_result(tool_name: &str, content: &str, max_chars: usize) -> Str
         return content.to_string();
     }
 
+    // Project the task receipt before generic JSON compression can discard
+    // terminal state and wait controls. Use the same budget as recovery.
+    if tool_name == "task_output" {
+        return super::storage::model_preview(
+            tool_name,
+            content,
+            max_chars.min(super::storage::TOOL_RESULT_PREVIEW_CHARS),
+        );
+    }
+
     if tool_name == "introspect"
         && let Ok(report) = serde_json::from_str::<crate::introspect::IntrospectReport>(content)
         && report.tool == "introspect"
