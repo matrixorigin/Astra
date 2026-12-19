@@ -131,9 +131,9 @@ pub(crate) enum TurnEvent {
         /// Human-readable summary of auxiliary judgment/memory calls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auxiliary_summary: Option<String>,
-        /// Complete primary-input coverage across attempts, independent of output usage.
-        #[serde(default)]
-        input_usage_complete: bool,
+        /// Inclusive input across verified attempts, independent of output usage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        measured_input_tokens: Option<u64>,
         /// True when primary usage attribution was observed but not complete.
         #[serde(default)]
         usage_partial: bool,
@@ -356,7 +356,7 @@ mod tests {
             cache_creation_tokens: None,
             model_name: None,
             auxiliary_summary: None,
-            input_usage_complete: false,
+            measured_input_tokens: None,
             usage_partial: false,
             tools: 0,
             cumulative_tokens: None,

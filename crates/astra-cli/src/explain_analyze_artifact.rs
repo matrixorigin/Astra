@@ -800,6 +800,7 @@ pub(crate) fn persist_test_judgment_usage(session_id: &str) {
             operation_id: "request_judgment".into(),
             usage_status: astra_turn_types::ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
             usage: Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(123),
                 output_tokens: Some(7),

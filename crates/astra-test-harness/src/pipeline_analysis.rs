@@ -244,7 +244,7 @@ pub fn analyze_pipeline_health(
                 report.feedback_observations = report.feedback_observations.saturating_add(1);
                 if let (Some(eligible), Some(usage)) = (
                     frame.context.estimated_cache_eligible_tokens,
-                    frame.request_usage.as_ref(),
+                    frame.request_cache_read(),
                 ) && eligible > 0
                 {
                     report.stable_prefix_cache_observations =
@@ -262,7 +262,7 @@ pub fn analyze_pipeline_health(
                             .saturating_add(eligible);
                         report.stable_prefix_cache_read_tokens = report
                             .stable_prefix_cache_read_tokens
-                            .saturating_add(usage.cache_read.min(eligible));
+                            .saturating_add(usage.cache_read_tokens.min(eligible));
                     }
                 }
             }
@@ -327,12 +327,7 @@ pub fn analyze_pipeline_health(
         groups
             .into_iter()
             .flatten()
-            .filter_map(|usage| {
-                let input = usage
-                    .checked_total_input_tokens()
-                    .expect("qualified primary input");
-                (input > 0).then(|| usage.cache_read_tokens as f64 / input as f64)
-            })
+            .filter_map(astra_turn_types::PromptCacheRead::ratio)
             .collect::<Vec<_>>()
     });
     report.avg_cache_hit_ratio = report.cache_hit_ratios.as_ref().and_then(|ratios| {

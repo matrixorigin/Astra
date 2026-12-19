@@ -1221,6 +1221,7 @@ test-workspace: sweep test-mcp-fixture
 # local to the runtime suite; all fixtures run offline.
 .PHONY: test-agent-continuity
 test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(manual_compaction_captures_) | test(edge_profile_advisory_delivery_) | test(core_prompt_enforces_user_acceptance_) | \
+    test(provider_cache_prefix_survives_) | test(partial_openai_cache_usage_) | test(runtime_feedback_uses_final_measured_) | \
     test(finalize_run_events_debugger_pause_) | test(append_only_feedback_changes_) | \
     test(concurrent_batch_bounds_) | test(short_turn_admission_) | test(oversized_replay_) | \
     test(hundreds_of_descendants_) | test(durable_cancellation_scheduler_gives_) | \
@@ -1239,6 +1240,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(manual_compaction_captu
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
 test-agent-continuity: CONTINUITY_CLI_FILTER := test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
+    test(primary_input_coverage_is_) | test(complete_input_cache_rate_) | \
     test(task_output_) | test(output_search_) | test(read_file_missing_in_existing_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
     test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
     test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | \

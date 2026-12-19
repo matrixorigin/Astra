@@ -7001,6 +7001,7 @@ pub(crate) mod tests {
                 absolute_round_ceiling: None,
             },
             context: RuntimeContextFeedback {
+                partial_cache_read: None,
                 prompt_cache_identity: None,
                 model_context_window_tokens: Some(1_000_000),
                 effective_input_limit_tokens: Some(800_000),

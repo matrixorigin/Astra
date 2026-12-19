@@ -155,7 +155,7 @@ pub(crate) fn primary_execution_cache_groups(
     executions: &[&crate::runner::RunOutcome],
     rounds: bool,
     within_run: bool,
-) -> Option<Vec<Vec<astra_turn_types::NormalizedPromptCacheUsage>>> {
+) -> Option<Vec<Vec<astra_turn_types::PromptCacheRead>>> {
     primary_execution_groups(
         executions,
         rounds,
@@ -164,20 +164,11 @@ pub(crate) fn primary_execution_cache_groups(
             if rounds {
                 graph.primary_prompt_cache_request_groups()
             } else {
-                Some(vec![graph.primary_prompt_cache_usage()?])
+                Some(vec![graph.primary_prompt_cache_read()?])
             }
         },
         |total, usage| {
-            total.fresh_input_tokens = total
-                .fresh_input_tokens
-                .checked_add(usage.fresh_input_tokens)?;
-            total.cache_read_tokens = total
-                .cache_read_tokens
-                .checked_add(usage.cache_read_tokens)?;
-            total.cache_creation_tokens = total
-                .cache_creation_tokens
-                .checked_add(usage.cache_creation_tokens)?;
-            total.checked_total_input_tokens()?;
+            *total = total.checked_add(usage)?;
             Some(())
         },
     )

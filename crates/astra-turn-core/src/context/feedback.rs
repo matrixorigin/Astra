@@ -71,6 +71,10 @@ pub struct RuntimeContextFeedback {
     /// caches exactly this many tokens; provider usage remains authoritative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cache_eligible_tokens: Option<u64>,
+    /// Measured input and reads when the final physical request has no
+    /// complete usage record. Never a run total or an inferred pricing split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_cache_read: Option<astra_turn_types::PromptCacheRead>,
     /// Last physical request input over its effective limit. Fall back to
     /// the wire estimate only when provider input usage is unavailable.
     /// Values above 1.0 are meaningful pressure evidence, not invalid data.
@@ -363,6 +367,9 @@ impl RuntimeFeedbackFrame {
                 .prompt_cache_identity
                 .as_ref()
                 .is_none_or(astra_turn_types::PromptCacheIdentityV1::is_valid)
+            && self.context.partial_cache_read.is_none_or(|partial| {
+                self.request_usage.is_none() && partial.cache_read_tokens <= partial.input_tokens
+            })
             && self
                 .request_usage
                 .zip(self.run_usage)
@@ -378,10 +385,26 @@ impl RuntimeFeedbackFrame {
     }
 
     #[must_use]
+    pub fn request_cache_read(&self) -> Option<astra_turn_types::PromptCacheRead> {
+        match (self.request_usage, self.context.partial_cache_read) {
+            (Some(usage), None) => astra_turn_types::PromptCacheRead::new(
+                usage
+                    .prompt
+                    .checked_add(usage.cache_read)?
+                    .checked_add(usage.cache_creation)?,
+                usage.cache_read,
+            ),
+            (None, Some(partial)) => astra_turn_types::PromptCacheRead::new(
+                partial.input_tokens,
+                partial.cache_read_tokens,
+            ),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn cache_hit_ratio(&self) -> Option<f64> {
-        self.request_usage
-            .filter(|usage| usage.total_input() > 0)
-            .map(|usage| usage.cache_hit_ratio())
+        self.request_cache_read()?.ratio()
     }
 
     /// Compare provider-reported cache reads with the estimated stable prefix.
@@ -390,7 +413,7 @@ impl RuntimeFeedbackFrame {
     #[must_use]
     pub fn cache_read_vs_eligible_ratio(&self) -> Option<f64> {
         let eligible = self.context.estimated_cache_eligible_tokens?;
-        let cache_read = self.request_usage?.cache_read;
+        let cache_read = self.request_cache_read()?.cache_read_tokens;
         if eligible == 0 {
             return None;
         }
@@ -517,6 +540,7 @@ mod tests {
                 absolute_round_ceiling: None,
             },
             context: RuntimeContextFeedback {
+                partial_cache_read: None,
                 prompt_cache_identity: None,
                 model_context_window_tokens: None,
                 effective_input_limit_tokens: None,
@@ -533,7 +557,16 @@ mod tests {
         };
         frame.context.estimated_cache_eligible_tokens = Some(100);
         assert_eq!(frame.cache_hit_ratio(), None);
+        frame.context.partial_cache_read = astra_turn_types::PromptCacheRead::new(250, 80);
+        assert!(frame.is_valid());
+        assert_eq!(frame.cache_hit_ratio(), Some(0.32));
+        assert_eq!(frame.cache_read_vs_eligible_ratio(), Some(0.8));
         frame.request_usage = Some(TokenAccounting::default());
+        assert!(
+            !frame.is_valid(),
+            "the same request cannot have two sources of usage"
+        );
+        frame.context.partial_cache_read = None;
         assert_eq!(frame.cache_hit_ratio(), None);
         frame.request_usage = Some(TokenAccounting::from_fields(20, 0, 0, 5));
         assert_eq!(frame.cache_hit_ratio(), Some(0.0));

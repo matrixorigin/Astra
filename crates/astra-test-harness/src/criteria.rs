@@ -672,10 +672,9 @@ pub enum Criterion {
     /// after discarding a configurable number of cold-start observations,
     /// is at least `min`.
     ///
-    /// The denominator is all provider input:
-    /// `fresh + cache_read + cache_creation`. This prevents small requests
-    /// from dominating an average and prevents cache-write churn from being
-    /// mistaken for a healthy read hit rate. Only exact primary input from
+    /// Use the measured inclusive input or the complete sum of fresh, read
+    /// and creation tokens. A partial lane subtotal cannot establish this
+    /// denominator. Only exact primary input from
     /// complete canonical execution evidence qualifies; auxiliary usage is
     /// excluded. Unknown inputs or conflicting captures are unavailable.
     /// `warmup_turns` removes whole user turns, including retry executions.
@@ -1762,6 +1761,20 @@ pub(crate) fn primary_execution_cache_usage(
                 .cache_creation_tokens
                 .checked_add(usage.cache_creation_tokens)?;
             total.checked_total_input_tokens()?;
+            Some(())
+        },
+    )
+}
+
+pub(crate) fn primary_execution_cache_read(
+    executions: &[&RunOutcome],
+) -> Option<astra_turn_types::PromptCacheRead> {
+    primary_execution_evidence(
+        executions,
+        astra_turn_types::PromptCacheRead::default(),
+        |capture| capture.canonical_graph()?.primary_prompt_cache_read(),
+        |total, read| {
+            *total = total.checked_add(read)?;
             Some(())
         },
     )
@@ -5396,17 +5409,14 @@ fn evaluate_one_with_primary_cache(
             };
             let usage_count: usize = groups.iter().map(Vec::len).sum();
             let measured = groups.iter().flatten().skip(warmup);
-            let mut fresh = 0_u128;
+            let mut input = 0_u128;
             let mut read = 0_u128;
-            let mut creation = 0_u128;
             let mut observations = 0_usize;
             for usage in measured {
-                fresh += u128::from(usage.fresh_input_tokens);
+                input += u128::from(usage.input_tokens);
                 read += u128::from(usage.cache_read_tokens);
-                creation += u128::from(usage.cache_creation_tokens);
                 observations += 1;
             }
-            let input = fresh + read + creation;
             let count_label = if unit == "turn" { "turns" } else { "rounds" };
             if observations == 0 || input == 0 {
                 CriterionResult {
@@ -5431,7 +5441,7 @@ fn evaluate_one_with_primary_cache(
                     passed: ratio >= *min || (ratio - *min).abs() <= 1e-12,
                     detail: format!(
                         "provider_prompt_cache_read_ratio={:.2}% \
-                             (read={read}, fresh={fresh}, creation={creation}, {count_label}={observations}, \
+                             (read={read}, input={input}, {count_label}={observations}, \
                              warmup_{unit}={warmup}), expected >= {:.2}%",
                         ratio * 100.0,
                         min * 100.0
@@ -5726,9 +5736,9 @@ fn assess_cache_read_nonregression(
                 "cache-read nonregression evidence failed typed identity validation".into(),
             );
         }
-        if frame.context.prompt_cache_identity.is_none() || frame.request_usage.is_none() {
+        if frame.context.prompt_cache_identity.is_none() || frame.request_cache_read().is_none() {
             return Err(
-                "cache-read nonregression evidence requires prompt_cache_identity and request_usage"
+                "cache-read nonregression evidence requires prompt_cache_identity and measured request reads"
                     .into(),
             );
         }
@@ -5788,9 +5798,9 @@ fn assess_cache_read_nonregression(
                 continue;
             }
             let previous_cache_read = previous
-                .request_usage
-                .expect("validated request usage")
-                .cache_read;
+                .request_cache_read()
+                .expect("validated request cache read")
+                .cache_read_tokens;
             // The first observation after a cold boundary establishes a
             // cache-read count anchor but is not itself a scored pair.
             // Reads can include conversation history beyond the system/tool
@@ -5803,9 +5813,9 @@ fn assess_cache_read_nonregression(
                 continue;
             }
             let current_cache_read = current
-                .request_usage
-                .expect("validated request usage")
-                .cache_read;
+                .request_cache_read()
+                .expect("validated request cache read")
+                .cache_read_tokens;
             let ratio = if previous_cache_read == 0 {
                 0.0
             } else {
@@ -13365,6 +13375,46 @@ consumer_filters:
         let result = cache_ratio(&[&out], 0.98, 0, 0);
         assert!(!result.passed, "creation tokens are non-read input");
         assert!(result.detail.contains("97.82%"), "{}", result.detail);
+    }
+
+    #[test]
+    fn provider_prompt_cache_read_ratio_uses_inclusive_input_without_inventing_pricing() {
+        let measured = |total, read| {
+            let mut out = cache_request_outcome("r", "t", &[(500, 0, 500), (0, 0, 0)]);
+            for event in &mut out.explain_capture.as_mut().unwrap().events {
+                if event.round_index == Some(1)
+                    && let Some(usage) = &mut event.usage
+                {
+                    usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+                    usage.fresh_input_tokens = None;
+                    usage.cache_creation_tokens = None;
+                    usage.measured_input_tokens = total;
+                    usage.cache_read_tokens = read;
+                }
+            }
+            out
+        };
+        let out = measured(Some(9_000), Some(8_000));
+        assert_eq!(primary_execution_cache_usage(&[&out]), None);
+        let total = primary_execution_cache_read(&[&out]).unwrap();
+        assert_eq!(total.ratio(), Some(0.8));
+        assert!(cache_ratio(&[&out], 0.8, 0, 0).passed);
+        assert!(!cache_ratio(&[&out], 0.81, 0, 0).passed);
+        assert!(cache_ratio(&[&out], 0.88, 0, 1).passed);
+
+        let miss = measured(Some(9_000), Some(0));
+        assert_eq!(
+            primary_execution_cache_read(&[&miss]).unwrap().ratio(),
+            Some(0.0)
+        );
+        for missing in [
+            measured(None, Some(8_000)),
+            measured(Some(9_000), None),
+            measured(Some(7_999), Some(8_000)),
+        ] {
+            assert_eq!(primary_execution_cache_read(&[&missing]), None);
+            assert!(!cache_ratio(&[&missing], 0.0, 0, 1).passed);
+        }
     }
 
     #[test]

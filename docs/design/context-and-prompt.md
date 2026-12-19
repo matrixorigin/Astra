@@ -73,6 +73,13 @@ execution hint. Unconditional shell syntax limits come first, followed by a
 script route for loops and the existing external-write scope contract. This
 guidance changes neither tool admission nor sandbox permission enforcement.
 
+Runtime feedback uses the last physical request for input pressure, including
+a reported total with incomplete pricing lanes. An estimate is the fallback
+when measured input is unavailable. When that request also reports cache reads,
+`partial_cache_read` preserves both measurements without creating a complete
+usage record. A retry subtotal is valid for run accounting only. Cache break
+attribution that depends on write counts still requires the write evidence.
+
 ## Dynamic blocks
 
 OpenAI-compatible and Responses requests share at most one leading system

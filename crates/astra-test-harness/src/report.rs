@@ -704,10 +704,10 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
             (0_u128, 0_u128),
             |(read, input), run| {
                 let usage =
-                    crate::criteria::primary_execution_cache_usage(&physical_executions(run))?;
+                    crate::criteria::primary_execution_cache_read(&physical_executions(run))?;
                 Some((
                     read + u128::from(usage.cache_read_tokens),
-                    input + u128::from(usage.checked_total_input_tokens()?),
+                    input + u128::from(usage.input_tokens),
                 ))
             },
         )

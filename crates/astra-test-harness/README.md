@@ -98,14 +98,12 @@ mix primary usage with only some auxiliary operations. They do not certify full
 model cost. Do not add all auxiliary usage to those counters: already included
 operations would be counted twice. Cost comparisons require separate canonical
 primary and auxiliary evidence; missing token lanes remain unknown, not zero.
-The primary prompt-cache percentage uses the canonical Explain graph and only
-certifies complete, exact input buckets across closed execution scopes. Output
-coverage is independent. Missing input evidence, conflicts or transport gaps
-produce an unknown percentage while terminal-reported cache counts remain
-visible under their separate, non-authoritative accounting label. When every
-physical execution has a known provider cache-read lane, the summary also
-shows its observed read-token total without inventing an input percentage. No
-provider or model name is used to infer an unreported cache-write lane as zero.
+The primary prompt-cache percentage uses the canonical Explain graph. Every
+physical attempt in a closed scope must report cache reads and an inclusive
+input total, either directly or through a complete three-lane partition.
+An inclusive total never implies zero cache writes. Output coverage is
+independent. Unknown input, conflicts or transport gaps prevent a percentage.
+The report can still show an observed read count when every attempt supplies it.
 In particular, terminal `cache-write=0` does not prove an explicitly reported
 provider zero: those scalar counters no longer retain field presence. Retry
 and multi-step cases use individual attempt/step captures, never the mixed
@@ -116,8 +114,7 @@ migrated to this coverage check.
 `prompt_cache_tokens` uses canonical primary physical-attempt evidence, not
 mixed terminal counters. A read-only floor (`min_creation: 0`, no
 `max_creation`) accepts a provider-observed cache-read lane even when creation
-is unknown. Creation bounds and input-share ratios still require complete,
-exact buckets. Missing read evidence or overlapping captures cannot certify a
+is unknown. Creation bounds still require complete, exact buckets. Missing read evidence or overlapping captures cannot certify a
 read floor, including when an earlier retry has no usage evidence. Auxiliary
 judgments do not contribute.
 `provider_prompt_cache_read_ratio` uses exact primary-only input qualification

@@ -94,7 +94,7 @@ pub use completion_settlement::{
 };
 pub use context_identity::{
     ContextIdentityError, NormalizedPromptCacheUsage, PROMPT_CACHE_IDENTITY_CONTRACT_VERSION,
-    PromptCacheIdentityV1, PromptCacheInvalidationReason,
+    PromptCacheIdentityV1, PromptCacheInvalidationReason, PromptCacheRead,
 };
 pub use context_window::{
     ContextWindowUsage, ContextWindowUsageSource, ModelRequestTraceIdentity, RequestTokenUsage,

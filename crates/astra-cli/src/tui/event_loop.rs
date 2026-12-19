@@ -15172,7 +15172,7 @@ pub(crate) async fn run_tui_session(
                                             auxiliary_summary: turn_usage.and_then(
                                                 |usage| usage.usage_attribution.auxiliary_summary(),
                                             ),
-                                            input_usage_complete: primary_usage.input_complete,
+                                            measured_input_tokens: primary_usage.measured_input_tokens,
                                             usage_partial: turn_usage
                                                 .is_some_and(|_| {
                                                     primary_usage.observed && !primary_usage.complete

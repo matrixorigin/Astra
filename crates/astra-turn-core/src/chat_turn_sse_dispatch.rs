@@ -322,6 +322,9 @@ pub struct ChatTurnSseAccum {
     /// Inclusive input for the latest physical request, independent of
     /// whether every pricing lane and output token count was reported.
     pub current_request_input_tokens: Option<u64>,
+    /// Read lane of that same physical request. The public cache_read_tokens
+    /// counter can span retries and cannot be divided by the final input.
+    pub current_request_cache_read_tokens: Option<u64>,
     pub error_message: Option<String>,
     pub error_code: Option<String>,
     pub error_metadata: Option<Value>,
@@ -590,6 +593,8 @@ impl ChatTurnSseAccum {
             let [fresh, read, created, output] = fields.map(|field| usage.get(field)?.as_u64());
             astra_turn_types::RequestTokenUsage::try_new(fresh?, read?, created?, output?).ok()
         });
+        self.current_request_cache_read_tokens =
+            usage.and_then(|usage| usage.get(fields[1])?.as_u64());
         self.current_request_input_tokens = total
             .and_then(Value::as_u64)
             .filter(|tokens| i64::try_from(*tokens).is_ok());
@@ -625,6 +630,7 @@ impl ChatTurnSseAccum {
             || !(self.usage_is_run_total || same_request)
         {
             self.current_request_usage = None;
+            self.current_request_cache_read_tokens = None;
         }
         self.current_request_input_tokens = measured;
     }
@@ -2061,6 +2067,7 @@ fn apply_one_event(
                     )
                     .ok()
                 })();
+                accum.current_request_cache_read_tokens = validated.cached_input_tokens();
                 accum.current_request_input_tokens = event
                     .get("input_total_tokens")
                     .or_else(|| nested.and_then(|usage| usage.get("input_total_tokens")))
@@ -2239,6 +2246,7 @@ fn apply_one_event(
                 {
                     accum.current_request_usage = None;
                     accum.current_request_input_tokens = None;
+                    accum.current_request_cache_read_tokens = None;
                 }
             }
             accum.context_manifest_trace = manifest.cloned();
@@ -6949,6 +6957,7 @@ mod context_manifest_trace_sse_tests {
         let mut accum = ChatTurnSseAccum {
             run_id: Some("run-1".into()),
             current_request_input_tokens: Some(100),
+            current_request_cache_read_tokens: Some(90),
             current_request_usage: Some(
                 astra_turn_types::RequestTokenUsage::try_new(10, 90, 0, 2).unwrap(),
             ),
@@ -6980,6 +6989,7 @@ mod context_manifest_trace_sse_tests {
         }
         assert_eq!(accum.measured_request_input_tokens(), Some(100));
         assert_eq!(accum.current_request_usage, None);
+        assert_eq!(accum.current_request_cache_read_tokens, None);
     }
 
     #[test]

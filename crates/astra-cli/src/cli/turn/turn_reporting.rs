@@ -170,83 +170,22 @@ fn compact_completion_parts(
     parts
 }
 
-/// Compact, user-facing primary-model usage. Auxiliary calls and session
-/// lifetime totals belong to Explain Analyze; they must not be folded into
-/// this per-turn marker.
-pub(crate) fn format_primary_usage_summary(
-    tokens_in: Option<u64>,
-    tokens_out: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    cache_creation_tokens: Option<u64>,
-    observed: bool,
-    complete: bool,
-    input_complete: bool,
-) -> Option<String> {
-    let has_lane = tokens_in.is_some()
-        || tokens_out.is_some()
-        || cache_read_tokens.is_some()
-        || cache_creation_tokens.is_some();
-    if !observed && !has_lane {
-        return None;
-    }
-    if !has_lane {
-        return Some("main usage unavailable".to_string());
-    }
-
-    let total = tokens_in
-        .unwrap_or(0)
-        .saturating_add(tokens_out.unwrap_or(0))
-        .saturating_add(cache_read_tokens.unwrap_or(0))
-        .saturating_add(cache_creation_tokens.unwrap_or(0));
-    let mut summary = format!("{} tokens", format_usage_count(total, complete));
-    if let Some(cache) = format_cache_usage_summary(
-        tokens_in,
-        cache_read_tokens,
-        cache_creation_tokens,
-        input_complete,
-    ) {
-        summary.push_str(&format!(" · {cache}"));
-    }
-    Some(summary)
-}
-
-/// Shared CLI/TUI cache presentation.
-///
-/// Only a complete attribution can report a whole-turn cache rate. Partial
-/// counters remain useful as lower bounds, but their ratio is misleading.
+/// A complete inclusive input is enough to show cache reuse. Incomplete
+/// evidence stays a lower bound, even when the observed subtotal is nonzero.
 pub(crate) fn format_cache_usage_summary(
-    fresh: Option<u64>,
     cache_read: Option<u64>,
-    cache_creation: Option<u64>,
-    complete: bool,
+    measured_input: Option<u64>,
 ) -> Option<String> {
-    let cache_read = cache_read?;
-    if !complete && cache_read == 0 {
-        return None;
+    let read = cache_read?;
+    if let Some(input) = measured_input.filter(|&total| total >= read) {
+        return Some(
+            match (u128::from(read) * 100).checked_div(u128::from(input)) {
+                Some(percent) => format!("{percent}% cached"),
+                None => "0 cached".to_owned(),
+            },
+        );
     }
-    let Some(fresh) = fresh else {
-        return Some(format!(
-            "{} cached",
-            format_usage_count(cache_read, complete)
-        ));
-    };
-
-    let known_input = u128::from(fresh)
-        .saturating_add(u128::from(cache_read))
-        .saturating_add(u128::from(cache_creation.unwrap_or(0)));
-    if complete
-        && cache_creation.is_some()
-        && let Some(percent) = (u128::from(cache_read) * 100).checked_div(known_input)
-    {
-        return Some(format!("{percent}% cached"));
-    }
-    if complete && cache_creation.is_some() && known_input == 0 {
-        return Some("0 cached".to_string());
-    }
-    Some(format!(
-        "{} cached",
-        format_usage_count(cache_read, complete)
-    ))
+    (read > 0).then(|| format!("{} cached", format_usage_count(read, false)))
 }
 
 /// Partial sums are lower bounds. Truncate their compact decimal so rounding
@@ -280,7 +219,37 @@ pub(crate) struct PrimaryUsageProjection {
     pub output_tokens: Option<u64>,
     pub observed: bool,
     pub complete: bool,
-    pub input_complete: bool,
+    pub measured_input_tokens: Option<u64>,
+}
+
+impl PrimaryUsageProjection {
+    pub(crate) fn total_tokens(&self) -> Option<u64> {
+        let lanes = [
+            self.fresh_input_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+        ];
+        let input = self
+            .measured_input_tokens
+            .or_else(|| lanes.into_iter().flatten().reduce(u64::saturating_add));
+        match (input, self.output_tokens) {
+            (Some(input), Some(output)) => Some(input.saturating_add(output)),
+            _ => input.or(self.output_tokens),
+        }
+    }
+
+    pub(crate) fn summary(&self) -> Option<String> {
+        let Some(total) = self.total_tokens() else {
+            return self.observed.then(|| "main usage unavailable".to_string());
+        };
+        let mut summary = format!("{} tokens", format_usage_count(total, self.complete));
+        if let Some(cache) =
+            format_cache_usage_summary(self.cache_read_tokens, self.measured_input_tokens)
+        {
+            summary.push_str(&format!(" · {cache}"));
+        }
+        Some(summary)
+    }
 }
 
 pub(crate) fn project_primary_usage(
@@ -295,7 +264,7 @@ pub(crate) fn project_primary_usage(
         output_tokens: primary.and_then(|usage| usage.output_tokens),
         observed: attribution.has_observed_state() || raw_usage_observed,
         complete: primary.is_some() && attribution.primary_complete,
-        input_complete: primary.is_some() && attribution.primary_input_complete,
+        measured_input_tokens: primary.and(attribution.primary_input_tokens),
     }
 }
 
@@ -308,7 +277,7 @@ pub(crate) fn project_primary_usage(
 /// accounted usage carries the same normalized disjoint lanes the runtime
 /// bills, so it is used as a lower bound instead of dropping the segment.
 ///
-/// The fallback never invents completeness: `complete` and `input_complete`
+/// The fallback never invents completeness: `complete` and `measured_input_tokens`
 /// are derived from lane presence alone. An unknown write bucket therefore
 /// keeps the cache percentage off while the token count stays visible with
 /// `≥` and the cache read lane still renders as a measured count.
@@ -331,6 +300,10 @@ pub(crate) fn project_turn_usage(
     let cache_read_tokens = accounted.cached_input_tokens();
     let cache_creation_tokens = accounted.cache_creation_tokens();
     let output_tokens = accounted.output_tokens();
+    let measured_input_tokens = fresh_input_tokens
+        .zip(cache_read_tokens)
+        .zip(cache_creation_tokens)
+        .and_then(|((fresh, read), write)| fresh.checked_add(read)?.checked_add(write));
     PrimaryUsageProjection {
         fresh_input_tokens,
         cache_read_tokens,
@@ -341,13 +314,8 @@ pub(crate) fn project_turn_usage(
             || cache_creation_tokens.is_some()
             || output_tokens.is_some()
             || observed_elsewhere,
-        complete: fresh_input_tokens.is_some()
-            && cache_read_tokens.is_some()
-            && cache_creation_tokens.is_some()
-            && output_tokens.is_some(),
-        input_complete: fresh_input_tokens.is_some()
-            && cache_read_tokens.is_some()
-            && cache_creation_tokens.is_some(),
+        complete: measured_input_tokens.is_some() && output_tokens.is_some(),
+        measured_input_tokens,
     }
 }
 
@@ -359,16 +327,7 @@ fn primary_usage_summary(result: &StreamResult) -> Option<String> {
         || result.cache_creation_tokens > 0;
     let capture_observed =
         result.token_usage_coverage.attempts > 0 || result.token_usage_coverage.unavailable > 0;
-    let projection = project_primary_usage(attribution, raw_has_values || capture_observed);
-    format_primary_usage_summary(
-        projection.fresh_input_tokens,
-        projection.output_tokens,
-        projection.cache_read_tokens,
-        projection.cache_creation_tokens,
-        projection.observed,
-        projection.complete,
-        projection.input_complete,
-    )
+    project_primary_usage(attribution, raw_has_values || capture_observed).summary()
 }
 
 fn format_duration_ms(ms: u64) -> String {
@@ -590,7 +549,7 @@ mod tests {
                 output_tokens: Some(9),
             });
         result.usage_attribution.primary_complete = true;
-        result.usage_attribution.primary_input_complete = true;
+        result.usage_attribution.primary_input_tokens = Some(1000);
         result.usage_attribution.primary_model = Some("deepseek-flash".into());
 
         assert_eq!(
@@ -623,15 +582,16 @@ mod tests {
     #[test]
     fn observed_partial_usage_keeps_cache_count_without_rate() {
         assert_eq!(
-            super::format_primary_usage_summary(
-                Some(10_392),
-                Some(926),
-                Some(34_944),
-                Some(0),
-                true,
-                false,
-                false,
-            )
+            super::PrimaryUsageProjection {
+                fresh_input_tokens: Some(10_392),
+                output_tokens: Some(926),
+                cache_read_tokens: Some(34_944),
+                cache_creation_tokens: Some(0),
+                observed: true,
+                complete: false,
+                measured_input_tokens: None
+            }
+            .summary()
             .as_deref(),
             Some("≥46.2k tokens · ≥34.9k cached")
         );
@@ -659,15 +619,16 @@ mod tests {
     #[test]
     fn explicit_zero_cache_lane_renders_zero_percent() {
         assert_eq!(
-            super::format_primary_usage_summary(
-                Some(100),
-                Some(9),
-                Some(0),
-                Some(0),
-                true,
-                true,
-                true
-            )
+            super::PrimaryUsageProjection {
+                fresh_input_tokens: Some(100),
+                output_tokens: Some(9),
+                cache_read_tokens: Some(0),
+                cache_creation_tokens: Some(0),
+                observed: true,
+                complete: true,
+                measured_input_tokens: Some(100)
+            }
+            .summary()
             .as_deref(),
             Some("109 tokens · 0% cached")
         );
@@ -676,15 +637,16 @@ mod tests {
     #[test]
     fn complete_input_keeps_cache_rate_when_output_is_unknown() {
         assert_eq!(
-            super::format_primary_usage_summary(
-                Some(100),
-                None,
-                Some(900),
-                Some(0),
-                true,
-                false,
-                true
-            )
+            super::PrimaryUsageProjection {
+                fresh_input_tokens: Some(100),
+                output_tokens: None,
+                cache_read_tokens: Some(900),
+                cache_creation_tokens: Some(0),
+                observed: true,
+                complete: false,
+                measured_input_tokens: Some(1_000)
+            }
+            .summary()
             .as_deref(),
             Some("≥1.0k tokens · 90% cached")
         );
@@ -695,23 +657,17 @@ mod tests {
         assert_eq!(super::format_usage_count(19_999, false), "≥19.9k");
         assert_eq!(super::format_usage_count(1_999_999, false), "≥1.9M");
         assert_eq!(super::format_usage_count(19_999, true), "20.0k");
-        for (fresh, read, write, complete, expected) in [
-            (Some(100), None, None, false, None),
-            (Some(100), Some(0), None, false, None),
-            (None, Some(900), None, false, Some("≥900 cached")),
-            (Some(100), Some(900), Some(1000), false, Some("≥900 cached")),
-            (Some(100), Some(900), Some(1000), true, Some("45% cached")),
-            (Some(0), Some(0), Some(0), true, Some("0 cached")),
-            (
-                Some(u64::MAX),
-                Some(u64::MAX),
-                Some(0),
-                true,
-                Some("50% cached"),
-            ),
+        for (read, measured, expected) in [
+            (None, Some(100), None),
+            (Some(0), None, None),
+            (Some(900), None, Some("≥900 cached")),
+            (Some(900), Some(899), Some("≥900 cached")),
+            (Some(900), Some(2000), Some("45% cached")),
+            (Some(0), Some(0), Some("0 cached")),
+            (Some(u64::MAX / 2 + 1), Some(u64::MAX), Some("50% cached")),
         ] {
             assert_eq!(
-                super::format_cache_usage_summary(fresh, read, write, complete).as_deref(),
+                super::format_cache_usage_summary(read, measured).as_deref(),
                 expected
             );
         }
@@ -877,7 +833,7 @@ mod tests {
         assert_eq!(projection.output_tokens, Some(20));
         assert!(projection.observed);
         assert!(projection.complete);
-        assert!(projection.input_complete);
+        assert!(projection.measured_input_tokens.is_some());
     }
 
     #[test]
@@ -891,7 +847,7 @@ mod tests {
         assert!(projection.observed);
         // An unknown write bucket cannot prove the cache-rate denominator.
         assert!(!projection.complete);
-        assert!(!projection.input_complete);
+        assert_eq!(projection.measured_input_tokens, None);
         assert_eq!(projection.cache_read_tokens, Some(90_000));
     }
 
@@ -906,7 +862,7 @@ mod tests {
                 output_tokens: Some(5),
             }),
             primary_complete: true,
-            primary_input_complete: true,
+            primary_input_tokens: Some(1000),
             ..UsageAttribution::default()
         };
         let projection = project_turn_usage(
@@ -917,7 +873,7 @@ mod tests {
         assert_eq!(projection.fresh_input_tokens, Some(100));
         assert_eq!(projection.cache_read_tokens, Some(900));
         assert!(projection.complete);
-        assert!(projection.input_complete);
+        assert!(projection.measured_input_tokens.is_some());
     }
 
     #[test]

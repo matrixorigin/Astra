@@ -109,6 +109,7 @@ mod tests {
                 absolute_round_ceiling: None,
             },
             context: RuntimeContextFeedback {
+                partial_cache_read: None,
                 prompt_cache_identity: None,
                 model_context_window_tokens: None,
                 effective_input_limit_tokens: None,

@@ -132,6 +132,35 @@ pub enum PromptCacheInvalidationReason {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCacheRead {
+    /// Inclusive physical input. Distinct from a sum of incomplete pricing lanes.
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+}
+
+impl PromptCacheRead {
+    pub fn new(input_tokens: u64, cache_read_tokens: u64) -> Option<Self> {
+        (cache_read_tokens <= input_tokens).then_some(Self {
+            input_tokens,
+            cache_read_tokens,
+        })
+    }
+
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        Self::new(
+            self.input_tokens.checked_add(other.input_tokens)?,
+            self.cache_read_tokens
+                .checked_add(other.cache_read_tokens)?,
+        )
+    }
+
+    pub fn ratio(self) -> Option<f64> {
+        (self.input_tokens > 0 && self.cache_read_tokens <= self.input_tokens)
+            .then(|| self.cache_read_tokens as f64 / self.input_tokens as f64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedPromptCacheUsage {
     pub fresh_input_tokens: u64,
     pub cache_read_tokens: u64,

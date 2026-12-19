@@ -5972,6 +5972,12 @@ fn explain_analyze_token_usage(
     };
     let measured = |value: u64, observed: bool| observed.then_some(value);
     let usage = astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+        measured_input_tokens: presence.measured_input_tokens.filter(|_| {
+            !presence.input_invalid
+                && !(presence.fresh_input_tokens
+                    && presence.cache_read_tokens
+                    && presence.cache_creation_tokens)
+        }),
         basis,
         fresh_input_tokens: measured(usage.input.fresh_input_tokens, presence.fresh_input_tokens),
         cache_read_tokens: measured(usage.input.cache_read_tokens, presence.cache_read_tokens),
@@ -18703,6 +18709,10 @@ impl ServerAgenticLoopHost {
                     output_tokens: u.output_tokens,
                 }),
             current_request_input_tokens: result.usage_presence.measured_input_tokens,
+            current_request_cache_read_tokens: result
+                .usage
+                .get("cached_input_tokens")
+                .and_then(serde_json::Value::as_u64),
             finish_reason: result.lifecycle_finish_reason().map(str::to_string),
             session_id: None,
             run_id: None,
@@ -38648,7 +38658,13 @@ mod tests {
             usage_presence: presence,
             ..Default::default()
         };
-        let accum = ServerAgenticLoopHost::result_to_accum_with_usage(&result, None);
+        let aggregate = crate::turn::token_usage::TokenUsage {
+            cached_input_tokens: 180_000,
+            ..tokens
+        };
+        let accum = ServerAgenticLoopHost::result_to_accum_with_usage(&result, Some(aggregate));
+        assert_eq!(accum.cache_read_tokens, 180_000);
+        assert_eq!(accum.current_request_cache_read_tokens, Some(90_000));
         assert_eq!(accum.current_request_input_tokens, Some(100_000));
         assert_eq!(accum.measured_request_input_tokens(), Some(100_000));
         assert_eq!(accum.current_request_usage, None);
@@ -41016,11 +41032,13 @@ mod tests {
             crate::turn::token_usage::TokenUsagePresence {
                 fresh_input_tokens: true,
                 cache_read_tokens: true,
+                measured_input_tokens: Some(20),
                 output_tokens: true,
                 ..Default::default()
             },
         )
         .expect("reported lanes should be attached to the attempt");
+        assert_eq!(usage.measured_input_tokens, Some(20));
 
         assert_eq!(usage.fresh_input_tokens, Some(18));
         assert_eq!(usage.cache_read_tokens, Some(0));

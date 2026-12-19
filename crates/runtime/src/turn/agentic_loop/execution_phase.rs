@@ -4600,8 +4600,16 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     .or_else(|| {
                         (state.max_turn_input_tokens > 0).then_some(state.max_turn_input_tokens)
                     });
-                let token_pressure = request_usage
-                    .map(|usage| usage.total_input())
+                let measured_input = turn_result.accum.measured_request_input_tokens();
+                let partial_cache_read = match request_usage {
+                    None => measured_input
+                        .zip(turn_result.accum.current_request_cache_read_tokens)
+                        .and_then(|(input, read)| {
+                            astra_turn_types::PromptCacheRead::new(input, read)
+                        }),
+                    Some(_) => None,
+                };
+                let token_pressure = measured_input
                     .filter(|&tokens| tokens > 0)
                     .or(estimated_input_tokens)
                     .zip(effective_input_limit_tokens)
@@ -4633,6 +4641,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         effective_input_limit_tokens,
                         estimated_input_tokens,
                         estimated_cache_eligible_tokens,
+                        partial_cache_read,
                         token_pressure,
                         compaction_tier: state.compact_tier_applied,
                     },
@@ -18334,6 +18343,47 @@ mod tests {
                 .and_then(|turn| turn.as_u64()),
             Some(6)
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_feedback_uses_final_measured_input_for_partial_provider_usage() {
+        let mut state = make_state();
+        state.current_session_id = Some("session-1".into());
+        state.current_run_id = Some("run-1".into());
+        state.policy_model_name = Some("test-model".into());
+        state.max_turn_input_tokens = 100_000;
+        state.pipeline_session = Some(astra_turn_core::pipeline_session::PipelineSession::new(
+            Default::default(),
+        ));
+
+        let mut turn = text_result("Hello", 0, 12, None);
+        let accum = &mut turn.response.accum;
+        accum.cache_read_tokens = 120_000;
+        accum.current_request_usage = None;
+        accum.current_request_input_tokens = Some(80_000);
+        accum.current_request_cache_read_tokens = Some(60_000);
+
+        let mut host = MockHost::new(vec![turn]);
+        execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await
+        .unwrap();
+        let frame = state
+            .pipeline_session
+            .as_ref()
+            .unwrap()
+            .latest_runtime_feedback()
+            .unwrap();
+        assert_eq!(frame.context.token_pressure, Some(0.8));
+        assert_eq!(frame.cache_hit_ratio(), Some(0.75));
+        assert_eq!(frame.request_usage, None);
     }
 
     #[tokio::test]

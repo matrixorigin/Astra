@@ -888,6 +888,7 @@ mod tests {
                     operation_id: "request_judgment".into(),
                     usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
                     usage: Some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                         fresh_input_tokens: Some(count),
                         output_tokens: Some(0),
@@ -1087,6 +1088,7 @@ mod tests {
             420,
             ExplainAnalyzeOutcomeV1::Failed,
             Some(ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: ExplainAnalyzeUsageBasisV1::ProviderPartial,
                 fresh_input_tokens: Some(1_200),
                 cache_read_tokens: Some(240),

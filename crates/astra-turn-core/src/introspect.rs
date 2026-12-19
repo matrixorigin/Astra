@@ -1992,6 +1992,7 @@ pub(crate) fn test_runtime_feedback(
             absolute_round_ceiling: None,
         },
         context: crate::context_feedback::RuntimeContextFeedback {
+            partial_cache_read: None,
             prompt_cache_identity: None,
             model_context_window_tokens: Some(1_000_000),
             effective_input_limit_tokens: Some(800_000),
@@ -2197,6 +2198,7 @@ mod tests {
                         ExplainAnalyzeAuxiliaryUsageStatusV1::Unavailable
                     },
                     usage: (index == 0).then_some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderPartial,
                         fresh_input_tokens: Some(10),
                         cache_read_tokens: Some(20),
@@ -2330,6 +2332,7 @@ mod tests {
         let last = facts.attempts.last_mut().unwrap();
         last.usage_status = astra_turn_types::ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact;
         last.usage = Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
             fresh_input_tokens: Some(100),
             cache_read_tokens: Some(200),
