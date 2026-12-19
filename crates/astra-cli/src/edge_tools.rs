@@ -1177,7 +1177,7 @@ fn format_background_task_output(
     }
     if live_shell {
         result["note"] = json!(
-            "Current snapshot; earlier output may be outside this window and incomplete sensitive values may be withheld."
+            "Live snapshot may omit earlier or sensitive output. Use block=true to wait for completion."
         );
         if let Some(revision) = snapshot.output_revision {
             result["output_revision"] = json!(revision);

@@ -3108,11 +3108,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "task_output",
-                "description": "Observe one exact task_id. A snapshot returns JSON with status, terminal, output and available controls; a successful observation does not mean the task succeeded. Live shell output is a bounded latest snapshot; use offset/next_offset after it ends. Set block=true for a bounded wait; timeout leaves the task running. For failures, pattern searches captured output with bounded context. Input and stop requests are not terminal completion.",
+                "description": "Observe one exact task_id. A snapshot returns JSON with status, terminal, output and available controls; a successful observation does not mean the task succeeded. Live shell output is a bounded latest snapshot; use offset/next_offset after it ends. If waiting for completion, use block=true instead of repeated snapshots. Timeout leaves the task running. For failures, pattern searches captured output with bounded context. Input and stop requests are not terminal completion.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Observe a task. block=true requests a bounded wait; wake_on_output=true also wakes on shell activity. Live output is a bounded snapshot; timeout leaves the task running.",
+                    "x-astra-discovery-summary": "Use block=true to wait instead of polling. Add wake_on_output=true for shell activity. Live output is a bounded snapshot; timeout leaves the task running.",
                     "properties": {
                         "task_id": {
                             "type": "string",

@@ -546,7 +546,8 @@ fn safety_section() -> &'static str {
 /// Task planning and independent calls, without a fixed execution recipe.
 fn planning_section() -> &'static str {
     "\n## Plan, Batch, Execute\n\
-     Choose tools and read ranges to suit the task. You can request independent \
+     Act on the current request. A preference about future work does not start that work. \
+     Reuse current evidence and read only missing ranges. You can request independent \
      calls together when their effects can safely overlap; wait for results \
      that later calls depend on. Use known paths, commands and supplied instructions directly when sufficient. Discover unknown paths before reading. For code investigations, verify search hits against relevant definitions and callers. \
      Preserve sole evidence before an operation can change it. A checksum cannot restore it. \
@@ -685,9 +686,12 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - After spawn, do independent requested work, then observe or wait for child results. Use `agent(send_message, message_type=question)` only for an active mailbox; answer with the incoming `request_id`. Questions are async; wait if needed. Confirm stops only from tool/runtime outcomes, not guidance. Continue a completed provider collaborator with spawn+exact collaborator_id, never another identity. Ask once on typed model selection; never guess or present an unstarted child as failure. Final prose is not a coordination message; running is not failure.\n",
         );
     }
+    if tool_visible(tool_names, "grep") {
+        body.push_str("         - Prefer structured grep for text searches. It distinguishes no matches from errors without relying on installed shell commands.\n");
+    }
     if tool_visible(tool_names, "bash") {
         body.push_str(
-            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs (including provider CLIs) may use admitted CLI/User Runner Bash even with an empty provider directory. Prefer suitable adapters; preserve requested provider/model, sandbox, credentials, network and approvals.\n",
+            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs (including provider CLIs) may use admitted CLI/User Runner Bash even with an empty provider directory. Prefer suitable adapters; preserve requested provider/model, sandbox, credentials, network and approvals. Separate independent checks when each exit matters; a compound exit can hide partial failure.\n",
         );
     }
     body.push_str(&tool_precedence_section(tool_names));
@@ -1195,7 +1199,8 @@ mod tests {
     #[test]
     fn exploration_converges_on_evidence_without_fixed_call_caps() {
         let p = static_sections_for_test(None).planning_protocol.text;
-        assert!(p.contains("Choose tools and read ranges to suit the task"));
+        assert!(p.contains("A preference about future work does not start that work"));
+        assert!(p.contains("Reuse current evidence"));
         assert!(p.contains("disclose remaining gaps"));
         assert!(!p.contains("do one useful pass, then stop"));
         assert!(!p.contains("≤2 dir listings"));
@@ -1557,7 +1562,9 @@ mod tests {
         );
 
         let p_no_grep = tool_conditional_section(&["bash", "read_file", "tool_search"]);
+        assert!(p_nav.contains("Prefer structured grep"));
         for direct_grep_phrase in [
+            "Prefer structured grep",
             "→ grep",
             "grep for names/usages",
             "grep for names",

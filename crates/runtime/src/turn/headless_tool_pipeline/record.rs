@@ -935,24 +935,26 @@ fn model_tool_result_session_dir(
     }
 }
 
-// A handoff is not an exit. Even without an exit code the script may
-// warrant a caution, but the advisory must never assert execution success.
-fn shell_status_needs_caution(
+// One shell exit cannot establish which parts of a script took effect.
+fn shell_status_caution(
     args: &Value,
     fields: Option<&serde_json::Map<String, Value>>,
-) -> bool {
-    !astra_tools::execution_outcome::outcome_is_unknown(fields)
-        && !fields.is_some_and(|fields| {
-            fields.get("bash_detached").and_then(Value::as_bool) == Some(true)
-                || fields
-                    .get("exit_code")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|code| code != 0)
-        })
-        && args
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+    failed: bool,
+) -> Option<&'static str> {
+    if astra_tools::execution_outcome::outcome_is_unknown(fields)
+        || fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
+        || (failed && astra_tools::exit_semantics::observed_failure_code(fields).is_none())
+        || !astra_turn_core::evaluation::shell_status_may_mask_failure(
+            args.get("command")?.as_str()?,
+        )
+    {
+        return None;
+    }
+    Some(if failed {
+        "Earlier commands may have succeeded. Check their output and effects before retrying only the unresolved steps."
+    } else {
+        "This script can hide individual command failures. Check uncertain results without repeating successful changes."
+    })
 }
 
 fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
@@ -1346,11 +1348,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        if !is_err
-            && execution.name == "bash"
-            && shell_status_needs_caution(&execution.args, execution.tool_result_fields.as_ref())
+        if execution.name == "bash"
+            && let Some(caution) = shell_status_caution(
+                &execution.args,
+                execution.tool_result_fields.as_ref(),
+                is_err,
+            )
         {
-            runtime_advisories.push("This script can hide individual command failures. Check uncertain results without repeating successful changes.".into());
+            runtime_advisories.push(caution.into());
         }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
@@ -1952,24 +1957,39 @@ mod tests {
     use astra_services::session_journal::ToolCallDisposition;
 
     #[test]
-    fn shell_caution_skips_handoffs_and_unknown_or_failed_exits() {
-        let args = json!({"command":"false; echo done"});
-        assert!(shell_status_needs_caution(&args, None));
-        assert!(shell_status_needs_caution(
-            &args,
-            json!({"exit_code":0}).as_object()
-        ));
+    fn shell_caution_distinguishes_partial_failure_from_unknown_execution() {
+        let args = json!({"command":"printf evidence; grep absent input"});
+        assert!(shell_status_caution(&args, None, false).is_some());
+        let failed = json!({"exit_code":1});
+        assert!(
+            shell_status_caution(&args, failed.as_object(), true)
+                .unwrap()
+                .contains("Earlier commands")
+        );
+        assert!(
+            shell_status_caution(&json!({"command":"false"}), failed.as_object(), true).is_none()
+        );
         for fields in [
             json!({"bash_detached":true}),
             json!({"bash_detached":true,"exit_code":0}),
-            json!({"exit_code":1}),
-            json!({"exit_code":0,"execution_fact":"unknown"}),
+            json!({"exit_code":1,"execution_fact":"unknown"}),
         ] {
-            assert!(
-                !shell_status_needs_caution(&args, fields.as_object()),
-                "{fields}"
-            );
+            for failed in [true, false] {
+                assert_eq!(
+                    shell_status_caution(&args, fields.as_object(), failed),
+                    None,
+                    "{fields}"
+                );
+            }
         }
+        assert!(
+            shell_status_caution(
+                &args,
+                json!({"exit_code":1,"timed_out":true}).as_object(),
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]
