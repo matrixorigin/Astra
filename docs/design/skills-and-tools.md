@@ -209,6 +209,8 @@ the existing retention interval after the run's last update, so a long-running
 request does not lose its callback window immediately when its run ends.
 Local-only execution may have no durable dispatch to inspect.
 `agent.wait` admits a current-run input wait with an optional bounded timeout.
+A parent with no independent work can include the wait in the same batch as
+a launch or reply. A failed sibling returns control without parking the parent.
 The shared loop waits after sibling tools settle, releases execution capacity,
 and applies child results, semantic messages, or user guidance through its
 existing input boundary. It does not turn `get_result` into a wait or add a

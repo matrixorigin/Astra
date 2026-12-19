@@ -672,7 +672,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
         ));
         body.push_str(concat!(
-            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Quote exact literals separately from instructions. Use runtime model/status receipts, not child self-report. ",
+            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Isolate exact text on its own line, punctuation unchanged. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
             " Share brief verified command/flag limits with same-executor children, not review conclusions. Recheck after path or version changes.\n",
         ));
@@ -682,11 +682,11 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - After spawn, do independent requested work, then observe or wait for child results. Ask via `send_message` (message_type=question). Use `wait` if blocked. Reply with `message_type=answer` and the incoming `request_id`. A text message leaves the question open. Final prose is not a coordination message. Confirm stops from runtime outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection; never guess. Unstarted or running is not failure.\n",
+            "         - If blocked on a child, end the launch or reply batch with `agent(action=\"wait\")`. Otherwise do independent requested work. Ask via `send_message` (message_type=question). Reply with `message_type=answer` and the incoming `request_id`. Plain text leaves questions open. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
-        body.push_str("         - Prefer structured grep with context_lines to locate text in large files. Read matching ranges. No matches is not an error.\n");
+        body.push_str("         - Prefer structured grep(path, pattern, context_lines) within large files. Read relevant ranges. No matches is normal.\n");
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
@@ -1223,7 +1223,7 @@ mod tests {
             agent_with_discovery
                 .contains("Use the visible `agent` schema directly for its permitted actions")
         );
-        assert!(agent_surface.contains("then observe or wait for child results"));
+        assert!(agent_surface.contains("batch with `agent(action=\"wait\")`"));
         assert!(agent_surface.contains("do independent requested work"));
         assert!(
             agent_with_discovery
