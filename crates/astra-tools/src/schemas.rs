@@ -2294,7 +2294,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Yield task ID (0 now), not a process timeout."},
                         "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Pipe for task_input, not a PTY. Read via task_output."},
                         "workdir": {"type": "string", "minLength": 1, "description": "Existing execution directory for this call only; defaults to the selected workspace and does not change it. Local absolute paths may use existing sandbox grants; restrictive relative paths stay inside the workspace. Generic Server execution stays workspace-only. Directory selection never adds permission. Executors without pinned-directory support reject unsupported directories."},
-                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Omit for the command default or use 120 for two minutes. Only yield_time_ms uses milliseconds. A `timeout` inside the command does not extend Astra's outer timeout."},
+                    "timeout": {"type": "number", "description": "Outer execution timeout in seconds. Omit for command-specific defaults (up to 600s for tests and package commands). Yielding or waiting for output does not extend it. Only yield_time_ms uses milliseconds."},
                         "force": {"type": "boolean", "description": "Bypass the per-session identical-command cache."},
                         "source_artifacts": {
                             "type": "array",
@@ -6016,10 +6016,9 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| description.contains("checksum alone is not a backup"))
         );
-        assert_eq!(
+        assert!(
             bash.pointer("/function/parameters/properties/timeout/default")
-                .and_then(Value::as_f64),
-            Some(crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS)
+                .is_none()
         );
         assert_eq!(
             bash.pointer("/function/parameters/properties/workdir/type")
@@ -6040,8 +6039,8 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| {
                     description.contains("timeout in seconds")
-                        && description.contains("120 for two minutes")
-                        && description.contains("does not extend Astra's outer timeout")
+                        && description.contains("command-specific defaults")
+                        && description.contains("does not extend")
                 })
         );
         assert_eq!(

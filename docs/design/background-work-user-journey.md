@@ -106,6 +106,12 @@ terminal event. Independent observations may run concurrently. Input,
 cancellation and approval boundaries preserve ordering. Near a normal shell
 wait's deadline, the CLI attempts one bounded snapshot within the remaining
 time. A timeout can include recent output and leaves the task running.
+
+An execution timeout ends the command's budget. Omitting Bash `timeout`
+uses the same command-class default at admission and execution, subject to
+resource limits. An explicit timeout overrides that default. Yielding and
+waiting do not extend it. A confirmed command timeout is reported separately
+from uncertain process cleanup and partial capture.
 For interactive shells, `wake_on_output=true` also wakes the
 bounded wait for output. Pass the last live snapshot's `output_revision` as
 `after_output_revision` to wait for subsequent activity; without it, existing

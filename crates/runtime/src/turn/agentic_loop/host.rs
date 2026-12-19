@@ -88,7 +88,7 @@ static TRACE_CLOCK_ANCHOR: std::sync::LazyLock<(u64, Instant)> = std::sync::Lazy
     (wall_us, Instant::now())
 });
 
-pub(super) fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     let (wall_us, monotonic_anchor) = &*TRACE_CLOCK_ANCHOR;
     wall_us.saturating_add(monotonic_anchor.elapsed().as_micros() as u64)
 }

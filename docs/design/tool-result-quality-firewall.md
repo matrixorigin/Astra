@@ -47,6 +47,13 @@ command. Recover the evidence needed for a claim or describe the gap.
 Ordinary escaped JSON keys and complete redaction markers preserve surrounding
 source. Ambiguous sensitive fragments still withhold the unsafe suffix.
 
+For long `task_output` receipts, the task ID, terminal status, wait result
+and execution facts take precedence over log text in the first model view.
+The full sanitized receipt remains recoverable through its artifact.
+Last-resort request projection admits up to four blocking jobs. Saturation
+uses the existing wire-budget fallback immediately. Cancellation never
+releases a slot while its blocking worker is still publishing.
+
 ## Result envelope
 
 Tool results should be normalized into an envelope:

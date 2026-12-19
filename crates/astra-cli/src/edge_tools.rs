@@ -5010,6 +5010,14 @@ impl ToolExecutor {
                         if let Some(execution) =
                             context.get("execution").filter(|value| !value.is_null())
                         {
+                            if execution["error_kind"] == "tool_timeout" {
+                                result.insert(
+                                    "diagnosis".into(),
+                                    json!(
+                                        "The command timed out. Captured output may be incomplete."
+                                    ),
+                                );
+                            }
                             result.insert("execution".into(), execution.clone());
                         }
                         if unknown {

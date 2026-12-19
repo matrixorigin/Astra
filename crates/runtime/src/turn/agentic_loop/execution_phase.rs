@@ -3741,7 +3741,9 @@ fn refresh_context_pressure_advisory(state: &mut AgenticLoopState) {
         serde_json::json!({
             "schema": "runtime_policy_advisory.v1",
             "signal": "context_pressure_observed",
-            "evidence": {"token_pressure": pressure, "urgency": urgency},
+            // Keep exact samples in telemetry. Varying a float at every
+            // observation would append the entire context snapshot again.
+            "evidence": {"urgency": urgency},
             "authority": "advisory_evidence_only",
         }),
     );
@@ -18261,8 +18263,8 @@ mod tests {
                 let entry = delivered[0];
                 assert_eq!(entry.payload["evidence"]["urgency"], urgency);
                 assert_eq!(
-                    entry.payload["evidence"]["token_pressure"],
-                    tokens as f64 / 100_000.0
+                    entry.payload["evidence"],
+                    serde_json::json!({"urgency":urgency})
                 );
                 assert_eq!(entry.payload["authority"], "advisory_evidence_only");
                 let edge = super::super::host::volatile_injection_edge_profile(entry);
@@ -18307,7 +18309,11 @@ mod tests {
             .expect("policy must reach provider")
             .payload;
         assert_eq!(payload["entries"][0]["signal"], "round_activity");
-        assert_eq!(payload["entries"][0]["stage"], "converge");
+        assert_eq!(
+            payload["entries"][0]["recommendation"],
+            "review_task_progress"
+        );
+        assert!(payload["entries"][0].get("stage").is_none());
         assert!(payload["entries"][0].get("instruction").is_none());
     }
 

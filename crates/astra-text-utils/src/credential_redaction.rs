@@ -959,6 +959,11 @@ fn has_ambiguous_json_keys(input: &str) -> bool {
 /// Redact credential fields in unparsed provider text. A number at the end of
 /// a truncated fragment is not a complete value, even if JSON accepts it.
 pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool) -> usize {
+    static LITERAL_LIST: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"\A\[(?:[ \t,]|\r?\n(?: *[0-9]+\t)?|"[a-zA-Z0-9_.-]*")*\];[ \t]*(?:\r?\n|\z)"#)
+            .expect("literal list boundary")
+    });
+
     if unparsed_credential_json(text).is_none() {
         return 0;
     }
@@ -1009,6 +1014,20 @@ pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool)
                 cursor = end;
                 continue;
             }
+        }
+        // Numbered source and trailing commas can invalidate an otherwise
+        // delimited array. Withhold the entire literal, but resume scanning
+        // after an unambiguous statement boundary. Never guess at nested,
+        // escaped, or incomplete values.
+        if key.is_some()
+            && text[offset..].starts_with('[')
+            && text[..offset].trim_end().ends_with('=')
+            && let Some(list) = LITERAL_LIST.find(&text[offset..])
+        {
+            rendered.push_str("[REDACTED:SECRET_ASSIGNMENT]\n");
+            cursor = offset + list.end();
+            count += 1;
+            continue;
         }
         rendered.push_str(
             "[REDACTED:UNPARSED_JSON] [remaining output withheld: unparsed sensitive content]",
@@ -3362,6 +3381,27 @@ mod tests {
         assert!(full.contains("123"));
         assert!(redact_unparsed_credential_json(&mut fragment, true) > 0);
         assert!(!fragment.contains("123"));
+    }
+
+    #[test]
+    fn numbered_source_bounds_a_complete_literal_list_without_disclosing_its_values() {
+        let mut source =
+            "19\tlet credential_names = [\n20\t    \"alpha\", \"beta\",\n21\t];\n22\tinspect();"
+                .to_owned();
+        redact_unparsed_credential_json(&mut source, false);
+        assert!(source.ends_with("22\tinspect();"), "{source}");
+        assert!(!source.contains("alpha"));
+        assert_eq!(redact_unparsed_credential_json(&mut source, false), 0);
+
+        for fragment in [
+            "password = [\n2\t\"private-value\",\n3\t];\n4\tinspect();",
+            "credential_names = [\n2\t\"private-value\"]suffix",
+            "credential_names = [\n2\t\"private-value\",\n3\t[other]];",
+        ] {
+            let mut text = fragment.to_owned();
+            redact_unparsed_credential_json(&mut text, false);
+            assert!(!text.contains("private-value"), "{text}");
+        }
     }
 
     #[test]

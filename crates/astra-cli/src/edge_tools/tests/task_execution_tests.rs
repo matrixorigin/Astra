@@ -2826,6 +2826,15 @@ async fn task_execution_release_keeps_one_task_and_original_deadline() {
     );
     assert_eq!(outcome.tool_result_fields.as_ref().unwrap()["task_id"], id);
     assert!(outcome.output.contains("same-pid:"), "{outcome:?}");
+    let observation = call(&executor, "task_output", json!({"task_id":id})).await;
+    let snapshot: Value = serde_json::from_str(&observation.output).unwrap();
+    assert_eq!(snapshot["execution"]["error_kind"], "tool_timeout");
+    assert!(
+        snapshot["diagnosis"]
+            .as_str()
+            .unwrap()
+            .contains("timed out")
+    );
     assert!(
         outcome
             .tool_result_fields

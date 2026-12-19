@@ -5,8 +5,33 @@ use crate::turn::wire_assembly::ArtifactRecoveryRoute;
 use astra_services::SessionArtifactStore;
 use astra_turn_core::{compression_types, tool_result_storage as storage};
 
-// Bound queued as well as running fsync work across all sessions.
+// Never queue whole histories behind blocking storage work.
 static PROJECTION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// An unavailable projection leaves the existing wire-budget fallback in
+/// charge. A cancelled caller cannot release a slot during immutable publish.
+async fn bounded_projection<T: Send + 'static>(
+    slots: &'static tokio::sync::Semaphore,
+    project: impl FnOnce(&CancellationToken) -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let Ok(permit) = slots.try_acquire() else {
+        tracing::debug!("tool-result projection saturated, retaining the existing budget fallback");
+        return None;
+    };
+    let stop = CancellationToken::new();
+    let _cancel_on_drop = stop.clone().drop_guard();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if stop.is_cancelled() {
+            None
+        } else {
+            project(&stop)
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 impl ServerAgenticLoopHost {
     /// Last resort for the disposable request only. Neither canonical history nor
@@ -38,26 +63,13 @@ impl ServerAgenticLoopHost {
             return Ok(None);
         };
         let cancel = request_llm_cancel(&state.cancellation);
-        let stop = CancellationToken::new();
-        let _stop_on_drop = stop.clone().drop_guard();
-        let project = async {
-            let permit = PROJECTION_SLOTS.acquire().await.ok()?;
-            let run = run.to_owned();
-            tokio::task::spawn_blocking(move || {
-                // A detached blocking task must keep its permit until the
-                // current immutable publish finishes, even after cancellation.
-                let _permit = permit;
-                if stop.is_cancelled()
-                    || astra_turn_types::validate_canonical_tool_pairing(&history).is_err()
-                {
-                    return None;
-                }
-                project_results(&mut history, &dir, &run, model_limit, &stop).then_some(history)
-            })
-            .await
-            .ok()
-            .flatten()
-        };
+        let run = run.to_owned();
+        let project = bounded_projection(&PROJECTION_SLOTS, move |stop| {
+            if astra_turn_types::validate_canonical_tool_pairing(&history).is_err() {
+                return None;
+            }
+            project_results(&mut history, &dir, &run, model_limit, stop).then_some(history)
+        });
         tokio::select! {
             biased;
             _ = crate::turn::llm::client::wait_llm_cancel(cancel) => {}
@@ -135,4 +147,36 @@ fn project_results(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saturated_projection_does_not_queue_and_cancellation_keeps_the_slot() {
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let task = tokio::spawn(bounded_projection(&SLOT, move |stop| {
+            started.send(stop.clone()).unwrap();
+            let _ = wait.recv();
+            Some(())
+        }));
+        let stop = ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(stop.is_cancelled());
+        assert_eq!(SLOT.available_permits(), 0);
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            bounded_projection(&SLOT, |_| Some(1)),
+        )
+        .await
+        .unwrap();
+        assert!(rejected.is_none());
+        release.send(()).unwrap();
+        drop(SLOT.acquire().await.unwrap());
+        assert_eq!(bounded_projection(&SLOT, |_| Some(2)).await, Some(2));
+    }
 }

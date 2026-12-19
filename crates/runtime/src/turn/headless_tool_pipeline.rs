@@ -5450,6 +5450,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_output_terminal_controls_survive_edge_recording_and_persistence() {
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = PipelineHarness::new();
+        let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+        let args = json!({"task_id":"build"});
+        harness.valid_tool_names.insert("task_output".into());
+        harness.tool_calls[0]["function"] =
+            json!({"name":"task_output","arguments":args.to_string()});
+        harness.edge_tool_round[0].tool = "task_output".into();
+        harness.edge_tool_round[0].args = args;
+        harness.edge_tool_round[0].output = json!({
+            "task_id":"build", "status":"failed", "terminal":true, "wait_result":"terminal",
+            "ok":true, "kind":"shell", "controls":{"wait":true}, "cleanup_notice":"unconfirmed",
+            "execution":{"error_kind":"tool_timeout", "exit_code":137, "error":"x".repeat(12000)},
+            "execution_notice":"unknown", "output":"HEAD".to_owned() + &"x".repeat(9000) + "TAIL",
+            "output_ref":"task: build", "output_complete":false, "note":"bounded", "total_lines":150
+        })
+        .to_string();
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+        assert!(pipeline.run_slot_with_control(0).await);
+        assert!(pipeline.ctx.tool_call_records[0].result_artifact.is_some());
+        let message = pipeline.ctx.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        for field in [
+            r#""status":"failed""#,
+            r#""terminal":true"#,
+            r#""wait_result":"terminal""#,
+            r#""task_id":"build""#,
+            "tool_timeout",
+            r#""exit_code":137"#,
+            "HEAD",
+            "TAIL",
+        ] {
+            assert!(message.contains(field), "missing {field}");
+        }
+        assert!(
+            message.chars().count() <= astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS
+        );
+    }
+
+    #[tokio::test]
     async fn artifact_conflict_preserves_successful_writer_evidence() {
         use astra_services::SessionArtifactStore;
         use astra_turn_core::tool_result_storage;
