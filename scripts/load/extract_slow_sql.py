@@ -21,6 +21,21 @@ POOL_WAIT_PATTERNS = (
 )
 
 
+def sql_shape(summary: str) -> str:
+    first = summary.strip().split(" ", 1)[0].upper()
+    if first in {"SELECT", "INSERT", "UPDATE", "DELETE", "COMMIT", "BEGIN", "ROLLBACK"}:
+        return first
+    return "OTHER"
+
+
+def summarize_sql_shapes(slow_sql_by_summary: dict[str, int]) -> dict[str, int]:
+    shapes: dict[str, int] = {}
+    for summary, count in slow_sql_by_summary.items():
+        shape = sql_shape(summary)
+        shapes[shape] = shapes.get(shape, 0) + count
+    return dict(sorted(shapes.items()))
+
+
 @dataclass(frozen=True)
 class SlowSqlRow:
     timestamp: str
@@ -65,6 +80,10 @@ class SlowSqlReport:
             "skipped_lines": self.skipped_lines,
             "slow_sql_count": len(self.slow_sql_rows),
             "pool_wait_count": len(self.pool_wait_rows),
+            # Keep the full window's gate evidence independent of the display limit.
+            "distinct_slow_sql_summaries": len(slow_counts),
+            "sql_shape_counts": summarize_sql_shapes(slow_counts),
+            "max_elapsed_secs": max((row.elapsed_secs for row in self.slow_sql_rows), default=0.0),
             "slow_sql_by_summary": dict(slow_counts.most_common(top)),
             "pool_wait_by_kind": dict(pool_counts.most_common()),
             "top_slow_sql": [
@@ -281,7 +300,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start", help="inclusive UTC timestamp, e.g. 2026-07-03T05:53:39.971Z")
     parser.add_argument("--end", help="inclusive UTC timestamp, e.g. 2026-07-03T05:54:43.081Z")
     parser.add_argument("--min-elapsed-secs", type=float, default=0.0)
-    parser.add_argument("--top", type=int, default=30)
+    parser.add_argument(
+        "--top", type=int, default=30,
+        help="limit displayed summaries and statements (default: 30), keeping full-window DB statistics",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser
 
