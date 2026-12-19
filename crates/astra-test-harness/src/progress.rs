@@ -13,7 +13,7 @@ use std::sync::{
 };
 use tokio::sync::broadcast;
 
-pub const SCHEMA: &str = "astra.harness_progress.v8";
+pub const SCHEMA: &str = "astra.harness_progress.v9";
 pub const MAX_RECORD_BYTES: usize = 262_144;
 
 // Closed projections only: even machine-looking upstream tags can contain
@@ -604,11 +604,14 @@ mod tests {
             ..RunOutcome::new("model")
         };
         let diagnostic = execution_diagnostic(&outcome, None);
-        assert_eq!(diagnostic["final_state"], "failed");
-        assert_eq!(diagnostic["error_kind"], "contract_violation");
-        assert_eq!(diagnostic["error_code"], "canonical_persistence_failed");
-        assert!(diagnostic["stream"].is_null());
-        assert!(diagnostic["journal"].is_null());
+        // The CI reader checks the same fixture against its closed allowlist.
+        let expected: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/progress_diagnostic.json"))
+                .unwrap();
+        assert_eq!(
+            json!({"schema": SCHEMA, "execution_diagnostic": diagnostic}),
+            expected
+        );
         assert!(!diagnostic.to_string().contains("private-sentinel"));
         for kind in ["timeout", "stream_transport", "executor_dropped"] {
             let timeout = RunOutcome {

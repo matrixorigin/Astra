@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-SCHEMA = "astra.harness_progress.v8"
+SCHEMA = "astra.harness_progress.v9"
 MAX_RECORD = 262_144
 MAX_FILE = 32 * 1024 * 1024
 STATUSES = ("passed", "failed", "cancelled", "unavailable")
@@ -111,7 +111,7 @@ def safe_loop_boundaries(value):
 def safe_execution_diagnostic(value):
     if (not isinstance(value, dict) or set(value) != {
         "final_state", "interruption_kind", "error_kind", "error_code",
-        "server_admission_not_dispatched", "stream", "journal"}):
+        "observed_provider_errors", "server_admission_not_dispatched", "stream", "journal"}):
         raise ValueError("invalid execution diagnostic")
     for key, allowed in (("final_state", {"completed", "failed", "interrupted", "other"}),
                          ("interruption_kind", INTERRUPTION_KINDS),
@@ -119,6 +119,11 @@ def safe_execution_diagnostic(value):
         tag = value[key]
         if tag is not None and (not isinstance(tag, str) or tag not in allowed):
             raise ValueError("invalid execution tag")
+    errors = value["observed_provider_errors"]
+    if (not isinstance(errors, list) or len(errors) > len(ERROR_KINDS)
+            or any(not isinstance(tag, str) or tag not in ERROR_KINDS for tag in errors)
+            or errors != sorted(set(errors))):
+        raise ValueError("invalid observed provider errors")
     if type(value["server_admission_not_dispatched"]) is not bool:
         raise ValueError("invalid admission diagnostic")
     for key, allowed, fields in (

@@ -443,7 +443,7 @@ loss or file-write failure cancels via the existing runner and fails closed.
 Selected custom source revisions must support this option and the repository
 helper; unsupported sources fail explicitly, without an old-log fallback.
 
-Progress uses `astra.harness_progress.v8`. Unavailable judges report the canonical
+Progress uses `astra.harness_progress.v9`. Unavailable judges report the canonical
 error kind and a fixed failure stage; unknown causes remain `unknown`. Required
 quorum failures retain the first typed cause and still fail closed. Raw errors
 and individual vote diagnostics remain private. Argument failures include bounded
@@ -1171,8 +1171,11 @@ harness scheduling pressure, a heartbeat without new typed evidence is an
 efficiency/non-convergence signal, and a terminal report with incomplete
 evidence is never promoted to success merely because the process stayed alive.
 
-The CI safe progress stream (`astra.harness_progress.v8`) includes an
-`execution_diagnostic` on each terminal row and step. Failed rows print it in
+The CI safe progress stream (`astra.harness_progress.v9`) includes an
+`execution_diagnostic` on each terminal row and step. Its `observed_provider_errors`
+contains sorted, distinct error kinds from verified attempts. An empty list
+means no such error was observed. It cannot certify complete capture.
+Failed rows print the diagnostic in
 the job log and summary, and retain it in `summary.json` and
 `progress.safe.jsonl`. It preserves recognized terminal state, interruption,
 error kind/code, admission status, and available journal/live-stream event

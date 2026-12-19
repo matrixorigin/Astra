@@ -46,3 +46,9 @@ for line in open('<real-jsonl>'):
 Compare against `fixture_realistic_legacy.jsonl` — if the shapes drift,
 update the fixture, update the test's expected values, document the
 delta in the commit message.
+
+## CI progress
+
+`progress_diagnostic.json` is the minimal execution diagnostic shared by the
+Rust progress writer and the Python CI reader. Update both tests and the
+schema together when the closed projection changes.

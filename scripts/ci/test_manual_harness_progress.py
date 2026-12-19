@@ -25,7 +25,7 @@ def supervised(command):
 
 def execution_diagnostic():
     return {"final_state":None, "interruption_kind":None, "error_kind":None,
-            "error_code":None, "server_admission_not_dispatched":False,
+            "error_code":None, "observed_provider_errors":[], "server_admission_not_dispatched":False,
             "stream":None, "journal":None}
 
 
@@ -70,7 +70,8 @@ class ManualHarnessProgressTests(unittest.TestCase):
         tags = SCRIPT.parents[2] / "packages/sdk/src/explain-analyze-error-kinds.json"
         for kind in json.loads(tags.read_text()):
             with self.subTest(kind=kind):
-                h.safe_execution_diagnostic({**execution_diagnostic(), "error_kind": kind})
+                h.safe_execution_diagnostic({**execution_diagnostic(), "error_kind": kind,
+                                             "observed_provider_errors":[kind]})
 
     def test_successful_case_with_efficiency_warning_is_visible_without_regrading(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,8 +104,11 @@ class ManualHarnessProgressTests(unittest.TestCase):
             data = events(("failed",))
             result = next(e["row"] for e in data if e["type"] == "case_completed")
             diagnostic = result["execution_diagnostic"]
-            diagnostic.update(final_state="failed", error_kind="contract_violation",
-                              error_code="canonical_persistence_failed")
+            fixture = SCRIPT.parents[2] / "crates/astra-test-harness/tests/fixtures/progress_diagnostic.json"
+            wire = json.loads(fixture.read_text())
+            self.assertEqual(wire["schema"], h.SCHEMA)
+            h.safe_execution_diagnostic(wire["execution_diagnostic"])
+            diagnostic.update(wire["execution_diagnostic"], observed_provider_errors=["rate_limit"])
             diagnostic["stream"] = {"identity_verified":True, "has_diagnostics":False, "last_event":"terminated_completed",
                                     "event_counts":{"run_started":1, "terminated_completed":1}}
             diagnostic["journal"] = {"skipped_lines":0, "dropped_lines":0, "integrity_errors":0,
@@ -125,6 +129,7 @@ class ManualHarnessProgressTests(unittest.TestCase):
             self.assertEqual(summary["runs"][0]["status"], "failed")
             self.assertEqual(summary["runs"][0]["exit_code"], 1)
             self.assertIn("contract_violation", (root / "job-summary").read_text())
+            self.assertIn("rate_limit", (root / "job-summary").read_text())
             self.assertIn("terminated_completed", (root / "job-summary").read_text())
             self.assertIn("waiting_provider_response", (root / "job-summary").read_text())
             self.assertIn("results_adopted", (root / "job-summary").read_text())
@@ -160,6 +165,10 @@ class ManualHarnessProgressTests(unittest.TestCase):
 
     def test_execution_diagnostics_reject_private_tags_and_extra_payload(self):
         h.safe_execution_diagnostic(execution_diagnostic())
+        for errors in (None, "rate_limit", ["private-sentinel"], [{}], ["rate_limit", "rate_limit"],
+                       ["rate_limit", "auth"]):
+            with self.subTest(errors=errors), self.assertRaises(ValueError):
+                h.safe_execution_diagnostic({**execution_diagnostic(), "observed_provider_errors":errors})
         for key in ("final_state", "interruption_kind", "error_kind", "error_code", "detail"):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 h.safe_execution_diagnostic({**execution_diagnostic(), key:"private-sentinel"})
