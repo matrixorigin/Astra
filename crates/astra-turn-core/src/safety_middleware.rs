@@ -266,13 +266,13 @@ pub fn sanitize_tool_output_for_llm(output: &str) -> ToolOutputSanitization {
         );
     let (content, plaintext_redactions) = redact_credentials_in_text(&content);
     let credential_redactions = structural_redactions + plaintext_redactions;
-    let marker_status = astra_text_utils::credential_redaction::redaction_marker_status(&content);
+    let (_, has_marker) = astra_text_utils::credential_redaction::redaction_marker_status(&content);
     ToolOutputSanitization {
         content: with_tool_output_safety_note(
             content,
             stripped_lines,
             credential_redactions,
-            marker_status,
+            has_marker,
         ),
         stripped_lines,
         credential_redactions,
@@ -286,14 +286,20 @@ pub fn sanitize_tool_output_for_llm(output: &str) -> ToolOutputSanitization {
 #[must_use]
 pub fn sanitize_tool_json_for_llm(value: &mut Value) -> (usize, usize) {
     let (stripped_lines, credential_redactions) = sanitize_json_value(value);
-    let marker_status =
-        astra_text_utils::credential_redaction::redaction_marker_status(&value.to_string());
-    if let Some(note) =
-        tool_output_safety_note(stripped_lines, credential_redactions, marker_status)
-        && let Value::Object(object) = value
-    {
-        // This field is presentation only. It is never trusted to skip governance.
-        object.insert("_tool_output_safety".into(), Value::String(note));
+    if value.is_object() {
+        // A structured result crosses several trust boundaries. Per-pass counts
+        // belong to telemetry; a marker's guidance depends on the delivered
+        // content, not on which process first redacted it.
+        let (_, has_marker) =
+            astra_text_utils::credential_redaction::redaction_marker_status(&value.to_string());
+        let counts = if has_marker {
+            (0, 0)
+        } else {
+            (stripped_lines, credential_redactions)
+        };
+        if let Some(note) = tool_output_safety_note(counts.0, counts.1, has_marker) {
+            value["_tool_output_safety"] = Value::String(note);
+        }
     }
     (stripped_lines, credential_redactions)
 }
@@ -350,7 +356,7 @@ fn with_tool_output_safety_note(
     content: String,
     stripped_lines: usize,
     credential_redactions: usize,
-    marker_status: (bool, bool),
+    has_any_marker: bool,
 ) -> String {
     // Governance may run at several internal boundaries (executor, runtime,
     // journal, and final model projection).  The content is already safe when
@@ -359,7 +365,7 @@ fn with_tool_output_safety_note(
     if let Some(canonical) = canonicalize_generated_safety_notes(&content) {
         return canonical;
     }
-    let Some(note) = tool_output_safety_note(stripped_lines, credential_redactions, marker_status)
+    let Some(note) = tool_output_safety_note(stripped_lines, credential_redactions, has_any_marker)
     else {
         return content;
     };
@@ -373,9 +379,8 @@ fn with_tool_output_safety_note(
 fn tool_output_safety_note(
     stripped_lines: usize,
     credential_redactions: usize,
-    marker_status: (bool, bool),
+    has_any_marker: bool,
 ) -> Option<String> {
-    let (_, has_any_marker) = marker_status;
     if stripped_lines == 0 && credential_redactions == 0 && !has_any_marker {
         return None;
     }
@@ -2809,9 +2814,11 @@ mod tests {
         assert!(!first.content.contains(&injection));
         assert!(!first.content.contains(&fake_credential));
         let second = sanitize_tool_output_for_llm(&first.content);
-        let second_json: Value = serde_json::from_str(&second.content).unwrap();
-        assert_eq!(first_json["result"], second_json["result"]);
-        assert!(second_json["_tool_output_safety"].is_string());
+        assert_eq!(first.content, second.content);
+        assert_eq!(
+            (second.stripped_lines, second.credential_redactions),
+            (0, 0)
+        );
 
         let array = json!([format!("safe\n{injection}\nend")]);
         let governed = sanitize_tool_output_for_llm(&array.to_string());

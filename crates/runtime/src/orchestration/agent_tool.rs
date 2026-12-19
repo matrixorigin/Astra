@@ -350,10 +350,15 @@ fn parsed_agent_output_or_bounded_error(rendered: String) -> Value {
     govern_fanout_child(value)
 }
 
-fn govern_fanout_child(mut value: Value) -> Value {
+fn govern_child_result(mut value: Value) -> Value {
     // Window the fully governed child result, never fragments on which prompt
     // injection or credential patterns could be split across pages.
     let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut value);
+    value
+}
+
+fn govern_fanout_child(value: Value) -> Value {
+    let mut value = govern_child_result(value);
     let Some(object) = value.as_object_mut() else {
         return value;
     };
@@ -3901,6 +3906,8 @@ pub async fn prepare_agent_get_result(
         }
         attach_fanout_to_agent_result(&mut value, agent_id, &group);
     }
+    // Include the attached slot metadata in the same safety pass as the body.
+    let value = govern_child_result(value);
     if let Some(collection) = collection {
         let spawner = ctx.spawner.clone();
         *delivery = Some(AgentDelivery(Box::pin(async move {
@@ -5288,10 +5295,10 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn fixed_fanout_context() -> AgentToolContext {
+    pub(crate) fn fixed_fanout_context(output: &str) -> AgentToolContext {
         test_spawn_context(
             test_spawner(Arc::new(FixedOutputExecutor {
-                output: "evidence".into(),
+                output: output.into(),
             })),
             Some("MiniMax-M2.7"),
         )

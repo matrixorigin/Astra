@@ -52,6 +52,13 @@ pub struct HeadlessRoundOutcome {
     pub(crate) accepted_sends: Vec<crate::orchestration::agent_tool::AcceptedAgentSend>,
 }
 
+#[cfg(feature = "e2e-hooks")]
+impl HeadlessRoundOutcome {
+    pub fn agent_receipts(&self) -> &[crate::orchestration::agent_tool::AgentDeliveryReceipt] {
+        &self.agent_receipts
+    }
+}
+
 /// Ordered views of one provider batch at the history/execution boundary.
 ///
 /// The physical view is append-only provider evidence. The logical view is

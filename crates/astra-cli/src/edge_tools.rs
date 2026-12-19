@@ -5419,16 +5419,9 @@ impl ToolExecutor {
         // cache insertion: tool_call_end and the Edge→server transport must
         // never become an earlier/raw persistence lane than headless record.
         let mut output = if matches!(name, "agent" | "agent_fanout") {
-            match serde_json::from_str::<Value>(&output) {
-                Ok(mut value) => {
-                    astra_text_utils::credential_redaction::redact_credentials_in_json(&mut value);
-                    value.to_string()
-                }
-                Err(_) => {
-                    astra_text_utils::credential_redaction::redact_credentials_for_display(&output)
-                        .0
-                }
-            }
+            // Govern the entire envelope, not just child bodies. Stage the exact
+            // bytes that the server will independently govern and deliver.
+            astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&output).content
         } else {
             astra_text_utils::credential_redaction::redact_credentials_for_display(&output).0
         };
@@ -7158,7 +7151,7 @@ pub(crate) mod tests {
         assert_eq!(observation.status, WorkUnitStatus::Completed);
     }
 
-    struct ImmediateSpawnExecutor;
+    struct ImmediateSpawnExecutor(&'static str);
 
     struct GatedSpawnExecutor {
         release: Arc<tokio::sync::Semaphore>,
@@ -7209,7 +7202,7 @@ pub(crate) mod tests {
                 status: "completed".into(),
                 finish_reason: "normal".into(),
                 cancellation_origin: astra_runtime::orchestration::CancellationOrigin::Unverified,
-                output: Some("child result".into()),
+                output: Some(self.0.into()),
                 error: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
@@ -7435,13 +7428,19 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn test_spawner() -> Arc<astra_runtime::orchestration::DynamicAgentSpawner> {
+    fn test_spawner() -> Arc<astra_runtime::orchestration::DynamicAgentSpawner> {
+        test_spawner_with_output("child result")
+    }
+
+    pub(crate) fn test_spawner_with_output(
+        output: &'static str,
+    ) -> Arc<astra_runtime::orchestration::DynamicAgentSpawner> {
         let transport = Arc::new(astra_messaging::InProcessTransport::new());
         let tracker = Arc::new(NoopDelegationLookup);
         let router = Arc::new(astra_messaging::AgentMailboxRouter::new(transport, tracker));
         Arc::new(
             astra_runtime::orchestration::DynamicAgentSpawner::new(router)
-                .with_executor(Arc::new(ImmediateSpawnExecutor)),
+                .with_executor(Arc::new(ImmediateSpawnExecutor(output))),
         )
     }
 

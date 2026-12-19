@@ -1428,7 +1428,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             })
             .flatten()
         });
-        let (journal_result, guidance_artifact) =
+        let (journal_result, guidance_artifact, persisted_original) =
             match persist_tool_result_for_record_with_authority(
                 self.ctx.current_user_id,
                 self.ctx.current_session_id,
@@ -1456,7 +1456,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         runtime_advisories = vec![guidance.content];
                         guidance.artifact
                     });
-                    (persisted, artifact)
+                    (persisted, artifact, true)
                 }
                 Err(error) => {
                     tracing::error!(
@@ -1504,6 +1504,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             artifact: None,
                         },
                         None,
+                        // Both projections now contain the failure, not the agent result.
+                        false,
                     )
                 }
             };
@@ -1989,7 +1991,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         self.ctx.messages.push(tool_msg);
         self.ctx.tool_results.push(tr);
-        let delivered = !post_tool_modified
+        let delivered = persisted_original
+            && !post_tool_modified
             && !journal_result.delivery_unavailable
             && model_result_str == journal_result_inline
             && (matches!(fanout, FanoutPageGuard::Page)
