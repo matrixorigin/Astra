@@ -16,10 +16,11 @@ import re
 import ssl
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 
@@ -111,18 +112,39 @@ class StreamResult:
         }
 
 
+def output_conflict(path: Path) -> ProbeError:
+    return ProbeError(f"{path} already exists. Choose a fresh --output-dir for each probe.")
+
+
+def create_output(path: Path) -> TextIO:
+    try:
+        return path.open("x", encoding="utf-8", buffering=1)
+    except FileExistsError as exc:
+        raise output_conflict(path) from exc
+
+
 class OutputWriter:
-    def __init__(self, output_dir: Path) -> None:
+    def __init__(self, output_dir: Path, *, register_users: bool = False) -> None:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.requests_path = self.output_dir / "requests.jsonl"
         self.metrics_path = self.output_dir / "metrics.jsonl"
         self.metrics_raw_path = self.output_dir / "metrics-snapshots.prom"
         self.summary_path = self.output_dir / "summary.json"
+        paths = [self.requests_path, self.metrics_path, self.metrics_raw_path, self.summary_path]
+        if register_users:
+            paths.append(self.output_dir / "registered-tokens.json")
+        for path in paths:
+            if path.exists() or path.is_symlink():
+                raise output_conflict(path)
+
         self._lock = asyncio.Lock()
-        self._requests_file = self.requests_path.open("a", encoding="utf-8", buffering=1)
-        self._metrics_file = self.metrics_path.open("a", encoding="utf-8", buffering=1)
-        self._metrics_raw_file = self.metrics_raw_path.open("a", encoding="utf-8", buffering=1)
+        # Two probes may pass the preflight together. Claim the same first file exclusively.
+        with ExitStack() as files:
+            self._requests_file = files.enter_context(create_output(self.requests_path))
+            self._metrics_file = files.enter_context(create_output(self.metrics_path))
+            self._metrics_raw_file = files.enter_context(create_output(self.metrics_raw_path))
+            self._files = files.pop_all()
 
     async def write_request(self, result: StreamResult) -> None:
         line = json.dumps(result.to_json(), sort_keys=True)
@@ -139,13 +161,12 @@ class OutputWriter:
                 self._metrics_raw_file.write("\n")
 
     def write_summary(self, summary: dict[str, Any]) -> None:
-        with self.summary_path.open("w", encoding="utf-8") as f:
+        with create_output(self.summary_path) as f:
             json.dump(summary, f, indent=2, sort_keys=True)
             f.write("\n")
 
     def close(self) -> None:
-        for handle in (self._requests_file, self._metrics_file, self._metrics_raw_file):
-            handle.close()
+        self._files.close()
 
 
 def parse_url(base_url: str, path: str | None = None) -> ParsedUrl:
@@ -871,10 +892,8 @@ async def bootstrap_tokens(args: argparse.Namespace, requested_count: int) -> li
     generated = [token for token in results if token]
     token_output = args.output_dir / "registered-tokens.json"
     token_output.parent.mkdir(parents=True, exist_ok=True)
-    token_output.write_text(
-        json.dumps({"tokens": generated}, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    with create_output(token_output) as f:
+        f.write(json.dumps({"tokens": generated}, indent=2, sort_keys=True) + "\n")
     return generated
 
 
@@ -976,7 +995,7 @@ async def run_probe(args: argparse.Namespace) -> int:
         )
         return 0
 
-    writer = OutputWriter(args.output_dir)
+    writer = OutputWriter(args.output_dir, register_users=args.register_users)
     try:
         tokens = await bootstrap_tokens(args, args.concurrency if args.register_users else 0)
         if not tokens:
@@ -1694,7 +1713,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip local file-descriptor limit preflight; useful only when a wrapper raises limits after validation",
     )
     parser.add_argument("--progress-every", type=int, default=10)
-    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path, help="Use a fresh directory for each probe.")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
