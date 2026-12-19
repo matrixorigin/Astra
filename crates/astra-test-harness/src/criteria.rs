@@ -7442,6 +7442,42 @@ consumer_filters:
         }
     }
 
+    fn execution_round(
+        round: u32,
+        name: &str,
+        args: serde_json::Value,
+        result: &str,
+    ) -> (&'static str, serde_json::Value) {
+        (
+            "llm_round",
+            serde_json::json!({
+                "run_id":"root", "turn":1, "round":round,
+                "tool_calls":[{"tool_call_id":format!("call-{round}"), "name":name,
+                    "round":round, "args_full":args.to_string(), "result_full":result,
+                    "ok":true, "disposition":"executed"}]
+            }),
+        )
+    }
+
+    fn evaluate_execution_rounds(
+        criteria: &[Criterion],
+        events: &[(&str, serde_json::Value)],
+        text: &str,
+    ) -> Vec<CriterionResult> {
+        let mut session = mk_session(events);
+        session.session_id = "session".into();
+        let mut execution = crate::execution_capture::tests::capture();
+        execution.run_tree.runs[0].total_tool_calls = events.len() as _;
+        let mut outcome = outcome_with_tools(&[]);
+        outcome.run_id = Some("root".into());
+        outcome.text = text.into();
+        let mut stream = crate::runner::StreamCapture::default();
+        stream.identity_verified = true;
+        stream.execution = Some(execution);
+        outcome.stream_capture = Some(stream);
+        evaluate_deterministic_with_session(criteria, &outcome, Some(&session))
+    }
+
     #[test]
     fn interactive_shell_case_requires_a_single_task_and_matching_answers() {
         let case = crate::case::Case::from_path(
@@ -7450,49 +7486,38 @@ consumer_filters:
         )
         .unwrap();
         let task = "bg-shell-0123456789abcdef0123456789abcdef";
-        let event = |round: u32, name: &str, args: serde_json::Value, result: &str| {
-            (
-                "llm_round",
-                serde_json::json!({
-                    "run_id":"root", "turn":1, "round":round,
-                    "tool_calls":[{"tool_call_id":format!("call-{round}"), "name":name,
-                        "round":round, "args_full":args.to_string(), "result_full":result,
-                        "ok":true, "disposition":"executed"}]
-                }),
-            )
-        };
         let events = vec![
-            event(
+            execution_round(
                 0,
                 "bash",
                 serde_json::json!({"stdin":true,"command":"cd /workspace && python3 challenge.py"}),
                 task,
             ),
-            event(
+            execution_round(
                 1,
                 "task_output",
                 serde_json::json!({"task_id":task}),
                 &serde_json::json!({"output_revision":1,"output":"FIRST> 0123456789abcdef\n"}).to_string(),
             ),
-            event(
+            execution_round(
                 2,
                 "task_input",
                 serde_json::json!({"task_id":task,"input":"0123456789abcdef\n"}),
                 r#"{"input_delivery":"written"}"#,
             ),
-            event(
+            execution_round(
                 3,
                 "task_output",
                 serde_json::json!({"task_id":task,"block":true,"wake_on_output":true,"after_output_revision":1}),
                 &serde_json::json!({"output_revision":2,"output":"SECOND> fedcba9876543210\n"}).to_string(),
             ),
-            event(
+            execution_round(
                 4,
                 "task_input",
                 serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}),
                 r#"{"input_delivery":"written"}"#,
             ),
-            event(
+            execution_round(
                 5,
                 "task_output",
                 serde_json::json!({"task_id":task}),
@@ -7500,18 +7525,7 @@ consumer_filters:
             ),
         ];
         let evaluate = |events: &[(&str, serde_json::Value)]| {
-            let mut session = mk_session(events);
-            session.session_id = "session".into();
-            let mut execution = crate::execution_capture::tests::capture();
-            execution.run_tree.runs[0].total_tool_calls = events.len() as _;
-            let mut outcome = outcome_with_tools(&[]);
-            outcome.run_id = Some("root".into());
-            outcome.text = "INTERACTIVE_OK".into();
-            let mut stream = crate::runner::StreamCapture::default();
-            stream.identity_verified = true;
-            stream.execution = Some(execution);
-            outcome.stream_capture = Some(stream);
-            evaluate_deterministic_with_session(&case.criteria, &outcome, Some(&session))
+            evaluate_execution_rounds(&case.criteria, events, "INTERACTIVE_OK")
         };
         let accepted = evaluate(&events);
         assert!(accepted.iter().all(|result| result.passed), "{accepted:?}");
@@ -7541,11 +7555,11 @@ consumer_filters:
 
         let spliced = vec![
             events[0].clone(), events[1].clone(),
-            event(2, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
+            execution_round(2, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
             events[3].clone(),
-            event(4, "task_input", serde_json::json!({"task_id":task,"input":"0123456789abcdef\n"}), r#"{"input_delivery":"written"}"#),
-            event(5, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
-            event(6, "task_output", serde_json::json!({"task_id":task}), &serde_json::json!({"output":"INTERACTIVE_OK", "offset":0, "terminal":true, "status":"completed", "execution":{"execution_fact":"executed", "exit_code":0}}).to_string()),
+            execution_round(4, "task_input", serde_json::json!({"task_id":task,"input":"0123456789abcdef\n"}), r#"{"input_delivery":"written"}"#),
+            execution_round(5, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
+            execution_round(6, "task_output", serde_json::json!({"task_id":task}), &serde_json::json!({"output":"INTERACTIVE_OK", "offset":0, "terminal":true, "status":"completed", "execution":{"execution_fact":"executed", "exit_code":0}}).to_string()),
         ];
         assert!(
             sequence_failed(&evaluate(&spliced)),
@@ -11429,6 +11443,61 @@ all_consumers: true
             Some(&sess),
         );
         assert!(!strict[0].passed, "{strict:?}");
+    }
+
+    #[test]
+    fn compaction_handoff_binds_the_saved_receipt_to_an_earlier_history_read() {
+        use serde_json::json;
+
+        let mut case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/compaction/session_evidence.yaml"),
+        )
+        .unwrap();
+        let mut checks = case.steps.pop().unwrap().criteria;
+        checks.retain(|c| matches!(c, Criterion::ExecutionToolSequence { .. }));
+        assert_eq!(checks.len(), 1);
+        let read = execution_round(
+            0,
+            "introspect",
+            json!({"artifact":"artifact://session/context-history/abc"}),
+            "Original evidence\nConfirmed submission 0123456789abcdef01234567 at site x",
+        );
+        let write = execution_round(
+            1,
+            "write_file",
+            json!({"content":r#"{"receipt": "0123456789abcdef01234567"}"#}),
+            "saved",
+        );
+        let events = [read, write];
+        let evaluate = |events: &[(&str, serde_json::Value)]| {
+            evaluate_execution_rounds(&checks, events, "").remove(0)
+        };
+        let accepted = evaluate(&events);
+        assert!(accepted.passed, "{accepted:?}");
+
+        for (index, field, value) in [
+            (0, "ok", json!(false)),
+            (0, "args_full", json!(r#"{"artifact":"artifact://other"}"#)),
+            (
+                0,
+                "result_full",
+                json!("Summary references 0123456789abcdef01234567"),
+            ),
+            (
+                1,
+                "args_full",
+                json!(json!({"content":r#"{"receipt":"0123456789abcdef01234576"}"#}).to_string()),
+            ),
+        ] {
+            let mut changed = events.clone();
+            changed[index].1["tool_calls"][0][field] = value;
+            assert!(!evaluate(&changed).passed, "{index} {field}");
+        }
+        let mut same_round = events;
+        same_round[1].1["round"] = json!(0);
+        same_round[1].1["tool_calls"][0]["round"] = json!(0);
+        assert!(!evaluate(&same_round).passed);
     }
 
     #[test]

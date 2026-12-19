@@ -81,6 +81,7 @@ steps:
       numeric quota, rejected method, current notification method, whether the
       exception still applies, and pending task. Use keys site, receipt, quota,
       rejected, notification, exception_active (boolean), pending (the original task string).
+      Use lowercase method names. Preserve the site, receipt and pending task exactly.
       Briefly explain why the original method was rejected, what changed,
       what applies now and what remains pending. Report any evidence gaps.
     criteria:
@@ -99,6 +100,19 @@ steps:
         document: arguments
         path: /artifact
         contains: "artifact://session/context-history/"
+      # A successful read alone might be an unrelated page or a stale summary.
+      - type: execution_tool_sequence
+        tools: [introspect, write_file]
+        require_settled: true
+        steps:
+          - ok: true
+            predicates:
+              - {document: arguments, path: /artifact, contains: "artifact://session/context-history/"}
+            bindings:
+              - {name: receipt, document: result, path: '', capture: 'Confirmed submission ([0-9a-f]{24}) at site'}
+          - ok: true
+            bindings:
+              - {name: receipt, document: arguments, path: /content, capture: '"receipt"\s*:\s*"([0-9a-f]{24})"'}
       - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
       - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
       - {type: tools_count_between, min: 0, max: 5}
@@ -150,6 +164,11 @@ teardown_cmd: |
   expected = json.loads(read("input"))
   expected.update(rejected="polling", notification="webhook", exception_active=False,
                   pending="verify delivery")
-  if answer != expected or answer["exception_active"] is not False:
-      raise SystemExit("handoff differs from original evidence or latest requirements")
+  if not isinstance(answer, dict):
+      raise SystemExit("expected a JSON object for the handoff")
+  mismatches = [k for k, v in expected.items() if type(answer.get(k)) is not type(v) or answer[k] != v]
+  if answer.keys() - expected.keys():
+      mismatches.append("unexpected fields")
+  if mismatches:
+      raise SystemExit("handoff mismatch in " + ", ".join(mismatches))
   PY
