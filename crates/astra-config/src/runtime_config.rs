@@ -127,6 +127,9 @@ pub enum FakeIpMode {
     #[default]
     Block,
     AllowDohScreened,
+    /// Trust the VPN's destination for HTTPS in an explicitly authorized
+    /// local CLI DangerFullAccess invocation. No DNS screening is performed.
+    TrustLocalVpn,
 }
 
 /// Human-readable Explain Analyze report formats.
@@ -2295,6 +2298,23 @@ mod tests {
         }
         // Other sections are still validated.
         assert!(project_layer_from_toml("[safety]\ntrust_mode = \"typo\"\n").is_err());
+    }
+
+    #[test]
+    fn trusted_vpn_is_an_explicit_user_setting() {
+        let text = r#"[web_fetch]
+fake_ip = "trust_local_vpn"
+"#;
+        let user = RuntimeConfigLayer::from_toml(text)
+            .unwrap()
+            .apply_to(&RuntimeConfig::default())
+            .unwrap();
+        assert_eq!(user.web_fetch.fake_ip, FakeIpMode::TrustLocalVpn);
+        let project = project_layer_from_toml(text)
+            .unwrap()
+            .apply_to(&RuntimeConfig::default())
+            .unwrap();
+        assert_eq!(project.web_fetch.fake_ip, FakeIpMode::Block);
     }
 
     #[test]

@@ -1599,6 +1599,12 @@ impl ToolExecutor {
         self.read_only_execution = true;
     }
 
+    fn web_network(&self) -> astra_tools::web_fetch::FetchNetwork {
+        self.default_executor.fetch_network().for_cli_invocation(
+            !self.read_only_execution && self.default_executor.danger_full_access(),
+        )
+    }
+
     pub(crate) fn apply_runtime_permission_sandbox(
         &self,
         mode: crate::cli::permission_manager::PermissionMode,
@@ -5740,7 +5746,7 @@ impl ToolExecutor {
                     let result = astra_tools::web_fetch::fetch_with_cache_scope(
                         args,
                         &cache_scope,
-                        self.default_executor.fetch_network(),
+                        &self.web_network(),
                     )
                     .await;
                     *source_is_error = Some(result.is_error);
@@ -6019,7 +6025,7 @@ impl ToolExecutor {
                     let result = astra_tools::web_search::perform_web_search(
                         args,
                         &cache_scope,
-                        self.default_executor.fetch_network(),
+                        &self.web_network(),
                     )
                     .await;
                     *source_is_error = Some(result.is_error);
@@ -7371,6 +7377,53 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let executor = ToolExecutor::new(dir.path());
         (dir, executor)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local IPv4 fake-IP DNS and live HTTPS access to example.com and Bing"]
+    async fn live_local_vpn_web_tools_follow_cli_invocation_permissions() {
+        use crate::cli::permission_manager::PermissionMode;
+        use astra_config::runtime_config::{FakeIpMode, WebFetchConfig};
+        use astra_tools::web_fetch::FakeIpPolicy;
+
+        let (_root, mut executor) = temp_executor();
+        let policy = FakeIpPolicy::from_config(&WebFetchConfig {
+            fake_ip: FakeIpMode::TrustLocalVpn,
+            ..Default::default()
+        })
+        .unwrap()
+        .map(std::sync::Arc::new);
+        executor.default_executor = executor.default_executor.with_local_network(Ok(policy));
+        executor.set_current_visible_tool_schemas(&all_tool_schemas());
+        executor.apply_runtime_permission_sandbox(PermissionMode::DangerFullAccess);
+        let restricted = executor.invocation_scoped(PermissionMode::Bypass);
+        for (tool, args) in [
+            (
+                "web_fetch",
+                serde_json::json!({"url":"https://example.com/"}),
+            ),
+            (
+                "web_search",
+                serde_json::json!({"query":"IANA example domains","engine":"bing"}),
+            ),
+        ] {
+            let result = executor.execute_with_metadata(tool, &args).await;
+            assert!(!result.is_error, "{tool} should succeed with the local VPN");
+            let data: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+            let body = data.get("results").unwrap_or(&data);
+            assert_eq!(body["status"], 200);
+            assert!(!body["content"].as_str().unwrap().is_empty());
+            let blocked = restricted.execute_with_metadata(tool, &args).await;
+            assert!(blocked.is_error && blocked.output.contains("trust_local_vpn"));
+        }
+        executor.apply_runtime_permission_sandbox(PermissionMode::Auto);
+        let blocked = executor
+            .execute_with_metadata(
+                "web_fetch",
+                &serde_json::json!({"url":"https://example.com/"}),
+            )
+            .await;
+        assert!(blocked.is_error && blocked.output.contains("trust_local_vpn"));
     }
 
     fn function_schema(name: &str) -> serde_json::Value {

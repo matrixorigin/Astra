@@ -399,7 +399,7 @@ private-network boundary for fake-IP answers in the user-level
 
 ```toml
 [web_fetch]
-fake_ip = "allow_doh_screened"                   # block (default) or allow_doh_screened
+fake_ip = "allow_doh_screened"                   # optional screening for CLI and Edge
 doh_resolvers = ["https://1.12.12.12/dns-query"] # required, tried in order
 # fake_ip_ranges = ["198.18.0.0/16"]             # optional, within 198.18.0.0/15
 ```
@@ -421,6 +421,41 @@ not contain userinfo; paths and query parameters may contain sensitive values,
 and errors name a resolver only by its position and host.
 The `0.0.0.0/8` this-network range is also blocked, including when embedded in
 IPv4-mapped or NAT64 IPv6 addresses.
+
+**CLI only, trusted local VPN.** If the VPN enforces your destination policy
+and you already use [DangerFullAccess](cli-commands.md#approval-and-sandbox-flags),
+you can explicitly delegate destination selection to that VPN without sending
+hostnames to a DoH resolver. To opt in for one launch without updating
+your user file, run the following from a trusted workspace.
+
+```bash
+astra --dangerously-bypass-approvals-and-sandbox \
+  --settings '{"web_fetch":{"fake_ip":"trust_local_vpn","doh_resolvers":[]}}'
+```
+
+To persist the network choice, replace the screening settings in the user
+file and restart the CLI. Remove any `doh_resolvers` entries. You can retain
+`fake_ip_ranges` to restrict the synthetic IPv4 pool.
+
+```toml
+[web_fetch]
+fake_ip = "trust_local_vpn"
+```
+
+**This grants the VPN control over the final address, including potential
+access to private services.** Astra cannot verify the VPN's routing or detect
+a network change that makes this trust unsafe. Use this only on a network you
+trust and reset `fake_ip` to `block` before leaving it. DangerFullAccess also
+removes local file and command sandbox protections. Do not enable it solely
+to fix DNS.
+
+The CLI checks permission on each tool invocation. The setting alone, ordinary
+approval bypass, read-only execution, and standalone Edge all leave fake
+answers blocked. DangerFullAccess alone preserves the configured policy,
+including the default block and any DoH checks. The exception only covers
+HTTPS on port 443 for multi-label hostnames with exclusively in-range synthetic
+IPv4 answers. IP literals receive no exception. Every redirect is checked
+again and these invocations skip the shared web response cache.
 
 Only IPv4 fake answers are supported. IPv6 fake-IP ranges (for example
 `2001:2::/48`, used in sing-box's documented configuration) and answers that mix

@@ -137,6 +137,8 @@ enum SsrfBlockReason {
     PrivateAddress,
     /// Every address is in the fake-IP range and the user has not opted in.
     FakeIpNotEnabled,
+    LocalVpnNotAuthorized,
+    LocalVpnRequiresHttps,
     FakeIpInvalidConfiguration(String),
     /// The answer looks like fake-IP DNS but is not purely IPv4 fake
     /// addresses (an IPv6 fake range, or fake mixed with real addresses).
@@ -174,6 +176,14 @@ impl std::fmt::Display for SsrfBlock {
                  See docs/reference/configuration.md. Tell the user about this option; \
                  do not change their configuration on their behalf.",
                 range = fake_ip::FAKE_IP_RANGE,
+            ),
+            SsrfBlockReason::LocalVpnNotAuthorized => write!(
+                f,
+                "SSRF blocked: trust_local_vpn is configured for {host} but only applies to a local CLI DangerFullAccess invocation. Do not change permissions on the user's behalf."
+            ),
+            SsrfBlockReason::LocalVpnRequiresHttps => write!(
+                f,
+                "SSRF blocked: trust_local_vpn requires HTTPS on port 443 for {host}."
             ),
             SsrfBlockReason::FakeIpInvalidConfiguration(detail) => write!(
                 f,
@@ -462,6 +472,9 @@ async fn fetch_inner(
 ) -> Result<Arc<FetchResult>, FetchError> {
     let transport = network.transport();
     let fake_ip = network.fake_ip.as_ref().ok().and_then(Option::as_deref);
+    // A public URL can redirect to a VPN-selected destination. Never reuse
+    // that body in another permission mode, even after a network change.
+    let cacheable = !cache_scope.is_empty() && !fake_ip.is_some_and(FakeIpPolicy::trusts_vpn);
     let (raw_url, config) = FetchConfig::from_args(args)?;
     let url = if config.allow_http {
         raw_url.clone()
@@ -482,7 +495,7 @@ async fn fetch_inner(
         max_links: config.max_links,
     };
 
-    if !cache_scope.is_empty() {
+    if cacheable {
         let mut cache = shared_cache().lock().await;
         if let Some((cached, content_limit)) = cache.get_with_limit(&cache_key)
             && let Some(projected) =
@@ -512,7 +525,7 @@ async fn fetch_inner(
         start.elapsed(),
     );
 
-    if status < 400 && !cache_scope.is_empty() {
+    if status < 400 && cacheable {
         let mut for_cache = result.clone();
         for_cache.cached = true;
         let cache_arc = Arc::new(for_cache);
@@ -663,17 +676,18 @@ async fn resolve_and_validate_host(
         )));
     }
 
-    validate_resolved_addrs(host, addrs, fake_ip).await
+    validate_resolved_target(host, addrs, fake_ip, parsed.scheme()).await
 }
 
 /// Admit public answers. Private answers are blocked unless every one lies in
 /// the user's IPv4 fake-IP range, the user relaxed the boundary for such
-/// answers, and DoH screening passes. The pinned connection uses the fake
+/// answers, and the selected policy admits them. The pinned connection uses the fake
 /// addresses, so the local VPN, not this check, picks the real destination.
-async fn validate_resolved_addrs(
+async fn validate_resolved_target(
     host: &str,
     addrs: Vec<SocketAddr>,
     fake_ip: Option<&FakeIpPolicy>,
+    scheme: &str,
 ) -> Result<Vec<SocketAddr>, FetchError> {
     let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
     if !ips.iter().copied().any(is_private_ip) {
@@ -686,6 +700,19 @@ async fn validate_resolved_addrs(
     };
     let reason = if ips.iter().all(ipv4_fake) {
         match fake_ip {
+            Some(policy)
+                if policy.trusts_vpn()
+                    && (!host.trim_end_matches('.').contains('.')
+                        || is_private_host(host.trim_end_matches('.'))) =>
+            {
+                SsrfBlockReason::PrivateAddress
+            }
+            Some(policy)
+                if policy.trusts_vpn()
+                    && (scheme != "https" || addrs.iter().any(|addr| addr.port() != 443)) =>
+            {
+                SsrfBlockReason::LocalVpnRequiresHttps
+            }
             Some(policy) => match policy.screen(host).await {
                 Ok(()) => return Ok(addrs),
                 Err(reason) => reason,

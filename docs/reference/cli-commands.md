@@ -507,6 +507,9 @@ astra skill status [--per-group 50]
 local CLI session. It selects `DangerFullAccess`, skipping tool approval prompts
 and disabling executor sandbox restrictions, including sensitive-path guards.
 Use it only when unrestricted local file and command access is intended.
+This flag alone leaves the web destination policy unchanged. See
+[local VPN trust](configuration.md#local-web_fetch-behind-fake-ip-dns) for
+the separate, user-only fake-IP setting and its risks.
 
 This is broader than `-y`/`--yes` (or `chat --auto-approve`), which skips ordinary
 approval prompts but retains executor sandbox restrictions and hard safety

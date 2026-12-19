@@ -91,8 +91,10 @@ beyond a development machine, review the
 - Leave Edge/CLI `[web_fetch] fake_ip` at `block` unless a fake-IP VPN
   blocks web access. `allow_doh_screened` relaxes the private-network SSRF
   boundary for fake-IP answers: the VPN picks the real destination, and the
-  DoH screen cannot detect a host that answers the VPN with a private address;
-  see the
+  DoH screen cannot detect a host that answers the VPN with a private address.
+  The separate CLI-only `trust_local_vpn` option delegates destination checks
+  for eligible synthetic answers to the VPN without DoH in DangerFullAccess.
+  Use it only if the VPN enforces the required access restrictions. See the
   [configuration reference](docs/reference/configuration.md#local-web_fetch-behind-fake-ip-dns).
 - Remember that Runner placement controls where execution happens, not where
   data goes. Model endpoints, context disclosure, and tool-result handling
