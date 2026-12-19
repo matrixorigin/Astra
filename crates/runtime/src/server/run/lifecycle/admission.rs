@@ -51,6 +51,7 @@ pub(super) enum PreSpawnFailureCode {
     RunAdmissionClosed,
     PreSpawnFailure,
     SessionContextNeedsRepair,
+    ContextCompactionPendingInput,
     WeightedSessionAdmissionRejected,
 }
 
@@ -61,6 +62,7 @@ impl PreSpawnFailureCode {
             Self::RunAdmissionClosed => "run_admission_closed",
             Self::PreSpawnFailure => "pre_spawn_failure",
             Self::SessionContextNeedsRepair => "session_context_needs_repair",
+            Self::ContextCompactionPendingInput => "context_compaction_pending_input",
             Self::WeightedSessionAdmissionRejected => "weighted_session_admission_rejected",
         }
     }
@@ -100,6 +102,7 @@ pub(super) fn pre_spawn_failure_terminal_events(
             "pre_admission",
         PreSpawnFailureCode::PreSpawnFailure
         | PreSpawnFailureCode::SessionContextNeedsRepair
+        | PreSpawnFailureCode::ContextCompactionPendingInput
         | PreSpawnFailureCode::WeightedSessionAdmissionRejected => "run_preparation",
     });
     [

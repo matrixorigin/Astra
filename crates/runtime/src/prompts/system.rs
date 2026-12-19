@@ -687,7 +687,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         );
     }
     if tool_visible(tool_names, "grep") {
-        body.push_str("         - Prefer structured grep for text searches. For a narrow question in a large file, search within that path and read the matching ranges. Distinguish no matches from an error.\n");
+        body.push_str("         - Prefer structured grep for text searches. In large files, narrow by name and read relevant ranges. No matches is not an error.\n");
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(

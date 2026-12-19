@@ -73,24 +73,25 @@ async fn recovery_scan_rows(
 }
 
 async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
-    history_provider_with(|_| "The requested report is still pending.".to_owned()).await
+    history_provider_with(|_, _| "The requested report is still pending.".to_owned()).await
 }
 
 async fn history_provider_with(
-    reply: fn(&Value) -> String,
+    reply: fn(&Value, &[Value]) -> String,
 ) -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
     use axum::{Router, extract::State, routing::post};
-    type ProviderState = (Arc<TokioMutex<Vec<Value>>>, fn(&Value) -> String);
+    type ProviderState = (Arc<TokioMutex<Vec<Value>>>, fn(&Value, &[Value]) -> String);
     async fn respond(
         State((requests, reply)): State<ProviderState>,
         Json(request): Json<Value>,
     ) -> axum::response::Response {
-        requests.lock().await.push(request.clone());
-        native_work_provider_response(
-            &request,
-            100,
-            json!({"role":"assistant","content":reply(&request)}),
-        )
+        let text = {
+            let mut requests = requests.lock().await;
+            let text = reply(&request, &requests);
+            requests.push(request.clone());
+            text
+        };
+        native_work_provider_response(&request, 100, json!({"role":"assistant","content":text}))
     }
 
     let requests = Arc::new(TokioMutex::new(Vec::new()));
@@ -126,9 +127,16 @@ async fn db_manual_compaction_replays_the_committed_cursor_without_chat_or_extra
     let owner = "u1";
     let session = Uuid::new_v4().to_string();
     crate::server::run::insert_active_run_session_fixture(&pool, owner, &session).await;
-    let (provider, requests) = history_provider_with(|request| {
+    let (provider, requests) = history_provider_with(|request, previous| {
+        let compact = |r: &Value| {
+            r["messages"].as_array().unwrap().last().unwrap()["content"]
+                == astra_turn_core::cloud_summary::INLINE_COMPACT_INSTRUCTION
+        };
         let last = &request["messages"].as_array().unwrap().last().unwrap()["content"];
-        if last == astra_turn_core::cloud_summary::INLINE_COMPACT_INSTRUCTION {
+        if compact(request) {
+            if !previous.iter().any(compact) {
+                return "Incomplete handoff".into();
+            }
             "### Primary Request
 Check the report
 ### Pending Tasks
@@ -164,7 +172,15 @@ Reviewed"
     ] {
         run_and_settle(&service, owner, &session, message, true).await;
     }
+    let before_failure = requests.lock().await.len();
+    let failed = action();
+    let (status, failure) = post_compact(&app, &session, &failed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+    assert_eq!(failure["error_code"], "context_compaction_failed");
+    // A failed control operation has no user input to replay. A new action
+    // must be able to retry against the unchanged canonical history.
     let before = requests.lock().await.len();
+    assert_eq!(before, before_failure + 1);
     let request = action();
     let (status, result) = post_compact(&app, &session, &request).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -227,7 +243,7 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
     let base_url = _provider.base_url.clone();
 
     for warm_history in [false, true] {
-        let owner = Uuid::new_v4().to_string();
+        let owner = "u1".to_string();
         let session = Uuid::new_v4().to_string();
         crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
         let service = db_backed_test_service(&pool, "interrupted-history-pod")
@@ -303,6 +319,16 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
                 .await
                 .unwrap()
         );
+
+        use crate::server::chat_handlers::chat_stream_lifecycle_tests::{
+            authenticated_app, post_compact,
+        };
+        let service = Arc::new(service);
+        let app = authenticated_app(service.clone());
+        let action = json!({"client_action_id":Uuid::new_v4(),"model_selection":{"offering_id":"model-test-model"}});
+        let (status, failure) = post_compact(&app, &session, &action).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+        assert_eq!(failure["error_code"], "context_compaction_pending_input");
 
         for (streaming, followup) in [(true, "怎么样？"), (false, "请具体复述我的原始要求。")]
         {
