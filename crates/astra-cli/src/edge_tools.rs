@@ -3778,6 +3778,19 @@ impl ToolExecutor {
         // A capture read can queue behind other readers or a busy blocking pool.
         // The wait controls cover that time too, both before and after a wake.
         let read_output = async |interrupted: &mut astra_tools::detach::ForegroundWait| {
+            // Activity is a wake signal, not a cursor into either output
+            // stream. Sample a small, redacted tail from the capture owner.
+            // Explicit windows and ordinary completion reads retain their budget.
+            let max_bytes = if wake_on_output
+                && args.get("max_bytes").is_none()
+                && shell
+                    .as_ref()
+                    .is_some_and(|task| !task.status().is_terminal())
+            {
+                1024
+            } else {
+                max_bytes
+            };
             tokio::select! {
                 biased;
                 _ = interrupted.released() => Err("released"),
@@ -3833,7 +3846,13 @@ impl ToolExecutor {
                         tool_result_fields,
                     );
                 }
-                initial_snapshot = Some(initial);
+                // A timed-out wait must not replay the previous log window.
+                // Retain status and revision so callers can resume observing.
+                let (offset, mut snapshot) = initial;
+                if after_output_revision.is_some() {
+                    snapshot.output.clear();
+                }
+                initial_snapshot = Some((offset, snapshot));
             }
             tokio::select! {
                 biased;

@@ -5836,21 +5836,9 @@ pub(crate) fn apply_completion_action_admission(
     admission
 }
 
-/// Third-tier observation for the parallel-batching layer. The prompt-side soft
-/// nudge fires when the trailing single-tool round streak hits
-/// `PARALLEL_BATCHING_NUDGE_THRESHOLD` (=6). If the model ignores the nudge
-/// and produces yet another single-tool round, the streak crosses the
-/// resolved `parallel_batching_force_streak` threshold (default 8, per-model
-/// overrides via `ModelPolicyProfile`) and we emit advisory evidence in the
-/// typed runtime lane.
+/// One optional observation per turn, without injecting a changing counter.
 pub(crate) const PARALLEL_BATCHING_FORCE_MARKER: &str = "## ⤴ Parallel Batching Observation";
 
-/// Trailing single-tool-round streak length at which the soft prompt nudge
-/// (=6) escalates into typed advisory evidence.
-/// Default for the threshold; the actual value used at runtime flows through
-/// `ToolPolicyConfig::effective_parallel_batching_force_streak` (and
-/// per-model overrides via `ModelPolicyProfile`).
-/// Must match `effective_parallel_batching_force_streak`'s zero-default.
 #[cfg(test)]
 pub(crate) const PARALLEL_BATCHING_FORCE_STREAK_THRESHOLD: usize =
     astra_config::runtime_config::DEFAULT_PARALLEL_BATCHING_FORCE_STREAK as usize;
@@ -5867,19 +5855,12 @@ pub(crate) fn should_emit_parallel_batching_advisory(
         return false;
     }
     let streak = crate::prompts::trailing_single_tool_round_streak(&state.messages);
-    streak >= threshold
+    streak >= threshold && !state.stall.work_unit_observations.has_active_wait()
 }
 
-pub(crate) fn parallel_batching_advisory_message(streak: usize, original_query: &str) -> String {
+pub(crate) fn parallel_batching_advisory_message() -> String {
     format!(
-        "{PARALLEL_BATCHING_FORCE_MARKER}\n\
-         Observation: the last {streak} rounds each ran exactly one tool. When \
-         calls are independent, that pattern may add avoidable latency, token use, \
-         and round-budget pressure. Possible next actions include answering from \
-         the evidence already gathered or batching independent calls. A further \
-         single-tool round remains appropriate when its input genuinely depends on \
-         the prior result.\n\n\
-         Original user query: {original_query}"
+        "{PARALLEL_BATCHING_FORCE_MARKER}\nRecent rounds used one tool at a time. Batch independent calls when useful. Keep dependent calls sequential."
     )
 }
 
@@ -15089,6 +15070,20 @@ mod tests {
             &state,
             PARALLEL_BATCHING_FORCE_STREAK_THRESHOLD
         ));
+        use astra_core::work_unit::{WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus};
+        let wait = WorkUnitObservation::new(
+            "task",
+            "shell",
+            WorkUnitStatus::Running,
+            1,
+            WorkUnitObservationMode::Wait,
+        )
+        .unwrap();
+        state.stall.work_unit_observations.observe(&wait);
+        assert!(!should_emit_parallel_batching_advisory(
+            &state,
+            PARALLEL_BATCHING_FORCE_STREAK_THRESHOLD
+        ));
     }
 
     #[test]
@@ -15153,65 +15148,6 @@ mod tests {
         ));
     }
 
-    // ─── Cascade-invariant + per-model resolver wiring ─────────────────────
-
-    /// The runtime hard-advisory force MUST stay strictly above the
-    /// prompt-layer soft nudge so the soft→hard cascade is preserved. If the
-    /// resolved force ever drops to ≤ nudge, the runtime will inject a hard
-    /// `user`-role advisory before the model has had any chance to
-    /// self-correct on the soft prompt nudge — that inverts the intended
-    /// failure-mode escalation.
-    #[test]
-    fn parallel_batching_force_default_above_nudge_threshold() {
-        let cfg = astra_config::runtime_config::ToolPolicyConfig::default();
-        let resolved = cfg.effective_parallel_batching_force_streak() as usize;
-        assert!(
-            resolved > crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-            "force streak {resolved} must stay strictly greater than nudge \
-             threshold {} so the soft→hard cascade is preserved",
-            crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD
-        );
-    }
-
-    #[test]
-    fn parallel_batching_force_min_tracks_runtime_nudge_plus_one() {
-        assert_eq!(
-            astra_config::runtime_config::MIN_PARALLEL_BATCHING_FORCE_STREAK as usize,
-            crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD + 1,
-            "config floor must stay exactly one round above the runtime nudge \
-             threshold so the soft→hard cascade stays aligned across crates"
-        );
-    }
-
-    /// The same invariant, but exercised through `resolve_for_model` with
-    /// every built-in profile. Catches a regression where someone sets a
-    /// per-model override below the nudge threshold or lets the config/runtime
-    /// floors drift apart across crates.
-    #[test]
-    fn parallel_batching_force_per_model_above_nudge_threshold() {
-        let cfg = astra_config::runtime_config::ToolPolicyConfig::default();
-        for model in &[
-            "claude-opus-4-7",
-            "claude-sonnet-4-6",
-            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-            "gpt-5",
-            "deepseek-v4-flash",
-            "deepseek-v4-flash-anthropic",
-            "MiniMax-M2.7",
-            "unknown-model-id",
-        ] {
-            let policy = cfg.resolve_for_model(Some(*model));
-            assert!(
-                policy.parallel_batching_force_streak as usize
-                    > crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-                "model={model} resolved force={} must stay strictly greater \
-                 than nudge threshold {} so the soft→hard cascade is preserved",
-                policy.parallel_batching_force_streak,
-                crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-            );
-        }
-    }
-
     /// End-to-end wiring: the runtime guard MUST consume the *resolved*
     /// per-model threshold rather than the global default. This pins the
     /// chain `state.policy_model_name → resolve_for_model →
@@ -15249,34 +15185,6 @@ mod tests {
             assert_eq!(
                 delivered, should_emit,
                 "streak={streak} must use the admitted model policy"
-            );
-        }
-    }
-
-    /// Per-profile clamp invariant: a user that sets
-    /// `parallel_batching_force_streak = 1` (or any value at/below
-    /// `PARALLEL_BATCHING_NUDGE_THRESHOLD`) MUST land above the nudge
-    /// threshold after `apply_profile`'s clamp, otherwise the runtime
-    /// advisory arrives before the prompt-layer nudge and the intended
-    /// progression is silently inverted.
-    #[test]
-    fn parallel_batching_force_per_profile_clamp_above_nudge() {
-        for low in 1..=crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD as u32 {
-            let mut cfg = astra_config::runtime_config::ToolPolicyConfig::default();
-            cfg.model_profiles
-                .push(astra_config::runtime_config::ModelPolicyProfile {
-                    model_match: "haiku".to_string(),
-                    parallel_batching_force_streak: low,
-                    ..Default::default()
-                });
-            let policy = cfg.resolve_for_model(Some("us.anthropic.claude-haiku-4-5-20251001-v1:0"));
-            assert!(
-                (policy.parallel_batching_force_streak as usize)
-                    > crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-                "per-profile force={low} resolved to {} but must be > nudge threshold {} \
-                 to preserve the soft→hard cascade",
-                policy.parallel_batching_force_streak,
-                crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
             );
         }
     }

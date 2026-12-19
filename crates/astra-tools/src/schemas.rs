@@ -3112,7 +3112,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Wait together with block=true (timeout_ms up to 300000). Use wake_on_output=true for activity. Live output is a bounded snapshot. Timeout leaves tasks running.",
+                    "x-astra-discovery-summary": "Read a snapshot. For completion use block=true alone (timeout_ms up to 300000). Add wake_on_output=true only for interactive output.",
                     "properties": {
                         "task_id": {
                             "type": "string",
@@ -3124,7 +3124,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "wake_on_output": {
                             "type": "boolean",
-                            "description": "With block=true, wake for shell output as well as terminal status. Existing output returns immediately unless after_output_revision is supplied. Default false."
+                            "description": "For interactive prompts only. With block=true, wake for shell output as well as terminal status. Existing output returns immediately unless after_output_revision is supplied. Defaults to false.",
+                            "x-astra-discovery-summary": "Interactive only. Existing output wakes immediately. Omit when waiting for completion."
                         },
                         "after_output_revision": {
                             "type": "integer",

@@ -1220,7 +1220,10 @@ test-workspace: sweep test-mcp-fixture
 # Each lane fails independently on an empty selection. Keep provider hooks
 # local to the runtime suite; all fixtures run offline.
 .PHONY: test-agent-continuity
-test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(recovered_slots_) | test(fanout_slot_read_claims_delivery) | test(agent_fanout_get_results_returns_bounded_slot_windows) | \
+test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(concurrent_batch_bounds_) | test(short_turn_admission_) | test(oversized_replay_) | \
+    test(hundreds_of_descendants_) | test(durable_cancellation_scheduler_gives_) | \
+    test(fresh_spawners_) | test(concurrent_named_spawns_) | test(dependent_rounds_) | test(parallel_batching_force_fires_) | \
+    test(recovered_slots_) | test(fanout_slot_read_claims_delivery) | test(agent_fanout_get_results_returns_bounded_slot_windows) | \
     test(explicit_fanout_slot_pages_progress) | test(memory_index_requires_) | test(memory_context::tests::) | \
     test(memoria_health_probes_require_) | test(optional_memory) | test(append_only_memory_) | \
     test(working_notes_never_) | test(final_wire_large_active_result) | test(cross_turn_result_rejects_reused_group_id) | \
@@ -1231,7 +1234,8 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(recovered_slots_) | tes
     test(context_pressure_reaches_provider_) | test(policy_feedback_is_observation_) | test(converged_policy_reaches_provider) | \
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
-test-agent-continuity: CONTINUITY_CLI_FILTER := test(task_output_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
+test-agent-continuity: CONTINUITY_CLI_FILTER := test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
+    test(task_output_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
     test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
     test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | \
     test(shell_admission_reclaims_delivered_output)
@@ -1240,7 +1244,7 @@ test-agent-continuity:
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(always_load_high_frequency_descriptions_stay_compact)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_)'
+		-E 'test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_) | test(guidance_replies_) | test(runtime_feedback_detects_large_partial_) | test(concurrency_limits_)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(mock_llm_receives_one_current_memory_index) | test(server_loop_host::memory_organization::tests::) | test(cloud_gateway_projects_actual_server_purge_receipts) | test(default_resident_tool_budget_covers_both_provider_formats)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --features e2e-hooks --test memory_organization_e2e $(NEXTEST_OFFLINE_FLAGS)
