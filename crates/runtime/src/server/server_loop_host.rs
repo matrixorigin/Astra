@@ -20633,6 +20633,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         self.emit_progress_event(json!({ "type": "assistant_output_settled" }));
     }
 
+    fn on_agent_result_delivery(
+        &mut self,
+        receipt: crate::orchestration::agent_tool::AgentDeliveryReceipt,
+    ) {
+        self.emit_progress_event(json!({"type": crate::orchestration::agent_tool::AGENT_DELIVERY_EVENT, "receipt": receipt}));
+    }
+
     fn on_agent_communication(&mut self, event: astra_messaging::AgentCommunicationEvent) {
         let Ok(Value::Object(mut payload)) = serde_json::to_value(event) else {
             tracing::error!(

@@ -5165,6 +5165,18 @@ impl SseStreamObserver for CliSseObserver<'_> {
         &mut self,
         event: &Value,
     ) -> Result<Option<Self::Control>, String> {
+        use astra_runtime::orchestration::agent_tool::{
+            AGENT_DELIVERY_EVENT, AgentDeliveryReceipt,
+        };
+        if event["type"] == AGENT_DELIVERY_EVENT {
+            if let Ok(receipt) =
+                serde_json::from_value::<AgentDeliveryReceipt>(event["receipt"].clone())
+                && self.last_bound_run_id.as_deref() == Some(receipt.run_id.as_str())
+            {
+                self.executor.accept_agent_delivery(&receipt).await;
+            }
+            return Ok(None);
+        }
         self.shared.try_flush_superseded_approval_notice();
         let mut control = None;
         if event.get("type").and_then(Value::as_str) == Some("approval_resolved")
@@ -22909,6 +22921,85 @@ mod tests {
             run_id, session_id, outcome
         }) if run_id == "run" && session_id == "session"
             && outcome.selection.request_id == "change")
+        );
+    }
+
+    #[tokio::test]
+    async fn live_edge_fanout_only_collects_on_exact_final_delivery() {
+        use crate::edge_tools::tests::{fanout_test_context, test_spawner};
+        use astra_runtime::orchestration::agent_tool::{
+            AGENT_DELIVERY_CHALLENGE, AGENT_DELIVERY_EVENT, AgentDeliveryReceipt,
+        };
+        use serde_json::json;
+        let workspace = tempdir().unwrap();
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let mut host = fixture.host(workspace.path(), None);
+        let spawner = test_spawner();
+        let ctx = fanout_test_context(spawner.clone());
+        let parent = ctx.fanout_admission.clone();
+        let run = ctx.run_id.clone();
+        let executor = std::sync::Arc::new(
+            crate::edge_tools::ToolExecutor::new(workspace.path()).with_spawn_context(ctx),
+        );
+        host.observer.shared.executor = executor.clone();
+        host.edge.shared.executor = executor.clone();
+        host.last_bound_run_id = Some(run.clone());
+        let start = executor
+            .execute_with_metadata(
+                "agent_fanout",
+                &json!({"action":"start","group_id":"edge-delivery","target_count":1,
+            "slots":[{"description":"Review one","prompt":"one"}]}),
+            )
+            .await;
+        assert!(!start.is_error, "{start:?}");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            spawner.wait_for_direct_children(&parent),
+        )
+        .await
+        .unwrap();
+        let group = || spawner.fanout_group_for_parent_run_and_id(&run, "edge-delivery");
+        let before = group().await.unwrap().revision;
+        for id in ["missing-confirmation", "retry"] {
+            let mut request = parallel_batch_request(
+                "delivery",
+                id,
+                "agent_fanout",
+                json!({"action":"get_results","group_id":"edge-delivery"}),
+            );
+            request.run_id.clone_from(&run);
+            let result = host.execute_tools_batch(vec![request]).await.remove(0);
+            assert_eq!(result.status, "completed", "{}", result.output);
+            let callbacks = fixture.callbacks.received_requests().await.unwrap();
+            let callback: astra_thin_client::ToolResultRequest =
+                serde_json::from_slice(&callbacks.last().unwrap().body).unwrap();
+            assert_eq!(callback.request_id, id);
+            let fields = callback.tool_result_fields.unwrap();
+            let challenge =
+                uuid::Uuid::parse_str(fields[AGENT_DELIVERY_CHALLENGE].as_str().unwrap()).unwrap();
+            let event = |output: &str| json!({"type":AGENT_DELIVERY_EVENT,"receipt":AgentDeliveryReceipt::new(&run,challenge,output)});
+            host.on_accepted_sse_event(&event("changed")).await.unwrap();
+            assert_eq!(group().await.unwrap().revision, before);
+            assert!(
+                spawner
+                    .cached_terminal_fanout_result(&run, "edge-delivery", None)
+                    .await
+                    .is_none()
+            );
+            if id == "retry" {
+                let accepted = event(&callback.output);
+                host.on_accepted_sse_event(&accepted).await.unwrap();
+                host.on_accepted_sse_event(&accepted).await.unwrap();
+            }
+        }
+        let after = group().await.unwrap();
+        assert_eq!(after.summary().collected, 1);
+        assert_eq!(after.revision, before + 1);
+        assert!(
+            spawner
+                .cached_terminal_fanout_result(&run, "edge-delivery", None)
+                .await
+                .is_some()
         );
     }
 

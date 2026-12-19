@@ -598,6 +598,7 @@ fn embedded_work_unit_observation(output: &str) -> Option<WorkUnitObservation> {
 
 #[derive(Default)]
 struct ToolExecutionFacts {
+    agent_delivery: Option<agent_spawning::AgentDelivery>,
     sandbox_approval_scope: Option<astra_sandbox::SandboxApprovalScope>,
     fields: Option<serde_json::Map<String, Value>>,
     is_error: Option<bool>,
@@ -1430,6 +1431,7 @@ pub(crate) struct PermissionSandboxBasis {
 }
 
 pub struct ToolExecutor {
+    pending_agent_results: std::sync::Arc<agent_spawning::PendingAgentResults>,
     pub(crate) background_tasks: background_tasks::BackgroundTaskRegistry,
     journal_results: journal_fanout::ResultCache,
     // A task may outlive a turn only when a session owner holds this registry.
@@ -1753,6 +1755,7 @@ impl ToolExecutor {
             worktree_session: std::sync::Arc::clone(&self.worktree_session),
             worktree_transition: std::sync::Arc::clone(&self.worktree_transition),
             foreground_wait_control: self.foreground_wait_control.clone(),
+            pending_agent_results: self.pending_agent_results.clone(),
             spawn_context: self.spawn_context.clone(),
             delegation_requires_admission: self.delegation_requires_admission,
             read_only_execution: self.read_only_execution,
@@ -1880,6 +1883,7 @@ impl ToolExecutor {
             worktree_session,
             worktree_transition,
             foreground_wait_control: astra_tools::detach::ForegroundWaitControl::default(),
+            pending_agent_results: Default::default(),
             spawn_context: None,
             delegation_requires_admission: false,
             read_only_execution: false,
@@ -4536,6 +4540,15 @@ impl ToolExecutor {
         normalize_empty_output(output, name)
     }
 
+    pub(crate) async fn accept_agent_delivery(
+        &self,
+        receipt: &agent_spawning::AgentDeliveryReceipt,
+    ) {
+        if let Some(delivery) = self.pending_agent_results.take(receipt) {
+            delivery.commit().await;
+        }
+    }
+
     pub async fn execute_with_metadata_cancelable(
         &self,
         name: &str,
@@ -5345,6 +5358,7 @@ impl ToolExecutor {
         let mut output = self.finalize_tool_output(raw_output, name);
 
         let ToolExecutionFacts {
+            agent_delivery,
             fields: mut tool_result_fields,
             is_error: source_is_error,
             sandbox_approval_scope,
@@ -5538,6 +5552,15 @@ impl ToolExecutor {
                 ));
             }
         }
+        if let (Some(delivery), Some(run)) = (agent_delivery, invocation.run_id) {
+            let challenge = self.pending_agent_results.stage(run, &output, delivery);
+            tool_result_fields
+                .get_or_insert_with(Default::default)
+                .insert(
+                    agent_spawning::AGENT_DELIVERY_CHALLENGE.into(),
+                    json!(challenge.to_string()),
+                );
+        }
         if is_error {
             EdgeToolRun::error(output)
         } else if name == "agent_fanout" && args["action"] == "get_results" {
@@ -5575,6 +5598,7 @@ impl ToolExecutor {
         input_rx: Option<tokio::sync::mpsc::Receiver<astra_edge::EdgeInvocationInput>>,
     ) -> String {
         let ToolExecutionFacts {
+            agent_delivery,
             fields: tool_result_fields,
             is_error: source_is_error,
             sandbox_approval_scope,
@@ -6017,9 +6041,10 @@ impl ToolExecutor {
                             .await
                         }
                         astra_tools::agent_tool_contract::AgentAction::GetResult => {
-                            agent_spawning::handle_agent_get_result_action(
+                            agent_spawning::prepare_agent_get_result(
                                 args,
                                 self.spawn_context.as_ref(),
+                                agent_delivery,
                             )
                             .await
                         }
@@ -6047,10 +6072,10 @@ impl ToolExecutor {
                         return astra_turn_core::orchestration::agent_result_wire::render_agent_tool_admission_error("inherited model requirements cannot be bound to a CLI child delegation");
                     }
                     let context = self.spawn_context_for_admission();
-                    agent_spawning::handle_agent_fanout_tool_with_recovery(
+                    agent_spawning::prepare_agent_fanout(
                         args,
                         context.as_ref(),
-                        &|group_id, options| Box::pin(async move {
+                        Some(&|group_id, options| Box::pin(async move {
                             let read = self.journal_result_page(group_id, options);
                             let Some(cancel) = cancel_token else { return read.await; };
                             tokio::select! {
@@ -6058,7 +6083,8 @@ impl ToolExecutor {
                                 _ = cancel.cancelled() => Some(astra_turn_core::orchestration::agent_result_wire::render_agent_tool_error_with_kind(
                                     None, "Journal observation cancelled; child execution was not stopped", Some(astra_core::ErrorKind::Cancelled))),
                             }
-                        }),
+                        })),
+                        agent_delivery,
                     )
                     .await
                 }
@@ -7242,7 +7268,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn fanout_test_context(
+    pub(crate) fn fanout_test_context(
         spawner: Arc<astra_runtime::orchestration::DynamicAgentSpawner>,
     ) -> astra_runtime::orchestration::AgentToolContext {
         astra_runtime::orchestration::AgentToolContext {
@@ -7409,7 +7435,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn test_spawner() -> Arc<astra_runtime::orchestration::DynamicAgentSpawner> {
+    pub(crate) fn test_spawner() -> Arc<astra_runtime::orchestration::DynamicAgentSpawner> {
         let transport = Arc::new(astra_messaging::InProcessTransport::new());
         let tracker = Arc::new(NoopDelegationLookup);
         let router = Arc::new(astra_messaging::AgentMailboxRouter::new(transport, tracker));

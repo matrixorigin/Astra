@@ -58,11 +58,21 @@ pub(crate) async fn execute_agent_tool(
     }
     match action {
         AgentAction::RunChain => server_agent_run_chain_unavailable_result().into(),
-        AgentAction::Spawn
-        | AgentAction::List
-        | AgentAction::GetResult
-        | AgentAction::Wait
-        | AgentAction::SendMessage => {
+        AgentAction::GetResult => {
+            let mut agent_delivery = None;
+            let output = crate::orchestration::agent_tool::prepare_agent_get_result(
+                &correlated_args,
+                agent_tool_context,
+                &mut agent_delivery,
+            )
+            .await;
+            RuntimeToolExecutionResult {
+                result: agent_tool_result_from_output("agent", output),
+                accepted_send: None,
+                agent_delivery,
+            }
+        }
+        AgentAction::Spawn | AgentAction::List | AgentAction::Wait | AgentAction::SendMessage => {
             let outcome = crate::orchestration::agent_tool::handle_agent_tool_observed(
                 &correlated_args,
                 agent_tool_context,
@@ -71,6 +81,7 @@ pub(crate) async fn execute_agent_tool(
             RuntimeToolExecutionResult {
                 result: agent_tool_result_from_output("agent", outcome.output),
                 accepted_send: outcome.accepted_send,
+                agent_delivery: None,
             }
         }
     }
@@ -104,7 +115,11 @@ pub(crate) async fn execute_agent_fanout_tool(
     args: &Value,
     tool_call_id: Option<&str>,
     delegation_model_admission: Option<&astra_turn_types::DelegationModelAdmission>,
-) -> astra_tools::ToolResult {
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+) -> RuntimeToolExecutionResult {
+    if cancel_token.is_some_and(|token| token.is_cancelled()) {
+        return astra_tools::cancelled_tool_result("agent_fanout", false).into();
+    }
     let scoped_context = agent_tool_context.map(|context| {
         let mut context = context.clone();
         context.delegation_model_admission = delegation_model_admission.cloned();
@@ -112,33 +127,44 @@ pub(crate) async fn execute_agent_fanout_tool(
     });
     let agent_tool_context = scoped_context.as_ref();
     let correlated_args = correlated_agent_arguments(args, tool_call_id);
-    if has_malformed_tool_args(args) {
-        return agent_tool_result_from_output(
-            "agent_fanout",
-            crate::orchestration::handle_agent_fanout_tool(&correlated_args, agent_tool_context)
-                .await,
-        );
-    }
-    let action = match agent_fanout_action_from_args(args) {
-        Ok(action) => action,
-        Err(error) => {
-            return agent_tool_result_from_output("agent_fanout", render_agent_error(error));
-        }
-    };
-    if agent_tool_context.is_none() {
-        return agent_tool_result_from_output(
-            "agent_fanout",
-            crate::orchestration::render_agent_runtime_binding_error(
+    let malformed = has_malformed_tool_args(args);
+    if !malformed {
+        let action = match agent_fanout_action_from_args(args) {
+            Ok(action) => action,
+            Err(error) => {
+                return agent_tool_result_from_output("agent_fanout", render_agent_error(error))
+                    .into();
+            }
+        };
+        if agent_tool_context.is_none() {
+            return agent_tool_result_from_output(
                 "agent_fanout",
-                action.as_str(),
-            ),
-        );
+                crate::orchestration::render_agent_runtime_binding_error(
+                    "agent_fanout",
+                    action.as_str(),
+                ),
+            )
+            .into();
+        }
     }
-    agent_tool_result_from_output(
-        "agent_fanout",
-        crate::orchestration::handle_agent_fanout_tool(&correlated_args, agent_tool_context).await,
+    let mut agent_delivery = None;
+    let output = crate::orchestration::agent_tool::prepare_agent_fanout(
+        &correlated_args,
+        agent_tool_context,
+        None,
+        &mut agent_delivery,
     )
-    .with_source_bounded_model_projection()
+    .await;
+    let result = agent_tool_result_from_output("agent_fanout", output);
+    RuntimeToolExecutionResult {
+        result: if malformed {
+            result
+        } else {
+            result.with_source_bounded_model_projection()
+        },
+        accepted_send: None,
+        agent_delivery,
+    }
 }
 
 fn correlated_agent_arguments(args: &Value, tool_call_id: Option<&str>) -> Value {

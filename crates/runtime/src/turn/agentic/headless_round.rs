@@ -48,6 +48,7 @@ pub struct HeadlessRoundOutcome {
     /// Exact server call IDs whose terminal event is owned by the shared
     /// headless loop. Runtime-route and edge-owned calls are excluded.
     pub shared_loop_terminal_call_ids: HashSet<String>,
+    pub(crate) agent_receipts: Vec<crate::orchestration::agent_tool::AgentDeliveryReceipt>,
     pub(crate) accepted_sends: Vec<crate::orchestration::agent_tool::AcceptedAgentSend>,
 }
 

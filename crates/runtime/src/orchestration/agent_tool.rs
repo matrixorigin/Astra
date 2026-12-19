@@ -962,16 +962,23 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
 
 /// Handle the atomic `agent_fanout` tool.
 pub async fn handle_agent_fanout_tool(args: &Value, ctx: Option<&AgentToolContext>) -> String {
-    handle_agent_fanout_tool_with_recovery(args, ctx, &|_, _| Box::pin(async { None })).await
+    let mut delivery = None;
+    let rendered = prepare_agent_fanout(args, ctx, None, &mut delivery).await;
+    if let Some(delivery) = delivery {
+        delivery.commit().await;
+    }
+    rendered
 }
 
-/// Read-only historical recovery, invoked only for validated get_results
-/// requests with no runtime binding or no session group after reconciliation.
-pub async fn handle_agent_fanout_tool_with_recovery(
+/// Prepare a fanout response without publishing collection or cache effects.
+/// Historical recovery is only used for validated reads with no live binding or group.
+pub async fn prepare_agent_fanout(
     args: &Value,
     ctx: Option<&AgentToolContext>,
-    recover: &FanoutRecovery<'_>,
+    recover: Option<&FanoutRecovery<'_>>,
+    delivery: &mut Option<AgentDelivery>,
 ) -> String {
+    *delivery = None;
     if has_malformed_tool_args(args) {
         return astra_turn_core::orchestration::agent_result_wire::render_agent_tool_malformed_arguments_error(
             "agent_fanout",
@@ -983,10 +990,13 @@ pub async fn handle_agent_fanout_tool_with_recovery(
         Err(error) => return render_agent_tool_contract_error(&error),
     };
     match action {
-        AgentFanoutAction::Start => handle_agent_fanout_start_action(args, ctx).await,
+        AgentFanoutAction::Start => handle_agent_fanout_start_action(args, ctx, delivery).await,
         AgentFanoutAction::GetResults => {
-            let rendered = handle_agent_fanout_get_results_action(args, ctx, recover).await;
+            let recover = recover.unwrap_or(&|_, _| Box::pin(async { None }));
+            let rendered =
+                handle_agent_fanout_get_results_action(args, ctx, recover, delivery).await;
             if rendered.len() > MAX_FANOUT_AGGREGATE_BYTES {
+                *delivery = None;
                 bounded_fanout_error(
                     "Fanout result metadata exceeds its bounded presentation budget",
                 )
@@ -1287,10 +1297,6 @@ fn validate_agent_fanout_group_shape(
     validate_required_field(object, "group_id", &scope, shape)
 }
 
-async fn handle_agent_fanout_start_action(args: &Value, ctx: Option<&AgentToolContext>) -> String {
-    handle_agent_fanout_start_action_with_deadline(args, ctx).await
-}
-
 /// Normalize the model selection that is already admitted for one spawn.
 ///
 /// Single-child and fanout launches share the same policy precedence. Keep
@@ -1463,9 +1469,10 @@ fn validated_agent_fanout_start_input(
     Ok(input)
 }
 
-async fn handle_agent_fanout_start_action_with_deadline(
+async fn handle_agent_fanout_start_action(
     args: &Value,
     ctx: Option<&AgentToolContext>,
+    delivery: &mut Option<AgentDelivery>,
 ) -> String {
     let validated = validated_agent_fanout_start_input(args);
     if let Err(FanoutStartInputError::Shape(message)) = &validated {
@@ -1553,6 +1560,7 @@ async fn handle_agent_fanout_start_action_with_deadline(
                 input._tool_call_id,
                 FanoutResultReadOptions::default(),
                 &|_, _| Box::pin(async { None }),
+                delivery,
             )
             .await;
         }
@@ -1901,11 +1909,12 @@ async fn handle_agent_fanout_start_action_with_deadline(
         tool_call_id,
         FanoutResultReadOptions::default(),
         &|_, _| Box::pin(async { None }),
+        delivery,
     )
     .await
 }
 
-type FanoutRecovery<'a> = dyn Fn(String, FanoutResultReadOptions) -> futures_util::future::BoxFuture<'a, Option<String>>
+pub type FanoutRecovery<'a> = dyn Fn(String, FanoutResultReadOptions) -> futures_util::future::BoxFuture<'a, Option<String>>
     + Sync
     + 'a;
 
@@ -1913,6 +1922,7 @@ async fn handle_agent_fanout_get_results_action(
     args: &Value,
     ctx: Option<&AgentToolContext>,
     recover: &FanoutRecovery<'_>,
+    delivery: &mut Option<AgentDelivery>,
 ) -> String {
     if let Err(e) = validate_agent_fanout_group_shape(
         args,
@@ -1946,7 +1956,15 @@ async fn handle_agent_fanout_get_results_action(
             .await
             .unwrap_or_else(|| render_agent_runtime_binding_error("agent_fanout", "get_results"));
     };
-    render_agent_fanout_results(ctx, group_id, input._tool_call_id, read_options, recover).await
+    render_agent_fanout_results(
+        ctx,
+        group_id,
+        input._tool_call_id,
+        read_options,
+        recover,
+        delivery,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2107,24 +2125,40 @@ fn bounded_fanout_error(message: &str) -> String {
     }
 }
 
-// One live dispatch owns the receipt. Do not serialize it into tool metadata:
-// hook output, replay and cache hits must never acquire collection authority.
-pub(crate) type FanoutDelivery =
-    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>;
+/// One live dispatch owns the receipt. Dropping it discards the staged effects;
+/// hook output, replay and cache hits must never acquire collection authority.
+pub struct AgentDelivery(Pin<Box<dyn Future<Output = ()> + Send + Sync>>);
 
-tokio::task_local! {
-    static PAGE_DELIVERY: std::cell::Cell<Option<FanoutDelivery>>;
+/// The callback carries only a fresh challenge. The response binds it to the
+/// exact delivered bytes; neither a transport ACK nor a replay can mint a new delivery.
+pub const AGENT_DELIVERY_CHALLENGE: &str = "agent_delivery_challenge";
+pub const AGENT_DELIVERY_EVENT: &str = "agent_result_delivered";
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentDeliveryReceipt {
+    pub run_id: String,
+    pub proof: String,
 }
 
-pub(crate) async fn stage_fanout_delivery<T>(
-    dispatch: impl std::future::Future<Output = T>,
-) -> (T, Option<FanoutDelivery>) {
-    PAGE_DELIVERY
-        .scope(Default::default(), async {
-            let result = dispatch.await;
-            (result, PAGE_DELIVERY.with(std::cell::Cell::take))
-        })
-        .await
+impl AgentDeliveryReceipt {
+    pub fn new(run_id: &str, challenge: uuid::Uuid, output: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(challenge.as_bytes())
+            .chain_update(output.as_bytes())
+            .finalize();
+        Self {
+            run_id: run_id.to_owned(),
+            proof: format!("{digest:x}"),
+        }
+    }
+}
+
+impl AgentDelivery {
+    /// Publish only after the prepared response has been delivered unchanged.
+    pub async fn commit(self) {
+        self.0.await;
+    }
 }
 
 async fn render_agent_fanout_results(
@@ -2133,6 +2167,7 @@ async fn render_agent_fanout_results(
     tool_call_id: Option<String>,
     read_options: FanoutResultReadOptions,
     recover: &FanoutRecovery<'_>,
+    delivery: &mut Option<AgentDelivery>,
 ) -> String {
     let lookup = || {
         ctx.spawner
@@ -2472,7 +2507,7 @@ async fn render_agent_fanout_results(
     });
     if !collections.is_empty() || cache.is_some() {
         let spawner = ctx.spawner.clone();
-        let mut delivery: Option<FanoutDelivery> = Some(Box::pin(async move {
+        *delivery = Some(AgentDelivery(Box::pin(async move {
             for pending in collections {
                 spawner.record_agent_result_collected(pending).await;
             }
@@ -2487,14 +2522,7 @@ async fn render_agent_fanout_results(
                     )
                     .await;
             }
-        }));
-        // Direct consumers have no downstream presentation pipeline.
-        if PAGE_DELIVERY
-            .try_with(|slot| slot.set(delivery.take()))
-            .is_err()
-        {
-            delivery.expect("direct delivery").await;
-        }
+        })));
     }
     rendered
 }
@@ -3636,6 +3664,21 @@ pub async fn handle_agent_get_result_action(
     args: &Value,
     ctx: Option<&AgentToolContext>,
 ) -> String {
+    let mut delivery = None;
+    let rendered = prepare_agent_get_result(args, ctx, &mut delivery).await;
+    if let Some(delivery) = delivery {
+        delivery.commit().await;
+    }
+    rendered
+}
+
+/// Prepare a single result without publishing collection or trace effects.
+pub async fn prepare_agent_get_result(
+    args: &Value,
+    ctx: Option<&AgentToolContext>,
+    delivery: &mut Option<AgentDelivery>,
+) -> String {
+    *delivery = None;
     let agent_id = match args.get("agent_id").and_then(Value::as_str).map(str::trim) {
         Some(id) if !id.is_empty() => id,
         None => {
@@ -3851,11 +3894,18 @@ pub async fn handle_agent_get_result_action(
         args.get("_tool_call_id").and_then(Value::as_str),
     )
     .await;
-    if let Some(collection) = collection {
-        ctx.spawner.record_agent_result_collected(collection).await;
-    }
-    if let Some(group) = ctx.spawner.fanout_group_for_agent(agent_id).await {
+    if let Some(mut group) = ctx.spawner.fanout_group_for_agent(agent_id).await {
+        // Preserve the post-delivery summary on a private snapshot only.
+        if let Some(pending) = &collection {
+            group.mark_result_collected(&pending.agent_id, &pending.run_id);
+        }
         attach_fanout_to_agent_result(&mut value, agent_id, &group);
+    }
+    if let Some(collection) = collection {
+        let spawner = ctx.spawner.clone();
+        *delivery = Some(AgentDelivery(Box::pin(async move {
+            spawner.record_agent_result_collected(collection).await;
+        })));
     }
     value.to_string()
 }
@@ -7111,7 +7161,7 @@ pub(crate) mod tests {
             let mut args = valid.clone();
             *args.pointer_mut(pointer).unwrap() = value;
             let error = canonical_delegation_slot_briefs("agent_fanout", &args).unwrap_err();
-            let output = handle_agent_fanout_start_action_with_deadline(&args, Some(&ctx)).await;
+            let output = handle_agent_fanout_start_action(&args, Some(&ctx), &mut None).await;
             let result: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(result["error"], error, "validation drift for {pointer}");
             assert_eq!(result["status"], "failed");
@@ -7123,11 +7173,11 @@ pub(crate) mod tests {
         let mut invalid_task = valid.clone();
         invalid_task["slots"][0]["prompt"] = json!("");
         assert_eq!(
-            handle_agent_fanout_start_action_with_deadline(&invalid_task, None).await,
+            handle_agent_fanout_start_action(&invalid_task, None, &mut None).await,
             render_agent_runtime_binding_error("agent_fanout", "start"),
         );
         invalid_task["target_count"] = json!(0);
-        let rejected = handle_agent_fanout_start_action_with_deadline(&invalid_task, None).await;
+        let rejected = handle_agent_fanout_start_action(&invalid_task, None, &mut None).await;
         let rejected: Value = serde_json::from_str(&rejected).unwrap();
         assert_eq!(
             rejected["error"],

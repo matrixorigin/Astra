@@ -1958,6 +1958,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             plan_mode_active,
         }, action_fence.as_ref().map(|fence| fence as &dyn super::super::agentic::headless_round::HeadlessActionFence))
         .await;
+            for receipt in headless_outcome.agent_receipts {
+                term_adapter.0.on_agent_result_delivery(receipt);
+            }
             for accepted in headless_outcome.accepted_sends {
                 term_adapter.0.on_agent_communication(accepted.into_event());
             }

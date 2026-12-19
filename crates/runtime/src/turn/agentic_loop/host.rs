@@ -874,6 +874,12 @@ pub trait AgenticLoopHost: Send {
     /// messages or infer control state from its display text.
     fn on_agent_communication(&mut self, _event: astra_messaging::AgentCommunicationEvent) {}
 
+    fn on_agent_result_delivery(
+        &mut self,
+        _receipt: crate::orchestration::agent_tool::AgentDeliveryReceipt,
+    ) {
+    }
+
     /// Publish a versioned Work-board projection after a successful tool
     /// result has reached the canonical tool-result convergence boundary.
     /// The projection is semantic lifecycle state, not a renderer inference,

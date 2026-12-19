@@ -1086,6 +1086,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             None
         };
+        let edge_challenge = execution
+            .tool_result_fields
+            .as_mut()
+            .and_then(|fields| {
+                fields.remove(crate::orchestration::agent_tool::AGENT_DELIVERY_CHALLENGE)
+            })
+            .and_then(|id| uuid::Uuid::parse_str(id.as_str()?).ok());
+        let intact_child = execution.name == "agent"
+            && execution.args["action"] == "get_result"
+            && initial_sanitized.content == execution.result_str;
         let mut fanout = FanoutPageGuard::initial(&execution, is_err, &initial_sanitized.content);
         execution.result_str = initial_sanitized.content;
         if let Some(metadata) = execution.tool_result_fields.take() {
@@ -1238,7 +1248,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let delivery = execution
             .pending_runtime_completion
             .as_mut()
-            .and_then(|p| p.fanout_delivery.take());
+            .and_then(|p| p.agent_delivery.take());
         let finalized = if let Some(pending) = execution.pending_runtime_completion.take() {
             let executor = self
                 .ctx
@@ -1979,12 +1989,23 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         self.ctx.messages.push(tool_msg);
         self.ctx.tool_results.push(tr);
-        if let Some(delivery) = delivery
-            && matches!(fanout, FanoutPageGuard::Page)
+        let delivered = !post_tool_modified
             && !journal_result.delivery_unavailable
             && model_result_str == journal_result_inline
-        {
-            delivery.await;
+            && (matches!(fanout, FanoutPageGuard::Page)
+                || (intact_child && model_result_str == cache_observation));
+        if delivered {
+            if let Some(delivery) = delivery {
+                delivery.commit().await;
+            } else if let (Some(challenge), Some(run)) = (edge_challenge, self.ctx.current_run_id) {
+                self.agent_receipts.push(
+                    crate::orchestration::agent_tool::AgentDeliveryReceipt::new(
+                        run,
+                        challenge,
+                        &model_result_str,
+                    ),
+                );
+            }
         }
     }
 }

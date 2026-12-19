@@ -53,6 +53,7 @@ pub(crate) struct ExecutedToolRoute {
     pub(crate) boundary: ToolRouteBoundary,
     pub(crate) result: astra_tools::ToolResult,
     pub(crate) accepted_send: Option<crate::orchestration::agent_tool::AcceptedAgentSend>,
+    pub(crate) agent_delivery: Option<crate::orchestration::agent_tool::AgentDelivery>,
 }
 
 pub(crate) async fn execute_tool_route_before_completion_events<L>(
@@ -84,6 +85,7 @@ where
     let RuntimeToolExecutionResult {
         mut result,
         accepted_send,
+        agent_delivery,
     } = context
         .execution_service
         .execute_boundary_with_cancel(
@@ -124,6 +126,7 @@ where
         boundary,
         result,
         accepted_send,
+        agent_delivery,
     }
 }
 

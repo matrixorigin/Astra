@@ -248,7 +248,7 @@ struct PendingDurableToolCompletion {
 }
 
 pub(crate) struct PendingRuntimeToolCompletion {
-    pub(crate) fanout_delivery: Option<crate::orchestration::agent_tool::FanoutDelivery>,
+    pub(crate) agent_delivery: Option<crate::orchestration::agent_tool::AgentDelivery>,
     boundary: crate::server::tool_route_boundary::ToolRouteBoundary,
     binding_fields: Map<String, Value>,
     durable: Option<PendingDurableToolCompletion>,
@@ -5122,6 +5122,7 @@ impl RuntimeToolExecutor {
                 boundary,
                 result,
                 accepted_send: None,
+                agent_delivery: None,
             }
         } else {
             execute_tool_route_before_completion_events(&route_context, request, route, batch).await
@@ -5159,7 +5160,7 @@ impl RuntimeToolExecutor {
             accepted_send: executed.accepted_send,
             result: executed.result,
             pending: Some(PendingRuntimeToolCompletion {
-                fanout_delivery: None,
+                agent_delivery: executed.agent_delivery,
                 boundary: executed.boundary,
                 binding_fields: route_context.binding_fields,
                 durable,
@@ -5244,7 +5245,7 @@ impl RuntimeToolExecutor {
             return result.into();
         };
         let PendingRuntimeToolCompletion {
-            fanout_delivery: _,
+            agent_delivery: _,
             boundary,
             binding_fields,
             durable,
@@ -5766,11 +5767,14 @@ impl RuntimeToolExecutor {
 
         // The agent handler carries private execution facts through the same
         // local policy, cancellation and workspace authority boundary.
+        // Keep large child-dispatch futures out of the shared local executor
+        // frame: even unrelated tools reserve space for the largest match arm.
         let mut accepted_send = None;
+        let mut agent_delivery = None;
         let mut result = match name {
             "agent" => {
                 let context = self.agent_tool_context_snapshot();
-                let outcome = astra_tools::tool_engine::execute_tool_with_panic_boundary(
+                let outcome = Box::pin(astra_tools::tool_engine::execute_tool_with_panic_boundary(
                     name,
                     crate::server::tool_agent_runtime::execute_agent_tool(
                         &self.default_executor,
@@ -5780,9 +5784,26 @@ impl RuntimeToolExecutor {
                         non_empty_identity(&request.tool_call_id),
                         request.policy.delegation_model_admission.as_ref(),
                     ),
-                )
+                ))
                 .await;
                 accepted_send = outcome.accepted_send;
+                agent_delivery = outcome.agent_delivery;
+                outcome.result
+            }
+            "agent_fanout" => {
+                let context = self.agent_tool_context_snapshot();
+                let outcome = Box::pin(astra_tools::tool_engine::execute_tool_with_panic_boundary(
+                    name,
+                    crate::server::tool_agent_runtime::execute_agent_fanout_tool(
+                        context.as_ref(),
+                        args,
+                        non_empty_identity(&request.tool_call_id),
+                        request.policy.delegation_model_admission.as_ref(),
+                        cancel_token,
+                    ),
+                ))
+                .await;
+                agent_delivery = outcome.agent_delivery;
                 outcome.result
             }
             _ if self.tool_engine.contains(name) => {
@@ -5959,6 +5980,7 @@ impl RuntimeToolExecutor {
         crate::server::tool_local_transport::RuntimeToolExecutionResult {
             result: lifecycle.finish(name, &call_id, result).await,
             accepted_send,
+            agent_delivery,
         }
     }
 
@@ -9668,8 +9690,10 @@ pub(crate) mod tests {
         // Agent dispatch carries private execution facts outside ToolEngine.
         // Its real route is exercised by agent_tools_execute_through_canonical_runtime_dispatch
         // and admitted_nonbuiltin_profile_reaches_child_executor_through_public_tool_boundary.
-        assert!(schema_names.remove("agent"));
-        assert!(!exec.tool_engine.contains("agent"));
+        for name in ["agent", "agent_fanout"] {
+            assert!(schema_names.remove(name));
+            assert!(!exec.tool_engine.contains(name));
+        }
 
         // Every handler has a schema unless its capability is unavailable.
         let handler_names: Vec<_> = exec.tool_engine.handler_names().map(String::from).collect();
@@ -13666,7 +13690,7 @@ pub(crate) mod tests {
             !exec.tool_engine.contains("agent"),
             "agent must use typed runtime dispatch, not a second ToolEngine handler"
         );
-        assert!(exec.tool_engine.contains("agent_fanout"));
+        assert!(!exec.tool_engine.contains("agent_fanout"));
 
         let delegate = exec
             .execute_with_metadata(
@@ -13715,7 +13739,7 @@ pub(crate) mod tests {
                 .metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.contains_key("runtime_environment")),
-            "ToolEngine agent_fanout errors should still receive execution metadata"
+            "Typed agent_fanout dispatch errors should still receive execution metadata"
         );
     }
 
