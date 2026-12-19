@@ -3092,8 +3092,15 @@ mod tests {
             );
             return;
         }
+        // The reference must start on its own line. With one test thread,
+        // verbose libtest prefixes it with the test name and both peers wait.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "credential_redaction::tests::reference_round_trip_crosses_processes_without_transferring_edit_authority", "--nocapture"])
+            .args([
+                "--exact",
+                "credential_redaction::tests::reference_round_trip_crosses_processes_without_transferring_edit_authority",
+                "--nocapture",
+                "--quiet",
+            ])
             .env(CHILD, "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

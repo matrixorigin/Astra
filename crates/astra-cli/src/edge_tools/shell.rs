@@ -2934,6 +2934,18 @@ struct ShellRunError {
     scope_ownership: Option<astra_sandbox::ScopeOwnership>,
 }
 
+#[cfg(test)]
+fn supervisor_test_args() -> Vec<String> {
+    // Single-threaded libtest otherwise prints the test name on the same
+    // line as the target's first byte. Keep that out of both capture paths.
+    vec![
+        "--exact".into(),
+        "edge_tools::shell::tests::invocation_supervisor_test_helper".into(),
+        "--nocapture".into(),
+        "--quiet".into(),
+    ]
+}
+
 // The Linux unit-test supervisor is a re-exec of libtest. Its harness writes
 // a banner before entering the real supervisor; that banner is not output from
 // the target process. Streams may split it across arbitrary reads.
@@ -3599,11 +3611,7 @@ impl ToolExecutor {
             #[cfg(test)]
             supervisor_test_helper: Some((
                 std::env::current_exe().expect("test executable"),
-                vec![
-                    "--exact".to_string(),
-                    "edge_tools::shell::tests::invocation_supervisor_test_helper".to_string(),
-                    "--nocapture".to_string(),
-                ],
+                supervisor_test_args(),
             )),
         }
     }
@@ -5361,11 +5369,7 @@ mod tests {
         let (mut command, mut owner) =
             astra_sandbox::BashInvocationOwner::prepare_with_supervisor_helper(
                 std::env::current_exe().unwrap(),
-                [
-                    "--exact".to_string(),
-                    "edge_tools::shell::tests::invocation_supervisor_test_helper".to_string(),
-                    "--nocapture".to_string(),
-                ],
+                super::supervisor_test_args(),
                 "sh",
                 &args,
             )
