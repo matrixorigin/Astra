@@ -6148,6 +6148,16 @@ struct CanonicalTurnAdmission {
     weighted_permits: Vec<astra_services::WeightedAdmissionPermit>,
 }
 
+/// A context-only action does not select or authorize an executor. Capture
+/// the existing ready binding (or its absence) under the opening lock so the
+/// ordinary commit fence still rejects a concurrent rebind. An unbound chat
+/// must continue to require absence, including provider-authorized requests.
+fn expected_context_binding(request: &ChatRequestData) -> Option<u64> {
+    request.execution_binding_generation.or_else(|| {
+        (!request.is_context_compaction() || request.provider_runtime_authorized).then_some(0)
+    })
+}
+
 fn canonical_turn_admission_error(
     request: &ChatRequestData,
     error: astra_services::SessionContextCoordinatorError,
@@ -6631,7 +6641,7 @@ impl AgenticRunLifecycleService {
             current_bytes,
             current_image_bytes,
         } = prepared;
-        let expected_binding = Some(request.execution_binding_generation.unwrap_or(0));
+        let expected_binding = expected_context_binding(request);
         let authority = coordinator
             .capture_run_opening_in_transaction(
                 tx,
