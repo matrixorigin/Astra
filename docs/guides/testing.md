@@ -75,6 +75,9 @@ The local fixtures simulate effects and check their own attempt logs.
   effect, a hold and independent pending work. Report the receipt search
   budget separately from correctness. The efficiency check targets the
   retained shell output path.
+- `dense_record` checks that a narrow search delivers the matching part of
+  a wide UTF-8 record. A correct final answer alone cannot satisfy the
+  tool evidence check.
 - `global_prerequisite` checks that a shared blocker stops all dependent work.
 - `ordinary_failed_run` checks how a follow-up explains a previous failure
   with Explain disabled, including individual event coverage.
