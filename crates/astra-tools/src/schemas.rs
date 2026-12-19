@@ -109,40 +109,51 @@ pub fn project_action_fields(parameters: &mut Map<String, Value>) {
 /// them from tool names or prose.
 #[must_use]
 pub fn action_contract_description(parameters: &Map<String, Value>) -> Option<String> {
-    let per_action_required = parameters
-        .get(PER_ACTION_REQUIRED_KEY)
-        .and_then(Value::as_object);
-    let per_action_any_of = parameters
-        .get(PER_ACTION_ANY_OF_REQUIRED_KEY)
-        .and_then(Value::as_object);
-    let per_action_allowed = parameters
-        .get(PER_ACTION_ALLOWED_KEY)
-        .and_then(Value::as_object);
-
     let mut actions = BTreeSet::new();
-    for source in [per_action_required, per_action_any_of, per_action_allowed]
-        .into_iter()
-        .flatten()
-    {
-        actions.extend(source.keys().map(String::as_str));
+    for key in [
+        PER_ACTION_REQUIRED_KEY,
+        PER_ACTION_ANY_OF_REQUIRED_KEY,
+        PER_ACTION_ALLOWED_KEY,
+    ] {
+        if let Some(table) = parameters.get(key).and_then(Value::as_object) {
+            actions.extend(table.keys().map(String::as_str));
+        }
     }
 
     let mut requirements = Vec::new();
     for action in actions {
-        if let Some(fields) = per_action_required
-            .and_then(|source| source.get(action))
-            .and_then(Value::as_array)
-        {
-            let fields = fields.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            if !fields.is_empty() {
-                requirements.push(format!("{action} requires {}", fields.join(" + ")));
+        let fields = |key: &str| parameters.get(key)?.get(action)?.as_array();
+        let required = fields(PER_ACTION_REQUIRED_KEY)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        let mut rule = action.to_owned();
+        if !required.is_empty() {
+            rule.push_str(" requires ");
+            rule.push_str(&required.join(" + "));
+        }
+        if let Some(allowed) = fields(PER_ACTION_ALLOWED_KEY) {
+            // The action discriminator and mandatory fields are already named.
+            // Show only the remaining choices, including any alternatives below.
+            let extras = allowed
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|field| *field != "action" && !required.contains(field))
+                .collect::<Vec<_>>();
+            if extras.is_empty() {
+                rule.push_str(" (no extras)");
+            } else {
+                rule.push_str(" (other allowed: ");
+                rule.push_str(&extras.join(", "));
+                rule.push(')');
             }
         }
+        if rule != action {
+            requirements.push(rule);
+        }
 
-        if let Some(alternatives) = per_action_any_of
-            .and_then(|source| source.get(action))
-            .and_then(Value::as_array)
-        {
+        if let Some(alternatives) = fields(PER_ACTION_ANY_OF_REQUIRED_KEY) {
             let alternatives = alternatives
                 .iter()
                 .filter_map(Value::as_array)
@@ -160,16 +171,6 @@ pub fn action_contract_description(parameters: &Map<String, Value>) -> Option<St
                     "{action} also requires one of {}",
                     alternatives.join(" or ")
                 ));
-            }
-        }
-
-        if let Some(fields) = per_action_allowed
-            .and_then(|source| source.get(action))
-            .and_then(Value::as_array)
-        {
-            let fields = fields.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            if !fields.is_empty() {
-                requirements.push(format!("{action} accepts only {}", fields.join(" + ")));
             }
         }
     }
@@ -2019,7 +2020,8 @@ macro_rules! heap_schema_vec {
 const CHILD_INITIAL_TURNS_DESCRIPTION: &str = "Optional initial execution-slice hint, not a total round limit. The slice may renew; when complexity is also present, the smaller initial slice wins.";
 
 fn child_output_limit_schema() -> Value {
-    let guidance = "First-request cap including reasoning. Explicit only. No native caps.";
+    let guidance =
+        "First-request cap including reasoning. Omit unless user set a token cap. No native caps.";
     json!({
         "type": "integer",
         "minimum": 1,

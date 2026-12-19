@@ -535,12 +535,9 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     let resident = surface.always_load_schemas();
     let limit =
         &find(&resident, "agent")["function"]["parameters"]["properties"]["max_output_tokens"];
-    assert!(
-        limit["description"]
-            .as_str()
-            .unwrap()
-            .contains("First-request cap including reasoning")
-    );
+    let limit_help = limit["description"].as_str().unwrap();
+    assert!(limit_help.contains("including reasoning"));
+    assert!(limit_help.contains("unless user set a token cap"));
     let agent_description = find(&resident, "agent")["function"]["description"]
         .as_str()
         .expect("resident agent description");

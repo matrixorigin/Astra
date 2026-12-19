@@ -27354,7 +27354,7 @@ mod tests {
         assert_eq!(schema["required"], json!(["action"]));
         assert_eq!(
             schema["description"],
-            "Action contract: spawn requires description; spawn accepts only action + description."
+            "Action contract: spawn requires description (no extras)."
         );
     }
 
@@ -27585,7 +27585,7 @@ mod tests {
             fallback["description"]
                 .as_str()
                 .unwrap()
-                .contains("remember accepts only action + content + memory_type + project")
+                .contains("remember requires content (other allowed: memory_type, project)")
         );
     }
 

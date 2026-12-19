@@ -1345,6 +1345,10 @@ mod tests {
         for (query, required) in [
             (json!(["agent"]), "spawn requires description + prompt"),
             (json!(["worktree"]), "enter requires branch"),
+            (
+                json!(["memory"]),
+                "forget requires reason (other allowed: memory_id, memory_ids, selection_id); forget also requires one of memory_id or memory_ids or selection_id",
+            ),
         ] {
             let selected = tool_search(&schemas, &json!({"names":query}));
             let selected: Value = serde_json::from_str(&selected).expect("valid json");

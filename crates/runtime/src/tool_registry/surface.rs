@@ -479,7 +479,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         ),
         "glob" => (
             &["pattern", "path", "sort_by", "offset", "head_limit"][..],
-            "Find workspace files matching a bounded glob pattern.",
+            "Match workspace files by glob.",
         ),
         "write_file" => (&["path", "content", "delete"][..], "Write/delete."),
         "skill" => (

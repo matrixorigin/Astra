@@ -626,7 +626,7 @@ fn should_skip_path_identity_dir(path: &Path) -> bool {
     )
 }
 
-pub const LARGE_FILE_GUIDANCE: &str = "For specific names, search this file. Read ranges with start_line/end_line. Use outline=true for signatures.";
+pub const LARGE_FILE_GUIDANCE: &str = "For specific names, use grep on this path if available. Read matching lines with start_line/end_line. Use outline=true for signatures.";
 
 pub fn read_file(workspace_root: &Path, args: &Value) -> ToolResult {
     inline_lookup(read_file_with_discovery(
