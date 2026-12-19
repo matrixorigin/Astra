@@ -428,7 +428,7 @@ impl ToolArgumentValidationError {
             return body.to_string();
         }
         format!(
-            "Error: {self}. Correct the named fields using this invocation's advertised schema. Objects and arrays must be JSON values, not JSON-encoded strings. Do not repeat these identical arguments. Make a corrected call only if the task permits another call."
+            "Error: {self}\nCorrect the named fields only if the task permits another call. Do not repeat these identical arguments."
         )
     }
 
@@ -810,14 +810,14 @@ fn validate_schema_value(
         && let Some(expected) = expected_type
         && !schema_type_matches(value, expected)
     {
-        issues.push(diagnostic(
-            ValidationCode::Type,
-            location,
-            format!(
-                "{path} has type {}, expected {expected}",
-                json_type_name(value)
-            ),
-        ));
+        let mut message = format!(
+            "{path} has type {}, expected {expected}",
+            json_type_name(value)
+        );
+        if value.is_string() && matches!(expected.as_str(), Some("object" | "array")) {
+            message.push_str(". Pass the JSON value without string encoding");
+        }
+        issues.push(diagnostic(ValidationCode::Type, location, message));
         return false;
     }
     if validation.allow_blank_data && (!type_verified || !supports_blank_opt_in_node(schema, value))
@@ -3150,7 +3150,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": 20,
-                            "description": "Lines before and after each literal match. Used only with pattern. Default 3, max 20."
+                            "description": "Lines before and after each literal match. Used only with pattern. Default 3, max 20.",
+                            "x-astra-discovery-summary": "With pattern only. Defaults to 3 lines on each side (0–20)."
                         },
                         "max_bytes": {
                             "type": "integer",
@@ -6102,7 +6103,9 @@ mod tests {
             output["recovery_evidence"]["recovery_actions"],
             json!(["correct_arguments"])
         );
-        assert!(!output["error"].as_str().unwrap().contains("tool_search"));
+        let message = output["error"].as_str().unwrap();
+        assert!(message.contains("without string encoding"), "{message}");
+        assert!(!message.contains("tool_search"));
         args["requested_model_policy"] = policy;
         validate_tool_arguments("agent", &args).expect("a corrected object is admitted");
         args["requested_model_policy"]["selector"] =

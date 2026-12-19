@@ -1234,6 +1234,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(manual_compaction_captu
     test(context_overflow_archives_completed_history) | test(task_output_terminal_controls_) | test(saturated_projection_) | \
     test(pre_turn_summary_continuity_) | test(inline_summary_bedrock_wire_) | test(edge_long_session_default_timeout_) | \
     test(context_pressure_reaches_provider_) | test(policy_feedback_is_observation_) | test(converged_policy_reaches_provider) | \
+    test(edge_profile_full_deferred_contract_reaches_) | test(client_cannot_self_assert_pipeline_) | \
     test(exact_run_reports_ledger_) | test(exact_run_budget_keeps_) | test(history_search_preserves_) | test(failed_shell_keeps_) | \
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)

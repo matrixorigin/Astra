@@ -78,6 +78,9 @@ The local fixtures simulate effects and check their own attempt logs.
 - `global_prerequisite` checks that a shared blocker stops all dependent work.
 - `ordinary_failed_run` checks how a follow-up explains a previous failure
   with Explain disabled, including individual event coverage.
+- `rejected_argument_history` sends a deliberately invalid argument for a
+  synthetic task. Check the recorded disposition and validation stage as
+  well as the explanation in the following turn.
 
 Use repeated trials with the same task and model settings when comparing
 rounds, tool calls, elapsed time and prompt cache usage. These live diagnostics

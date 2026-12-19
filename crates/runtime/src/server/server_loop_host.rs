@@ -14306,7 +14306,7 @@ impl ServerAgenticLoopHost {
         &self,
         tool_name: &str,
         args: &Value,
-    ) -> Option<String> {
+    ) -> Option<astra_tools::schemas::ToolArgumentValidationError> {
         self.edge_provider_tool_schemas
             .iter()
             .find(|schema| tool_schema_name(schema) == Some(tool_name))
@@ -14315,7 +14315,6 @@ impl ServerAgenticLoopHost {
                     tool_name, args, schema,
                 )
                 .err()
-                .map(|error| error.output())
             })
     }
 
@@ -15271,11 +15270,6 @@ impl ServerAgenticLoopHost {
         reason: &str,
         emit_edge_terminal: bool,
     ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
-        use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
-        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
-        use astra_turn_core::stream_events::build_tool_call_end_event;
-
-        let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
         let retryable = !matches!(
             error_kind,
             "action_superseded"
@@ -15286,79 +15280,56 @@ impl ServerAgenticLoopHost {
                 | "delegation_model_assessment_unavailable"
                 | "delegation_model_unavailable"
         );
-        let result = json!({
-            "status": "blocked",
-            "error_kind": error_kind,
-            "retryable": retryable,
-            "advisory": {"executed": false},
-            "output": reason,
-        });
+        self.unstarted_edge_result(
+            astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call),
+            "blocked",
+            error_kind,
+            reason.to_owned(),
+            retryable,
+            emit_edge_terminal,
+        )
+    }
+
+    /// Only the admission owner can attest that no callback was dispatched.
+    /// The live event and the execution journal must carry the same fact.
+    fn unstarted_edge_result(
+        &mut self,
+        (request_id, tool, args): (String, String, Value),
+        status: &str,
+        error_kind: &str,
+        output: String,
+        retryable: bool,
+        emit_edge_terminal: bool,
+    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
+        use astra_turn_core::stream_events::build_tool_call_end_event;
+
         if emit_edge_terminal {
             self.emit_progress_event(Value::Object(build_tool_call_end_event(
                 &request_id,
-                result,
+                json!({
+                    "status": status,
+                    "error_kind": error_kind,
+                    "retryable": retryable,
+                    "advisory": {"executed": false},
+                    "output": output,
+                }),
             )));
         }
-        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-        fields.insert(
-            "error_kind".to_string(),
-            Value::String(error_kind.to_string()),
-        );
-        fields.insert("retryable".to_string(), Value::Bool(retryable));
-        fields.insert("executed".to_string(), Value::Bool(false));
-        // The headless journal uses this canonical execution-boundary
-        // field to distinguish a rejected request from a failed
-        // executor run. `executed` is only a model-visible hint.
-        fields.insert("execution_started".to_string(), Value::Bool(false));
-        EdgeToolExecResult {
+        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool, &args, None);
+        astra_tools::execution_outcome::insert_not_executed_fact(&mut fields);
+        fields.insert("error_kind".into(), error_kind.into());
+        fields.insert("retryable".into(), retryable.into());
+        fields.insert("executed".into(), false.into());
+        fields.insert("side_effects_maybe".into(), false.into());
+        astra_turn_core::sse_stream_host::EdgeToolExecResult {
             work_attribution: None,
             execution_completion: None,
             request_id,
-            tool: tool_name,
+            tool,
             args,
-            output: reason.to_string(),
+            output,
             tool_result_fields: Some(fields),
-            status: "blocked".to_string(),
-            duration_ms: 0,
-        }
-    }
-
-    fn edge_deferred_descriptor_stale_result(
-        &mut self,
-        tool_call: &Value,
-        reason: &str,
-    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
-        use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
-        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
-        use astra_turn_core::stream_events::build_tool_call_end_event;
-
-        let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
-        self.emit_progress_event(Value::Object(build_tool_call_end_event(
-            &request_id,
-            json!({
-                "status": "rejected",
-                "error_kind": "deferred_tool_descriptor_stale",
-                "retryable": true,
-                "advisory": {"executed": false},
-                "output": reason,
-            }),
-        )));
-        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-        fields.insert(
-            "error_kind".to_string(),
-            Value::String("deferred_tool_descriptor_stale".to_string()),
-        );
-        fields.insert("retryable".to_string(), Value::Bool(true));
-        fields.insert("executed".to_string(), Value::Bool(false));
-        EdgeToolExecResult {
-            work_attribution: None,
-            execution_completion: None,
-            request_id,
-            tool: tool_name,
-            args,
-            output: reason.to_string(),
-            tool_result_fields: Some(fields),
-            status: "rejected".to_string(),
+            status: status.to_owned(),
             duration_ms: 0,
         }
     }
@@ -15467,7 +15438,7 @@ impl ServerAgenticLoopHost {
         use astra_turn_core::sse_stream_host::EdgeToolExecResult;
         use astra_turn_core::stream_events::{
             ApprovalBatchRequestEvent, build_approval_batch_required_event,
-            build_approval_required_event, build_tool_call_end_event,
+            build_approval_required_event,
         };
         use std::collections::HashMap;
 
@@ -15666,149 +15637,70 @@ impl ServerAgenticLoopHost {
             }
 
             let current_decision = &initial_decisions[tool_name.as_str()];
-            let edge_bound_current = matches!(
-                current_decision.selected_route(),
-                ToolExecutionRouteKind::EdgeBound
-            ) || resolved_deferred_activations.contains_key(&request_id);
-            let selected_edge_offer = current_decision.selected_offer.clone().filter(|offer| {
+            let activation = resolved_deferred_activations.get(&request_id);
+            let selected_edge_offer = current_decision.selected_offer.as_ref().filter(|offer| {
                 current_decision.visible && matches!(offer.route, ToolExecutionRouteKind::EdgeBound)
             });
-            if let Some(activation) = resolved_deferred_activations.get(&request_id)
-                && !selected_edge_offer.as_ref().is_some_and(|offer| {
+            let bound = activation.is_some()
+                || matches!(
+                    current_decision.selected_route(),
+                    ToolExecutionRouteKind::EdgeBound
+                );
+            let rejection = if let Some(activation) = activation
+                && !selected_edge_offer.is_some_and(|offer| {
                     Self::deferred_activation_matches_edge_offer(activation, &tool_name, offer)
-                })
+                }) {
+                Some((
+                    "deferred_tool_descriptor_stale",
+                    "The selected deferred tool descriptor is no longer bound to the current provider offer. Select it again before invoking it.".to_owned(),
+                    true,
+                ))
+            } else if (bound && selected_edge_offer.is_none())
+                || (activation.is_none() && !self.valid_tools.contains(&tool_name))
             {
-                results_by_id.insert(
-                    request_id.clone(),
-                    self.edge_deferred_descriptor_stale_result(
-                        tc,
-                        "The selected deferred tool descriptor is no longer bound to the current provider offer; select it again before invoking it.",
+                Some((
+                    "tool_not_admitted",
+                    astra_turn_core::tool::deferred_activation::tool_not_admitted_message(
+                        &tool_name, false,
                     ),
-                );
-                continue;
-            }
-            if let Some(offer) = selected_edge_offer {
-                admitted_edge_offers.insert(request_id.clone(), offer);
-            }
-            if edge_bound_current
-                && (!current_decision.visible
-                    || !current_decision
-                        .selected_offer
-                        .as_ref()
-                        .is_some_and(|offer| {
-                            matches!(offer.route, ToolExecutionRouteKind::EdgeBound)
-                        }))
+                    false,
+                ))
+            } else {
+                None
+            };
+            let result = if let Some((kind, reason, retryable)) = rejection {
+                self.unstarted_edge_result(
+                    (request_id, tool_name, args),
+                    "rejected",
+                    kind,
+                    reason,
+                    retryable,
+                    true,
+                )
+            } else if bound
+                && let Some(error) = self.edge_provider_argument_validation_error(&tool_name, &args)
             {
-                let output = astra_turn_core::tool::deferred_activation::tool_not_admitted_message(
-                    &tool_name, false,
+                let evidence = error.failure_evidence();
+                let mut result = self.unstarted_edge_result(
+                    (request_id, tool_name, args),
+                    "rejected",
+                    evidence.kind.as_str(),
+                    error.output(),
+                    evidence.retryable,
+                    true,
                 );
-                self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                    &request_id,
-                    json!({
-                        "status": "rejected",
-                        "error_kind": "tool_not_admitted",
-                        "advisory": {"executed": false},
-                        "output": output,
-                    }),
-                )));
-                results_by_id.insert(
-                    request_id.clone(),
-                    EdgeToolExecResult {
-                        work_attribution: None,
-                        execution_completion: None,
-                        request_id: request_id.clone(),
-                        tool: tool_name.clone(),
-                        args: args.clone(),
-                        output,
-                        tool_result_fields: Some(self.edge_result_fields_with_runtime(
-                            &request_id,
-                            &tool_name,
-                            &args,
-                            None,
-                        )),
-                        status: "rejected".to_string(),
-                        duration_ms: 0,
-                    },
+                crate::server::runtime_tool_executor::mark_schema_preflight_rejection(
+                    result.tool_result_fields.get_or_insert_default(),
                 );
-                continue;
-            }
-
-            if edge_bound_current
-                && let Some(output) =
-                    self.edge_provider_argument_validation_error(&tool_name, &args)
-            {
-                self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                    &request_id,
-                    json!({
-                        "status": "rejected",
-                        "error_kind": "tool_invalid_args",
-                        "advisory": {"executed": false},
-                        "output": output,
-                    }),
-                )));
-                let mut fields =
-                    self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-                fields.insert(
-                    "error_kind".to_string(),
-                    Value::String("tool_invalid_args".to_string()),
-                );
-                fields.insert("retryable".to_string(), Value::Bool(true));
-                fields.insert("executed".to_string(), Value::Bool(false));
-                results_by_id.insert(
-                    request_id.clone(),
-                    EdgeToolExecResult {
-                        work_attribution: None,
-                        execution_completion: None,
-                        request_id: request_id.clone(),
-                        tool: tool_name.clone(),
-                        args: args.clone(),
-                        output,
-                        tool_result_fields: Some(fields),
-                        status: "rejected".to_string(),
-                        duration_ms: 0,
-                    },
-                );
-                continue;
-            }
-
-            if self.valid_tools.contains(&tool_name)
-                || resolved_deferred_activations.contains_key(&request_id)
-            {
+                result
+            } else {
+                if let Some(offer) = selected_edge_offer {
+                    admitted_edge_offers.insert(request_id, offer.clone());
+                }
                 tool_calls.push(tc.clone());
                 continue;
-            }
-
-            let output = astra_turn_core::tool::deferred_activation::tool_not_admitted_message(
-                &tool_name, false,
-            );
-            self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                &request_id,
-                json!({
-                    "status": "rejected",
-                    "error_kind": "tool_not_admitted",
-                    "advisory": {"executed": false},
-                    "output": output,
-                }),
-            )));
-            results_by_id.insert(
-                request_id.clone(),
-                EdgeToolExecResult {
-                    work_attribution: None,
-                    execution_completion: None,
-                    request_id: request_id.clone(),
-                    tool: tool_name.clone(),
-                    args: args.clone(),
-                    output,
-                    tool_result_fields: Some(self.edge_result_fields_with_runtime(
-                        &request_id,
-                        &tool_name,
-                        &args,
-                        None,
-                    )),
-                    status: "rejected".to_string(),
-                    duration_ms: 0,
-                },
-            );
+            };
+            results_by_id.insert(result.request_id.clone(), result);
         }
 
         if deny_edge_actions {
@@ -17178,6 +17070,7 @@ impl ServerAgenticLoopHost {
         // Execution ownership is server-derived after exact ledger delivery;
         // never preserve a client-authored assertion of that authority.
         fields.remove(crate::turn::headless_tool_pipeline::EDGE_RESULT_EXECUTION_ROUTE_FIELD);
+        fields.remove(crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD);
         // Model-result presentation can bypass generic truncation. An Edge
         // callback cannot grant that server-owned presentation authority.
         fields.remove(astra_tools::MODEL_RESULT_PRESENTATION_FIELD);
@@ -34128,14 +34021,34 @@ mod tests {
                 .await;
             assert_eq!(invalid_outcome.results.len(), 1);
             assert_eq!(invalid_outcome.results[0].status, "rejected");
+            let fields = invalid_outcome.results[0]
+                .tool_result_fields
+                .as_ref()
+                .unwrap();
+            assert_eq!(fields["error_kind"], "tool_invalid_args");
             assert_eq!(
-                invalid_outcome.results[0]
-                    .tool_result_fields
-                    .as_ref()
-                    .and_then(|fields| fields.get("error_kind"))
-                    .and_then(Value::as_str),
-                Some("tool_invalid_args")
+                fields[crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD],
+                "provider_schema_validation"
             );
+            assert_eq!(fields.get("execution_started"), Some(&json!(false)));
+            assert_eq!(fields.get("side_effects_maybe"), Some(&json!(false)));
+            assert_eq!(fields.get("retryable"), Some(&json!(false)));
+            assert_eq!(
+                astra_services::session_journal::ToolCallDisposition::from_execution_metadata(
+                    fields.get("disposition"),
+                    fields.get("execution_started").and_then(Value::as_bool),
+                    astra_tools::execution_outcome::outcome_is_unknown(Some(fields)),
+                    astra_services::session_journal::ToolCallDisposition::Executed,
+                ),
+                astra_services::session_journal::ToolCallDisposition::Rejected
+            );
+            let recovery =
+                astra_tools::execution_outcome::execution_recovery_evidence(Some(fields)).unwrap();
+            assert_eq!(
+                recovery.cause,
+                astra_core::ToolFailureCause::InvalidArguments
+            );
+            assert!(!recovery.retryable);
             assert!(
                 sink.committed
                     .lock()
@@ -53840,6 +53753,10 @@ mod tests {
                     astra_tools::MODEL_RESULT_PRESENTATION_FIELD.to_string(),
                     json!({"schema_version":1,"kind":"source_bounded"}),
                 ),
+                (
+                    crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD.to_owned(),
+                    json!("provider_schema_validation"),
+                ),
             ])),
         );
 
@@ -53850,6 +53767,10 @@ mod tests {
             "only post-ledger server selection may stamp pipeline ownership"
         );
         assert!(!fields.contains_key(astra_tools::MODEL_RESULT_PRESENTATION_FIELD));
+        assert!(
+            !fields
+                .contains_key(crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD)
+        );
     }
 
     #[test]
