@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -114,6 +115,48 @@ class ExtractSlowSqlTests(unittest.TestCase):
         self.assertIn("pool_timeout", pool_tsv)
         self.assertEqual(summary["slow_sql_count"], 1)
         self.assertEqual(summary["pool_wait_by_kind"], {"acquire_slow": 1, "pool_timeout": 1})
+
+    def test_cli_writes_finite_durations_to_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            out = Path(tmp) / "out"
+            rows = [
+                {"timestamp": "2026-07-03T05:54:00Z", "fields": {
+                    "message": extractor.SLOW_SQL_MESSAGE, "elapsed_secs": value,
+                }}
+                for value in ("NaN", "Infinity", "1e999", True, "2.5", 0)
+            ]
+            rows.append({"timestamp": "2026-07-03T05:54:01Z", "fields": {
+                "message": "acquired connection, but time to acquire exceeded slow threshold",
+                "acquired_after_secs": "Infinity",
+            }})
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--output-dir", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            report = json.loads(result.stdout)
+            self.assertEqual(report["slow_sql_count"], 2)
+            self.assertEqual([r["elapsed_secs"] for r in report["top_slow_sql"]], [2.5, 0])
+            self.assertEqual(report, json.loads((out / "slow-sql-summary.json").read_text()))
+            self.assertEqual(report["pool_wait_count"], 1)
+            self.assertEqual((out / "db-pool-waits.tsv").read_text().split("\t")[4], "")
+
+    def test_cli_rejects_nonfinite_elapsed_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            log.touch()
+            out = Path(tmp) / "out"
+            for threshold in ("nan", "inf"):
+                with self.subTest(threshold=threshold):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--log", str(log), "--output-dir", str(out),
+                         "--min-elapsed-secs", threshold],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("--min-elapsed-secs", result.stderr)
+                    self.assertFalse(out.exists())
 
     def test_parse_timestamp_rejects_invalid_input(self) -> None:
         self.assertIsNone(extractor.parse_timestamp("not-a-time"))

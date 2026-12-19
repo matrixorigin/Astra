@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -119,14 +120,13 @@ def pool_wait_kind(message: str) -> str:
 
 
 def as_float(value: Any) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        duration = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return duration if math.isfinite(duration) else None
 
 
 def as_int(value: Any) -> int | None:
@@ -288,8 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    if args.min_elapsed_secs < 0:
-        print("--min-elapsed-secs must be non-negative", file=sys.stderr)
+    if not math.isfinite(args.min_elapsed_secs) or args.min_elapsed_secs < 0:
+        print("--min-elapsed-secs must be finite and non-negative", file=sys.stderr)
         return 2
     start = parse_timestamp(args.start)
     end = parse_timestamp(args.end)
