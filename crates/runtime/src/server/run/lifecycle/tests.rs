@@ -1,3 +1,4 @@
+use super::persistence::build_run_turn_complete_event_with_interruption;
 use super::*;
 use crate::orchestration::ProgressEventType;
 use astra_services::skills::{
@@ -24196,6 +24197,21 @@ fn finalize_run_events_debugger_pause_retains_its_wait_reason() {
         None,
         None,
     );
+    state.user_intents.record_applied_user_intents(&[
+        crate::turn::agentic_loop::host::AppliedUserIntent {
+            intent_id: "guide".into(),
+            delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+            status: astra_turn_types::UserIntentStatus::Applied,
+            event_index: 1,
+            content: "question".into(),
+        },
+    ]);
+    let mut input = json!({"role":"user","content":"question"});
+    astra_turn_types::mark_run_user_input(&mut input, "run-1", false);
+    astra_turn_types::mark_turn_message(&mut input, "guide");
+    let mut reply = json!({"role":"assistant","content":"accepted","model_item_id":"answer","tool_calls":[{"id":"call"}]});
+    astra_turn_types::mark_turn_message(&mut reply, "guide");
+    state.messages.extend([input, reply]);
     state.final_text = "Paused pending user direction.".to_string();
     state.interruption = Some(astra_turn_core::interruption::InterruptionRecord::new(
         astra_turn_core::interruption::InterruptionKind::HarnessPaused,
@@ -24221,6 +24237,9 @@ fn finalize_run_events_debugger_pause_retains_its_wait_reason() {
 
     assert_eq!(status, RunStatus::Paused);
     assert_eq!(error.as_deref(), Some("user_intervention"));
+    let terminal = persistence::stream_turn_complete(&state, "run-1", 1);
+    assert_eq!(terminal["guidance_replies"][0]["text"], "accepted");
+    assert_eq!(terminal["execution_state"]["status"], "interrupted");
     assert_eq!(events[1]["event_type"], "run_interrupted");
     assert_eq!(events[1]["data"]["waiting_for"], "user_intervention");
     assert!(events[1]["data"].get("task_board").is_none());

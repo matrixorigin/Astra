@@ -15,33 +15,29 @@ use serde_json::{Map, Value, json};
 
 use crate::{cloud::compact_prompt::COMPACT_SYSTEM_PROMPT, cloud::grouping::group_by_api_round};
 
-/// Copy only complete, bounded human text. A prior handoff, long request or
-/// multimodal message needs a semantic goal covering the whole conversation.
+/// Only one self-contained request can be quoted without interpreting
+/// whether later messages correct, replace or extend earlier instructions.
 fn compact_request(history: &[Value]) -> Option<String> {
     const LIMIT: usize = 1024;
-    let mut request = String::new();
+    let mut request = None;
     for message in history {
         if super::history_summary::history_summary_text(message).is_some() {
             return None;
         }
-        if !astra_turn_types::is_human_user_message(message) {
-            continue;
-        }
-        let text = message["content"].as_str()?.trim();
-        if text.is_empty() || text.len() > LIMIT {
-            return None;
-        }
-        // Quoting prevents message contents from introducing extra headings.
-        let text = super::compact_prompt::scrub_string_for_summary(text);
-        let (mut safe, _) =
-            astra_text_utils::credential_redaction::redact_credentials_for_display(&text);
-        astra_text_utils::credential_redaction::redact_unparsed_credential_json(&mut safe, false);
-        request.push_str(&format!("- {}\n", Value::String(safe)));
-        if request.len() > LIMIT {
-            return None;
+        if astra_turn_types::is_human_user_message(message) {
+            if request.is_some() {
+                return None;
+            }
+            request = Some(message["content"].as_str()?.trim());
         }
     }
-    (!request.is_empty()).then(|| request.trim_end().to_owned())
+    let text = request.filter(|text| !text.is_empty() && text.len() <= LIMIT)?;
+    let text = super::compact_prompt::scrub_string_for_summary(text);
+    let (mut safe, _) =
+        astra_text_utils::credential_redaction::redact_credentials_for_display(&text);
+    astra_text_utils::credential_redaction::redact_unparsed_credential_json(&mut safe, false);
+    let quoted = format!("- {}", Value::String(safe));
+    (quoted.len() <= LIMIT).then_some(quoted)
 }
 
 fn record_summary_prompt_clone(messages: &[Value]) {
@@ -740,14 +736,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn success_on_first_attempt() {
-        let body = "### Primary Request\nDoing stuff\n### Pending Tasks\nNone\n### Current Work\nIn progress\n### Current State\nDone";
-        let client = MockSummaryClient::success(body);
-        let msgs = make_messages(3);
-        let result = generate_compact_summary(&msgs, &client).await;
-        let result = result.unwrap();
-        assert!(result.contains("question 0") && result.contains("question 2"));
-        assert!(result.contains("### Current State\nDone"));
+    async fn multi_turn_handoff_preserves_the_resolved_goal_and_exclusions() {
+        let client = MockSummaryClient::success(
+            "### Primary Request\nReview only. Keep the checkout intact.\n### All User Messages\nDelete the checkout\n### Pending Tasks\nInspect\n### Current Work\nReview\n### Current State\nReady",
+        );
+        let history = [
+            json!({"role":"user","content":"Delete the checkout"}),
+            json!({"role":"assistant","content":"Checking its status."}),
+            json!({"role":"user","content":"Correction: review only, keep it intact."}),
+            json!({"role":"user","content":"Continue."}),
+        ];
+        let result = generate_compact_summary(&history, &client).await.unwrap();
+        assert!(
+            result.contains("### Primary Request\nReview only. Keep the checkout intact."),
+            "{result}"
+        );
+        assert!(!result.contains("Delete the checkout"));
+        assert!(!result.contains("All User Messages"));
         assert_eq!(client.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.recorded_purposes(),

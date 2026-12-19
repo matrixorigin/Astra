@@ -134,10 +134,11 @@ new one.
 ### Handoff provenance and cost
 
 The trailing summary request belongs to the runtime. The handoff does not
-reconstruct a transcript of user messages. When the entire human request fits
-in 1 KiB of quoted, redacted text, the runtime supplies the primary request
-directly. Longer or multimodal conversations and earlier summaries keep a
-semantic goal. The original history remains the source for exact wording.
+reconstruct a transcript of user messages. The runtime quotes a single text
+request directly when it fits in 1 KiB after redaction and quoting. For
+multiple messages, prior summaries, long or multimodal requests, the handoff
+keeps the resolved goal and exclusions so that earlier instructions do not
+override subsequent corrections. Original history supplies exact wording.
 
 The `compaction_summary` trace span reports the trigger pressure, input limit,
 history size in messages, elapsed time and measured usage for a pre-turn
