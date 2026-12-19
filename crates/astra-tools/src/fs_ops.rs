@@ -139,14 +139,21 @@ pub fn normalize_read_file_line_range(
     start_line: Option<usize>,
     end_line: Option<usize>,
     total_lines: usize,
-) -> ReadLineRange {
-    let (start_line, end_line) = astra_text_utils::line_range::ordered_bounds(start_line, end_line);
-    let start = start_line.unwrap_or(1);
-    let end = end_line.unwrap_or(total_lines);
-    ReadLineRange {
-        start_line: start,
-        end_line: end,
+) -> Result<Option<ReadLineRange>, String> {
+    if start_line.is_none() && end_line.is_none() {
+        return Ok(None);
     }
+    let (start_line, end_line) = astra_text_utils::line_range::ordered_bounds(start_line, end_line);
+    let start_line = start_line.unwrap_or(1);
+    if start_line > total_lines {
+        return Err(format!(
+            "Error: start_line {start_line} exceeds file length {total_lines}"
+        ));
+    }
+    Ok(Some(ReadLineRange {
+        start_line,
+        end_line: end_line.unwrap_or(total_lines).min(total_lines),
+    }))
 }
 
 /// Build a structured str_replace failure message.
@@ -741,7 +748,7 @@ async fn read_file_inner(
         // Since outline uses tree-sitter, we need to read the full file anyway
         // But only do this for reasonably sized code files (< 1MB)
         if file_size < 1_000_000
-            && let Some(outline_str) = render_outline(&path, &raw_content, total_lines)
+            && let Some(outline_str) = render_outline(&path, &raw_content, total_lines, None)
         {
             preview.push_str(&outline_str);
         }
@@ -754,56 +761,29 @@ async fn read_file_inner(
         ));
     }
 
+    let range = match normalize_read_file_line_range(start_line, end_line, total_lines) {
+        Ok(range) => range,
+        Err(message) => return ToolResult::error(message),
+    };
+    let max_chars = if range.is_some() {
+        astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS
+    } else {
+        astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
+    };
     if outline {
-        let rendered = render_outline(&path, &raw_content, total_lines)
-            .unwrap_or_else(|| no_definitions_outline_message(total_lines));
+        let rendered = render_outline(&path, &raw_content, total_lines, range.as_ref())
+            .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
         return ToolResult::text(bound_read_auxiliary(
             rendered,
-            astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
+            max_chars,
             per_tool_output_limit("read_file"),
         ));
     }
 
-    if !has_range {
-        let content = astra_text_utils::credential_redaction::redact_line_window(
-            &raw_content,
-            1,
-            total_lines,
-        );
-        return ToolResult::text(
-            bounded_numbered_source(
-                &content,
-                1,
-                total_lines,
-                total_lines,
-                astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
-                per_tool_output_limit("read_file"),
-            )
-            .output,
-        );
-    }
-
-    let range = normalize_read_file_line_range(start_line, end_line, total_lines);
-    if total_lines == 0 {
-        if has_range {
-            return ToolResult::error(format!(
-                "Error: start_line {} exceeds file length 0",
-                range.start_line
-            ));
-        }
-        return ToolResult::text("(empty file)".to_string());
-    }
-
-    let start = range.start_line.saturating_sub(1).min(total_lines);
-    let end = range.end_line.min(total_lines);
-
-    if start >= total_lines {
-        return ToolResult::error(format!(
-            "Error: start_line {} exceeds file length {}",
-            range.start_line, total_lines
-        ));
-    }
-    if start >= end {
+    let (start, end) = range.map_or((0, total_lines), |range| {
+        (range.start_line.saturating_sub(1), range.end_line)
+    });
+    if has_range && start >= end {
         return ToolResult::text(format!(
             "(empty range: start_line {} >= end_line {} or file has only {} lines)",
             start + 1,
@@ -820,7 +800,7 @@ async fn read_file_inner(
             start + 1,
             end,
             total_lines,
-            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
+            max_chars,
             per_tool_output_limit("read_file"),
         )
         .output,
@@ -931,7 +911,7 @@ pub fn bounded_numbered_source(
             for complete_lines in (1..=idx).rev() {
                 let last = start_line + complete_lines - 1;
                 let suffix = format!(
-                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. Continue with start_line={}.]",
+                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. Search this file for specific names. Continue with start_line={} for sequential reading.]",
                     last + 1
                 );
                 if output.len() + suffix.len() <= safe_bytes
@@ -994,11 +974,22 @@ pub fn bounded_numbered_source(
 
 /// Render AST signatures for display. Unsupported languages and files without
 /// symbols have no outline; this does not authorize edits or imply full delivery.
-pub fn render_outline(path: &Path, content: &str, total_lines: usize) -> Option<String> {
+pub fn render_outline(
+    path: &Path,
+    content: &str,
+    total_lines: usize,
+    range: Option<&ReadLineRange>,
+) -> Option<String> {
     let language = code_intel::detect_language(path)?;
-    let outline = code_intel::generate_outline(content, language);
+    let lines = range.map_or(1..=total_lines, |r| r.start_line..=r.end_line);
+    let outline = code_intel::generate_outline(content, language, lines);
     if outline.is_empty() {
-        return None;
+        return range.map(|r| {
+            format!(
+                "(no definitions found starting in lines {}-{} of {total_lines})",
+                r.start_line, r.end_line
+            )
+        });
     }
     let symbol_count = outline.lines().count();
     let safe_outline =
@@ -1006,10 +997,6 @@ pub fn render_outline(path: &Path, content: &str, total_lines: usize) -> Option<
     Some(format!(
         "# Outline ({total_lines} lines, {symbol_count} symbols)\n{safe_outline}"
     ))
-}
-
-fn no_definitions_outline_message(total_lines: usize) -> String {
-    format!("(no definitions found in {total_lines}-line file)")
 }
 
 #[derive(Debug)]
@@ -3912,6 +3899,41 @@ mod tests {
         );
         assert!(result.output.contains("parse"), "got: {}", result.output);
         assert!(result.output.contains("User"), "got: {}", result.output);
+    }
+
+    #[test]
+    fn read_file_outline_selects_declaration_starts_in_original_source() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("lib.rs"),
+            "struct A;\nimpl A {\n    fn first() {\n    }\n    fn second() {}\n}\nfn last() {}\n",
+        )
+        .unwrap();
+        let outline = |start, end| {
+            read_file(
+                tmp.path(),
+                &serde_json::json!({
+                    "path": "lib.rs", "outline": true, "start_line": start, "end_line": end,
+                }),
+            )
+        };
+        let page = outline(5, 3);
+        assert!(!page.is_error);
+        assert!(
+            page.output.contains("L3:") && page.output.contains("first"),
+            "{}",
+            page.output
+        );
+        assert!(page.output.contains("L5:") && page.output.contains("second"));
+        assert!(!page.output.contains("L1:") && !page.output.contains("last"));
+        let empty = outline(4, 4);
+        assert!(
+            !empty.is_error
+                && empty
+                    .output
+                    .contains("no definitions found starting in lines 4-4")
+        );
+        assert!(outline(8, 10).is_error);
     }
 
     #[test]

@@ -3345,8 +3345,8 @@ struct LifecycleActivityGuard {
 /// child reservations.
 pub(crate) struct SpawnCapacityReservation {
     _parent: Arc<FanoutParentAdmission>,
-    group_id: Option<String>,
-    owner_id: Option<String>,
+    group_id: String,
+    owner_id: String,
     reservations: Arc<std::sync::Mutex<HashMap<String, SpawnCapacityReservationState>>>,
 }
 
@@ -3382,24 +3382,22 @@ impl SpawnCapacityReservationState {
 }
 
 impl SpawnCapacityReservation {
-    pub(crate) fn owner_id(&self) -> Option<&str> {
-        self.owner_id.as_deref()
+    pub(crate) fn owner_id(&self) -> &str {
+        &self.owner_id
     }
 }
 
 impl Drop for SpawnCapacityReservation {
     fn drop(&mut self) {
-        if let Some(group_id) = self.group_id.as_ref() {
-            let mut reservations = self
-                .reservations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if reservations
-                .get(group_id)
-                .is_some_and(|state| Some(state.owner_id.as_str()) == self.owner_id.as_deref())
-            {
-                reservations.remove(group_id);
-            }
+        let mut reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reservations
+            .get(&self.group_id)
+            .is_some_and(|state| state.owner_id == self.owner_id)
+        {
+            reservations.remove(&self.group_id);
         }
     }
 }
@@ -3506,18 +3504,9 @@ pub struct DynamicAgentSpawner {
     prefix_store: Option<Arc<dyn PrefixCaptureSink>>,
     /// Optional DB-first trace writer for Web/server lifecycle events.
     trace_writer: Option<Arc<dyn TraceEventWriter>>,
-    /// Optional cap on the number of agents that may be active
-    /// concurrently. `None` (the default) preserves the historical
-    /// unlimited behavior. When `Some(n)`, the (n+1)-th spawn while n
-    /// are still active rejects with
-    /// [`SpawnError::ConcurrencyLimitExceeded`] before any side
-    /// effects (no mailbox, no executor, no journal write).
-    ///
-    /// Why a soft reject and not a queue: queueing would let a slow
-    /// child block the user's prompt indefinitely; the LLM is the
-    /// queue (it sees the rejection in the tool result and can retry
-    /// or re-plan).
-    max_concurrent_agents: Option<usize>,
+    /// Shared by this tree's dynamic spawns and fanout reservations.
+    /// Reject excess work before dispatch instead of queuing child futures.
+    max_concurrent_agents: usize,
     /// Capacity reserved by a validated fanout batch but not yet consumed by
     /// its concrete child states. The reservation mutex is process-local
     /// lifecycle state, not a ledger.
@@ -3708,7 +3697,7 @@ impl DynamicAgentSpawner {
             completion_notifiers: Arc::new(RwLock::new(HashMap::new())),
             prefix_store: None,
             trace_writer: None,
-            max_concurrent_agents: None,
+            max_concurrent_agents: astra_turn_core::parallel_tool_exec::max_concurrent_agents(),
             spawn_capacity_reservations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             deliveries: Default::default(),
             fanout_groups: Arc::new(RwLock::new(HashMap::new())),
@@ -5345,19 +5334,10 @@ impl DynamicAgentSpawner {
         self
     }
 
-    /// Cap the number of agents that may be active concurrently.
-    ///
-    /// `cap == 0` is rejected at the API boundary (no spawns would ever
-    /// succeed); pass `None` via the default state to disable the cap
-    /// entirely. The cap is on currently-active agents only — completed
-    /// archives don't count, so a long-lived session never accumulates a
-    /// permanent block.
+    /// Override the active dynamic child limit for this tree. Archived children
+    /// no longer consume capacity.
     pub fn with_max_concurrent_agents(mut self, cap: usize) -> Self {
-        debug_assert!(
-            cap > 0,
-            "max_concurrent_agents=0 disables all spawns; pass None to disable the cap entirely"
-        );
-        self.max_concurrent_agents = Some(cap.max(1));
+        self.max_concurrent_agents = cap.max(1);
         self
     }
 
@@ -6384,6 +6364,19 @@ impl DynamicAgentSpawner {
         Ok(())
     }
 
+    fn occupied_spawn_slots(
+        active: &HashMap<String, SpawnedAgentState>,
+        reservations: &HashMap<String, SpawnCapacityReservationState>,
+    ) -> usize {
+        let children = active
+            .values()
+            .filter(|child| child.capacity_admission == ChildCapacityAdmission::Dynamic)
+            .count();
+        reservations.values().fold(children, |used, group| {
+            used.saturating_add(group.remaining_slots.len())
+        })
+    }
+
     fn fanout_capacity_owner_error(
         reservations: &HashMap<String, SpawnCapacityReservationState>,
         identity: &AgentFanoutSlotIdentity,
@@ -7171,14 +7164,6 @@ impl DynamicAgentSpawner {
         }
         let parent_state = astra_core::sync_poison::recover_mutex_lock(&parent.state);
         parent.check_committed_state(&parent_state, Some(group_id), false)?;
-        if self.max_concurrent_agents.is_none() {
-            return Ok(SpawnCapacityReservation {
-                _parent: Arc::clone(&parent),
-                group_id: None,
-                owner_id: None,
-                reservations: Arc::clone(&self.spawn_capacity_reservations),
-            });
-        }
         let mut reservations = self
             .spawn_capacity_reservations
             .lock()
@@ -7188,22 +7173,12 @@ impl DynamicAgentSpawner {
                 "fanout group '{group_id}' already owns a capacity reservation"
             )));
         }
-        let reserved: usize = reservations
-            .values()
-            .map(|state| state.remaining_slots.len())
-            .sum();
-        if let Some(limit) = self.max_concurrent_agents {
-            let occupied = active_agents
-                .values()
-                .filter(|state| state.capacity_admission == ChildCapacityAdmission::Dynamic)
-                .count()
-                .saturating_add(reserved);
-            if occupied.saturating_add(count) > limit {
-                return Err(SpawnError::ConcurrencyLimitExceeded {
-                    active: occupied,
-                    limit,
-                });
-            }
+        let occupied = Self::occupied_spawn_slots(&active_agents, &reservations);
+        if occupied.saturating_add(count) > self.max_concurrent_agents {
+            return Err(SpawnError::ConcurrencyLimitExceeded {
+                active: occupied,
+                limit: self.max_concurrent_agents,
+            });
         }
         let owner_id = Uuid::new_v4().to_string();
         reservations.insert(
@@ -7222,8 +7197,8 @@ impl DynamicAgentSpawner {
         drop(cancellation_fence);
         Ok(SpawnCapacityReservation {
             _parent: parent,
-            group_id: Some(group_id.to_string()),
-            owner_id: Some(owner_id),
+            group_id: group_id.to_string(),
+            owner_id,
             reservations: Arc::clone(&self.spawn_capacity_reservations),
         })
     }
@@ -7962,22 +7937,14 @@ impl DynamicAgentSpawner {
                     )
                 })
             });
-            let reserved_total: usize = reservations
-                .values()
-                .map(|reservation| reservation.remaining_slots.len())
-                .sum();
-            let capacity_rejection = if deadline_rejection || reservation_rejection.is_some() {
-                None
-            } else {
-                self.max_concurrent_agents.and_then(|limit| {
-                    let occupied = active_agents
-                        .values()
-                        .filter(|state| state.capacity_admission == ChildCapacityAdmission::Dynamic)
-                        .count()
-                        .saturating_add(reserved_total);
-                    (!reserved_for_slot && occupied >= limit).then_some((occupied, limit))
-                })
-            };
+            let capacity_rejection =
+                if deadline_rejection || reservation_rejection.is_some() || reserved_for_slot {
+                    None
+                } else {
+                    let occupied = Self::occupied_spawn_slots(&active_agents, &reservations);
+                    (occupied >= self.max_concurrent_agents)
+                        .then_some((occupied, self.max_concurrent_agents))
+                };
             if reservation_rejection.is_none()
                 && !deadline_rejection
                 && capacity_rejection.is_none()
@@ -18012,6 +17979,7 @@ pub(crate) mod tests {
         let executor = Arc::new(GatedBoundedCancellationExecutor::new());
         let spawner = Arc::new(
             DynamicAgentSpawner::new(mock_router())
+                .with_max_concurrent_agents(DESCENDANTS)
                 .with_executor(Arc::clone(&executor) as Arc<dyn SpawnAgentExecutor>),
         );
         for _ in 0..DESCENDANTS {
@@ -18063,10 +18031,12 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn durable_cancellation_scheduler_gives_independent_sessions_progress() {
+        const FIRST_CHILDREN: usize = 12;
         let first_executor = Arc::new(GatedBoundedCancellationExecutor::new());
         let second_executor = Arc::new(GatedBoundedCancellationExecutor::new());
         let first = Arc::new(
             DynamicAgentSpawner::new(mock_router())
+                .with_max_concurrent_agents(FIRST_CHILDREN)
                 .with_executor(Arc::clone(&first_executor) as Arc<dyn SpawnAgentExecutor>),
         );
         let second = Arc::new(
@@ -18078,7 +18048,7 @@ pub(crate) mod tests {
         second.set_cancellation_capacity_for_test(shared_capacity);
         let second_waiting = Arc::new(tokio::sync::Notify::new());
         second.set_cancellation_capacity_waiting_hook_for_test(Some(Arc::clone(&second_waiting)));
-        for _ in 0..12 {
+        for _ in 0..FIRST_CHILDREN {
             let _ = launch_pending_child(&first, ROOT_RUN_ID).await;
         }
         let _ = launch_pending_child(&second, ROOT_RUN_ID).await;
@@ -18087,7 +18057,7 @@ pub(crate) mod tests {
             first
                 .cancel_descendants_of_parent_run_for_user(ROOT_RUN_ID)
                 .await,
-            12
+            FIRST_CHILDREN
         );
         tokio::time::timeout(Duration::from_secs(1), async {
             while first_executor
@@ -20896,7 +20866,7 @@ pub(crate) mod tests {
                 .reserve_spawn_capacity(&group_id, 1, &context.parent_run_id)
                 .await
                 .unwrap();
-            let owner = reservation.owner_id().unwrap().to_string();
+            let owner = reservation.owner_id().to_string();
             spawner
                 .publish_fanout_fixture(
                     &group_id,
@@ -21017,7 +20987,7 @@ pub(crate) mod tests {
             .reserve_spawn_capacity(group_id, 1, &context.parent_run_id)
             .await
             .unwrap();
-        let owner = reservation.owner_id().unwrap().to_string();
+        let owner = reservation.owner_id().to_string();
         drop(group_lock);
         rejected.await.unwrap();
 
@@ -21048,7 +21018,7 @@ pub(crate) mod tests {
             .reserve_spawn_capacity("stable-owner", 1, &context.parent_run_id)
             .await
             .unwrap();
-        let owner = reservation.owner_id().unwrap().to_string();
+        let owner = reservation.owner_id().to_string();
         let mut input = make_bg_input();
         input.fanout_group_id = Some("stable-owner".to_string());
         input.fanout_target_count = Some(1);
@@ -21082,22 +21052,16 @@ pub(crate) mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn spawn_unlimited_when_no_cap_configured() {
-        // No cap configured (the historical default) → never errors.
-        let factory = BlockingExecutorFactory::new();
-        let spawner = DynamicAgentSpawner::new(mock_router())
-            .with_executor(factory as Arc<dyn SpawnAgentExecutor>);
-
-        for i in 0..6 {
-            let mut input = make_bg_input();
-            input.description = format!("bg-{i}");
-            let result = spawner.spawn(input, &make_bg_context()).await;
-            assert!(
-                result.is_ok(),
-                "spawn #{i} must succeed when no cap is configured, got {result:?}"
-            );
-        }
+    #[test]
+    fn fresh_spawners_and_clones_share_the_configured_limit() {
+        let spawner = DynamicAgentSpawner::new(mock_router());
+        let configured = astra_turn_core::parallel_tool_exec::max_concurrent_agents();
+        assert_eq!(spawner.max_concurrent_agents, configured);
+        assert_eq!(spawner.clone_for_task().max_concurrent_agents, configured);
+        assert_eq!(
+            spawner.with_max_concurrent_agents(0).max_concurrent_agents,
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

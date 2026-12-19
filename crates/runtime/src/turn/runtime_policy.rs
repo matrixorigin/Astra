@@ -955,9 +955,16 @@ pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_j
         .map(|entry| {
             let mut evidence = serde_json::json!({
                 "signal": entry.signal,
-                "stage": entry.stage,
                 "recommendation": entry.recommendation,
             });
+            // Activity alone can oscillate between stages with no change in
+            // advice. Keep those transitions in the audit plane.
+            if !matches!(
+                entry.signal,
+                RuntimePolicySignal::RoundActivity | RuntimePolicySignal::SearchFanout
+            ) {
+                evidence["stage"] = serde_json::json!(entry.stage);
+            }
             if matches!(
                 entry.signal,
                 RuntimePolicySignal::UnresolvedToolOutcomes
@@ -3176,6 +3183,7 @@ mod tests {
                 for entry in entries {
                     entry.observed_at_round += 1;
                     entry.evidence_count += 1;
+                    entry.stage = RuntimePolicyStage::Converge;
                 }
             }
             assert_eq!(policy_advisory_payload(&later).as_ref(), Some(&payload));

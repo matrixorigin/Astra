@@ -2294,7 +2294,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Yield task ID (0 now), not a process timeout."},
                         "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Pipe for task_input, not a PTY. Read via task_output."},
                         "workdir": {"type": "string", "minLength": 1, "description": "Existing execution directory for this call only; defaults to the selected workspace and does not change it. Local absolute paths may use existing sandbox grants; restrictive relative paths stay inside the workspace. Generic Server execution stays workspace-only. Directory selection never adds permission. Executors without pinned-directory support reject unsupported directories."},
-                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Omit for the command default or use 120 for two minutes. Only yield_time_ms uses milliseconds. A `timeout` inside the command does not extend Astra's outer timeout."},
+                    "timeout": {"type": "number", "description": "Outer execution timeout in seconds. Omit for command-specific defaults (up to 600s for tests and package commands). Yielding or waiting for output does not extend it. Only yield_time_ms uses milliseconds."},
                         "force": {"type": "boolean", "description": "Bypass the per-session identical-command cache."},
                         "source_artifacts": {
                             "type": "array",
@@ -2320,7 +2320,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "path": {"type": "string", "description": "File path relative to project root"},
                         "start_line": {"type": "integer", "minimum": 1, "description": "1-based first line of an inclusive range."},
                         "end_line": {"type": "integer", "minimum": 1, "description": "1-based final line of an inclusive range. Omit to read to end."},
-                        "outline": {"type": "boolean", "description": "Return only function/class/struct signatures with line numbers"}
+                        "outline": {"type": "boolean", "description": "Return only declarations starting in the requested lines, with absolute line numbers"}
                     },
                     "required": ["path"]
                 }
@@ -3112,7 +3112,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Wait together with block=true (timeout_ms up to 300000). Use wake_on_output=true for activity. Live output is a bounded snapshot. Timeout leaves tasks running.",
+                    "x-astra-discovery-summary": "Read a snapshot. For completion use block=true alone (timeout_ms up to 300000). Add wake_on_output=true only for interactive output.",
                     "properties": {
                         "task_id": {
                             "type": "string",
@@ -3120,11 +3120,12 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "block": {
                             "type": "boolean",
-                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout leaves the task running. Default false."
+                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout keeps the task running and normally returns status only. Use a snapshot for progress. Default false."
                         },
                         "wake_on_output": {
                             "type": "boolean",
-                            "description": "With block=true, wake for shell output as well as terminal status. Existing output returns immediately unless after_output_revision is supplied. Default false."
+                            "description": "For interactive prompts only. With block=true, wake for shell output as well as terminal status. Existing output returns immediately unless after_output_revision is supplied. Defaults to false.",
+                            "x-astra-discovery-summary": "Interactive only. Existing output wakes immediately. Omit when waiting for completion."
                         },
                         "after_output_revision": {
                             "type": "integer",
@@ -6016,10 +6017,9 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| description.contains("checksum alone is not a backup"))
         );
-        assert_eq!(
+        assert!(
             bash.pointer("/function/parameters/properties/timeout/default")
-                .and_then(Value::as_f64),
-            Some(crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS)
+                .is_none()
         );
         assert_eq!(
             bash.pointer("/function/parameters/properties/workdir/type")
@@ -6040,8 +6040,8 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| {
                     description.contains("timeout in seconds")
-                        && description.contains("120 for two minutes")
-                        && description.contains("does not extend Astra's outer timeout")
+                        && description.contains("command-specific defaults")
+                        && description.contains("does not extend")
                 })
         );
         assert_eq!(

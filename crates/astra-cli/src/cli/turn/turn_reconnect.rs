@@ -1272,6 +1272,7 @@ pub(super) async fn recover_interactive_attempt(
             message_start: None,
             transcript_start,
             projected_count: 0,
+            replies: Vec::new(),
         });
     guidance.message_start = None;
     // A confirmed cancellation still journals guidance applied before Stop.

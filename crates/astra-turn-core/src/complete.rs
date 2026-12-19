@@ -2,6 +2,71 @@ use serde_json::{Map, Value};
 
 use crate::stall::DivergenceStatus;
 
+/// Public assistant text from completed tool-bearing turns after live guidance.
+/// Never forward provider replay, tool arguments or reasoning into the transcript.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GuidanceReply {
+    pub intent_id: String,
+    pub model_item_id: String,
+    pub text: String,
+}
+
+pub fn guidance_replies(
+    messages: &[Value],
+    run_id: &str,
+    final_item: Option<&str>,
+) -> Vec<GuidanceReply> {
+    let mut replies = Vec::new();
+    let mut remaining = 16 * 1024usize;
+    let mut current = None;
+    for message in messages {
+        if astra_turn_types::is_human_user_message(message) {
+            current = astra_turn_types::run_user_input_provenance(message)
+                .filter(|source| !source.opening && source.run_id == run_id)
+                .and_then(|_| {
+                    astra_turn_types::turn_message_provenance(message)
+                        .ok()
+                        .flatten()
+                })
+                .map(|source| source.turn_chain_id);
+            continue;
+        }
+        let Some(intent_id) = current.as_ref() else {
+            continue;
+        };
+        let (Some(item), Some(text)) = (
+            astra_turn_types::model_item_id(message),
+            message["content"].as_str(),
+        ) else {
+            continue;
+        };
+        if message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+            || astra_turn_types::turn_message_provenance(message)
+                .ok()
+                .flatten()
+                .is_none_or(|source| source.turn_chain_id != *intent_id)
+            || Some(item) == final_item
+            || text.trim().is_empty()
+            || text.len() > remaining
+            || replies
+                .iter()
+                .any(|reply: &GuidanceReply| reply.model_item_id == item)
+        {
+            continue;
+        }
+        remaining -= text.len();
+        replies.push(GuidanceReply {
+            intent_id: intent_id.clone(),
+            model_item_id: item.into(),
+            text: text.into(),
+        });
+        if replies.len() == 16 {
+            break;
+        }
+    }
+    replies
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnCompletionFacts {
     pub stall_detected: bool,

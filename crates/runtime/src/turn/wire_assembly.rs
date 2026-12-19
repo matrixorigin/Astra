@@ -771,7 +771,12 @@ pub(crate) fn runtime_volatile_preamble_messages(
 pub(crate) fn runtime_volatile_preamble_message(
     injection: &astra_turn_core::chat_turn_edge_profile::RuntimeVolatileInjection,
 ) -> Option<Value> {
-    let text = if injection.kind == "background_task_notification"
+    let text = if injection.delivery_class
+        == astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::AdvisoryEvidence
+    {
+        // Optional evidence never inherits kind-specific instruction rendering.
+        injection.render_for_prompt()?
+    } else if injection.kind == "background_task_notification"
         && injection.payload["schema"]
             == crate::turn::agentic_loop::host::DIRECT_CHILD_RESULT_SCHEMA
     {
@@ -811,11 +816,11 @@ pub(crate) fn runtime_volatile_preamble_message(
         astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::RequiredContext => {
             runtime_system_context_message(&text, true)
         }
-        astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::DecisionFeedback => {
+        // Both kinds of transient feedback change independently of the stable
+        // runtime context. Clearing a hint must not replay the Git snapshot.
+        astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::DecisionFeedback
+        | astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::AdvisoryEvidence => {
             decision_feedback_preamble_message(&text)
-        }
-        astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::AdvisoryEvidence => {
-            runtime_system_context_message(&text, false)
         }
         astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::TelemetryOnly => None,
     }?;
@@ -3005,10 +3010,10 @@ mod tests {
             volatile_delivery: VolatileDeliveryPolicy::All,
             ..append_only_required_capability()
         };
-        let assemble = |history, feedback: &str| {
+        let assemble = |history, feedback: Option<Value>| {
             let mut preamble =
                 vec![runtime_system_context_message("stable evidence", false).unwrap()];
-            preamble.extend(decision_feedback_preamble_message(feedback));
+            preamble.extend(feedback);
             assemble_llm_messages_with_cache_capability_output(
                 vec![json!({"role":"system","content":"stable rules"})],
                 preamble,
@@ -3025,14 +3030,27 @@ mod tests {
             .unwrap()
         };
         let mut history = vec![json!({"role":"user","content":"request"})];
-        let first = assemble(history.clone(), "feedback 1");
+        let first = assemble(
+            history.clone(),
+            decision_feedback_preamble_message("feedback 1"),
+        );
         assert_eq!(first.new_append_only_runtime_messages.len(), 2);
         history.extend(first.new_append_only_runtime_messages.clone());
         history.extend([
             json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
             json!({"role":"tool","tool_call_id":"call-1","content":"tool evidence"}),
         ]);
-        let changed = assemble(history.clone(), "feedback 2");
+        use astra_turn_core::chat_turn_edge_profile::{
+            RuntimeVolatileInjection, VolatileDeliveryClass,
+        };
+        let advisory = runtime_volatile_preamble_message(&RuntimeVolatileInjection {
+            kind: "circuit_breaker".into(),
+            delivery_class: VolatileDeliveryClass::AdvisoryEvidence,
+            payload: json!({"signal":"read_only_streak"}),
+            round_index: 1,
+            authority_lifetime: None,
+        });
+        let changed = assemble(history.clone(), advisory);
         assert!(changed.messages.starts_with(&first.messages));
         assert_eq!(changed.new_append_only_runtime_messages.len(), 1);
         assert_eq!(
@@ -3041,9 +3059,10 @@ mod tests {
         );
         let wire = serde_json::to_string(&changed.messages).unwrap();
         assert_eq!(wire.matches("stable evidence").count(), 1);
+        assert!(wire.contains("read_only_streak"));
         assert!(wire.contains("tool evidence"));
         history.extend(changed.new_append_only_runtime_messages);
-        let cleared = assemble(history.clone(), "");
+        let cleared = assemble(history.clone(), None);
         assert_eq!(cleared.new_append_only_runtime_messages.len(), 1);
         let frame = astra_turn_types::parse_append_only_runtime_authority_frame(
             &cleared.new_append_only_runtime_messages[0],
@@ -3055,7 +3074,7 @@ mod tests {
         );
         history.extend(cleared.new_append_only_runtime_messages);
         assert!(
-            assemble(history, "")
+            assemble(history, None)
                 .new_append_only_runtime_messages
                 .is_empty()
         );

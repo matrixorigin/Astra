@@ -1178,6 +1178,17 @@ pub(crate) fn assemble_context_pipeline(
             &mut system_messages,
         );
     }
+    use astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass;
+    // Keep advisory provenance until wire placement. Folding it into the
+    // generic volatile text would make every hint invalidate the Git snapshot.
+    if inject_volatile {
+        volatile_preamble.extend(
+            runtime_volatile_injections
+                .iter()
+                .filter(|item| item.delivery_class == VolatileDeliveryClass::AdvisoryEvidence)
+                .filter_map(crate::turn::wire_assembly::runtime_volatile_preamble_message),
+        );
+    }
     volatile_preamble.extend(memory_context);
     volatile_preamble.splice(0..0, rehomed_append_only_authority);
     volatile_preamble.extend(
@@ -1190,8 +1201,7 @@ pub(crate) fn assemble_context_pipeline(
     for injection in runtime_volatile_injections.iter().filter(|injection| {
         matches!(
             injection.delivery_class,
-            astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::RequiredContext
-                | astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::DecisionFeedback
+            VolatileDeliveryClass::RequiredContext | VolatileDeliveryClass::DecisionFeedback
         )
     }) {
         volatile_preamble.extend(
@@ -4643,6 +4653,21 @@ mod context_cache_contract_tests {
             volatile_delivery: astra_turn_core::cache_placement::VolatileDeliveryPolicy::All,
             ..strict
         };
+        let append_only = astra_turn_core::cache_placement::CacheCapability {
+            volatile_placement:
+                astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail,
+            ..all
+        };
+        let appended = provider_messages("frame-alpha-dynamic-value", append_only);
+        let advisories = appended
+            .iter()
+            .map(message_text)
+            .filter(|text| text.contains("runtime-advisory-evidence"))
+            .collect::<Vec<_>>();
+        assert_eq!(advisories.len(), 1);
+        assert!(advisories[0].contains("runtime_feedback_snapshot"));
+        assert!(!advisories[0].contains("runtime_context_snapshot"));
+
         let delivered_first = provider_messages("frame-alpha-dynamic-value", all);
         let delivered_second = provider_messages("frame-beta-dynamic-value", all);
         let advisory_index = delivered_first

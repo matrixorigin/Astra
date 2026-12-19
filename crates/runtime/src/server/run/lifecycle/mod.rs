@@ -3949,29 +3949,6 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Cap on concurrent live subagents per server-side run. Mirrors the
-/// CLI-side cap in `crate::cli::agent_runtime::resolved_spawn_concurrency_cap`
-/// so headless web sessions don't have a different ceiling than the
-/// terminal CLI. Override via `ASTRA_MAX_CONCURRENT_AGENTS=N`.
-fn resolved_server_spawn_concurrency_cap() -> usize {
-    const DEFAULT_CAP: usize = 10;
-    match std::env::var("ASTRA_MAX_CONCURRENT_AGENTS") {
-        Ok(raw) => match raw.trim().parse::<usize>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                tracing::warn!(
-                    target: "astra::spawner",
-                    raw = %raw,
-                    default = DEFAULT_CAP,
-                    "ASTRA_MAX_CONCURRENT_AGENTS unparseable; using default"
-                );
-                DEFAULT_CAP
-            }
-        },
-        Err(_) => DEFAULT_CAP,
-    }
-}
-
 async fn run_owned_operation<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
@@ -4438,8 +4415,7 @@ fn bind_execution_owner_generation(state: &mut AgenticLoopState, owner_generatio
 pub(crate) use persistence::{
     CanonicalLoopAppend, CanonicalTerminalSettlement, PostLoopPersistContext, TranscriptInput,
     TranscriptPersistItem, TranscriptPersistPayload,
-    append_session_transcript_items_admitted_in_tx,
-    build_run_turn_complete_event_with_interruption, materialize_server_run_transcript_evidence,
+    append_session_transcript_items_admitted_in_tx, materialize_server_run_transcript_evidence,
     persist_server_loop_canonical_append, persist_server_loop_canonical_terminal_settlement,
     restore_step_checkpoint_runtime_state, server_trace_context, trace_context_from_subrun_context,
 };
@@ -6147,11 +6123,10 @@ fn root_admission_work(
         .saturating_add(256 * 1024);
     astra_services::AdmissionWork {
         resident_bytes: projected_bytes.saturating_mul(2),
-        // History is counted after hydration, once its image parts have
-        // been distinguished from text. Reserve all storage costs up front.
+        // Charge scratch space to memory and CPU only. History is charged
+        // after hydration, when image bytes can be distinguished from text.
         context_tokens: current_bytes
             .saturating_sub(current_image_bytes)
-            .saturating_add(256 * 1024)
             .div_ceil(4),
         provider_slots: 1,
         cpu_units: projected_bytes,
@@ -6171,6 +6146,16 @@ struct CanonicalTurnAdmission {
     authorized_session_ids: Option<HashSet<String>>,
     had_canonical_head: bool,
     weighted_permits: Vec<astra_services::WeightedAdmissionPermit>,
+}
+
+/// A context-only action does not select or authorize an executor. Capture
+/// the existing ready binding (or its absence) under the opening lock so the
+/// ordinary commit fence still rejects a concurrent rebind. An unbound chat
+/// must continue to require absence, including provider-authorized requests.
+fn expected_context_binding(request: &ChatRequestData) -> Option<u64> {
+    request.execution_binding_generation.or_else(|| {
+        (!request.is_context_compaction() || request.provider_runtime_authorized).then_some(0)
+    })
 }
 
 fn canonical_turn_admission_error(
@@ -6656,7 +6641,7 @@ impl AgenticRunLifecycleService {
             current_bytes,
             current_image_bytes,
         } = prepared;
-        let expected_binding = Some(request.execution_binding_generation.unwrap_or(0));
+        let expected_binding = expected_context_binding(request);
         let authority = coordinator
             .capture_run_opening_in_transaction(
                 tx,
@@ -7341,12 +7326,7 @@ impl AgenticRunLifecycleService {
         )
         .with_executor(executor_for_spawner)
         .with_active_work_registry(active_work_registry.clone())
-        .with_session(session_id.to_string())
-        // Same cap as the CLI side. Web/headless sessions are no less
-        // susceptible to the runaway-spawn-on-failure pattern; without
-        // a cap, a misbehaving agent can fan out unbounded sub-agents
-        // and burn the parent's quota.
-        .with_max_concurrent_agents(resolved_server_spawn_concurrency_cap());
+        .with_session(session_id.to_string());
         if let Some(pool) = self.shared_pool.clone() {
             spawner = spawner.with_trace_writer(Arc::new(
                 DatabaseTraceEventWriter::new(self.matrixone.clone()).with_pool(pool),
@@ -15965,43 +15945,18 @@ impl AgenticRunLifecycleService {
                         }
                     }
 
-                    // `turn_complete` carries successful assistant reconciliation data.
+                    // Completed and paused turns both reconcile accepted model items.
                     // Failed/cancelled/waiting turns terminate via their run lifecycle
                     // event (`run_error`, `run_finished`, `run_waiting`) instead.
                     if publish_stream_terminal
                         && should_emit_stream_turn_complete(&persisted_status)
                     {
-                        let mut completion_facts =
-                            astra_turn_core::complete::TurnCompletionFacts::from_tool_signatures(
-                                &state.stall.turn_sigs,
-                            );
-                        completion_facts.stall_detected |= !state.stall.events.is_empty();
-                        let tools_used = state
-                            .telemetry
-                            .all_tools_used
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        let tool_ledger_receipt = state
-                            .tool_ledger_receipt
-                            .receipt(&bg_run_id, execution_owner_generation);
-                        let _ = event_tx
-                            .send(build_run_turn_complete_event_with_interruption(
-                                state.total_tool_calls,
-                                state.total_observation_tool_calls,
-                                &tools_used,
-                                state.step_recorder.provider_requests(),
-                                &tool_ledger_receipt,
-                                state.token_usage_coverage(),
-                                &state.final_text,
-                                state.interruption.as_ref(),
-                                &completion_facts,
-                                state
-                                    .pipeline_session
-                                    .as_ref()
-                                    .and_then(|session| session.latest_runtime_feedback()),
-                            ))
-                            .await;
+                        let terminal = persistence::stream_turn_complete(
+                            &state,
+                            &bg_run_id,
+                            execution_owner_generation,
+                        );
+                        let _ = event_tx.send(terminal).await;
                     }
                 }
 
@@ -16836,7 +16791,7 @@ impl AgenticRunLifecycleService {
                     return Err(error_response_coded(
                         StatusCode::CONFLICT,
                         "Continue the interrupted conversation before compacting it.",
-                        "context_compaction_pending_input",
+                        PreSpawnFailureCode::ContextCompactionPendingInput.as_str(),
                     ));
                 }
                 if !plan.is_empty() {
@@ -17579,11 +17534,14 @@ impl AgenticRunLifecycleService {
             }),
             Err(error) => {
                 let generation = execution_owner_generation;
-                let repair_code = PreSpawnFailureCode::SessionContextNeedsRepair;
-                let needs_context_repair =
-                    error.1.0.error_code.as_deref() == Some(repair_code.as_str());
-                let weighted_admission_rejected =
-                    error.1.0.error_code.as_deref() == Some(WEIGHTED_SESSION_ADMISSION_REJECTED);
+                let failure_code = [
+                    PreSpawnFailureCode::SessionContextNeedsRepair,
+                    PreSpawnFailureCode::ContextCompactionPendingInput,
+                    PreSpawnFailureCode::WeightedSessionAdmissionRejected,
+                ]
+                .into_iter()
+                .find(|code| error.1.0.error_code.as_deref() == Some(code.as_str()))
+                .unwrap_or(PreSpawnFailureCode::PreSpawnFailure);
                 // A heartbeat can lose ownership before preparation reaches
                 // final activation. That producer must not settle the run;
                 // leave its durable row and workspace to fenced recovery.
@@ -17593,13 +17551,7 @@ impl AgenticRunLifecycleService {
                     } else {
                         let mut events = pre_spawn_failure_terminal_events(
                             &error.1.0.detail,
-                            if needs_context_repair {
-                                repair_code
-                            } else if weighted_admission_rejected {
-                                PreSpawnFailureCode::WeightedSessionAdmissionRejected
-                            } else {
-                                PreSpawnFailureCode::PreSpawnFailure
-                            },
+                            failure_code,
                             empty_pre_admission_terminal(),
                         );
                         super::stamp_run_finished_owner_generation(&mut events, generation);
@@ -19101,10 +19053,13 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             if let Some(live_tx) = live_tx {
                 for event in live_events {
                     if live_tx.send(event).is_err() {
-                        tracing::warn!(
+                        // Broadcast has no listeners. Durable admission and
+                        // the execution owner's independent wake already succeeded.
+                        tracing::debug!(
                             target: "astra_runtime::lifecycle",
                             run_id = %run_id,
-                            "live event channel closed; event fanout may be incomplete"
+                            event_index,
+                            "guidance persisted without live subscribers"
                         );
                         break;
                     }

@@ -435,6 +435,22 @@ pub struct TokenBudgetTrace {
     pub compression_triggered: bool,
 }
 
+impl TokenBudgetTrace {
+    pub fn component_total(&self) -> u32 {
+        self.system_prompt_tokens
+            .saturating_add(self.history_tokens)
+            .saturating_add(self.memory_tokens)
+            .saturating_add(self.tool_schema_tokens)
+            .saturating_add(self.user_message_tokens)
+    }
+
+    /// The last request can include in-turn tool results, replay and
+    /// framing absent from the estimated admission breakdown.
+    pub fn unattributed_tokens(&self) -> u32 {
+        self.total_used.saturating_sub(self.component_total())
+    }
+}
+
 // ─── Trace Builder ───────────────────────────────────────────────────────────
 
 /// Builder for constructing a ContextAssemblyTrace incrementally.

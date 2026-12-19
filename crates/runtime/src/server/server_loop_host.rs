@@ -2517,7 +2517,7 @@ impl<'a> AccountedSummaryClient<'a> {
         Self { client, usage }
     }
 
-    fn settle(self, state: &mut AgenticLoopState) {
+    fn settle(self, state: &mut AgenticLoopState) -> WorkAdmissionUsage {
         let usage = std::mem::take(
             &mut *self
                 .usage
@@ -2525,7 +2525,63 @@ impl<'a> AccountedSummaryClient<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         usage.settle_into(state);
+        usage
     }
+}
+
+/// Report the auxiliary call without opening a primary round or settling twice.
+fn record_summary_trace(
+    state: &mut AgenticLoopState,
+    usage: WorkAdmissionUsage,
+    started_us: u64,
+    pressure: f64,
+    source_messages: usize,
+    succeeded: bool,
+) {
+    let measured = state.current_prompt_measurement();
+    let Some(buffer) = state.turn_event_buffer.as_mut() else {
+        return;
+    };
+    let end_us = crate::turn::agentic_loop::host::now_us();
+    let outcome = if succeeded { "succeeded" } else { "failed" };
+    let mut attrs = HashMap::from([
+        (
+            "round_index".to_owned(),
+            state.current_round_index.to_string(),
+        ),
+        ("attempts".to_owned(), usage.attempts.to_string()),
+        ("outcome".to_owned(), outcome.to_owned()),
+        ("trigger_pressure".to_owned(), pressure.to_string()),
+        (
+            "input_limit_tokens".to_owned(),
+            state.max_turn_input_tokens.to_string(),
+        ),
+        ("source_messages".to_owned(), source_messages.to_string()),
+    ]);
+    if let Some(input) = measured {
+        attrs.insert("prior_request_input_tokens".to_owned(), input.to_string());
+    }
+    if let Some(usage) = usage.settled_qualified_usage() {
+        for (key, value) in [
+            ("input_tokens", usage.input_tokens()),
+            ("cache_read_tokens", usage.cached_input_tokens()),
+            ("cache_creation_tokens", usage.cache_creation_tokens()),
+            ("output_tokens", usage.output_tokens()),
+        ] {
+            if let Some(value) = value {
+                attrs.insert(key.to_owned(), value.to_string());
+            }
+        }
+    }
+    buffer.record_trace_span_v2(
+        astra_services::session_journal::TraceSpanBuilder::default()
+            .name("compaction_summary".into())
+            .span_id(format!("compaction_summary_{started_us}"))
+            .trace_id(state.current_run_id.clone())
+            .start_us(started_us)
+            .end_us(end_us)
+            .attrs(Some(&attrs)),
+    );
 }
 
 #[async_trait::async_trait]
@@ -16854,12 +16910,8 @@ impl ServerAgenticLoopHost {
     /// races the executor's own timeout and turns a command timeout into an
     /// opaque transport cancellation.
     fn edge_execution_timeout_ms(&self, tool_name: &str, args: &Value) -> u64 {
-        // A resource policy is a ceiling, not a default duration. Treating a
-        // large deployment ceiling (for example 1800s) as the default made a
-        // normal timeout-omitting Bash/write_file call impossible to admit in
-        // a 900s Terminal-Bench run: there was no way to reserve another 30s
-        // for its receipt. Keep the server's default bounded. Bash refines it
-        // further using its local command-class default behind this cap.
+        // Mirror the executor's command default. Only an actual policy limit
+        // may shorten it. Run admission separately reserves settlement time.
         const DEFAULT_TIMEOUT_MS: u64 = 120_000;
         let registry = astra_runtime_env::ToolRegistry::builtins();
         let request = ToolExecutionRequest {
@@ -16897,18 +16949,16 @@ impl ServerAgenticLoopHost {
             .get("timeout")
             .and_then(Value::as_f64)
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(|seconds| (seconds * 1_000.0).ceil().min(u64::MAX as f64) as u64);
-        let default_timeout_ms = if tool_name == "bash" {
-            let command = args.get("command").and_then(Value::as_str).unwrap_or("");
-            (astra_tools::shell_ops::workspace_edge_bash_timeout_secs(command) * 1_000.0)
-                .ceil()
-                .min(DEFAULT_TIMEOUT_MS as f64) as u64
-        } else {
-            DEFAULT_TIMEOUT_MS
-        };
-        requested_ms
-            .unwrap_or(default_timeout_ms)
-            .min(policy_cap_ms)
+            .map(|seconds| (seconds * 1_000.0).ceil() as u64)
+            .unwrap_or_else(|| {
+                if tool_name != "bash" {
+                    return DEFAULT_TIMEOUT_MS;
+                }
+                let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+                (astra_tools::shell_ops::workspace_edge_bash_timeout_secs(command) * 1_000.0).ceil()
+                    as u64
+            });
+        requested_ms.min(policy_cap_ms)
     }
 
     const EDGE_EXECUTION_WINDOW_REJECTION: &str = "The run no longer has enough time to safely execute and settle the next tool action. This and the other pending calls in this dispatch were not executed. Continue only with work that fits the remaining run budget; if a tool supports `timeout` and the work is safely bounded, set it explicitly, or synthesize from retained evidence.";
@@ -23515,6 +23565,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err("Tool history is incomplete and cannot be summarized.");
             }
         };
+        let started_us = crate::turn::agentic_loop::host::now_us();
         let summary_text = astra_turn_core::cloud_summary::generate_inline_summary(
             &system_messages,
             &public_history,
@@ -23529,7 +23580,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &accounted_client,
         )
         .await;
-        accounted_client.settle(state);
+        let usage = accounted_client.settle(state);
+        record_summary_trace(
+            state,
+            usage,
+            started_us,
+            pressure,
+            spill_count,
+            summary_text.is_ok(),
+        );
         let summary_text = summary_text.inspect_err(|reason| {
             tracing::warn!(target: "astra::pre_turn_compaction", pressure,
                 session_id = %self.session_id, reason = *reason, "pre-turn summary unavailable");
@@ -23599,6 +23658,24 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .as_ref()
             .map(|execution| (execution.provider.as_str(), execution.upstream_model_name()))
             .unwrap_or(("", ""));
+        // Opaque provider replay data can exceed the capture limit on its
+        // own. Skip the allocation before serialization. The capture owner
+        // still checks the exact encoded size for escaping and structural bytes.
+        let cap = astra_turn_core::fork_capture::CAPTURE_BYTE_CAP;
+        if state
+            .messages
+            .iter()
+            .rev()
+            .try_fold(cap, |remaining, message| {
+                remaining.checked_sub(astra_core::model_wire::token_estimate::json_string_bytes(
+                    message,
+                ))
+            })
+            .is_none()
+        {
+            tracing::debug!(target: "astra::fork_prefix", cap, "parent prefix exceeds capture limit");
+            return;
+        }
         let canonical_prefix_bytes = match serde_json::to_vec(&state.messages) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -27799,8 +27876,17 @@ mod tests {
         assert_eq!(host.edge_execution_timeout_ms("bash", &bash), 15_000);
         assert_eq!(
             host.edge_execution_timeout_ms("bash", &build),
-            120_000,
-            "long-running build/test commands retain their existing executor budget"
+            600_000,
+            "the executor and server must admit the same test duration"
+        );
+        let make = json!({"command":"make check"});
+        assert_eq!(
+            host.clamped_edge_execution_timeout_ms("bash", &make),
+            Some(630_000)
+        );
+        assert_eq!(
+            host.edge_execution_timeout_ms("bash", &json!({"command":"make check","timeout":120})),
+            120_000
         );
         assert_eq!(
             host.clamped_edge_execution_timeout_ms("bash", &bash),
@@ -42238,6 +42324,12 @@ mod tests {
                 host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
                     requests: requests.clone(),
                 }));
+                state.turn_event_buffer = Some(
+                    astra_services::session_journal::TurnEventBuffer::begin_producer_turn(
+                        Some("summary-session"),
+                        1,
+                    ),
+                );
                 let event = host
                     .maybe_pre_turn_compact(&mut state, 0.95, if generation == 1 { CompactionKind::Manual } else { CompactionKind::PreTurnSummary })
                     .await
@@ -42257,6 +42349,18 @@ mod tests {
                 let earliest = first_source.get_or_insert_with(|| links[0].to_owned());
                 assert_eq!(links.last().copied(), Some(earliest.as_str()));
                 assert_eq!(event.tokens_before - event.tokens_after, event.tokens_freed);
+                let trace = state
+                    .turn_event_buffer
+                    .as_mut()
+                    .unwrap()
+                    .drain()
+                    .into_iter()
+                    .filter_map(|event| event.metadata)
+                    .find(|data| data["name"] == "compaction_summary")
+                    .unwrap();
+                assert_eq!(trace["attrs"]["attempts"], "1");
+                assert_eq!(trace["attrs"]["source_messages"], spill.to_string());
+                assert!(trace["attrs"].get("cache_read_tokens").is_none());
                 assert!(state.messages.ends_with(&suffix));
                 assert!(
                     state
@@ -59483,6 +59587,22 @@ mod tests {
             let state = state_with_run("run-1");
             host.on_turn_completed(&state);
             // Nothing to assert beyond "it ran without side effects".
+        }
+
+        #[test]
+        fn oversized_replay_does_not_disable_capture_after_history_shrinks() {
+            let store = Arc::new(InMemoryPrefixStore::new());
+            let mut host = build_host_with(Some(store.clone()), sample_edge_tools());
+            let mut state = state_with_run("bounded-capture");
+            state.messages.push(json!({
+                "role":"assistant", "_astra_responses": [{"encrypted_content":
+                    "x".repeat(astra_turn_core::fork_capture::CAPTURE_BYTE_CAP)}]
+            }));
+            host.on_turn_completed(&state);
+            assert_eq!(store.tracked_count(), 0);
+            state.messages.pop();
+            host.on_turn_completed(&state);
+            assert_eq!(store.tracked_count(), 1);
         }
 
         #[test]

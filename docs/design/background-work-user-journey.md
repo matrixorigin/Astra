@@ -103,9 +103,21 @@ succeed even when the task fails. Structured shell output omits the task title,
 which can contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
 terminal event. Independent observations may run concurrently. Input,
-cancellation and approval boundaries preserve ordering. Near a normal shell
-wait's deadline, the CLI attempts one bounded snapshot within the remaining
-time. A timeout can include recent output and leaves the task running.
+cancellation and approval boundaries preserve ordering. Ordinary completion
+waits return status on timeout and leave the task running. For interactive
+shells or explicit tail requests, the CLI can also sample recent output
+within the remaining wait budget. A separate snapshot can still read
+progress without consuming it.
+
+An execution timeout ends the command's budget. Omitting Bash `timeout`
+uses the same command-class default at admission and execution, subject to
+resource limits. An explicit timeout overrides that default. Yielding and
+waiting do not extend it. A confirmed command timeout is reported separately
+from uncertain process cleanup and partial capture.
+For completion, use `block=true` alone. For interactive shells, a live
+activity preview defaults to 1 KiB. Explicit windows and completed output
+retain their ordinary budgets. A timeout waiting for a newer revision
+returns the status and revision without repeating the old output.
 For interactive shells, `wake_on_output=true` also wakes the
 bounded wait for output. Pass the last live snapshot's `output_revision` as
 `after_output_revision` to wait for subsequent activity; without it, existing

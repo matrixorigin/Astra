@@ -419,7 +419,15 @@ async fn compact_session_result(
                 event["error"]
                     .as_str()
                     .unwrap_or("The context compaction did not complete."),
-                "context_compaction_failed",
+                event["error_code"]
+                    .as_str()
+                    .filter(|code| {
+                        matches!(
+                            *code,
+                            "context_compaction_pending_input" | "session_context_needs_repair"
+                        )
+                    })
+                    .unwrap_or("context_compaction_failed"),
                 serde_json::json!({"run_id":run_id,"status":event["status"]}),
             ));
         }

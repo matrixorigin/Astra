@@ -51,6 +51,22 @@ costs only its delta. Rotation and interrupted tails are tested separately.
 The offline profile needs no live Memoria, database or model service. It
 measures work, not production latency or model quality.
 
+For a live check of ranged source delivery, run the following with a configured
+tool-capable model and a matching CLI and server build. Use a fresh directory
+for each run. The case creates a synthetic source file with exclusive create.
+
+```bash
+work=$(mktemp -d)
+target/debug/astra-test --astra-bin "$PWD/target/debug/astra" \
+  --suite crates/astra-test-harness/cases/diagnostics --filter outline_windows \
+  --working-dir "$work" --force-model "$MODEL" --models "$MODEL" \
+  --capture-session --report-file "$work/report.json"
+```
+
+Compare the delivered outline windows as well as the final answer. Inspect
+rounds, fallback tool calls and usage separately. A model can give the right
+answer by recovering every declaration through additional tools.
+
 `test-history-work` enables `ASTRA_HISTORY_WORK_TRACE=1` only for the dedicated
 `compaction_work` test binary. Its ignored measurements are offline tests, not
 live database integration tests; ordinary test processes keep instrumentation

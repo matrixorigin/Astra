@@ -16,7 +16,6 @@ pub const COMPACT_SYSTEM_PROMPT: &str = "Write a concise handoff for the model c
 ### Files & Code Modified\nFile paths and what changed. Preserve observed symbols, values, signatures, errors, and brief code excerpts needed to continue. One bullet per file.\n\n\
 ### Problem Solving\nVerified findings, decisions and supporting evidence. Include the revision or scope checked when known.\n\n\
 ### Errors & Fixes\nErrors encountered and how they were resolved (or still open).\n\n\
-### All User Messages\nEvery user intent/instruction, preserving their exact meaning. Distinguish verified effects, failures and outstanding checks.\n\n\
 ### Pending Tasks\nOpen questions, blockers and outstanding checks.\n\n\
 ### Current Work\nExact files being edited right now. Relevant code snippets. Immediate focus area.\n\n\
 ### Current State\nWhat changed since the previous summary and the next useful step.\n\
@@ -166,12 +165,10 @@ pub fn strip_analysis_block(raw: &str) -> String {
 pub const REQUIRED_SUMMARY_HEADINGS: &str =
     "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State";
 
-fn missing_summary_elements(summary: &str) -> Vec<&'static str> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
+fn summary_markdown(summary: &str) -> &str {
     // A model may wrap the entire handoff in a Markdown fence. Parse its
     // contents, leaving code examples within the handoff intact.
-    let markdown = if let Some((open, rest)) = summary.split_once('\n')
+    if let Some((open, rest)) = summary.split_once('\n')
         && let Some((inner, close)) = rest.rsplit_once('\n')
         && close.len() >= 3
         && open.starts_with(close)
@@ -180,7 +177,13 @@ fn missing_summary_elements(summary: &str) -> Vec<&'static str> {
         inner
     } else {
         summary
-    };
+    }
+}
+
+fn missing_summary_elements(summary: &str) -> Vec<&'static str> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let markdown = summary_markdown(summary);
     let mut missing: Vec<_> = REQUIRED_SUMMARY_HEADINGS.lines().collect();
     let required = missing.len();
     let mut has_body = false;
@@ -217,6 +220,52 @@ pub fn validated_structured_summary(raw: &str) -> Option<String> {
     missing_summary_elements(&summary)
         .is_empty()
         .then_some(summary)
+}
+
+/// Keep inferred task state separate from the human record. Only replace the
+/// goal when the complete request fits. Never publish a model-authored transcript.
+pub(super) fn ground_summary(raw: &str, request: Option<&str>) -> Option<String> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    let summary = validated_structured_summary(raw)?;
+    if request.is_none() && !summary.contains("### All User Messages") {
+        return Some(summary);
+    }
+    let body = summary_markdown(&summary);
+    let mut replaced = false;
+    let mut result = String::with_capacity(body.len());
+    let mut start = 0;
+    let mut skip = false;
+    for (event, range) in Parser::new(body).into_offset_iter() {
+        if !matches!(event, Event::Start(Tag::Heading { .. })) {
+            continue;
+        }
+        if !skip {
+            result.push_str(&body[start..range.start]);
+        }
+        start = range.start;
+        skip = match (body[range].trim(), request) {
+            ("### All User Messages", _) => true,
+            ("### Primary Request", Some(request)) => {
+                if replaced {
+                    return None;
+                }
+                replaced = true;
+                result.push_str("### Primary Request\n");
+                result.push_str(request);
+                result.push_str("\n\n");
+                true
+            }
+            _ => false,
+        };
+    }
+    if !skip {
+        result.push_str(&body[start..]);
+    }
+    // A discarded transcript may have been the only nonempty section.
+    if !replaced && !missing_summary_elements(&result).is_empty() {
+        return None;
+    }
+    Some(result.trim_end().to_owned())
 }
 
 /// Strip analysis block and validate structured section headers.
@@ -574,6 +623,15 @@ mod tests {
     }
 
     #[test]
+    fn discarded_transcripts_cannot_supply_the_only_evidence() {
+        let transcript = format!("{REQUIRED_SUMMARY_HEADINGS}\n### All User Messages\nFabricated");
+        assert!(ground_summary(&transcript, None).is_none());
+        let duplicate =
+            format!("{REQUIRED_SUMMARY_HEADINGS}\nDone\n### Primary Request\nAnother goal");
+        assert!(ground_summary(&duplicate, Some("review")).is_none());
+    }
+
+    #[test]
     fn structured_summary_validation_uses_exact_header_lines() {
         let valid = "### Primary Request\nA\n### Pending Tasks\nB\n### Current Work\nC\n### Current State\nD";
         assert_eq!(validated_structured_summary(valid).as_deref(), Some(valid));
@@ -626,7 +684,6 @@ mod tests {
             "### Files & Code Modified",
             "### Problem Solving",
             "### Errors & Fixes",
-            "### All User Messages",
             "### Pending Tasks",
             "### Current Work",
             "### Current State",

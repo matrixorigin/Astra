@@ -1,3 +1,4 @@
+use super::persistence::build_run_turn_complete_event_with_interruption;
 use super::*;
 use crate::orchestration::ProgressEventType;
 use astra_services::skills::{
@@ -10580,6 +10581,26 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
 }
 
 #[test]
+fn manual_compaction_captures_existing_binding_without_granting_execution() {
+    let mut request = test_request("");
+    assert_eq!(expected_context_binding(&request), Some(0));
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(
+            RunStartIdempotencyKind::ContextCompaction,
+            "compact",
+            "a".repeat(64),
+        )
+        .unwrap(),
+    );
+    assert_eq!(expected_context_binding(&request), None);
+    request.execution_binding_generation = Some(9);
+    assert_eq!(expected_context_binding(&request), Some(9));
+    request.execution_binding_generation = None;
+    request.provider_runtime_authorized = true;
+    assert_eq!(expected_context_binding(&request), Some(0));
+}
+
+#[test]
 fn memory_index_requires_interactive_admission_and_user_consent() {
     let eligible = |request: &ChatRequestData, turn, work| {
         let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
@@ -15065,6 +15086,57 @@ fn maximum_message_image_budget_fits_fresh_owner_admission() {
             super::root_admission_work(0, bytes, super::encoded_image_bytes(&request.parts)),
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn short_turn_admission_scales_with_slots_without_bypassing_owner_or_context_limits() {
+    use astra_services::WeightedAdmissionError;
+    let capacity = crate::capacity_model::CapacityInput {
+        run_slots_per_pod: 1_000,
+        ..Default::default()
+    };
+    let limits = capacity.process_admission_limits();
+    let service = test_service()
+        .with_run_concurrency_limit(capacity.run_concurrency_limit())
+        .with_admission_limits(limits);
+    let controller = &service.weighted_admission;
+    let short = super::root_admission_work(0, 128, 0);
+    let admit = |owner: String| async {
+        let permit = controller.try_admit(owner, short).unwrap();
+        let slot = service
+            .acquire_run_permit(Duration::from_secs(1))
+            .await
+            .unwrap();
+        (permit, slot)
+    };
+    let mut permits = futures_util::future::join_all(
+        (0..limits.per_owner.provider_slots).map(|_| admit("busy".into())),
+    )
+    .await;
+    assert!(matches!(
+        controller.try_admit("busy", short),
+        Err(WeightedAdmissionError::OwnerExhausted)
+    ));
+    permits.extend(
+        futures_util::future::join_all(
+            (permits.len()..capacity.run_concurrency_limit())
+                .map(|id| admit(format!("owner-{id}"))),
+        )
+        .await,
+    );
+    assert_eq!(service.test_run_semaphore().available_permits(), 0);
+    assert!(matches!(
+        controller.try_admit("next", short),
+        Err(WeightedAdmissionError::GlobalExhausted)
+    ));
+    permits.pop();
+    let _replacement = admit("next".into()).await;
+    drop(permits);
+    let large = super::root_admission_work(0, limits.per_owner.context_tokens * 4 + 1, 0);
+    assert!(matches!(
+        controller.try_admit("busy", large),
+        Err(WeightedAdmissionError::RequestExceedsOwner)
+    ));
 }
 
 #[test]
@@ -24145,6 +24217,21 @@ fn finalize_run_events_debugger_pause_retains_its_wait_reason() {
         None,
         None,
     );
+    state.user_intents.record_applied_user_intents(&[
+        crate::turn::agentic_loop::host::AppliedUserIntent {
+            intent_id: "guide".into(),
+            delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+            status: astra_turn_types::UserIntentStatus::Applied,
+            event_index: 1,
+            content: "question".into(),
+        },
+    ]);
+    let mut input = json!({"role":"user","content":"question"});
+    astra_turn_types::mark_run_user_input(&mut input, "run-1", false);
+    astra_turn_types::mark_turn_message(&mut input, "guide");
+    let mut reply = json!({"role":"assistant","content":"accepted","model_item_id":"answer","tool_calls":[{"id":"call"}]});
+    astra_turn_types::mark_turn_message(&mut reply, "guide");
+    state.messages.extend([input, reply]);
     state.final_text = "Paused pending user direction.".to_string();
     state.interruption = Some(astra_turn_core::interruption::InterruptionRecord::new(
         astra_turn_core::interruption::InterruptionKind::HarnessPaused,
@@ -24170,6 +24257,9 @@ fn finalize_run_events_debugger_pause_retains_its_wait_reason() {
 
     assert_eq!(status, RunStatus::Paused);
     assert_eq!(error.as_deref(), Some("user_intervention"));
+    let terminal = persistence::stream_turn_complete(&state, "run-1", 1);
+    assert_eq!(terminal["guidance_replies"][0]["text"], "accepted");
+    assert_eq!(terminal["execution_state"]["status"], "interrupted");
     assert_eq!(events[1]["event_type"], "run_interrupted");
     assert_eq!(events[1]["data"]["waiting_for"], "user_intervention");
     assert!(events[1]["data"].get("task_board").is_none());

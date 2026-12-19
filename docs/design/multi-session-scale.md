@@ -47,6 +47,26 @@ store a deployment budget, reserve database credits or coordinate budget hashes
 across pods. Each process enforces its own resource and owner ceilings; routing,
 provider capacity and database capacity determine effective deployment capacity.
 
+### Per-process defaults
+
+Idle CLI connections consume no run or tool slots. For active work, size
+each limit for its own resource. Raising a limit does not enlarge the
+database pool or a model provider's quota.
+
+| Budget | Default | Scope and behavior |
+| --- | ---: | --- |
+| `ASTRA_RUN_CONCURRENCY_LIMIT` | 50 | Executing run loops per process. The process and owner admission checks can reject a request with HTTP 429 before the timed execution wait (30 seconds). |
+| `ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS` | 10 | Shared dispatch slots for parallel tool batches in a process. Serial dispatch is separate. A server batch has at most four calls in flight, including receipt lookups. Slots are reused as calls finish and results retain input order. |
+| `ASTRA_MAX_CONCURRENT_AGENTS` | 10 | Active dynamic children per agent tree, including reserved fanout slots. Clones share occupancy. Separate roots have separate limits. |
+
+Invalid or zero overrides use the defaults. The 256 KiB scratch allowance
+counts toward resident memory and CPU. The context budget counts incoming
+text and hydrated history separately, excluding encoded image payloads.
+For example, with 1,000 configured run slots a single owner can reserve at
+most 800 provider slots. Long contexts can exhaust the token budget earlier.
+Admission tests cover simultaneous reservations and their release. They do
+not predict production throughput.
+
 ## Horizontal scaling invariant
 
 HTTP, SSE, WebSocket reconnect, and status reads may land on any server. The

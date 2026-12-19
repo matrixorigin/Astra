@@ -380,10 +380,13 @@ async fn fresh_access_token_or_error(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Result<String, String> {
-    session_runtime::fresh_access_token(api, profile)
+    session_runtime::presented_access_token(api, profile)
         .await
-        .ok_or_else(|| {
-            "Unable to obtain a valid access token; run `astra login` and retry.".to_string()
+        .map_err(|miss| {
+            format!(
+                "Unable to obtain a valid access token. {}",
+                miss.startup_warning()
+            )
         })
 }
 
@@ -524,6 +527,26 @@ pub(crate) fn persist_headless_session_state(
     let canonical_committed = commit_status == HeadlessCanonicalCommitStatus::Committed;
     let mut canonical_recovery_persisted = false;
     if let (Some(session_id), Some(persisted)) = (sr.session_id.clone(), persisted_turn) {
+        // A later interactive resume treats a missing workspace as lost
+        // checkout authority. Initialize it only for the first committed turn.
+        // Never infer a replacement for a missing selection on a later turn.
+        if persisted.turn == 1
+            && let Err(error) = astra_services::session_workspace::update_workspace(
+                &session_id,
+                || {
+                    astra_services::session_workspace::WorkspaceMetadata::new(
+                        &session_id,
+                        model.unwrap_or_default(),
+                    )
+                },
+                |workspace| workspace.turn_count = workspace.turn_count.max(persisted.turn),
+            )
+        {
+            record_stream_persistence_error(
+                sr,
+                format!("failed to persist one-shot workspace: {error}"),
+            );
+        }
         let canonical_messages = persisted.conversation.messages();
         if canonical_messages.is_empty() {
             record_stream_persistence_error(
@@ -1538,7 +1561,7 @@ mod token_refresh_error_tests {
             .await
             .unwrap_err();
         assert!(
-            err.contains("Unable to obtain a valid access token"),
+            err.contains("Unable to obtain a valid access token") && err.contains("astra login"),
             "cloud-backed slash commands should fail before running half-wired: {err}"
         );
 
@@ -8087,6 +8110,13 @@ mod one_shot_persistence_tests {
             Some(sid.as_str())
         );
         assert_eq!(settlement.persistence_error, None);
+        let workspace = astra_services::session_workspace::read_workspace(&sid).unwrap();
+        assert_eq!(workspace.turn_count, 1);
+        assert!(workspace.selected_worktree.is_none());
+        assert_eq!(
+            std::path::Path::new(&workspace.cwd),
+            std::env::current_dir().unwrap()
+        );
         let restored =
             crate::cli::session::session_continuation::load_session_messages_for_continuation(&sid)
                 .expect("one-shot canonical continuation");

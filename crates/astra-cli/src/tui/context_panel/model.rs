@@ -735,9 +735,9 @@ impl ContextBreakdown {
             (CategoryKind::Memory, budget.memory_tokens),
             (CategoryKind::History, budget.history_tokens),
             (CategoryKind::UserMessage, budget.user_message_tokens),
+            (CategoryKind::Unattributed, budget.unattributed_tokens()),
         ];
-        let attributed: u64 = raw.iter().map(|(_, tokens)| u64::from(*tokens)).sum();
-        let mut categories: Vec<Category> = raw
+        let categories: Vec<Category> = raw
             .into_iter()
             .filter(|(_, t)| *t > 0)
             .map(|(kind, tokens)| Category {
@@ -746,17 +746,6 @@ impl ContextBreakdown {
                 pct_of_limit: pct(tokens),
             })
             .collect();
-
-        // Provider-reported usage can exceed the estimated category breakdown.
-        // Keep that occupied context explicit instead of presenting it as free.
-        let unattributed = u64::from(budget.total_used).saturating_sub(attributed) as u32;
-        if unattributed > 0 {
-            categories.push(Category {
-                kind: CategoryKind::Unattributed,
-                tokens: unattributed,
-                pct_of_limit: pct(unattributed),
-            });
-        }
 
         let free_space_tokens = limit.saturating_sub(budget.total_used);
 

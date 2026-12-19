@@ -75,24 +75,18 @@ pub(crate) fn build_external_sources(
         }
     };
 
-    let (mut tool_guidance_text, _signals) =
-        crate::prompts::tool_round_guidance_trace(&state.messages);
-    if !state.suppress_execution_limit_guidance()
-        && let Some(limit) = state.agentic_turn_budget.hard_turn_limit
-    {
-        let charged = usize::try_from(state.charged_iterations).unwrap_or(usize::MAX);
-        let limit_guidance = crate::prompts::execution_round_limit_guidance(
-            limit.get().saturating_sub(charged),
-            limit.get(),
-        );
-        if !limit_guidance.is_empty() {
-            if !tool_guidance_text.is_empty() {
-                tool_guidance_text.push_str("\n\n");
-            }
-            tool_guidance_text.push_str(&limit_guidance);
-        }
-    }
-    let tool_guidance = (!tool_guidance_text.is_empty()).then_some(tool_guidance_text);
+    let tool_guidance = state
+        .agentic_turn_budget
+        .hard_turn_limit
+        .filter(|_| !state.suppress_execution_limit_guidance())
+        .map(|limit| {
+            let charged = usize::try_from(state.charged_iterations).unwrap_or(usize::MAX);
+            crate::prompts::execution_round_limit_guidance(
+                limit.get().saturating_sub(charged),
+                limit.get(),
+            )
+        })
+        .filter(|text| !text.is_empty());
 
     // ── Memory entries (structured, non-section) ──
     let memory_entries = build_memory_entries_from_edge_profile(edge_profile);
@@ -144,22 +138,6 @@ pub(crate) fn build_external_sources(
     if !runtime_volatile_texts.is_empty() {
         providers.push(Box::new(RuntimeVolatileTextsProvider {
             texts: runtime_volatile_texts,
-        }));
-    }
-
-    let runtime_advisory_evidence =
-        astra_turn_core::chat_turn_edge_profile::edge_profile_runtime_volatile_injections(
-            edge_profile,
-        )
-        .into_iter()
-        .filter(|injection| {
-            injection.delivery_class
-                == astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::AdvisoryEvidence
-        })
-        .collect::<Vec<_>>();
-    if !runtime_advisory_evidence.is_empty() {
-        providers.push(Box::new(RuntimeAdvisoryEvidenceProvider {
-            injections: runtime_advisory_evidence,
         }));
     }
 
@@ -344,34 +322,6 @@ impl astra_turn_core::context_sources::ContextChannelProvider for RuntimeStableT
             .collect::<Vec<_>>()
             .join("\n\n");
         (!text.is_empty()).then(|| PromptSection::stable(text, CacheScope::Session))
-    }
-}
-
-/// Runtime-owned advisory evidence received through the typed edge lane.
-/// Required context is attached separately by the LLM context assembler so it
-/// survives strict-history volatile suppression; telemetry has no prompt form.
-struct RuntimeAdvisoryEvidenceProvider {
-    injections: Vec<astra_turn_core::chat_turn_edge_profile::RuntimeVolatileInjection>,
-}
-
-impl astra_turn_core::context_sources::ContextChannelProvider for RuntimeAdvisoryEvidenceProvider {
-    fn channel_id(&self) -> &'static str {
-        "runtime_advisory_evidence"
-    }
-    fn cache_scope(&self) -> CacheScope {
-        CacheScope::None
-    }
-    fn token_bucket(&self) -> PromptTokenBucket {
-        PromptTokenBucket::Environment
-    }
-    fn provide(&self, _turn_index: u32) -> Option<PromptSection> {
-        let text = self
-            .injections
-            .iter()
-            .filter_map(|injection| injection.render_for_prompt())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        (!text.is_empty()).then(|| PromptSection::dynamic(text, PromptTokenBucket::Environment))
     }
 }
 
@@ -2177,7 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn external_sources_runtime_volatile_injections_use_dynamic_lane() {
+    fn external_sources_leave_typed_advisories_to_wire_placement() {
         let mut ep = serde_json::Map::new();
         ep.insert(
             astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_VOLATILE_INJECTIONS
@@ -2200,63 +2150,10 @@ mod tests {
             sources
                 .extra_stable_sections
                 .iter()
+                .chain(&sources.extra_dynamic_sections)
                 .all(|section| !section.text.contains("test_advisory")),
-            "typed runtime volatile must not enter the session-stable prompt prefix"
+            "the typed preamble owns delivery, so copying it into generic sections duplicates it"
         );
-        assert!(
-            sources
-                .extra_dynamic_sections
-                .iter()
-                .any(|section| section.text.contains("test_advisory")),
-            "typed runtime volatile must be routed to RuntimeVolatile / CacheScope::None"
-        );
-    }
-
-    #[test]
-    fn typed_runtime_advisory_changes_do_not_churn_stable_prompt_sections() {
-        let state = make_state();
-        let build = |content: &str| {
-            let mut ep = serde_json::Map::new();
-            ep.insert(
-                "system_prompt_override".into(),
-                Value::String("stable session contract".to_string()),
-            );
-            ep.insert(
-                astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_VOLATILE_INJECTIONS
-                    .into(),
-                serde_json::json!([{
-                    "kind": "policy_advisory",
-                    "delivery_class": "advisory_evidence",
-                    "payload": content,
-                    "round_index": 3
-                }]),
-            );
-            build_external_sources(&ep, &state, &["bash"], None, None)
-        };
-
-        let first = build("first advisory sample");
-        let second = build("second advisory sample");
-        let stable_bytes = |sources: &ExternalSources| {
-            sources
-                .extra_stable_sections
-                .iter()
-                .map(|section| section.text.clone())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let dynamic_bytes = |sources: &ExternalSources| {
-            sources
-                .extra_dynamic_sections
-                .iter()
-                .map(|section| section.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        assert_eq!(stable_bytes(&first), stable_bytes(&second));
-        assert_ne!(dynamic_bytes(&first), dynamic_bytes(&second));
-        assert!(dynamic_bytes(&first).contains("first advisory sample"));
-        assert!(dynamic_bytes(&second).contains("second advisory sample"));
     }
 
     #[test]
@@ -2321,6 +2218,23 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for text in &all_texts {
             assert!(seen.insert(*text), "duplicate section text: {text}");
+        }
+    }
+
+    #[test]
+    fn dependent_rounds_do_not_reappend_context_for_a_changing_counter() {
+        let mut state = make_state();
+        let profile = serde_json::Map::new();
+        for i in 0..20 {
+            state.messages.extend([
+                serde_json::json!({"role":"assistant","tool_calls":[{"id":i.to_string()}]}),
+                serde_json::json!({"role":"tool","tool_call_id":i.to_string(),"content":"running"}),
+            ]);
+            assert!(
+                build_external_sources(&profile, &state, &[], None, None)
+                    .tool_guidance
+                    .is_none()
+            );
         }
     }
 

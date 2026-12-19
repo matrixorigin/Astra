@@ -321,7 +321,9 @@ read. General topics outside this scope remain available through explicit
 recall.
 
 The two pages run in parallel within one 250 ms deadline including
-authorization. Concurrent readers of the same page share its fetch. A
+authorization and client setup. Timeout diagnostics distinguish these steps
+from a page read or waiting for another reader. Concurrent readers of the same
+page share its fetch. A
 temporary page failure preserves the other page. The next eligible input
 only retries the missing page. An explicit access denial on either page
 retires the entire index. Each page backs off independently after two

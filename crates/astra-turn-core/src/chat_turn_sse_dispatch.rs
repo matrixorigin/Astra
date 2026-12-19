@@ -259,6 +259,7 @@ pub struct ChatTurnSseAccum {
     /// local turn commit; otherwise restart silently reconstructs a different
     /// conversation from the server's canonical transcript.
     pub applied_user_intents: Vec<StreamAppliedUserIntent>,
+    pub guidance_replies: Vec<crate::complete::GuidanceReply>,
     /// Exact-root coordination observations for transcript persistence only.
     /// These are not provider messages or execution authority.
     pub transcript_evidence: Vec<astra_turn_types::AgentTranscriptEvidence>,
@@ -1813,6 +1814,12 @@ fn apply_one_event(
                 match parse_server_loop_execution_summary(event) {
                     Some(summary) => {
                         receipt_failure = remote_tool_receipt_failure(accum, &summary);
+                        if receipt_failure.is_none() {
+                            accum.guidance_replies = event
+                                .get("guidance_replies")
+                                .and_then(|value| serde::Deserialize::deserialize(value).ok())
+                                .unwrap_or_default();
+                        }
                         accum.server_execution_summary = Some(summary);
                     }
                     None => {
@@ -4473,6 +4480,42 @@ mod tests {
             accum.error_kind,
             Some(astra_core::ErrorKind::ContractViolation)
         );
+    }
+
+    #[test]
+    fn guidance_replies_preserve_only_committed_visible_text_in_the_current_run() {
+        let mut user = serde_json::json!({"role":"user", "content":"question"});
+        astra_turn_types::mark_run_user_input(&mut user, "r", false);
+        astra_turn_types::mark_turn_message(&mut user, "guide");
+        let mut reply = serde_json::json!({
+            "role":"assistant", "content":"answer", "model_item_id":"item",
+            "tool_calls":[{"arguments":"private"}], "_astra_responses":["private"], "reasoning":"private"
+        });
+        astra_turn_types::mark_turn_message(&mut reply, "guide");
+        let mut other = reply.clone();
+        other["model_item_id"] = serde_json::json!("other");
+        astra_turn_types::mark_turn_message(&mut other, "different");
+        let mut last = reply.clone();
+        last["model_item_id"] = serde_json::json!("final");
+        let history = [user, reply.clone(), reply, other, last];
+        assert!(crate::complete::guidance_replies(&history, "other", None).is_empty());
+        let replies = crate::complete::guidance_replies(&history, "r", Some("final"));
+        let wire = serde_json::to_string(&replies).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(!wire.contains("private"));
+        let extra = format!(
+            r#"{},"guidance_replies":{}"#,
+            tool_receipt_fragment("r", 1, 1, 1, true),
+            wire
+        );
+        let mut stale = ChatTurnSseAccum::default();
+        dispatch_bound_server_terminal(&mut stale, extra.clone(), 2);
+        assert!(stale.guidance_replies.is_empty());
+        let mut accum = ChatTurnSseAccum::default();
+        dispatch_bound_server_terminal(&mut accum, extra, 1);
+        assert_eq!(accum.guidance_replies.len(), 1);
+        assert_eq!(accum.guidance_replies[0].text, "answer");
+        assert_eq!(accum.guidance_replies[0].intent_id, "guide");
     }
 
     #[test]
