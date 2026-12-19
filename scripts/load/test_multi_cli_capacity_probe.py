@@ -543,6 +543,40 @@ class CapacityProbeTests(unittest.TestCase):
             {"last": 4.0, "delta": 4.0},
         )
 
+    def test_counter_deltas_are_independent_of_prometheus_label_order(self) -> None:
+        # A scrape can change the order of labels without changing series identity.
+        first = probe.parse_prometheus_metrics(
+            'astra_run_control_poll_attempts_total{operation="status",outcome="ok"} 10\n'
+            'astra_run_control_poll_attempts_total{operation="reset",outcome="ok"} 8\n'
+            'astra_run_control_poll_attempts_total{operation="gone",outcome="ok"} 5\n'
+        )
+        last = probe.parse_prometheus_metrics(
+            'astra_run_control_poll_attempts_total{outcome="ok",operation="status"} 16\n'
+            'astra_run_control_poll_attempts_total{outcome="ok",operation="reset"} 3\n'
+            'astra_run_control_poll_attempts_total{outcome="ok",operation="new"} 2\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            samples = [
+                {"unix_ms": 1000, "http_status": 200, "metrics": first},
+                {"unix_ms": 3000, "http_status": 200, "metrics": last},
+            ]
+            path.write_text(
+                "\n".join(json.dumps(sample) for sample in samples) + "\n",
+                encoding="utf-8",
+            )
+            run_control = probe.summarize_metrics_file(path)["run_control"]
+
+        self.assertEqual(run_control["attempts_last_total"], 21.0)
+        self.assertEqual(run_control["attempts_delta_total"], 11.0)
+        self.assertEqual(run_control["attempts_per_sec"], 5.5)
+        self.assertEqual(run_control["attempts_by_operation_outcome"], {
+            "status:ok": {"last": 16.0, "delta": 6.0},
+            "reset:ok": {"last": 3.0, "delta": 3.0},
+            "new:ok": {"last": 2.0, "delta": 2.0},
+            "gone:ok": {"last": None, "delta": None},
+        })
+
     def test_summarize_metrics_file_reports_durable_run_event_error_deltas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "metrics.jsonl"
