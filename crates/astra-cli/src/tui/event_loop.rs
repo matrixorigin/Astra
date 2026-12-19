@@ -10165,6 +10165,22 @@ fn transcript_session_id(requested: Option<String>, current: Option<String>) -> 
     requested.or(current)
 }
 
+// Keep a bare slash command paired with its eventual answer. If this
+// step added feedback, show it now even when a retry form or another
+// picker remains open. Otherwise the user cannot see why setup stopped.
+fn finish_model_setup_step(
+    pane: &BottomPane,
+    widget: &mut chat_widget::ChatWidget,
+    history_before: usize,
+    flush: impl FnOnce(&mut chat_widget::ChatWidget),
+) -> bool {
+    let pending = pane.has_active_view() || pane.pending_model_setup_read.is_some();
+    if !pending || widget.history().len() > history_before {
+        flush(widget);
+    }
+    pending
+}
+
 fn next_pending_deferred_slash_flush(result: &slash_dispatch::SlashResult) -> bool {
     matches!(result, slash_dispatch::SlashResult::Deferred)
 }
@@ -11022,6 +11038,7 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completed) = model_setup_tasks.join_next(), if !model_setup_tasks.is_empty() => {
+                let history_before = chat_widget.history().len();
                 if model_setup_view_open { bottom_pane.close_active_view(); model_setup_view_open = false; }
                 match completed {
                     Ok((owner, epoch, result)) if owner.is_current() && epoch == state.session_attachment_epoch => {
@@ -11070,21 +11087,19 @@ pub(crate) async fn run_tui_session(
                                 bottom_pane.clear_model_catalog();
                                 if status != "connected" {
                                     chat_widget.commit_system(history_cell::system::SystemCell::response(format!("ChatGPT authorization saved: {status}. Use /model manage to reconnect or choose another source.")));
-                                    pending_deferred_slash_flush = true;
-                                    frame_requester.schedule_frame();
-                                    continue;
+                                } else {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT connected. Loading models; Esc cancels model selection and keeps the connection."));
+                                    model_setup_phase.reset();
+                                    model_setup_cancel = tokio_util::sync::CancellationToken::new();
+                                    let api = api.clone();
+                                    let cancel = model_setup_cancel.clone();
+                                    let phase = model_setup_phase.clone();
+                                    let progress = model_setup_progress_tx.clone();
+                                    model_setup_tasks.spawn(async move {
+                                        let result = super::model_setup::run(super::model_setup::Action::Models(connection_id), api, owner.clone(), cancel, phase, progress).await;
+                                        (owner, epoch, result)
+                                    });
                                 }
-                                chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT connected. Loading models; Esc cancels model selection and keeps the connection."));
-                                model_setup_phase.reset();
-                                model_setup_cancel = tokio_util::sync::CancellationToken::new();
-                                let api = api.clone();
-                                let cancel = model_setup_cancel.clone();
-                                let phase = model_setup_phase.clone();
-                                let progress = model_setup_progress_tx.clone();
-                                model_setup_tasks.spawn(async move {
-                                    let result = super::model_setup::run(super::model_setup::Action::Models(connection_id), api, owner.clone(), cancel, phase, progress).await;
-                                    (owner, epoch, result)
-                                });
                             }
                             Ok(super::model_setup::Outcome::Models { connection_id, slugs, existing }) => {
                                 let mut choices: Vec<_> = existing.into_iter().map(|(id, name)|
@@ -11124,14 +11139,11 @@ pub(crate) async fn run_tui_session(
                                 choices.push(("Add a personal model".into(), None, super::model_setup::Action::Sources));
                                 super::model_setup::choices(&mut bottom_pane, "Your personal connections", choices);
                             }
-                            Ok(super::model_setup::Outcome::Saved { model_id, catalog }) => {
-                                let Ok(catalog) = catalog else {
-                                    bottom_pane.clear_model_catalog();
-                                    chat_widget.commit_system(history_cell::system::SystemCell::response("Model change saved. Could not refresh models; reopen /model to retry without saving again."));
-                                    pending_deferred_slash_flush = true;
-                                    frame_requester.schedule_frame();
-                                    continue;
-                                };
+                            Ok(super::model_setup::Outcome::Saved { catalog: Err(_), .. }) => {
+                                bottom_pane.clear_model_catalog();
+                                chat_widget.commit_system(history_cell::system::SystemCell::response("Model change saved. Could not refresh models; reopen /model to retry without saving again."));
+                            }
+                            Ok(super::model_setup::Outcome::Saved { model_id, catalog: Ok(catalog) }) => {
                                 bottom_pane.cache_model_catalog(catalog);
                                 let current_usable = super::model_setup::current_model_is_usable(
                                     state.model.as_ref(), bottom_pane.current_model_catalog(),
@@ -11172,7 +11184,12 @@ pub(crate) async fn run_tui_session(
                     Ok(_) => {},
                     Err(_) => chat_widget.commit_system(history_cell::system::SystemCell::error("Model setup task did not complete. Reopen /model.")),
                 }
-                pending_deferred_slash_flush = true;
+                pending_deferred_slash_flush = finish_model_setup_step(
+                    &bottom_pane, &mut chat_widget, history_before, |widget| {
+                        let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                        flush_chat_widget(&mut guard, widget, width);
+                    },
+                );
                 frame_requester.schedule_frame();
             }
             Some(progress) = login_progress_rx.recv() => {
@@ -15407,6 +15424,7 @@ pub(crate) async fn run_tui_session(
                                     }
 
                                     if let bottom_pane::view::ViewResult::ModelSetup(action) = &result {
+                                        let history_before = chat_widget.history().len();
                                         model_picker_scope = None;
                                         use super::model_setup::Action;
                                         match action.clone() {
@@ -15439,7 +15457,12 @@ pub(crate) async fn run_tui_session(
                                                 chat_widget.commit_system(history_cell::system::SystemCell::info("Configuring your personal model…"));
                                             }
                                         }
-                                        pending_deferred_slash_flush = true;
+                                        pending_deferred_slash_flush = finish_model_setup_step(
+                                            &bottom_pane, &mut chat_widget, history_before, |widget| {
+                                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                                                flush_chat_widget(&mut guard, widget, width);
+                                            },
+                                        );
                                         bottom_pane.sync_popups();
                                         frame_requester.schedule_frame();
                                         continue;
@@ -34365,6 +34388,56 @@ mod tests {
             transcript_session_id(None, Some("session-current".into())).as_deref(),
             Some("session-current")
         );
+    }
+
+    #[test]
+    fn model_setup_explains_unavailable_source_while_picker_stays_open() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        let message = super::super::model_setup::unavailable_message(
+            &serde_json::json!({"reason": "workspace_required"}),
+        );
+        widget.commit_system(history_cell::system::SystemCell::info(message));
+        super::super::model_setup::show_sources(&mut pane, false);
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(pending);
+        assert!(pane.has_active_view());
+        assert!(
+            render_history_batch_lines(&cells, 120)
+                .iter()
+                .any(|line| line.to_string().contains("astra auth workspace"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
+    }
+
+    #[test]
+    fn model_setup_feedback_flushes_denial_without_another_slash_command() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        super::super::model_setup::show_sources(&mut pane, true);
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |_| {
+            panic!("picker still open")
+        });
+        assert!(pending);
+
+        pane.close_active_view();
+        widget.commit_system(history_cell::system::SystemCell::error("Source disabled"));
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(should_flush_ambient_commits(pending));
+        assert!(
+            render_history_batch_lines(&cells, 80)
+                .iter()
+                .any(|line| line.to_string().contains("Source disabled"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
     }
 
     #[test]
