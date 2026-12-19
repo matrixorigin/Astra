@@ -60,8 +60,23 @@ async fn run_text_only(cache: Option<astra_services::models::PromptCacheCapabili
         .unwrap();
     assert_eq!(state.final_text, "The explanation is complete.");
     assert_eq!(state.llm_rounds_completed, 1);
-    assert_eq!(state.total_prompt, 42);
-    assert_eq!(state.total_completion, 7);
+    // Chat Completions reports inclusive input. Without a cache split the
+    // governor still counts it once, but no pricing lane can claim it.
+    assert_eq!(state.provider_input_tokens(), 42);
+    assert_eq!(state.provider_total_tokens(), 49);
+    assert_eq!(state.unpartitioned_input_tokens, 42);
+    assert_eq!(
+        (
+            state.total_prompt,
+            state.total_cache_read,
+            state.total_cache_creation
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        state.qualified_usage.unwrap().to_json(),
+        json!({"measured_input_tokens":42, "output_tokens":7})
+    );
     assert_eq!(gateway.requests.lock().await.len(), 1);
     assert_eq!(ledger.attempt_count(), 1);
     ledger.assert_quiescent();
