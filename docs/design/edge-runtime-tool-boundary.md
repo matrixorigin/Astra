@@ -80,6 +80,13 @@ Edge/CLI local runtime may expose local capabilities only within declared author
 
 Path authority must be checked before execution. A model-provided path is not authority by itself.
 
+At interactive HTTP startup, the CLI registers its process and workspace
+before starting the heartbeat. One connection failure or transient server
+error can retry the registration within the same deadline. A failed registration
+leaves a local warning with recovery guidance. This never retries a user turn
+or tool invocation, and normal turns require no extra registration. Native
+connections continue to own their WebSocket lease.
+
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and

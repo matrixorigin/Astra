@@ -10481,10 +10481,14 @@ pub(crate) async fn run_tui_session(
     };
     let SessionStartupArtifacts {
         mut pipeline_modules,
-        mut edge_heartbeat_task,
+        edge_registration,
         shutdown_signal_rx,
         ..
     } = startup;
+    let (mut edge_heartbeat_task, registration_warning) = match edge_registration {
+        Ok(heartbeat) => (heartbeat, None),
+        Err(warning) => (None, Some(warning)),
+    };
     // An explicit launch flag is a session-local intent and wins over a
     // previously synced preference. Apply it after startup preference pull
     // but before transcript replay and the first turn so every surface sees
@@ -10848,6 +10852,9 @@ pub(crate) async fn run_tui_session(
         ));
     } else if let Some(notice) = state.perm_manager.workspace_trust_notice() {
         chat_widget.commit_system(history_cell::system::SystemCell::info(notice));
+    }
+    if let Some(warning) = registration_warning {
+        chat_widget.commit_ephemeral_warning(warning);
     }
 
     drop(startup_effect_tx);

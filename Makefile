@@ -1239,7 +1239,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(capability_guidance_has
     test(exact_run_reports_ledger_) | test(exact_run_budget_keeps_) | test(history_search_preserves_) | test(failed_shell_keeps_) | \
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
-test-agent-continuity: CONTINUITY_CLI_FILTER := test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
+test-agent-continuity: CONTINUITY_CLI_FILTER := test(startup_registration_recovers_once_) | test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
     test(turn_usage_without_explain_) | test(large_preview_keeps_) | test(primary_input_coverage_is_) | test(complete_input_cache_rate_) | \
     test(task_output_) | test(output_search_) | test(read_file_missing_in_existing_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
     test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
