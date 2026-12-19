@@ -1287,6 +1287,8 @@ export function WorkTurnComposer({
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
+              // Some IMEs report Enter as keyCode 229 after clearing isComposing.
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               event.preventDefault();
               submit();
             }

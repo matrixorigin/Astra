@@ -91,6 +91,36 @@ test("keeps continuation unavailable without a durable attachment", () => {
   expect(streamHarness.instances).toHaveLength(0);
 });
 
+test.each([
+  ["active composition", { isComposing: true, keyCode: 13 }],
+  ["IME key code after composition", { isComposing: false, keyCode: 229 }],
+] as const)("does not send Work guidance when Enter confirms %s", (_label, native) => {
+  render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  const field = screen.getByRole("textbox", { name: "Guide this Work" });
+  fireEvent.change(field, { target: { value: "候補" } });
+
+  const notCancelled = fireEvent.keyDown(field, { key: "Enter", ...native });
+  expect(streamHarness.instances).toHaveLength(0);
+  expect(field).toHaveValue("候補");
+  expect(notCancelled).toBe(true);
+
+  fireEvent.change(field, { target: { value: "候補を確定" } });
+  expect(fireEvent.keyDown(field, { key: "Enter", isComposing: false, keyCode: 13 })).toBe(false);
+  expect(streamHarness.instances).toHaveLength(1);
+  expect(JSON.parse(streamHarness.instances[0]!.options.body).message).toBe("候補を確定");
+  expect(field).toHaveValue("");
+});
+
+test("keeps Shift+Enter available for a newline in Work guidance", () => {
+  render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  const field = screen.getByRole("textbox", { name: "Guide this Work" });
+  fireEvent.change(field, { target: { value: "First line" } });
+
+  expect(fireEvent.keyDown(field, { key: "Enter", shiftKey: true, keyCode: 13 })).toBe(true);
+  expect(field).toHaveValue("First line");
+  expect(streamHarness.instances).toHaveLength(0);
+});
+
 test.each([false, true])("handles an expired attachment without guessing admission (%s)", async (recovering) => {
   streamHarness.real = true;
   const fetch = vi.spyOn(globalThis, "fetch");
