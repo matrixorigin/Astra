@@ -23658,6 +23658,24 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .as_ref()
             .map(|execution| (execution.provider.as_str(), execution.upstream_model_name()))
             .unwrap_or(("", ""));
+        // Opaque provider replay data can exceed the capture limit on its
+        // own. Skip the allocation before serialization. The capture owner
+        // still checks the exact encoded size for escaping and structural bytes.
+        let cap = astra_turn_core::fork_capture::CAPTURE_BYTE_CAP;
+        if state
+            .messages
+            .iter()
+            .rev()
+            .try_fold(cap, |remaining, message| {
+                remaining.checked_sub(astra_core::model_wire::token_estimate::json_string_bytes(
+                    message,
+                ))
+            })
+            .is_none()
+        {
+            tracing::debug!(target: "astra::fork_prefix", cap, "parent prefix exceeds capture limit");
+            return;
+        }
         let canonical_prefix_bytes = match serde_json::to_vec(&state.messages) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -59569,6 +59587,22 @@ mod tests {
             let state = state_with_run("run-1");
             host.on_turn_completed(&state);
             // Nothing to assert beyond "it ran without side effects".
+        }
+
+        #[test]
+        fn oversized_replay_does_not_disable_capture_after_history_shrinks() {
+            let store = Arc::new(InMemoryPrefixStore::new());
+            let mut host = build_host_with(Some(store.clone()), sample_edge_tools());
+            let mut state = state_with_run("bounded-capture");
+            state.messages.push(json!({
+                "role":"assistant", "_astra_responses": [{"encrypted_content":
+                    "x".repeat(astra_turn_core::fork_capture::CAPTURE_BYTE_CAP)}]
+            }));
+            host.on_turn_completed(&state);
+            assert_eq!(store.tracked_count(), 0);
+            state.messages.pop();
+            host.on_turn_completed(&state);
+            assert_eq!(store.tracked_count(), 1);
         }
 
         #[test]

@@ -3447,8 +3447,8 @@ mod tests {
         for expected in [
             IndexError::Access,
             IndexError::Access,
-            IndexError::Timeout,
-            IndexError::Timeout,
+            IndexError::Timeout("access verification"),
+            IndexError::Timeout("access verification"),
             IndexError::Unavailable,
         ] {
             assert_eq!(open().await.unwrap_err(), expected);
@@ -3482,7 +3482,10 @@ mod tests {
             .next_probe_at_unix_ms
             .store(0, Ordering::Release);
         let (stalled, skipped) = tokio::join!(biased; open(), fresh());
-        assert_eq!(stalled.unwrap_err(), IndexError::Timeout);
+        assert_eq!(
+            stalled.unwrap_err(),
+            IndexError::Timeout("access verification")
+        );
         assert_eq!(skipped.unwrap_err(), IndexError::Unavailable);
         health
             .grants

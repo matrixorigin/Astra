@@ -31,6 +31,14 @@ of a warning or reduction threshold, not a reduction. Cache creation alone is
 not a cache break; the cache diagnostics owner compares request prefixes, not
 parent session turn numbers.
 
+When consecutive measured requests for the same run, agent, offering and
+model have identical system and tool prefixes, a drop of at least half
+from 16,384 or more cache-read tokens is reported only if new cache writes
+cover the missing reads. This diagnostic records counts and leaves the cause
+unknown. It adds no request content. Oversized fork snapshots can skip JSON
+serialization when the strings alone exceed the byte cap. A later, smaller
+history remains eligible for capture.
+
 For Responses auxiliary requests, prefer declared low effort, then explicitly
 supported suppression. Without an effort inventory, preserve the model default.
 This does not rewrite the user's reasoning choice. When a failed summary is
