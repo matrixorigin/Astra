@@ -489,6 +489,15 @@ cancellation; existing surface-specific settlement and recovery remain
 authoritative. An ambiguous acknowledgement must not be treated as proof of
 rejection or used to justify re-executing a completed tool.
 
+## Session capture downloads
+
+For a session with exchange capture enabled, `astra session capture download`
+saves the JSON content of the authenticated latest artifact in one request.
+The CLI checks the session, kind, artifact ID and payload availability before
+writing a private file. Missing or expired content leaves the destination
+untouched. `astra session capture latest` shows the enclosing record.
+These captures can contain sensitive prompts and tool output.
+
 ## Request context and failed-turn usage
 
 Context occupancy uses the latest provider request's measured input when

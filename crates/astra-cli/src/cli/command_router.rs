@@ -14,8 +14,7 @@ use crate::cli::cli_config::cli_utils::{
     prompt_password_masked, validate_cli_session_id,
 };
 use crate::cli::config_manager::{
-    execute_config_command, latest_artifact_id, resolve_download_output_path,
-    resolve_remote_session_id, write_downloaded_capture,
+    execute_config_command, resolve_remote_session_id, save_latest_capture,
 };
 use crate::cli::exit_code::ExitCode;
 use crate::cli::interactive_chat::run_interactive_chat;
@@ -3545,17 +3544,12 @@ async fn execute_cli_command_impl(
                 .get_session_artifact_latest_text(&token, &session_id, &args.artifact_kind)
                 .await
                 .map_err(map_thin_err)?;
-            let artifact_id = latest_artifact_id(&latest_body)?;
-            let (bytes, suggested_name) = api
-                .download_session_artifact(&token, &session_id, &artifact_id)
-                .await
-                .map_err(map_thin_err)?;
-            let fallback_name = format!("{}_{}.json", args.artifact_kind, artifact_id);
-            let output_path = resolve_download_output_path(
+            let output_path = save_latest_capture(
+                &latest_body,
+                &session_id,
+                &args.artifact_kind,
                 args.output.as_deref(),
-                suggested_name.as_deref().unwrap_or(&fallback_name),
-            );
-            write_downloaded_capture(&output_path, &bytes)?;
+            )?;
             stdout_println!(
                 "{} Saved latest {} for session {} to {}",
                 theme::icon_ok(),
@@ -8830,8 +8824,8 @@ mod default_model_tests {
 #[cfg(test)]
 mod api_url_config_tests {
     use crate::cli::config_manager::{
-        DEFAULT_API_URL, KNOWN_SETTINGS, latest_artifact_id, read_config_api_url_from,
-        resolve_api_url_with, resolve_download_output_path, write_downloaded_capture,
+        DEFAULT_API_URL, KNOWN_SETTINGS, read_config_api_url_from, resolve_api_url_with,
+        save_latest_capture,
     };
 
     fn no_env() -> Option<String> {
@@ -8954,46 +8948,68 @@ mod api_url_config_tests {
     }
 
     #[test]
-    fn latest_artifact_id_reads_response_shape() {
-        let artifact_id =
-            latest_artifact_id(r#"{"artifact_id":"art-123","artifact_kind":"llm_capture"}"#)
-                .unwrap();
-        assert_eq!(artifact_id, "art-123");
-    }
-
-    #[test]
-    fn resolve_download_output_path_appends_to_directory() {
+    fn capture_download_writes_only_the_matching_payload() {
         let dir = tempfile::tempdir().unwrap();
-        let resolved = resolve_download_output_path(Some(dir.path()), "capture.json");
-        assert_eq!(resolved, dir.path().join("capture.json"));
+        let body = r#"{"session_id":"s","artifact_id":"a","artifact_kind":"llm_capture","status":"active","content":{"request": [1,2,3]}}"#;
+        for output in [
+            dir.path().to_path_buf(),
+            dir.path().join("nested/custom.json"),
+        ] {
+            let path = save_latest_capture(body, "s", "llm_capture", Some(&output)).unwrap();
+            let expected = if output.is_dir() {
+                output.join("llm_capture_a.json")
+            } else {
+                output
+            };
+            assert_eq!(path, expected);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                r#"{"request": [1,2,3]}"#
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
     }
 
     #[test]
-    fn resolve_download_output_path_strips_path_traversal() {
-        let resolved = resolve_download_output_path(None, "../../.bashrc");
-        assert_eq!(
-            resolved,
-            std::path::PathBuf::from(".bashrc"),
-            "path traversal components must be stripped from server-suggested filename"
+    fn capture_download_rejects_missing_expired_or_unrelated_data_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("existing.json");
+        std::fs::write(&target, "keep").unwrap();
+        let body = serde_json::json!({"session_id":"s","artifact_id":"a","artifact_kind":"llm_capture","status":"active","content":{"ok":true}});
+        for (key, value) in [
+            ("session_id", "other"),
+            ("artifact_kind", "other"),
+            ("artifact_id", "../unsafe"),
+            ("status", "expired"),
+            ("content", ""),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = if value.is_empty() {
+                serde_json::Value::Null
+            } else {
+                value.into()
+            };
+            assert!(
+                save_latest_capture(&invalid.to_string(), "s", "llm_capture", Some(&target))
+                    .is_err()
+            );
+        }
+        assert!(
+            save_latest_capture(
+                r#"{"artifact_id":"a","download_url":"/signed"}"#,
+                "s",
+                "llm_capture",
+                Some(&target)
+            )
+            .is_err()
         );
-    }
-
-    #[test]
-    fn resolve_download_output_path_strips_absolute_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let resolved = resolve_download_output_path(Some(dir.path()), "/etc/cron.d/backdoor");
-        assert_eq!(
-            resolved,
-            dir.path().join("backdoor"),
-            "absolute path components must be stripped"
-        );
-    }
-
-    #[test]
-    fn write_downloaded_capture_creates_parent_dirs() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("nested").join("capture.json");
-        write_downloaded_capture(&target, br#"{"ok":true}"#).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
     }
 }

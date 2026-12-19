@@ -954,7 +954,7 @@ pub(crate) struct SessionCaptureDownloadArgs {
     /// Artifact kind to download (defaults to llm_capture)
     #[arg(long, default_value = "llm_capture")]
     pub artifact_kind: String,
-    /// Output file path (defaults to the server-suggested filename in the current directory)
+    /// Output file or directory (defaults to <kind>_<artifact-id>.json in the current directory)
     #[arg(long)]
     pub output: Option<std::path::PathBuf>,
 }
