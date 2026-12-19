@@ -94,8 +94,12 @@ deduplication use the same ordered range while the original arguments remain
 available for audit.
 With `outline=true`, the same range selects declarations by their starting
 line. Parse the complete source to retain nesting and absolute line numbers.
-An empty selection reports no matches in that range. An outline never grants
-full-read or overwrite authority.
+An empty selection reports no matches in that range. A paged outline keeps
+declarations from the same source line together. The continuation starts at
+the next declaration and preserves the requested end line. If one group is
+too large, the result points to that source line and the next group. A
+sampled preview makes no promises about unread source. Neither an outline
+nor a preview grants full-read or overwrite authority.
 
 Ordinary text reads have an 8,000-character presentation budget; an explicit
 line range may use up to 24,000 characters. Source size, byte limits and

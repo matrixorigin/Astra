@@ -165,20 +165,22 @@ pub enum OutlineDetail {
     Signatures,
 }
 
-pub fn generate_outline(
+pub(crate) fn generate_outline(
     source: &str,
     lang: Language,
     source_lines: std::ops::RangeInclusive<usize>,
     detail: OutlineDetail,
-) -> String {
+) -> (String, Vec<usize>) {
     use std::fmt::Write;
 
     let mut output = String::new();
+    let mut starts = Vec::new();
     // Parse once in original coordinates, including scopes outside the window.
     for sym in extract_symbols(source, lang)
         .into_iter()
         .filter(|sym| source_lines.contains(&sym.start_line))
     {
+        starts.push(sym.start_line);
         if !output.is_empty() {
             output.push('\n');
         }
@@ -191,7 +193,7 @@ pub fn generate_outline(
             OutlineDetail::Signatures => output.push_str(&sym.signature),
         }
     }
-    output
+    (output, starts)
 }
 
 /// Find symbols matching a name pattern.
@@ -2395,7 +2397,7 @@ pub struct Config {
     name: String,
 }
 "#;
-        let outline = generate_outline(
+        let (outline, _) = generate_outline(
             source,
             Language::Rust,
             1..=source.lines().count(),
@@ -2408,7 +2410,7 @@ pub struct Config {
     #[test]
     fn outline_uses_each_declaration_span_on_shared_lines() {
         let source = "// λ\r\nexport function first() {} export function second() {}";
-        let outline = generate_outline(
+        let (outline, _) = generate_outline(
             source,
             Language::TypeScript,
             2..=2,

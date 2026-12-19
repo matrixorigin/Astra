@@ -849,13 +849,7 @@ async fn read_file_inner(
         // Since outline uses tree-sitter, we need to read the full file anyway
         // But only do this for reasonably sized code files (< 1MB)
         if file_size < 1_000_000
-            && let Some(outline_str) = render_outline(
-                &path,
-                &raw_content,
-                total_lines,
-                None,
-                code_intel::OutlineDetail::Names,
-            )
+            && let Some(outline_str) = outline_preview(&path, &raw_content, total_lines)
         {
             preview.push_str(&outline_str);
         }
@@ -877,18 +871,15 @@ async fn read_file_inner(
         astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
     };
     if outline {
-        let rendered = render_outline(
+        return ToolResult::text(read_file_outline(
             &path,
             &raw_content,
             total_lines,
             range.as_ref(),
-            code_intel::OutlineDetail::Signatures,
-        )
-        .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
-        return ToolResult::text(bound_read_auxiliary(
-            rendered,
-            max_chars,
-            per_tool_output_limit("read_file"),
+            astra_core::runtime_limits::read_file_presentation_limit(max_chars),
+            astra_core::runtime_limits::read_file_presentation_limit(per_tool_output_limit(
+                "read_file",
+            )),
         ));
     }
 
@@ -1084,31 +1075,117 @@ pub fn bounded_numbered_source(
     }
 }
 
-/// Render AST symbols for display. Unsupported languages and files without
-/// symbols have no outline; this does not authorize edits or imply full delivery.
-pub fn render_outline(
+/// A sample can offer navigation hints, but cannot certify a full-file continuation.
+pub fn outline_preview(path: &Path, content: &str, total_lines: usize) -> Option<String> {
+    let (text, _) = render_outline(
+        path,
+        content,
+        total_lines,
+        None,
+        code_intel::OutlineDetail::Names,
+    )?;
+    Some(text)
+}
+
+/// Render a read-only page of declarations in original source coordinates.
+pub fn read_file_outline(
+    path: &Path,
+    content: &str,
+    total_lines: usize,
+    range: Option<&ReadLineRange>,
+    max_chars: usize,
+    max_bytes: usize,
+) -> String {
+    let Some((text, starts)) = render_outline(
+        path,
+        content,
+        total_lines,
+        range,
+        code_intel::OutlineDetail::Signatures,
+    ) else {
+        let message = range.map_or_else(
+            || format!("(no definitions found in {total_lines}-line file)"),
+            |r| {
+                format!(
+                    "(no definitions found starting in lines {}-{} of {total_lines})",
+                    r.start_line, r.end_line
+                )
+            },
+        );
+        return bound_read_auxiliary(message, max_chars, max_bytes);
+    };
+    if text.len() <= max_bytes && text.chars().count() <= max_chars {
+        return text;
+    }
+
+    // Only advertise a cursor when redaction preserved the row mapping.
+    // Never derive source coordinates from a signature or partial display text.
+    if text.lines().count() != starts.len() + 1 || !starts.is_sorted() {
+        return bound_read_auxiliary(text, max_chars, max_bytes);
+    }
+    let end = range.map_or(total_lines, |r| r.end_line);
+    let notice = |next| {
+        format!("[truncated — continue with outline=true, start_line={next}, end_line={end}]")
+    };
+    // The last line number bounds the cursor width for every earlier page.
+    let reserve = notice(end).len();
+    let mut rows = text.split_inclusive('\n');
+    let header = rows.next().expect("outline header");
+    let mut bytes = header.len();
+    let mut chars = header.chars().count();
+    let mut boundary = None;
+    for (index, (&line, row)) in starts.iter().zip(rows).enumerate() {
+        if bytes + reserve > max_bytes || chars + reserve > max_chars {
+            break;
+        }
+        if index > 0 && starts[index - 1] != line {
+            boundary = Some((bytes, line));
+        }
+        bytes += row.len();
+        chars += row.chars().count();
+    }
+    if let Some((at, next)) = boundary {
+        let mut text = text;
+        text.truncate(at);
+        text.push_str(&notice(next));
+        return text;
+    }
+
+    // A whole group starting on one physical line can exceed an entire page.
+    // Point to the source and skip the group instead of issuing a looping cursor.
+    let line = starts[0];
+    let mut hint = format!(
+        "[truncated — declarations on line {line} exceed this page. Read line {line} without outline."
+    );
+    if let Some(next) = starts.iter().find(|&&n| n > line) {
+        hint.push_str(&format!(
+            " Continue with outline=true, start_line={next}, end_line={end}."
+        ));
+    }
+    hint.push(']');
+    bound_read_auxiliary(hint, max_chars, max_bytes)
+}
+
+fn render_outline(
     path: &Path,
     content: &str,
     total_lines: usize,
     range: Option<&ReadLineRange>,
     detail: code_intel::OutlineDetail,
-) -> Option<String> {
+) -> Option<(String, Vec<usize>)> {
     let language = code_intel::detect_language(path)?;
     let lines = range.map_or(1..=total_lines, |r| r.start_line..=r.end_line);
-    let outline = code_intel::generate_outline(content, language, lines, detail);
-    if outline.is_empty() {
-        return range.map(|r| {
-            format!(
-                "(no definitions found starting in lines {}-{} of {total_lines})",
-                r.start_line, r.end_line
-            )
-        });
+    let (outline, starts) = code_intel::generate_outline(content, language, lines, detail);
+    if starts.is_empty() {
+        return None;
     }
-    let symbol_count = outline.lines().count();
-    let safe_outline =
-        astra_text_utils::credential_redaction::redact_credentials_for_display(&outline).0;
-    Some(format!(
-        "# Outline ({total_lines} lines, {symbol_count} symbols)\n{safe_outline}"
+    let safe = astra_text_utils::credential_redaction::redact_credentials_for_display(&outline).0;
+    Some((
+        format!(
+            "# Outline ({total_lines} lines, {} symbols)\n{safe}",
+            starts.len()
+        ),
+        starts,
     ))
 }
 
@@ -4042,6 +4119,71 @@ mod tests {
         );
         assert!(result.output.contains("parse"), "got: {}", result.output);
         assert!(result.output.contains("User"), "got: {}", result.output);
+    }
+
+    #[test]
+    fn read_file_outline_pages_preserve_every_declaration_and_source_bound() {
+        let tmp = TempDir::new().unwrap();
+        let source: String = (1..=400)
+            .map(|n| format!("fn head_{n}_α() {{}} fn tail_{n}() {{}}\n"))
+            .collect();
+        // A smaller requested range can hit either budget independently.
+        let range = ReadLineRange {
+            start_line: 21,
+            end_line: 99,
+        };
+        for (chars, bytes) in [(320, 500), (500, 320)] {
+            let page = read_file_outline(
+                Path::new("large.rs"),
+                &source,
+                400,
+                Some(&range),
+                chars,
+                bytes,
+            );
+            assert!(page.chars().count() <= chars && page.len() <= bytes);
+            assert!(page.contains("L21: fn head_21_α()"));
+            assert!(page.ends_with(", end_line=99]"));
+        }
+
+        std::fs::write(tmp.path().join("large.rs"), source).unwrap();
+        let mut args = serde_json::json!({"path": "large.rs", "outline": true});
+        let mut expected = 1;
+        loop {
+            let result = read_file(tmp.path(), &args);
+            assert!(!result.is_error);
+            let mut rows = result.output.lines().skip(1).peekable();
+            while rows
+                .peek()
+                .is_some_and(|row| !row.starts_with("[truncated"))
+            {
+                let n = expected;
+                assert_eq!(rows.next().unwrap(), format!("L{n}: fn head_{n}_α()"));
+                assert_eq!(rows.next().unwrap(), format!("L{n}: fn tail_{n}()"));
+                expected += 1;
+            }
+            let Some(cursor) = rows.next() else { break };
+            assert!(expected > args["start_line"].as_u64().unwrap_or(1));
+            assert_eq!(
+                cursor,
+                format!(
+                    "[truncated — continue with outline=true, start_line={expected}, end_line=400]"
+                )
+            );
+            args["start_line"] = expected.into();
+            args["end_line"] = 400.into();
+        }
+        assert!(args["start_line"].is_number());
+        assert_eq!(expected, 401);
+    }
+
+    #[test]
+    fn read_file_outline_does_not_loop_on_an_oversized_declaration_group() {
+        let source = "fn x() {} ".repeat(90) + "\nfn last() {}";
+        let result = read_file_outline(Path::new("large.rs"), &source, 2, None, 300, 300);
+        assert!(result.contains("Read line 1 without outline"));
+        assert!(result.contains("start_line=2, end_line=2"));
+        assert!(result.len() <= 300);
     }
 
     #[test]

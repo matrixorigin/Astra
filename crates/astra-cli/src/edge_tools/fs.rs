@@ -485,14 +485,11 @@ impl ToolExecutor {
                 let content = read_capped_to_string_lossy(&path, cap)
                     .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
                 let lines_in_cap = content.lines().count();
-                let safe_outline_text = astra_tools::fs_ops::render_outline(
-                    &path,
-                    &content,
-                    lines_in_cap,
-                    None,
-                    code_intel::OutlineDetail::Names,
-                )
-                .unwrap_or_else(|| format!("(no definitions found in {lines_in_cap}-line sample)"));
+                let safe_outline_text =
+                    astra_tools::fs_ops::outline_preview(&path, &content, lines_in_cap)
+                        .unwrap_or_else(|| {
+                            format!("(no definitions found in {lines_in_cap}-line sample)")
+                        });
                 let coverage = if cap < size {
                     format!("partial content: sampled first {cap} bytes")
                 } else {
@@ -556,17 +553,17 @@ impl ToolExecutor {
             total_lines,
         )?;
         if has_outline {
-            let rendered = astra_tools::fs_ops::render_outline(
+            let rendered = astra_tools::fs_ops::read_file_outline(
                 &path,
                 &raw_content,
                 total_lines,
                 normalized_range.as_ref(),
-                code_intel::OutlineDetail::Signatures,
-            )
-            .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
+                safe_chars,
+                safe_bytes,
+            );
             // An outline does not authorize a full overwrite, even when cached.
             self.record_read_cached(&path, true, raw_content);
-            return Ok(bound_read_auxiliary(rendered, safe_chars, safe_bytes));
+            return Ok(rendered);
         }
 
         // Auto-expand: promote ranged reads to full-file reads when the file
@@ -1939,6 +1936,36 @@ mod tests {
             "should contain struct: {result}"
         );
         assert!(result.contains("1:"), "should have line numbers: {result}");
+    }
+
+    #[test]
+    fn read_file_outline_next_page_uses_the_original_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let source: String = (1..=500)
+            .map(|n| format!("fn declaration_{n}() {{}}\n"))
+            .collect();
+        std::fs::write(dir.path().join("large.rs"), source).unwrap();
+        let executor = test_executor_in(dir.path());
+        let first = executor.read_file(&serde_json::json!({"path": "large.rs", "outline": true}));
+        let next: usize = first
+            .split_once("start_line=")
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(first.contains(&format!("fn declaration_{}()", next - 1)));
+        assert!(!first.contains(&format!("fn declaration_{next}()")));
+        let rest = executor.read_file(&serde_json::json!({
+            "path": "large.rs", "outline": true, "start_line": next, "end_line": 500
+        }));
+        assert_eq!(
+            rest.lines().nth(1).unwrap(),
+            format!("L{next}: fn declaration_{next}()")
+        );
+        assert!(rest.contains("L500: fn declaration_500()"));
     }
 
     #[test]
