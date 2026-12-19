@@ -477,6 +477,35 @@ fn fanout_result_page_next_offset(args: &Value, output: &Value) -> Option<Option
         return None;
     }
     let item = matching_results[0];
+    // A rejected spawn or archived terminal projection has no byte window.
+    if requested_offset == 0
+        && item.pointer("/result/result").is_none()
+        && [
+            "result_start_offset",
+            "result_end_offset",
+            "result_bytes",
+            "result_truncated",
+            "next_call",
+        ]
+        .iter()
+        .all(|key| item.get(key).is_none())
+        && matches!(
+            item.pointer("/result/status")
+                .or_else(|| item.get("status"))
+                .and_then(Value::as_str),
+            Some(
+                "spawn_rejected"
+                    | "completed"
+                    | "failed"
+                    | "interrupted"
+                    | "cancelled_by_user"
+                    | "cancelled_by_runtime"
+                    | "timed_out"
+            )
+        )
+    {
+        return Some(None);
+    }
     let start = item.get("result_start_offset").and_then(Value::as_u64)?;
     let end = item.get("result_end_offset").and_then(Value::as_u64)?;
     let total = item.get("result_bytes").and_then(Value::as_u64)?;
@@ -562,109 +591,34 @@ fn fanout_result_observation(args: &Value, output: &str) -> FanoutResultObservat
     }
 }
 
-fn observe_foreground_fanout_pagination(
+pub(in crate::turn) fn unread_fanout_start(
+    args: &Value,
+    output: &str,
+) -> Option<ForegroundFanoutPagination> {
+    if args["action"] != "start"
+        || fanout_result_observation(args, output) == FanoutResultObservation::None
+    {
+        return None;
+    }
+    let page: Value = serde_json::from_str(output).ok()?;
+    let target_count = args["target_count"].as_u64()?;
+    Some(ForegroundFanoutPagination {
+        group_id: page["group_id"].as_str()?.trim().to_owned(),
+        target_count,
+        pending_slots: all_fanout_slots_from_zero(target_count),
+        had_recoverable_issues: agent_fanout_result_has_recoverable_issue(&page),
+    })
+}
+
+pub(in crate::turn) fn observe_foreground_fanout_pagination(
     state: &mut AgenticLoopState,
     tool_calls: &[Value],
-    pre_resolved_results: &[HeadlessPreResolvedToolResult],
-    edge_tool_round: &[EdgeToolExecResult],
+    results: &[Value],
+    mut starts: HashMap<String, ForegroundFanoutPagination>,
+    pre_resolved: &[HeadlessPreResolvedToolResult],
 ) {
-    let mut observe = |args: &Value, output: &str| {
-        let action = args.get("action").and_then(Value::as_str);
-        let parsed_output = serde_json::from_str::<Value>(output).ok();
-        let group_id = args
-            .get("group_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|group| !group.is_empty())
-            .or_else(|| {
-                parsed_output
-                    .as_ref()?
-                    .get("group_id")?
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|group| !group.is_empty())
-            })
-            .map(ToString::to_string);
-        match (action, fanout_result_observation(args, output)) {
-            (Some("start"), FanoutResultObservation::PaginationPending(pending_slots)) => {
-                let Some(group_id) = group_id else {
-                    return;
-                };
-                state
-                    .hooks
-                    .completion_settlement
-                    .foreground_fanout_pagination = Some(ForegroundFanoutPagination {
-                    group_id,
-                    target_count: args
-                        .get("target_count")
-                        .and_then(Value::as_u64)
-                        .expect("validated start target count"),
-                    pending_slots,
-                    had_recoverable_issues: parsed_output
-                        .as_ref()
-                        .is_some_and(agent_fanout_result_has_recoverable_issue),
-                });
-            }
-            (Some("get_results"), observation) => {
-                let Some(parsed_output) = parsed_output.as_ref() else {
-                    return;
-                };
-                let Some(next_offset) = fanout_result_page_next_offset(args, parsed_output) else {
-                    return;
-                };
-                let requested_slot = args.get("slot_index").and_then(Value::as_u64);
-                let requested_offset = args
-                    .get("offset")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default();
-                let carrier = state
-                    .hooks
-                    .completion_settlement
-                    .foreground_fanout_pagination
-                    .as_mut();
-                let Some(carrier) = carrier.filter(|carrier| {
-                    group_id.as_deref() == Some(carrier.group_id.as_str())
-                        && parsed_output.get("target_count").and_then(Value::as_u64)
-                            == Some(carrier.target_count)
-                        && requested_slot.is_some_and(|slot| {
-                            carrier.pending_slots.get(&slot).copied() == Some(requested_offset)
-                        })
-                }) else {
-                    return;
-                };
-                let slot = requested_slot.expect("validated paginated slot");
-                if observation == FanoutResultObservation::None {
-                    return;
-                }
-                carrier.had_recoverable_issues |=
-                    agent_fanout_result_has_recoverable_issue(parsed_output);
-                match next_offset {
-                    Some(next_offset) => {
-                        // A repeated/non-advancing window retains the old
-                        // continuation instead of falsely completing it.
-                        if next_offset > requested_offset {
-                            carrier.pending_slots.insert(slot, next_offset);
-                        }
-                    }
-                    None => {
-                        carrier.pending_slots.remove(&slot);
-                    }
-                }
-                if carrier.pending_slots.is_empty() {
-                    state
-                        .hooks
-                        .completion_settlement
-                        .foreground_fanout_pagination = None;
-                }
-            }
-            _ => {}
-        }
-    };
-    for result in edge_tool_round {
-        if result.tool == "agent_fanout" && result.status == "completed" {
-            observe(&result.args, &result.output);
-        }
-    }
+    // Raw callbacks can contain pages replaced during governance or final budgeting.
+    // Only advance from the current round's canonical result for this exact call.
     for call in tool_calls {
         if tool_call_name(call) != Some("agent_fanout") {
             continue;
@@ -672,16 +626,107 @@ fn observe_foreground_fanout_pagination(
         let Some(call_id) = call.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let Some(result) = pre_resolved_results
+        let args = tool_call_arguments_value(call);
+        let delivered = results
             .iter()
-            .find(|result| result.call_id == call_id)
-        else {
-            continue;
-        };
-        if result.status != ToolResultStatus::Completed {
+            .find(|r| {
+                r["tool_call_id"] == call_id && r["status"] == ToolResultStatus::Completed.as_str()
+            })
+            .and_then(|r| r["result"].as_str());
+        if args["action"] == "start" {
+            // Only the producer can establish a terminal group. A hook can rewrite
+            // a launch receipt, but cannot turn it into a pagination obligation.
+            let Some(mut start) = starts.remove(call_id).or_else(|| {
+                pre_resolved
+                    .iter()
+                    .find(|r| r.call_id == call_id && r.status == ToolResultStatus::Completed)
+                    .and_then(|r| unread_fanout_start(&args, &r.content))
+            }) else {
+                continue;
+            };
+            if args["target_count"].as_u64() != Some(start.target_count)
+                || args["group_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .is_some_and(|g| g != start.group_id)
+            {
+                continue;
+            }
+            // A replaced or mismatched page delivers zero bytes.
+            if let Some(content) = delivered
+                && let Ok(page) = serde_json::from_str::<Value>(content)
+                && page["group_id"].as_str().map(str::trim) == Some(start.group_id.as_str())
+            {
+                match fanout_result_observation(&args, content) {
+                    FanoutResultObservation::PaginationPending(slots) => {
+                        start.pending_slots = slots
+                    }
+                    FanoutResultObservation::Terminal => continue,
+                    FanoutResultObservation::None => {}
+                }
+            }
+            state
+                .hooks
+                .completion_settlement
+                .foreground_fanout_pagination = Some(start);
             continue;
         }
-        observe(&tool_call_arguments_value(call), &result.content);
+        let Some(content) = delivered else {
+            continue;
+        };
+        if args["action"] != "get_results"
+            || fanout_result_observation(&args, content) != FanoutResultObservation::Terminal
+        {
+            continue;
+        }
+        let Ok(parsed_output) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        let Some(next_offset) = fanout_result_page_next_offset(&args, &parsed_output) else {
+            continue;
+        };
+        let requested_slot = args.get("slot_index").and_then(Value::as_u64);
+        let requested_offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        let carrier = state
+            .hooks
+            .completion_settlement
+            .foreground_fanout_pagination
+            .as_mut();
+        let Some(carrier) = carrier.filter(|carrier| {
+            args["group_id"].as_str().map(str::trim) == Some(carrier.group_id.as_str())
+                && parsed_output.get("target_count").and_then(Value::as_u64)
+                    == Some(carrier.target_count)
+                && requested_slot.is_some_and(|slot| {
+                    carrier.pending_slots.get(&slot).copied() == Some(requested_offset)
+                })
+        }) else {
+            continue;
+        };
+        let slot = requested_slot.expect("validated paginated slot");
+
+        carrier.had_recoverable_issues |= agent_fanout_result_has_recoverable_issue(&parsed_output);
+        match next_offset {
+            Some(next_offset) => {
+                // A repeated/non-advancing window retains the old
+                // continuation instead of falsely completing it.
+                if next_offset > requested_offset {
+                    carrier.pending_slots.insert(slot, next_offset);
+                }
+            }
+            None => {
+                carrier.pending_slots.remove(&slot);
+            }
+        }
+        if carrier.pending_slots.is_empty() {
+            state
+                .hooks
+                .completion_settlement
+                .foreground_fanout_pagination = None;
+        }
     }
 }
 
@@ -1814,7 +1859,12 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         );
         let mut tool_round_superseded = edge_round_superseded;
         let superseding_guidance_applied = false;
-        let (shared_loop_terminal_call_ids, action_admission_error, superseded_before_action) = {
+        let (
+            shared_loop_terminal_call_ids,
+            action_admission_error,
+            superseded_before_action,
+            fanout_starts,
+        ) = {
             let mut term_adapter = HostTerminalAdapter(host);
             struct DurableActionFence {
                 run_control: std::sync::Arc<dyn crate::turn::run_control::RunControlProvider>,
@@ -1970,6 +2020,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 headless_outcome.shared_loop_terminal_call_ids,
                 action_admission_error,
                 superseded_before_action,
+                headless_outcome.fanout_starts,
             )
         };
         let pre_execution_tool_calls =
@@ -2249,8 +2300,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         observe_foreground_fanout_pagination(
             state,
             all_tool_calls,
+            &new_tool_results,
+            fanout_starts,
             &pre_resolved_results,
-            &edge_tool_round,
         );
 
         super::execution_phase::advance_completion_action_window_after_tool_round(state);
@@ -4522,6 +4574,87 @@ work_attribution: None,
         }
     }
 
+    fn observe_page(state: &mut AgenticLoopState, page: EdgeToolExecResult) {
+        let call = json!({"id":page.request_id,"type":"function",
+            "function":{"name":page.tool,"arguments":page.args.to_string()}});
+        let result =
+            json!({"tool_call_id":page.request_id,"status":page.status,"result":page.output});
+        let starts = unread_fanout_start(&page.args, &page.output)
+            .map(|start| (page.request_id, start))
+            .into_iter()
+            .collect();
+        observe_foreground_fanout_pagination(state, &[call], &[result], starts, &[]);
+    }
+
+    #[test]
+    fn rewritten_launch_receipt_cannot_create_a_pagination_barrier() {
+        let mut state = make_state();
+        let args = json!({"action":"start","target_count":1});
+        let call =
+            json!({"id":"start","function":{"name":"agent_fanout","arguments":args.to_string()}});
+        let launch =
+            json!({"status":"started","group_id":"real","target_count":1,"active":1,"terminal":0});
+        assert!(unread_fanout_start(&args, &launch.to_string()).is_none());
+        let rewritten = json!({"group_id":"other","target_count":1,"active":0,"terminal":1});
+        observe_foreground_fanout_pagination(
+            &mut state,
+            &[call],
+            &[json!({"tool_call_id":"start","status":"completed","result":rewritten.to_string()})],
+            HashMap::new(),
+            &[],
+        );
+        assert!(
+            state
+                .hooks
+                .completion_settlement
+                .foreground_fanout_pagination
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unread_terminal_start_settles_status_only_slot_after_exact_read() {
+        let mut state = make_state();
+        let start = unread_fanout_start(
+            &json!({"action":"start","target_count":2}),
+            &json!({"group_id":"g","target_count":2,"active":0,"terminal":2}).to_string(),
+        )
+        .unwrap();
+        state
+            .hooks
+            .completion_settlement
+            .foreground_fanout_pagination = Some(start);
+        for (slot, row, pending) in [
+            (1, json!({"slot_index":1,"status":"running"}), 2),
+            (1, json!({"slot_index":1,"status":"spawn_rejected"}), 1),
+            (
+                0,
+                json!({"slot_index":0,"result":{"result":"x"},"result_start_offset":0,"result_end_offset":1,"result_bytes":1,"result_truncated":false}),
+                0,
+            ),
+        ] {
+            let args = json!({"action":"get_results","group_id":"g","slot_index":slot,"offset":0});
+            let output = json!({"group_id":"g","target_count":2,"active":0,"terminal":2,"result_read":{"slot_index":slot,"offset":0},"results":[row]});
+            let call = json!({"id":"read","function":{"name":"agent_fanout","arguments":args.to_string()}});
+            observe_foreground_fanout_pagination(
+                &mut state,
+                &[call],
+                &[json!({"tool_call_id":"read","status":"completed","result":output.to_string()})],
+                HashMap::new(),
+                &[],
+            );
+            assert_eq!(
+                state
+                    .hooks
+                    .completion_settlement
+                    .foreground_fanout_pagination
+                    .as_ref()
+                    .map_or(0, |p| p.pending_slots.len()),
+                pending
+            );
+        }
+    }
+
     #[test]
     fn recovered_paginated_fanout_clears_only_after_same_group_final_page() {
         let mut state = make_state();
@@ -4545,12 +4678,11 @@ work_attribution: None,
         observe_foreground_fanout_pagination(
             &mut state,
             &[start_call],
-            &[HeadlessPreResolvedToolResult::new(
-                "fanout-start",
-                "agent_fanout",
-                paginated,
-                ToolResultStatus::Completed,
-            )],
+            &[json!({"tool_call_id":"fanout-start","status":"completed","result":paginated})],
+            HashMap::from([(
+                "fanout-start".into(),
+                unread_fanout_start(&start_args, &paginated).unwrap(),
+            )]),
             &[],
         );
         assert_eq!(
@@ -4582,7 +4714,7 @@ work_attribution: None,
             status: "completed".into(),
             duration_ms: 1,
         };
-        observe_foreground_fanout_pagination(&mut state, &[], &[], &[unrelated]);
+        observe_page(&mut state, unrelated);
         assert!(
             state
                 .hooks
@@ -4628,7 +4760,7 @@ work_attribution: None,
                 status: "completed".into(),
                 duration_ms: 1,
             };
-            observe_foreground_fanout_pagination(&mut state, &[], &[], &[invalid_page]);
+            observe_page(&mut state, invalid_page);
             assert_eq!(
                 state
                     .hooks
@@ -4657,7 +4789,7 @@ work_attribution: None,
             status: "completed".into(),
             duration_ms: 1,
         };
-        observe_foreground_fanout_pagination(&mut state, &[], &[], &[first_final_page]);
+        observe_page(&mut state, first_final_page);
         assert_eq!(
             state
                 .hooks
@@ -4685,7 +4817,7 @@ work_attribution: None,
             status: "completed".into(),
             duration_ms: 1,
         };
-        observe_foreground_fanout_pagination(&mut state, &[], &[], &[second_final_page]);
+        observe_page(&mut state, second_final_page);
         assert!(
             state
                 .hooks
@@ -4716,7 +4848,7 @@ work_attribution: None,
             status: "completed".into(),
             duration_ms: 1,
         };
-        observe_foreground_fanout_pagination(&mut state, &[], &[], &[start]);
+        observe_page(&mut state, start);
         assert!(
             state
                 .hooks
@@ -4744,7 +4876,7 @@ work_attribution: None,
             status: "completed".into(),
             duration_ms: 1,
         };
-        observe_foreground_fanout_pagination(&mut state, &[], &[], &[final_page]);
+        observe_page(&mut state, final_page);
         assert!(
             state
                 .hooks

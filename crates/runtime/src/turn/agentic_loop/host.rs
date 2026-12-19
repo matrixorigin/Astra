@@ -7656,6 +7656,12 @@ pub(crate) mod tests {
 
     fn make_terminal_agent_fanout_edge_tool(group_id: &str) -> EdgeToolExecResult {
         let mut fields = control_plane_runtime_environment_fields();
+        fields.extend(
+            astra_tools::ToolResult::text(String::new())
+                .with_source_bounded_model_projection()
+                .metadata
+                .unwrap(),
+        );
         astra_core::work_unit::WorkUnitObservation::new(
             group_id,
             "agent_fanout",
@@ -7675,9 +7681,9 @@ pub(crate) mod tests {
             "terminal": 3,
             "completed": 3,
             "results": [
-                {"slot_index": 0, "agent_id": "child-0", "result": {"result_family": "child_result", "agent_id": "child-0", "status": "completed", "result": "finding-a"}},
-                {"slot_index": 1, "agent_id": "child-1", "result": {"result_family": "child_result", "agent_id": "child-1", "status": "completed", "result": "finding-b"}},
-                {"slot_index": 2, "agent_id": "child-2", "result": {"result_family": "child_result", "agent_id": "child-2", "status": "completed", "result": "finding-c"}}
+                {"slot_index": 0, "agent_id": "child-0", "result_bytes":9,"result_start_offset":0,"result_end_offset":9,"result_truncated":false,"result": {"result_family": "child_result", "agent_id": "child-0", "status": "completed", "result": "finding-a"}},
+                {"slot_index": 1, "agent_id": "child-1", "result_bytes":9,"result_start_offset":0,"result_end_offset":9,"result_truncated":false,"result": {"result_family": "child_result", "agent_id": "child-1", "status": "completed", "result": "finding-b"}},
+                {"slot_index": 2, "agent_id": "child-2", "result_bytes":9,"result_start_offset":0,"result_end_offset":9,"result_truncated":false,"result": {"result_family": "child_result", "agent_id": "child-2", "status": "completed", "result": "finding-c"}}
             ]
         })
         .to_string();
@@ -10591,8 +10597,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn terminal_foreground_fanout_pages_then_allows_parent_verification() {
+    fn paginated_terminal_start() -> (EdgeToolExecResult, usize, String) {
         // Match the producer's default window, without aggregate re-windowing.
         let page_bytes = 8_192_usize;
         let child_text = format!(
@@ -10622,6 +10627,51 @@ pub(crate) mod tests {
             ));
         }
         fanout.output = output.to_string();
+        (fanout, page_bytes, child_text)
+    }
+
+    #[tokio::test]
+    async fn unread_fanout_blocks_tool_success_and_ordinary_text_stop() {
+        let (fanout, page_bytes, _) = paginated_terminal_start();
+        let mut host = MockHost::new(vec![
+            edge_tool_result(vec![fanout], 10, 5, None),
+            text_result("Partial review", 10, 5, None),
+        ])
+        .with_valid_tools(&["agent_fanout"])
+        .with_stop_after_success_completion("agent_fanout", Some("premature success"));
+        let mut state = make_state();
+        state.current_run_id = Some("review-parent".into());
+        state.current_run_owner_generation = Some(1);
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(host.turn_count(), 2);
+        assert_eq!(state.final_text, "Partial review");
+        let interruption = state.interruption.as_ref().expect("unread evidence");
+        assert_eq!(
+            interruption.kind,
+            astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete
+        );
+        assert_eq!(
+            interruption.resume_action,
+            astra_turn_core::interruption::ResumeAction::ContinueImmediately
+        );
+        let astra_pipeline::step_protocol::RunExecutionControl::V4 {
+            completion_settlement,
+            ..
+        } = state.run_execution_control_snapshot().unwrap();
+        assert!(completion_settlement.deferred_success_completion.is_none());
+        let pending = completion_settlement.foreground_fanout_pagination.unwrap();
+        assert_eq!(pending.group_id, "review-group");
+        assert_eq!(
+            pending.pending_slots,
+            BTreeMap::from([(0, page_bytes as u64), (1, page_bytes as u64)])
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_foreground_fanout_pages_then_allows_parent_verification() {
+        let (fanout, page_bytes, child_text) = paginated_terminal_start();
         let mut turns = vec![edge_tool_result(vec![fanout], 10, 5, None)];
         // Arrival order is independent of slot order; each exact tail is required.
         for slot in [1, 0] {

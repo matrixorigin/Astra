@@ -2130,9 +2130,87 @@ fn bounded_fanout_error(message: &str) -> String {
     }
 }
 
-/// One live dispatch owns the receipt. Dropping it discards the staged effects;
-/// hook output, replay and cache hits must never acquire collection authority.
-pub struct AgentDelivery(Pin<Box<dyn Future<Output = ()> + Send + Sync>>);
+/// Only the original dispatch can mint the collection action. Keep its spawner
+/// separate so a retained action cannot form a cycle back to its owner.
+pub struct AgentDelivery {
+    spawner: Arc<DynamicAgentSpawner>,
+    action: DeliveryAction,
+}
+
+type DeliveryAction = Box<
+    dyn FnOnce(Arc<DynamicAgentSpawner>) -> Pin<Box<dyn Future<Output = ()> + Send + Sync>>
+        + Send
+        + Sync,
+>;
+type PendingDeliveries = indexmap::IndexMap<
+    astra_turn_types::ToolInvocationIdentity,
+    (
+        astra_turn_types::ToolInvocationCompletionRef,
+        DeliveryAction,
+    ),
+>;
+
+/// Rebuilding a parent executor must not lose an undelivered local result.
+/// Only confirmed ledger outcomes can redeem these actions, never result JSON.
+#[derive(Default)]
+pub(super) struct AgentDeliveryEscrow(std::sync::Mutex<PendingDeliveries>);
+
+impl AgentDelivery {
+    pub(crate) fn stage(
+        spawner: &Arc<DynamicAgentSpawner>,
+        completion: &astra_turn_types::ToolInvocationCompletionRef,
+        original: Option<Self>,
+    ) -> Option<Self> {
+        if completion.state != astra_turn_types::ToolInvocationState::Succeeded
+            || completion.dispatch_certainty != astra_turn_types::DispatchCertainty::Dispatched
+            || completion.outcome_digest.is_none()
+        {
+            return None;
+        }
+        let mut pending = astra_core::sync_poison::recover_mutex_lock(&spawner.deliveries.0);
+        if let Some(original) = original {
+            if !Arc::ptr_eq(spawner, &original.spawner) {
+                return None;
+            }
+            pending
+                .entry(completion.identity.clone())
+                .or_insert_with(|| (completion.clone(), original.action));
+            // Budget-rejected pages can otherwise retain cache bodies indefinitely.
+            const MAX_PENDING_DELIVERIES: usize = 256;
+            if pending.len() > MAX_PENDING_DELIVERIES {
+                pending.shift_remove_index(0);
+            }
+        }
+        if &pending.get(&completion.identity)?.0 != completion {
+            return None;
+        }
+        let completion = completion.clone();
+        // Budget rejection drops only this handle. Concurrent successful
+        // deliveries consume the action once, outside the registry lock.
+        Some(Self {
+            spawner: spawner.clone(),
+            action: Box::new(move |spawner| {
+                Box::pin(async move {
+                    let action = {
+                        let mut pending =
+                            astra_core::sync_poison::recover_mutex_lock(&spawner.deliveries.0);
+                        if pending
+                            .get(&completion.identity)
+                            .is_some_and(|(key, _)| *key == completion)
+                        {
+                            pending.shift_remove(&completion.identity)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, action)) = action {
+                        action(spawner).await;
+                    }
+                })
+            }),
+        })
+    }
+}
 
 /// The callback carries only a fresh challenge. The response binds it to the
 /// exact delivered bytes; neither a transport ACK nor a replay can mint a new delivery.
@@ -2162,7 +2240,7 @@ impl AgentDeliveryReceipt {
 impl AgentDelivery {
     /// Publish only after the prepared response has been delivered unchanged.
     pub async fn commit(self) {
-        self.0.await;
+        (self.action)(self.spawner).await;
     }
 }
 
@@ -2511,23 +2589,27 @@ async fn render_agent_fanout_results(
         )
     });
     if !collections.is_empty() || cache.is_some() {
-        let spawner = ctx.spawner.clone();
-        *delivery = Some(AgentDelivery(Box::pin(async move {
-            for pending in collections {
-                spawner.record_agent_result_collected(pending).await;
-            }
-            if let Some((owner, group, observer, page)) = cache {
-                spawner
-                    .cache_terminal_fanout_result(
-                        &owner,
-                        &group,
-                        observer.as_ref().map(|(run, rev)| (run.as_str(), *rev)),
-                        result_generation,
-                        page,
-                    )
-                    .await;
-            }
-        })));
+        *delivery = Some(AgentDelivery {
+            spawner: ctx.spawner.clone(),
+            action: Box::new(move |spawner| {
+                Box::pin(async move {
+                    for pending in collections {
+                        spawner.record_agent_result_collected(pending).await;
+                    }
+                    if let Some((owner, group, observer, page)) = cache {
+                        spawner
+                            .cache_terminal_fanout_result(
+                                &owner,
+                                &group,
+                                observer.as_ref().map(|(run, rev)| (run.as_str(), *rev)),
+                                result_generation,
+                                page,
+                            )
+                            .await;
+                    }
+                })
+            }),
+        });
     }
     rendered
 }
@@ -3909,10 +3991,14 @@ pub async fn prepare_agent_get_result(
     // Include the attached slot metadata in the same safety pass as the body.
     let value = govern_child_result(value);
     if let Some(collection) = collection {
-        let spawner = ctx.spawner.clone();
-        *delivery = Some(AgentDelivery(Box::pin(async move {
-            spawner.record_agent_result_collected(collection).await;
-        })));
+        *delivery = Some(AgentDelivery {
+            spawner: ctx.spawner.clone(),
+            action: Box::new(move |spawner| {
+                Box::pin(async move {
+                    spawner.record_agent_result_collected(collection).await;
+                })
+            }),
+        });
     }
     value.to_string()
 }

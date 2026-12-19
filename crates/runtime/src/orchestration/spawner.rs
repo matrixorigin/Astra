@@ -3529,6 +3529,7 @@ pub struct DynamicAgentSpawner {
     /// fails closed when a durable snapshot exceeds the bound instead of
     /// allowing a restart to grow process-local state without limit.
     fanout_groups: Arc<RwLock<HashMap<String, AgentFanoutGroupProjection>>>,
+    pub(super) deliveries: Arc<super::agent_tool::AgentDeliveryEscrow>,
     fanout_parents: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<FanoutParentAdmission>>>>,
     /// Strong parent ownership lasts only while a bounded projection or an
     /// executing parent/tool still needs its admission history.
@@ -3709,6 +3710,7 @@ impl DynamicAgentSpawner {
             trace_writer: None,
             max_concurrent_agents: None,
             spawn_capacity_reservations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            deliveries: Default::default(),
             fanout_groups: Arc::new(RwLock::new(HashMap::new())),
             fanout_parents: Arc::new(std::sync::Mutex::new(HashMap::new())),
             fanout_group_owners: Arc::new(RwLock::new(HashMap::new())),
@@ -10374,6 +10376,7 @@ impl DynamicAgentSpawner {
             trace_writer: self.trace_writer.clone(),
             max_concurrent_agents: self.max_concurrent_agents,
             spawn_capacity_reservations: Arc::clone(&self.spawn_capacity_reservations),
+            deliveries: Arc::clone(&self.deliveries),
             fanout_groups: Arc::clone(&self.fanout_groups),
             fanout_parents: Arc::clone(&self.fanout_parents),
             fanout_group_owners: Arc::clone(&self.fanout_group_owners),

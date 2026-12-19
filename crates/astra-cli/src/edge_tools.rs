@@ -5433,11 +5433,13 @@ impl ToolExecutor {
             }
         }
         let embedded_work_observation = embedded_work_unit_observation(&output);
+        let mut fanout_page = false;
         // Only control-handler output is a producer-owned execution fact;
         // file contents and process stdout cannot certify non-execution.
         if matches!(name, "agent" | "agent_fanout")
             && let Ok(parsed) = serde_json::from_str::<Value>(&output)
         {
+            fanout_page = name == "agent_fanout" && parsed["results"].is_array();
             if name == "agent_fanout"
                 && let Some(fields) = fanout_failure_fields(&parsed)
             {
@@ -5556,8 +5558,8 @@ impl ToolExecutor {
         }
         if is_error {
             EdgeToolRun::error(output)
-        } else if name == "agent_fanout" && args["action"] == "get_results" {
-            // Both live and journal pages own their byte windows and next_call.
+        } else if fanout_page {
+            // A terminal start can return the same bounded page as get_results.
             // Generic truncation would separate the cursor from the delivered text.
             EdgeToolRun::from_tool_result(
                 astra_tools::ToolResult::text(output).with_source_bounded_model_projection(),
@@ -9309,6 +9311,32 @@ pub(crate) mod tests {
             )
             .await;
         assert!(unknown.contains("not_found"), "{unknown}");
+    }
+
+    #[tokio::test]
+    async fn terminal_fanout_start_replay_preserves_source_bounded_page() {
+        let ctx = fanout_test_context(test_spawner());
+        let parent = ctx.fanout_admission.clone();
+        let executor = test_executor().with_spawn_context(ctx);
+        let args = json!({"action":"start","group_id":"page-replay","target_count":1,
+            "slots":[{"description":"Review","prompt":"Return evidence"}]});
+        let start = executor.execute("agent_fanout", &args).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&start).unwrap()["status"],
+            "started"
+        );
+        parent.wait_for_direct_children().await;
+        let page =
+            astra_tools::ToolExecutor::execute_with_metadata(&executor, "agent_fanout", &args)
+                .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&page.output).unwrap()["results"][0]["result"]["result"],
+            "child result"
+        );
+        assert_eq!(
+            astra_tools::model_result_presentation(page.metadata.as_ref()),
+            astra_tools::ModelResultPresentation::SourceBounded
+        );
     }
 
     #[tokio::test]

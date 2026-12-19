@@ -458,10 +458,29 @@ fn finish_direct_child_barrier_incomplete(state: &mut AgenticLoopState, reason: 
     }
 }
 
+fn unread_fanout_pages(state: &AgenticLoopState) -> bool {
+    state
+        .hooks
+        .completion_settlement
+        .foreground_fanout_pagination
+        .is_some()
+}
+
+fn fence_fanout_pages(state: &mut AgenticLoopState) {
+    if unread_fanout_pages(state) {
+        finish_direct_child_barrier_incomplete(
+            state,
+            "foreground fanout result pages remain unread",
+        );
+    }
+}
+
 pub(crate) async fn fence_direct_child_finalization<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
 ) {
+    // The group can outlive its direct children (including after restore).
+    fence_fanout_pages(state);
     let Some(owner) = host.direct_child_completion_owner(state) else {
         return;
     };
@@ -1018,7 +1037,7 @@ fn terminal_completion_disposition(
     state: &AgenticLoopState,
     committed_work_synthesis_authorized: bool,
 ) -> TerminalCompletionDisposition {
-    if missing_explicit_verification_hooks(state).is_err() {
+    if unread_fanout_pages(state) || missing_explicit_verification_hooks(state).is_err() {
         return TerminalCompletionDisposition::RoundSliceIncomplete;
     }
     // Canonical Work authority is independent of how the final review
@@ -1027,13 +1046,7 @@ fn terminal_completion_disposition(
     // the Work→Run split-brain by handing terminal authority back to the
     // generic workspace-intent guard.
     if committed_work_synthesis_authorized {
-        return if state
-            .hooks
-            .completion_settlement
-            .foreground_fanout_pagination
-            .is_none()
-            && super::lifecycle::unfinished_parallel_agent_ids(state).is_empty()
-        {
+        return if super::lifecycle::unfinished_parallel_agent_ids(state).is_empty() {
             TerminalCompletionDisposition::CommittedWorkSynthesis
         } else {
             // Canonical Work completion never overrides producer/process
@@ -1083,11 +1096,6 @@ fn terminal_completion_disposition(
     // completion authority.
     let bounded_synthesis_authorized = !active_work_attempt
         && !workspace_observation_is_quarantined(state)
-        && state
-            .hooks
-            .completion_settlement
-            .foreground_fanout_pagination
-            .is_none()
         && super::lifecycle::unfinished_parallel_agent_ids(state).is_empty()
         && matches!(pending_completion_action(state), Ok(None));
     if bounded_synthesis_authorized {
@@ -1105,6 +1113,8 @@ fn enforce_terminal_completion_disposition_before_success(
         finish_unavailable_verification(state, error);
         return true;
     }
+    // An ordinary stop with unread pages is incomplete, not budget exhaustion.
+    fence_fanout_pages(state);
     if disposition != TerminalCompletionDisposition::RoundSliceIncomplete
         || state.interruption.is_some()
     {
@@ -1496,7 +1506,8 @@ pub(crate) enum CompletionActionBoundary {
 }
 
 pub(crate) fn tool_terminal_requires_followup(state: &AgenticLoopState) -> bool {
-    workspace_observation_requires_terminal_incomplete(state)
+    unread_fanout_pages(state)
+        || workspace_observation_requires_terminal_incomplete(state)
         // A later tool's success template cannot replace the model's chance to
         // interpret that result after an earlier invocation went unconfirmed.
         || state.stall.tool_call_records.iter().any(|record| {
@@ -2214,6 +2225,7 @@ fn provider_turn_without_actionable_output(
 
 fn should_retry_textless_response(state: &AgenticLoopState, turn_result: &HostTurnResult) -> bool {
     provider_turn_without_actionable_output(state, turn_result)
+        && !unread_fanout_pages(state)
         && state.interruption.is_none()
         && state.remaining_turns > 0
         && state.hooks.completion_settlement.textless_response_retries

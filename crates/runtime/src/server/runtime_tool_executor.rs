@@ -3640,6 +3640,25 @@ impl RuntimeToolExecutor {
         astra_core::sync_poison::recover_rwlock_read(&self.agent_tool_context).clone()
     }
 
+    pub(crate) fn stage_agent_delivery(
+        &self,
+        completion: &astra_turn_types::ToolInvocationCompletionRef,
+        original: Option<crate::orchestration::agent_tool::AgentDelivery>,
+    ) -> Option<crate::orchestration::agent_tool::AgentDelivery> {
+        let context = astra_core::sync_poison::recover_rwlock_read(&self.agent_tool_context);
+        let context = context.as_ref()?;
+        if context.run_id != completion.identity.run_id
+            || context.fanout_admission.parent_run_id() != context.run_id
+        {
+            return None;
+        }
+        crate::orchestration::agent_tool::AgentDelivery::stage(
+            &context.spawner,
+            completion,
+            original,
+        )
+    }
+
     pub(crate) fn has_retained_agent_result(&self, args: &Value) -> bool {
         if args["action"] != "get_result" {
             return false;

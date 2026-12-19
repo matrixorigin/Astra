@@ -48,6 +48,8 @@ pub struct HeadlessRoundOutcome {
     /// Exact server call IDs whose terminal event is owned by the shared
     /// headless loop. Runtime-route and edge-owned calls are excluded.
     pub shared_loop_terminal_call_ids: HashSet<String>,
+    pub(crate) fanout_starts:
+        HashMap<String, crate::turn::agentic_loop::host::ForegroundFanoutPagination>,
     pub(crate) agent_receipts: Vec<crate::orchestration::agent_tool::AgentDeliveryReceipt>,
     pub(crate) accepted_sends: Vec<crate::orchestration::agent_tool::AcceptedAgentSend>,
 }
@@ -374,7 +376,6 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
     // step so every result that may later be compacted has an owner without
     // teaching each unhappy-path helper a second identity protocol.
     let history_start = messages.len();
-    let results_start = tool_results.len();
     if round_records_start > tool_call_records.len() {
         return HeadlessRoundOutcome {
             action_admission_error: Some("invalid tool-round record boundary".into()),
@@ -593,7 +594,8 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             }
         }
     }
-    let outcome = pipeline.into_round_outcome();
+    let mut agent_deliveries = std::mem::take(&mut pipeline.agent_deliveries);
+    let mut outcome = pipeline.into_round_outcome();
     // Index only this batch: provider call IDs can recur in later rounds, and
     // scanning the full journal for every result is quadratic for large batches.
     #[derive(Default)]
@@ -628,7 +630,8 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             entry.record = Some(index);
         }
     }
-    for (index, result) in tool_results.iter().enumerate().skip(results_start) {
+    // prepare_headless_tool_round clears prior results, unlike the append-only history.
+    for (index, result) in tool_results.iter().enumerate() {
         if let Some(entry) = result["tool_call_id"]
             .as_str()
             .and_then(|id| batch.get_mut(id))
@@ -771,6 +774,25 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
                 // The original execution record remains authoritative, but
                 // the full result was not delivered to the model.
                 tool_call_records[index].runtime_model_result_full = None;
+            }
+        } else if let Some(pending) = message["tool_call_id"]
+            .as_str()
+            .and_then(|id| agent_deliveries.remove(id))
+        {
+            use super::super::headless_tool_pipeline::PendingAgentDelivery;
+            match pending {
+                PendingAgentDelivery::Local(delivery) => delivery.commit().await,
+                PendingAgentDelivery::Edge(challenge) => {
+                    if let (Some(run), Some(content)) =
+                        (current_run_id, message["content"].as_str())
+                    {
+                        outcome.agent_receipts.push(
+                            crate::orchestration::agent_tool::AgentDeliveryReceipt::new(
+                                run, challenge, content,
+                            ),
+                        );
+                    }
+                }
             }
         }
         if let Some(index) = result_index

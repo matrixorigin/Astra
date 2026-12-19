@@ -1096,6 +1096,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let intact_child = execution.name == "agent"
             && execution.args["action"] == "get_result"
             && initial_sanitized.content == execution.result_str;
+        // Keep only the recovery identity, never the child bodies or delivered offsets.
+        if !is_err
+            && execution.name == "agent_fanout"
+            && let Some(start) = crate::turn::agentic_loop::tool_phase::unread_fanout_start(
+                &execution.args,
+                &initial_sanitized.content,
+            )
+        {
+            self.fanout_starts.insert(execution.id.clone(), start);
+        }
         let mut fanout = FanoutPageGuard::initial(&execution, is_err, &initial_sanitized.content);
         execution.result_str = initial_sanitized.content;
         if let Some(metadata) = execution.tool_result_fields.take() {
@@ -1278,6 +1288,17 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         && edge.tool_name() == execution.name)
                     .and_then(|edge| edge.execution_completion()).cloned()
             }).flatten()
+        });
+        // Only a confirmed local ledger outcome, not edge evidence or an
+        // invocation ID alone, can carry a deferred collection across rounds.
+        let delivery_completion = finalized.record.as_ref().and_then(|record| {
+            if !matches!(execution.name.as_str(), "agent" | "agent_fanout")
+                || post_tool_modified
+                || record.outcome.as_ref()?.result().output != cache_observation
+            {
+                return None;
+            }
+            execution_completion.as_ref()?.as_invocation().cloned()
         });
         let finalized = finalized.result;
         is_err = finalized.is_error;
@@ -1991,24 +2012,25 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         self.ctx.messages.push(tool_msg);
         self.ctx.tool_results.push(tr);
-        let delivered = persisted_original
+        let intact = persisted_original
             && !post_tool_modified
             && !journal_result.delivery_unavailable
             && model_result_str == journal_result_inline
             && (matches!(fanout, FanoutPageGuard::Page)
                 || (intact_child && model_result_str == cache_observation));
-        if delivered {
-            if let Some(delivery) = delivery {
-                delivery.commit().await;
-            } else if let (Some(challenge), Some(run)) = (edge_challenge, self.ctx.current_run_id) {
-                self.agent_receipts.push(
-                    crate::orchestration::agent_tool::AgentDeliveryReceipt::new(
-                        run,
-                        challenge,
-                        &model_result_str,
-                    ),
-                );
+        let delivery = match (intact, delivery_completion, self.ctx.runtime_tool_executor) {
+            (true, Some(completion), Some(executor)) => {
+                executor.stage_agent_delivery(&completion, delivery)
             }
+            _ => delivery,
+        };
+        // Only the round owner knows whether this message survives the aggregate budget.
+        if intact
+            && let Some(pending) = delivery
+                .map(PendingAgentDelivery::Local)
+                .or_else(|| edge_challenge.map(PendingAgentDelivery::Edge))
+        {
+            self.agent_deliveries.insert(execution.id, pending);
         }
     }
 }
