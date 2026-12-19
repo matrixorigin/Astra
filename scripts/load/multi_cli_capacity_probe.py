@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import json
 import math
 import os
@@ -468,8 +469,10 @@ async def stream_sse_request(
         capture_http_error_body = not (200 <= http_status < 300)
         http_error_body_parts: list[str] = []
         http_error_body_chars = 0
+        # HTTP chunks and socket reads can split a UTF-8 code point.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         async for chunk in body_chunks(reader, response_headers, initial, request_timeout_secs):
-            text = chunk.decode("utf-8", errors="replace")
+            text = decoder.decode(chunk)
             if capture_http_error_body and http_error_body_chars < 65536:
                 remaining_chars = 65536 - http_error_body_chars
                 http_error_body_parts.append(text[:remaining_chars])
@@ -504,6 +507,9 @@ async def stream_sse_request(
                 outcome = "eof_without_terminal"
             else:
                 outcome = "http_error"
+                # Preserve replacement of an incomplete final code point at EOF.
+                if http_error_body_chars < 65536:
+                    http_error_body_parts.append(decoder.decode(b"", final=True))
                 body_code, body_message, body_retryable = error_details_from_http_body(
                     "".join(http_error_body_parts)
                 )

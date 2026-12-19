@@ -798,6 +798,43 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(text_message, "plain boom")
         self.assertIsNone(text_retryable)
 
+    def test_stream_request_decodes_utf8_across_http_chunks(self) -> None:
+        async def request(status: int, content_type: str, payload: bytes):
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(2)
+                writer.write(
+                    f"HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\n"
+                    "Transfer-Encoding: chunked\r\n\r\n".encode("ascii")
+                )
+                # HTTP chunks, unlike socket writes, give deterministic byte boundaries.
+                for byte in payload:
+                    writer.write(b"1\r\n" + bytes([byte]) + b"\r\n")
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                return await probe.stream_sse_request(
+                    request_id=1, user_index=1, token_index=None,
+                    url_text=f"http://127.0.0.1:{port}/chat/stream",
+                    headers={}, body=b"{}", connect_timeout_secs=1, request_timeout_secs=1,
+                )
+
+        message = "请求超时 ⏳ 🚦"
+        data = json.dumps({"type": "error", "message": message}, ensure_ascii=False).encode()
+        for status, content_type, payload, outcome, expected in (
+            (200, "text/event-stream", b"data: " + data + b"\n\n", "sse_error", message),
+            (503, "application/json", data, "http_error", message),
+            (503, "text/plain", b"truncated \xe2", "http_error", "truncated \ufffd"),
+        ):
+            with self.subTest(content_type=content_type):
+                result = asyncio.run(request(status, content_type, payload))
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.to_json()["error_message"], expected)
+
     def test_stream_request_reads_http_error_json_body(self) -> None:
         async def run() -> None:
             async def handle(
