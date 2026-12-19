@@ -462,7 +462,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         ),
         "read_file" => (
             &["path", "start_line", "end_line", "outline"][..],
-            "Inclusive lines. outline=true: signatures.",
+            "Inclusive lines. outline: signatures.",
         ),
         "list_dir" => (&["path", "depth"][..], "List."),
         "grep" => (
@@ -476,7 +476,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "context_lines",
                 "output_mode",
             ][..],
-            "Regex in file/dir.",
+            "Read-only file/dir regex.",
         ),
         "glob" => (
             &["pattern", "path", "sort_by", "offset", "head_limit"][..],
