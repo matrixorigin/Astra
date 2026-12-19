@@ -670,6 +670,11 @@ stops the physical stream with an explicit observer error; the error does not
 assert that remote work stopped or that already-started tools had no effects.
 Partial execution and the durable run remain available for reconciliation.
 
+The one-shot `--stream-events` file records a secondary copy. If a write
+fails, the CLI stops writing and drains the bounded channel so the primary
+stream can still process identity changes and terminal events. The command
+reports the file error alongside any execution error at settlement.
+
 Transcript progress is described by item sequence and committed cursor.
 Physical page counts, page high watermarks, and page lag are not exposed.
 The committed projection may honestly lag canonical context until its evidence
