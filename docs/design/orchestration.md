@@ -380,7 +380,9 @@ hard requirement; applicable hard requirements are resolved before defaults,
 independent of extraction order.
 `max_output_tokens` is exposed by the resident `agent.spawn` schema and is a
 ceiling for the first child model round, including its retries. Shared child
-admission carries this typed cap. Catalog output limits remain separate.
+admission carries this typed cap. Request a concise answer in the child prompt.
+Reserve this field for an explicit token limit because reasoning also consumes
+the budget. Catalog output limits remain separate.
 Final request assembly cannot enlarge that cap or replace an exact reasoning
 control through route defaults, convergence, or settlement heuristics.
 
