@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 const METRIC_TOOL_EXECUTION_ATTEMPTS_TOTAL: &str = "astra_tool_execution_attempts_total";
 const METRIC_TOOL_EXECUTION_WAIT_MS_TOTAL: &str = "astra_tool_execution_wait_ms_total";
 
-/// Maximum number of read-only tools that can execute concurrently.
+/// Process-wide budget for concurrently dispatched tool batches.
 /// Override with `ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS` env var.
 pub const DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS: usize = 10;
 
@@ -22,11 +22,35 @@ pub const DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS: usize = 10;
 pub fn max_concurrent_tool_executions() -> usize {
     static CELL: OnceLock<usize> = OnceLock::new();
     *CELL.get_or_init(|| {
-        std::env::var("ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS)
+        configured_limit(
+            "ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS",
+            DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS,
+        )
     })
+}
+
+/// Shared by all entrypoints constructing a dynamic agent tree.
+pub fn max_concurrent_agents() -> usize {
+    static CELL: OnceLock<usize> = OnceLock::new();
+    *CELL.get_or_init(|| configured_limit("ASTRA_MAX_CONCURRENT_AGENTS", 10))
+}
+
+fn configured_limit(name: &'static str, default: usize) -> usize {
+    let Ok(raw) = std::env::var(name) else {
+        return default;
+    };
+    parse_limit(&raw).unwrap_or_else(|| {
+        tracing::warn!(name, default, "invalid concurrency limit, using default");
+        default
+    })
+}
+
+fn parse_limit(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .map(|value| value as usize)
+        .filter(|value| (1..=Semaphore::MAX_PERMITS).contains(value))
 }
 
 /// Process-wide capacity shared across tool batches, turns, and sessions.
@@ -207,6 +231,14 @@ pub type ToolExecutorFn = Arc<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrency_limits_cannot_create_a_closed_or_overflowing_budget() {
+        for raw in ["0", "-1", "invalid", "18446744073709551615"] {
+            assert_eq!(super::parse_limit(raw), None);
+        }
+        assert_eq!(super::parse_limit(" 3 "), Some(3));
+    }
+
     use super::*;
     use serde_json::json;
 

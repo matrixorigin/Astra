@@ -1690,7 +1690,7 @@ async fn handle_agent_fanout_start_action(
             &astra_turn_types::RequestedModelPolicyError::AutomaticRoutingUnavailable.to_string(),
         );
     }
-    let _capacity_reservation = match ctx
+    let capacity_reservation = match ctx
         .spawner
         .reserve_spawn_capacity(&group_id, input.target_count, &ctx.run_id)
         .await
@@ -1702,7 +1702,7 @@ async fn handle_agent_fanout_start_action(
             ));
         }
     };
-    let capacity_reservation_owner = _capacity_reservation.owner_id().map(str::to_owned);
+    let capacity_reservation_owner = capacity_reservation.owner_id();
     let start_cancellation = start_claim.cancellation().clone();
     let shutdown = ctx.spawner.background_shutdown_token();
     let preparation_cutoff = child_execution_deadline.map(|deadline| {
@@ -1804,7 +1804,6 @@ async fn handle_agent_fanout_start_action(
         .into_iter()
         .zip(preparations)
         .map(|((slot_index, slot_id, spawn_input), preparation)| {
-            let capacity_reservation_owner = capacity_reservation_owner.clone();
             let tool_call_id = tool_call_id.clone();
             Box::pin(async move {
                 let requested_description = spawn_input.description.clone();
@@ -1812,7 +1811,7 @@ async fn handle_agent_fanout_start_action(
                     spawn_input,
                     Some(ctx),
                     SpawnDeadline::Explicit(child_execution_deadline),
-                    capacity_reservation_owner.as_deref(),
+                    Some(capacity_reservation_owner),
                     Some(preparation),
                     tool_call_id,
                 )

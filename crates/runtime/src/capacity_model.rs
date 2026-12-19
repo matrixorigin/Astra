@@ -11,7 +11,8 @@ use astra_turn_core::pipeline_metrics::MetricsRegistry;
 
 const DEFAULT_POD_COUNT: u32 = 1;
 const DEFAULT_RUN_SLOTS_PER_POD: u32 = 50;
-const DEFAULT_TOOL_SLOTS_PER_POD: u32 = 10;
+const DEFAULT_TOOL_SLOTS_PER_POD: u32 =
+    astra_turn_core::parallel_tool_exec::DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS as u32;
 const DEFAULT_ENDPOINT_RPC_SLOTS_PER_POD: u32 = 128;
 const DEFAULT_CONTROL_POLL_INTERVAL_MS: u64 = 2_000;
 const DEFAULT_TARGET_UTILIZATION: f64 = 0.80;
@@ -139,7 +140,8 @@ impl CapacityInput {
         Self {
             pod_count: env_u32(ENV_POD_COUNT, DEFAULT_POD_COUNT),
             run_slots_per_pod: env_u32(ENV_RUN_LIMIT, DEFAULT_RUN_SLOTS_PER_POD),
-            tool_slots_per_pod: env_u32(ENV_TOOL_LIMIT, DEFAULT_TOOL_SLOTS_PER_POD),
+            tool_slots_per_pod: astra_turn_core::parallel_tool_exec::max_concurrent_tool_executions(
+            ) as u32,
             endpoint_rpc_slots_per_pod: env_u32(
                 ENV_ENDPOINT_LIMIT,
                 DEFAULT_ENDPOINT_RPC_SLOTS_PER_POD,
