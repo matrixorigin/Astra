@@ -318,9 +318,11 @@ fn path_resolution_failed(
             message.push_str(&candidate);
         }
     }
-    message.push_str(
-        "\nNEXT: Choose one canonical candidate explicitly, or inspect the workspace with glob/list_dir. Do not retry the stale path.",
-    );
+    if tool_name != "read_file" {
+        message.push_str(
+            "\nNEXT: Choose one canonical candidate explicitly, or inspect the workspace with glob/list_dir. Do not retry the stale path.",
+        );
+    }
     ToolResult::error(message)
 }
 
@@ -348,6 +350,83 @@ fn inline_lookup<T>(future: impl std::future::Future<Output = T>) -> T {
     future
         .now_or_never()
         .expect("inline file discovery does not suspend")
+}
+
+/// Best-effort suggestions for a missing read. A lookup is evidence even when
+/// there are no suggestions. Never apply a candidate to the caller's request.
+pub fn missing_read_candidates(workspace_root: &Path, resolved: &Path) -> Vec<String> {
+    inline_lookup(read_candidates(
+        workspace_root,
+        resolved,
+        FileDiscovery::Inline,
+    ))
+}
+
+const READ_HINT_ENTRY_LIMIT: usize = 500;
+
+async fn read_candidates(
+    workspace_root: &Path,
+    resolved: &Path,
+    discovery: FileDiscovery<'_>,
+) -> Vec<String> {
+    match nearby_paths(workspace_root, resolved, std::fs::FileType::is_file) {
+        Ok(paths) => paths,
+        // A renamed directory can move a file. In an existing directory, a
+        // same-name file elsewhere is not evidence about the requested file.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(relative) = relative_to_workspace_root(workspace_root, resolved) else {
+                return Vec::new();
+            };
+            workspace_file_identity_candidates(
+                workspace_root,
+                &relative.to_string_lossy(),
+                "read_file",
+                READ_HINT_ENTRY_LIMIT,
+                discovery,
+            )
+            .await
+            .unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Inspect only siblings of an already authorized workspace path.
+pub(crate) fn nearby_paths(
+    workspace_root: &Path,
+    resolved: &Path,
+    include: impl Fn(&std::fs::FileType) -> bool,
+) -> std::io::Result<Vec<String>> {
+    let Some(relative) = relative_to_workspace_root(workspace_root, resolved) else {
+        return Ok(Vec::new());
+    };
+    let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let entries = std::fs::read_dir(parent)?;
+    let target = name.to_string_lossy().to_lowercase();
+    let mut candidates = Vec::new();
+    for entry in entries.take(READ_HINT_ENTRY_LIMIT).flatten() {
+        let name = entry.file_name();
+        let candidate = name.to_string_lossy().to_lowercase();
+        let prefix = target
+            .chars()
+            .zip(candidate.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if (prefix >= 2 || target.contains(&candidate) || candidate.contains(&target))
+            && entry.file_type().is_ok_and(|kind| include(&kind))
+        {
+            let path = relative.with_file_name(name).to_string_lossy().into_owned();
+            candidates.push((std::cmp::Reverse(prefix), path));
+        }
+    }
+    candidates.sort_unstable();
+    Ok(candidates
+        .into_iter()
+        .take(3)
+        .map(|(_, path)| path)
+        .collect())
 }
 
 async fn resolve_existing_path_for_tool(
@@ -576,16 +655,9 @@ async fn read_file_inner(
             crate::internal_artifacts::internal_tool_result_artifact_access_error("read_file"),
         );
     }
-    let path = match resolve_existing_path_for_tool(
-        workspace_root,
-        path_str,
-        "read_file",
-        discovery,
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => return e,
+    let path = match resolve_path(workspace_root, path_str) {
+        Ok(path) => path,
+        Err(error) => return ToolResult::error(error),
     };
     if astra_services::session_artifact_store::is_local_session_tool_result(&path) {
         return ToolResult::error(
@@ -608,6 +680,16 @@ async fn read_file_inner(
 
     let metadata = match std::fs::metadata(&path) {
         Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let candidates = read_candidates(workspace_root, &path, discovery).await;
+            if let Err(cancelled) = discovery.check_cancelled("read_file") {
+                return cancelled;
+            }
+            return path_resolution_failed("read_file", path_str, "does not exist", candidates)
+                .with_failure_evidence(astra_core::ToolFailureEvidence::from_error_kind(
+                    astra_core::ErrorKind::ToolNotFound,
+                ));
+        }
         Err(e) => return ToolResult::error(format!("Error: Cannot read file: {e}")),
     };
     if metadata.is_dir() {
@@ -3700,6 +3782,36 @@ mod tests {
         assert!(
             !result.output.contains("Missing 'path'"),
             "unknown-field contract should fire before legacy missing-path text: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn read_file_missing_in_existing_directory_keeps_the_original_failure() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("active")).unwrap();
+        std::fs::write(tmp.path().join("report.log"), "stale").unwrap();
+        std::fs::write(tmp.path().join("active/other.log"), "unrelated").unwrap();
+        let args = serde_json::json!({"path":"active/report.log"});
+        let result = read_file(tmp.path(), &args);
+        assert!(result.is_error);
+        assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
+        assert!(result.output.contains("active/report.log"));
+        assert!(
+            !result.output.contains("canonical_candidates"),
+            "{}",
+            result.output
+        );
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result =
+            read_file_with_discovery(tmp.path(), &args, FileDiscovery::Cooperative(Some(&cancel)))
+                .await;
+        assert!(result.is_error);
+        assert!(
+            result.output.to_lowercase().contains("cancel"),
+            "{}",
             result.output
         );
     }

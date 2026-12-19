@@ -1930,7 +1930,7 @@ pub async fn grep(ctx: &crate::ToolContext, args: &Value) -> ToolResult {
         return crate::cancelled_tool_result("grep", false);
     }
     let requested_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let resolved = match resolve_existing_search_path(&ctx.workspace_root, requested_path) {
+    let resolved = match crate::fs_ops::resolve_path(&ctx.workspace_root, requested_path) {
         Ok(path) => path,
         Err(error) => return ToolResult::error(error),
     };
@@ -1967,11 +1967,8 @@ async fn grep_at_authorized_path_with_rg(
         Some(p) => p,
         None => return ToolResult::error("Error: Missing 'pattern' parameter".into()),
     };
-    if !resolved.exists() {
-        return ToolResult::error(format!(
-            "Error: path '{}' does not exist. Use list_dir or glob to discover valid paths.",
-            resolved.display()
-        ));
+    if let Err(error) = check_search_path(workspace_root, resolved) {
+        return error;
     }
     let target = relative_search_target(workspace_root, resolved);
     let ignore_rules = match load_search_ignore_rules(workspace_root) {
@@ -2592,10 +2589,13 @@ async fn glob_with_rg(
         Ok(normalized) => normalized,
         Err(e) => return ToolResult::error(e),
     };
-    let resolved = match resolve_existing_search_path(workspace_root, &requested_path) {
+    let resolved = match crate::fs_ops::resolve_path(workspace_root, &requested_path) {
         Ok(path) => path,
         Err(e) => return ToolResult::error(e),
     };
+    if let Err(error) = check_search_path(workspace_root, &resolved) {
+        return error;
+    }
     let target = relative_search_target(workspace_root, &resolved);
     let sort_mode = match parse_search_sort_mode(args) {
         Ok(mode) => mode,
@@ -2858,110 +2858,28 @@ fn run_ripgrep_probe(program: &str, cwd: &Path, args: &[&str], expected: &str) -
         .unwrap_or(false)
 }
 
-fn resolve_existing_search_path(
-    workspace_root: &Path,
-    requested_path: &str,
-) -> Result<PathBuf, String> {
-    let resolved = crate::fs_ops::resolve_path(workspace_root, requested_path)?;
-    if !resolved.exists() {
-        let suggestions = suggest_near_miss_paths(workspace_root, requested_path);
-        let hint = if suggestions.is_empty() {
-            "Use list_dir or glob to discover valid paths.".to_string()
-        } else {
-            format!(
-                "Did you mean one of these?\n{}",
-                suggestions
-                    .iter()
-                    .map(|s| format!("  • {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
-        return Err(format!(
-            "Error: path '{requested_path}' does not exist.\n{hint}"
-        ));
-    }
-    Ok(resolved)
-}
-
-/// Suggest up to 3 paths that look similar to `requested_path` by
-/// searching siblings of the deepest existing ancestor. Uses a simple
-/// substring + basename match — no heavy fuzzy-matching dependency.
-fn suggest_near_miss_paths(workspace_root: &Path, requested: &str) -> Vec<String> {
-    let full = workspace_root.join(requested);
-    // Walk up to find the deepest ancestor that exists, but never
-    // escape above workspace_root (security: prevents leaking
-    // /etc, /home, etc. via `../../../` traversals).
-    let mut ancestor = full.as_path();
-    loop {
-        if let Some(parent) = ancestor.parent() {
-            if !parent.starts_with(workspace_root) {
-                return Vec::new();
-            }
-            if parent.exists() {
-                break;
-            }
-            ancestor = parent;
-        } else {
-            return Vec::new();
+fn check_search_path(workspace_root: &Path, resolved: &Path) -> Result<(), ToolResult> {
+    match resolved.try_exists() {
+        Ok(true) => return Ok(()),
+        Err(error) => {
+            return Err(ToolResult::error(format!(
+                "Error: cannot inspect '{}': {error}",
+                resolved.display()
+            )));
         }
+        Ok(false) => {}
     }
-    let search_dir = ancestor.parent().unwrap_or(workspace_root);
-    if !search_dir.starts_with(workspace_root) {
-        return Vec::new();
-    }
-    let needle = full
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(search_dir) else {
-        return Vec::new();
-    };
-    // Cap iteration to avoid O(n) scan of huge dirs (node_modules etc.)
-    for entry in entries.flatten().take(500) {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.contains(&needle) || needle.contains(&name) {
-            let rel = entry
-                .path()
-                .strip_prefix(workspace_root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| entry.path().to_string_lossy().to_string());
-            candidates.push(rel);
-        }
-        if candidates.len() >= 3 {
-            break;
-        }
-    }
-    // Also try: if the full path minus the last component exists, list
-    // its children and pick ones that substring-match the last component.
-    if candidates.is_empty()
-        && let Some(parent) = full.parent()
-        && parent.starts_with(workspace_root)
-        && parent.exists()
-        && let Ok(entries) = std::fs::read_dir(parent)
+    let target = relative_search_target(workspace_root, resolved);
+    let mut message = format!("Error: path '{target}' does not exist.");
+    if let Ok(paths) = crate::fs_ops::nearby_paths(workspace_root, resolved, |kind| {
+        kind.is_dir() || kind.is_file()
+    }) && !paths.is_empty()
     {
-        for entry in entries.flatten().take(500) {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.contains(&needle) || needle.contains(&name) {
-                let rel = entry
-                    .path()
-                    .strip_prefix(workspace_root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| entry.path().to_string_lossy().to_string());
-                candidates.push(rel);
-            }
-            if candidates.len() >= 3 {
-                break;
-            }
-        }
+        message.push_str(&format!("\nDid you mean: {}?", paths.join(", ")));
     }
-    candidates
+    Err(ToolResult::error(message).with_failure_evidence(
+        astra_core::ToolFailureEvidence::from_error_kind(astra_core::ErrorKind::ToolNotFound),
+    ))
 }
 
 fn relative_search_target(workspace_root: &Path, resolved: &Path) -> String {
@@ -5387,6 +5305,25 @@ mod tests {
         assert_eq!(fields["execution_fact"], "executed");
         assert_eq!(fields["side_effects_maybe"], false);
         assert!(!crate::execution_outcome::outcome_is_unknown(Some(&fields)));
+    }
+
+    #[tokio::test]
+    async fn missing_search_path_identifies_siblings_without_redirecting_queries() {
+        let root = tempdir().unwrap();
+        std::fs::create_dir(root.path().join("reports")).unwrap();
+        std::fs::write(root.path().join("reports/one.txt"), "current").unwrap();
+        let ctx = crate::ToolContext::test(root.path());
+        let args = serde_json::json!({"path":"reprts", "pattern":"current"});
+        for result in [grep(&ctx, &args).await, glob(&ctx, &args).await] {
+            assert!(result.is_error);
+            assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
+            assert!(
+                result.output.contains("reprts") && result.output.contains("reports"),
+                "{}",
+                result.output
+            );
+            assert!(!result.output.contains("one.txt"));
+        }
     }
 
     #[tokio::test]

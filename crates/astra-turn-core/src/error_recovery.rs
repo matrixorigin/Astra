@@ -150,6 +150,9 @@ pub(crate) fn build_recovery_message_for_surface(
     evidence: Option<&astra_core::ToolFailureEvidence>,
     can_suggest: &dyn Fn(&str) -> bool,
 ) -> String {
+    let missing_resource = || {
+        format!("⚠ {tool_name} found no such resource. If it should exist, check the path or name.")
+    };
     if category == ErrorCategory::ToolOutcomeUnknown
         || evidence.is_some_and(|e| e.cause == astra_core::ToolFailureCause::OutcomeUnknown)
     {
@@ -183,11 +186,7 @@ pub(crate) fn build_recovery_message_for_surface(
                     "⚠ {tool_name} has no available executor/provider for this turn. Do NOT retry the identical call; reconnect or select an explicitly bound capability."
                 );
             }
-            astra_core::ToolFailureCause::ResourceMissing => {
-                return format!(
-                    "⚠ {tool_name} could not find the requested resource. Verify the structured path/name before making one corrected call."
-                );
-            }
+            astra_core::ToolFailureCause::ResourceMissing => return missing_resource(),
             astra_core::ToolFailureCause::ResourceExhausted => {
                 return format!(
                     "⚠ {tool_name} hit a system resource limit. Reduce scope or resource pressure before trying again; do not repeat the identical call."
@@ -288,11 +287,7 @@ pub(crate) fn build_recovery_message_for_surface(
              Do NOT retry — check credentials or use a different approach.",
             tool_name
         ),
-        ErrorCategory::ToolNotFound => format!(
-            "⚠ {} failed: resource not found. \
-             Verify the path/name is correct before retrying.",
-            tool_name
-        ),
+        ErrorCategory::ToolNotFound => missing_resource(),
         ErrorCategory::ToolInvalidArgs | ErrorCategory::InvalidRequest => {
             if ask_user_invalid_args {
                 "⚠ ask_user failed: invalid questionnaire arguments. You chose ask_user because user clarification is required. Retry the SAME ask_user tool immediately with corrected questionnaire args. Do NOT continue implementation, guess defaults, or act as if the user already answered. Use a top-level `questions` array, for example: {\"questions\":[{\"header\":\"Scope\",\"question\":\"Which scope should we ship first?\",\"options\":[\"Core flow\",\"Full workflow\"],\"allow_freeform\":true}]}.".to_string()

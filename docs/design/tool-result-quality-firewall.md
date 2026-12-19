@@ -40,6 +40,11 @@ continue. Explicit verification requires affirmative evidence for the check.
 Recovery guidance preserves uncertainty when the executor cannot confirm
 an exit status.
 
+A missing file is a valid observation of absence. Read hints stay in the
+requested directory when it exists. A missing parent can trigger a bounded
+search for a moved file. Hints never redirect the read or replace the
+original failure. Mutations retain their separate path checks.
+
 Successful execution can deliver partial evidence. Source reads identify the
 last complete line, requested end and file length when a range exceeds the
 budget. Search retained shell output with one literal pattern or page it by
