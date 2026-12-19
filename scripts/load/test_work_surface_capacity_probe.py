@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +28,43 @@ SPEC.loader.exec_module(probe)
 
 
 class WorkSurfaceCapacityProbeTests(unittest.TestCase):
+    def assert_option_rejected(self, name: str, value: str) -> None:
+        args = ["--profile", "cross-surface-100", "--dry-run", f"--{name}={value}"]
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(probe.main(args), 2)
+        self.assertIn(f"--{name}", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
+    def test_cli_rejects_explicit_zero_workload_options(self) -> None:
+        for name in ("owners", "sessions-per-owner", "readers", "active-views", "rounds", "concurrency"):
+            with self.subTest(name=name):
+                self.assert_option_rejected(name, "0")
+
+    def test_cli_rejects_nonfinite_timing_options(self) -> None:
+        for name in (
+            "poll-interval-secs", "connect-timeout-secs", "request-timeout-secs",
+            "max-p95-ms", "max-p99-ms",
+        ):
+            for value in ("nan", "inf", "-inf"):
+                with self.subTest(name=name, value=value):
+                    self.assert_option_rejected(name, value)
+
+    def test_cli_rejects_overflowing_poll_rate(self) -> None:
+        self.assert_option_rejected("poll-interval-secs", "1e-310")
+
+    def test_cli_preserves_defaults_and_positive_overrides(self) -> None:
+        for options, requests, concurrency in (
+            ([], 100, 25),
+            (["--readers", "3", "--rounds", "2"], 6, 3),
+            (["--readers", "3", "--concurrency", "2", "--max-p95-ms", "0.5"], 3, 2),
+        ):
+            with self.subTest(options=options), redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(probe.main(["--profile", "cross-surface-100", "--dry-run", *options]), 0)
+                plan = json.loads(out.getvalue())
+                self.assertEqual(plan["total_requests"], requests)
+                self.assertEqual(plan["concurrency"], concurrency)
+                self.assertEqual(plan["estimated_active_poll_rps"], 20.833)
+
     def test_schedule_covers_each_owner_and_session(self) -> None:
         requests = [probe.schedule_request(i, 100, 25, 4, 25) for i in range(100)]
         self.assertEqual(
