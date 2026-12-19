@@ -195,10 +195,18 @@ async fn ordinary_typed_recall_preserves_top_k_limit() {
 
 #[tokio::test]
 async fn compaction_reports_possible_omission_without_another_list_request() {
-    for (count, expect_notice) in [(3, true), (2, true), (1, false)] {
-        let f = fixture(count, Fault::None).await;
+    for (contents, available, expect_notice) in [
+        (vec!["first", "second", "third"], 2, true),
+        (vec!["duplicate", "duplicate"], 1, true),
+        (vec!["only"], 1, false),
+        (vec![], 0, false),
+    ] {
+        let f = fixture(contents.len(), Fault::None).await;
+        for (row, text) in f.backend.lock().unwrap().rows.iter_mut().zip(contents) {
+            row["content"] = json!(text);
+        }
         let result = compact_with_memoria(
-            &[json!({"role":"user", "content":"Continue the work"})],
+            &duplicate_tool_history(500),
             Some("session-1"),
             &MemoriaCompactConfig {
                 min_tokens_for_retrieval: 1,
@@ -222,6 +230,15 @@ async fn compaction_reports_possible_omission_without_another_list_request() {
             .iter()
             .find(|entry| entry.source.as_deref() == Some("memoria.compaction_inventory_notice"));
         assert_eq!(notice.is_some(), expect_notice);
+        assert_eq!(result.memory_lookup.available, available);
+        assert_eq!(
+            result.memory_lookup.outcome,
+            if expect_notice {
+                astra_turn_types::MemoryRetrievalOutcome::Partial
+            } else {
+                astra_turn_types::MemoryRetrievalOutcome::Complete
+            }
+        );
         if let Some(notice) = notice {
             assert!(notice.memory_id.is_none());
             assert!(notice.content.contains("may be missing"));

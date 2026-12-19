@@ -789,7 +789,7 @@ mod root_executor_permission_mode_tests {
 async fn prepare_chat_turn_payload(
     ctx: PrepareChatTurnRequest<'_>,
     edge_executor_id: &str,
-) -> PreparedChatTurnPayload {
+) -> Result<PreparedChatTurnPayload, String> {
     let timing = ctx.timing_phases;
     let mut mark = Instant::now();
     let prep_wall = mark;
@@ -820,9 +820,22 @@ async fn prepare_chat_turn_payload(
         }
     }
 
-    let (git_branch, memory_project) = read_git_context(ctx.project_root)
-        .map(|(branch, project)| (Some(branch), project))
-        .unwrap_or_default();
+    // The TUI polls this future alongside keyboard events. Keep all blocking
+    // workspace discovery (including git status, diffs and log) off that task.
+    let root = ctx.project_root.to_owned();
+    let (edge_profile, memory_project) = tokio::task::spawn_blocking(move || {
+        let (git_branch, memory_project) = read_git_context(&root)
+            .map(|(branch, project)| (Some(branch), project))
+            .unwrap_or_default();
+        let profile = astra_turn_core::chat_turn_edge_profile::build_base_edge_profile_value(
+            root.to_string_lossy().as_ref(),
+            git_branch,
+            astra_turn_core::edge_prompt_context::detect_workspace_context(&root),
+        );
+        (profile, memory_project)
+    })
+    .await
+    .map_err(|error| format!("Workspace probe failed before dispatch: {error}"))?;
     let requested_model_policy = ctx
         .cli_context
         .and_then(|context| context.requested_model_policy.as_ref())
@@ -867,11 +880,7 @@ async fn prepare_chat_turn_payload(
         "interaction_mode": ctx.interaction_mode.label(),
         "edge_executor_id": edge_executor_id,
         "capabilities": astra_thin_client::builtin_capability_preset(),
-        "edge_profile": astra_turn_core::chat_turn_edge_profile::build_base_edge_profile_value(
-            ctx.project_root.to_string_lossy().as_ref(),
-            git_branch,
-            astra_turn_core::edge_prompt_context::detect_workspace_context(ctx.project_root),
-        ),
+        "edge_profile": edge_profile,
         "thinking": thinking_config.to_payload_value(),
     });
     // The current permission mode is attached by the admission caller, which
@@ -1430,13 +1439,13 @@ async fn prepare_chat_turn_payload(
 
     ctx.executor
         .publish_parent_model_reasoning(ctx.offering_id, ctx.model, thinking_config);
-    PreparedChatTurnPayload {
+    Ok(PreparedChatTurnPayload {
         payload,
         context_window_estimate: astra_turn_types::ContextWindowUsage::estimated(
             u64::from(estimated_total),
             u64::from(max_tokens),
         ),
-    }
+    })
 }
 
 fn inject_runtime_turn_overrides(
@@ -1711,7 +1720,7 @@ async fn chat_turn_post_payload_after_prepare(
     } else {
         let edge_executor_id = try_edge_executor_instance_id_classified().await?;
         let executor = Arc::clone(&prepare.executor);
-        let mut prepared = prepare_chat_turn_payload(prepare, edge_executor_id).await;
+        let mut prepared = prepare_chat_turn_payload(prepare, edge_executor_id).await?;
         attach_root_executor_permission_mode(
             &mut prepared.payload,
             current_permission_mode,
@@ -2111,7 +2120,9 @@ mod tests {
     async fn prepare_chat_turn_payload(
         ctx: PrepareChatTurnRequest<'_>,
     ) -> super::PreparedChatTurnPayload {
-        super::prepare_chat_turn_payload(ctx, "edge-fixture").await
+        super::prepare_chat_turn_payload(ctx, "edge-fixture")
+            .await
+            .unwrap()
     }
 
     #[test]

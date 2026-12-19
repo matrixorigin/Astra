@@ -60,6 +60,29 @@ impl ServerAgenticLoopHost {
         }
     }
 
+    fn install_input_budget(state: &mut AgenticLoopState, execution: &AdmittedModelExecution) {
+        // Switching back to a larger window must restore the original capacity.
+        state.max_turn_input_tokens = astra_core::RuntimeLimits::global()
+            .effective_max_turn_input_tokens_with_context_window(
+                Some(&execution.model_name),
+                execution.context_window,
+            );
+    }
+
+    // Revalidation can change capacity without changing execution identity.
+    // Reuse the host's grant, never perform another lookup to refresh a budget.
+    pub(super) fn sync_revalidated_window(&self, state: &mut AgenticLoopState) {
+        if let (Some(current), Some(previous)) = (
+            self.admitted_model_execution.as_ref(),
+            state.hooks.admitted_model_execution.as_ref(),
+        ) && current.offering_id == previous.offering_id
+            && current.context_window != previous.context_window
+        {
+            Self::install_input_budget(state, current);
+            state.hooks.admitted_model_execution = Some(current.clone());
+        }
+    }
+
     /// Install one admitted model in the existing execution owner. Credentials
     /// stay in memory; all derived policy follows the same selected model.
     fn install_model_execution(
@@ -69,6 +92,7 @@ impl ServerAgenticLoopHost {
         source: &str,
     ) {
         state.prompt_measurement_current = false;
+        Self::install_input_budget(state, &execution);
         self.model_override = Some(execution.model_name.clone());
         state.policy_model_name = Some(execution.model_name.clone());
         state.hooks.admitted_model_execution = Some(execution.clone());

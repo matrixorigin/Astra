@@ -57,7 +57,16 @@ pub(crate) fn doctor_health_status(body: &str) -> Result<String, String> {
     let memoria = report["memoria"]
         .as_str()
         .filter(|state| matches!(*state, "connected" | "unavailable" | "disabled"))
-        .map(|state| format!("Memoria: {state}"));
+        .map(|state| match report["memoria_probe_age_secs"].as_u64() {
+            Some(0) => format!("Memoria: {state} just now"),
+            Some(age) => {
+                let elapsed = crate::cli::cli_config::cli_formatting::format_duration_suffix(
+                    age.saturating_mul(1_000),
+                );
+                format!("Memoria: {state} when checked{elapsed} ago")
+            }
+            None => format!("Memoria: {state}"),
+        });
     let api_major = report["interaction_api_major"]
         .as_str()
         .and_then(|major| major.parse::<u16>().ok())

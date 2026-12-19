@@ -10,68 +10,7 @@ pub(crate) fn sync_session_state_to_workspace(
     ws.permission_mode = Some(state.perm_manager.mode().to_string());
 }
 
-pub(crate) fn context_trace_signal_from_trace(
-    trace: &astra_turn_core::context_assembly_trace::ContextAssemblyTrace,
-) -> astra_services::session_workspace::ContextTraceSignal {
-    let tool_surface = (!trace.tools.visible_tools.is_empty() || trace.tools.tools_available > 0)
-        .then(
-            || astra_services::session_workspace::ContextTraceToolSurface {
-                tools_available: trace.tools.tools_available,
-                visible_tools: trace
-                    .tools
-                    .visible_tools
-                    .iter()
-                    .map(|tool| tool.tool_name.clone())
-                    .collect(),
-                surface_scope: "latest_round".to_string(),
-                latency_ms: trace.tools.surface_latency_ms,
-            },
-        );
-    let memory = (!trace.memory.query.trim().is_empty()
-        || !trace.memory.memories_selected.is_empty()
-        || trace.memory.candidates_considered > 0
-        || trace.memory.outcome.was_attempted())
-    .then(
-        || astra_services::session_workspace::ContextTraceMemorySignal {
-            outcome: trace.memory.outcome,
-            query: trace.memory.query.trim().chars().take(160).collect(),
-            candidates_considered: trace.memory.candidates_considered,
-            selected_memory_ids: trace
-                .memory
-                .memories_selected
-                .iter()
-                .map(|memory| memory.memory_id.clone())
-                .collect(),
-            total_tokens: trace.memory.total_tokens,
-            latency_ms: trace.memory.retrieval_latency_ms,
-        },
-    );
-    let history = trace.history.as_ref().map(|history| {
-        astra_services::session_workspace::ContextTraceHistorySignal {
-            retained_groups: history.turns_retained.len(),
-            total_tokens: history.total_tokens,
-        }
-    });
-    let budget = (trace.token_budget.max_tokens > 0 || trace.token_budget.total_used > 0)
-        .then_some(
-            astra_services::session_workspace::ContextTraceBudgetSignal {
-                max_tokens: trace.token_budget.max_tokens,
-                total_used: trace.token_budget.total_used,
-                budget_pressure: trace.token_budget.budget_pressure,
-                compression_triggered: trace.token_budget.compression_triggered,
-            },
-        );
-
-    astra_services::session_workspace::ContextTraceSignal {
-        turn_id: trace.turn_id.clone(),
-        captured_at: Some(chrono::DateTime::<chrono::Utc>::from(trace.timestamp).to_rfc3339()),
-        tool_surface,
-        memory,
-        history,
-        budget,
-        timing: None,
-    }
-}
+pub(crate) use astra_runtime::observability::context_trace_signal_from_trace;
 
 pub(crate) fn latest_context_trace_signal(
     state: &SessionState,

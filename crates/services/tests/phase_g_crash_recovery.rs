@@ -153,10 +153,10 @@ fn flush_interrupted_then_regular_flush_preserves_both() {
     buf.record_llm_round(LlmRoundRecord {
         ttft_ms: Some(42),
         duration_ms: Some(100),
-        prompt_tokens: 500,
-        completion_tokens: 30,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
+        usage: Some(
+            astra_turn_types::CanonicalTokenUsage::new(Some(500), Some(0), Some(0), Some(30))
+                .unwrap(),
+        ),
         tool_calls_returned: 1,
         tool_call_names: vec!["read_file".into()],
         finish_reason: None,
@@ -174,10 +174,10 @@ fn flush_interrupted_then_regular_flush_preserves_both() {
     buf2.record_llm_round(LlmRoundRecord {
         ttft_ms: Some(20),
         duration_ms: Some(50),
-        prompt_tokens: 400,
-        completion_tokens: 20,
-        cache_read_tokens: 200,
-        cache_creation_tokens: 0,
+        usage: Some(
+            astra_turn_types::CanonicalTokenUsage::new(Some(400), Some(200), Some(0), Some(20))
+                .unwrap(),
+        ),
         tool_calls_returned: 0,
         tool_call_names: vec![],
         finish_reason: Some("stop".into()),
@@ -278,10 +278,10 @@ fn append_after_flush_interrupted_still_produces_readable_journal() {
     buf.record_llm_round(LlmRoundRecord {
         ttft_ms: Some(10),
         duration_ms: Some(20),
-        prompt_tokens: 100,
-        completion_tokens: 5,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
+        usage: Some(
+            astra_turn_types::CanonicalTokenUsage::new(Some(100), Some(0), Some(0), Some(5))
+                .unwrap(),
+        ),
         tool_calls_returned: 0,
         tool_call_names: vec![],
         finish_reason: None,

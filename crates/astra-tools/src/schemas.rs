@@ -2615,7 +2615,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "content": {"type": "string", "description": "Preserve other facts on update."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "description":"Include the Git root name in saved text."},
+                            "description":"Project name or Git root. Omit if global."},
                         "cursor": {"type":"string", "description":"Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Use latest ID."},
                         "memory_ids": {
@@ -2660,7 +2660,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "signal": {
                             "type": "string",
                             "enum": ["useful","irrelevant","outdated","wrong"],
-                            "description": "Outdated: once valid. Wrong: false."
+                            "description": "Explicit feedback on this ID only. Outdated was once valid."
                         },
                         "context": {"type": "string"},
                         "agent_type": {
@@ -3108,11 +3108,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "task_output",
-                "description": "Observe one exact task_id. A snapshot returns JSON with status, terminal, output and available controls; a successful observation does not mean the task succeeded. Live shell output is a bounded latest snapshot; use offset/next_offset after it ends. Set block=true for a bounded wait; timeout leaves the task running. For failures, pattern searches captured output with bounded context. Input and stop requests are not terminal completion.",
+                "description": "Observe one exact task_id. A snapshot returns JSON with status, terminal, output and available controls; a successful observation does not mean the task succeeded. Live shell output is a bounded latest snapshot; use offset/next_offset after it ends. If waiting for completion, use block=true instead of repeated snapshots. Timeout leaves the task running. For failures, pattern searches captured output with bounded context. Input and stop requests are not terminal completion.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Observe a task. block=true requests a bounded wait; wake_on_output=true also wakes on shell activity. Live output is a bounded snapshot; timeout leaves the task running.",
+                    "x-astra-discovery-summary": "Wait together with block=true (timeout_ms up to 300000). Use wake_on_output=true for activity. Live output is a bounded snapshot. Timeout leaves tasks running.",
                     "properties": {
                         "task_id": {
                             "type": "string",

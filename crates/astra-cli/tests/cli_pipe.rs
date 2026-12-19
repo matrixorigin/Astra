@@ -373,9 +373,10 @@ async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
         ),
         (
             200,
-            json!({"status": "degraded", "database": "connected", "memoria": "unavailable"}),
+            json!({"status": "degraded", "database": "connected", "memoria": "unavailable",
+                "memoria_probe_age_secs": 302}),
             503,
-            "Degraded (database: connected, Memoria: unavailable)",
+            "Degraded (database: connected, Memoria: unavailable when checked 5m 2s ago)",
             "Could not verify sign-in (HTTP 503)",
         ),
         (
@@ -3272,18 +3273,28 @@ async fn one_shot_sigint_keeps_identity_failure_when_event_writer_also_fails() {
             command.env("LD_PRELOAD", preload);
         }
         let child = command.spawn().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(15), first_cancel.notified())
-            .await
-            .expect("identity failure must reach exact-run cleanup before SIGINT");
         let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+        let output = child.wait_with_output();
+        tokio::pin!(output);
+        tokio::select! {
+            _ = first_cancel.notified() => {}
+            result = &mut output => {
+                let result = result.unwrap();
+                panic!("CLI exited before exact-run cleanup (inject_enospc={inject_enospc}): {}",
+                    String::from_utf8_lossy(&result.stderr));
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+                panic!("no exact-run cleanup before SIGINT (inject_enospc={inject_enospc}, chats={})",
+                    chats.load(Ordering::SeqCst));
+            }
+        }
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         release_cancel.notify_one();
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
-                .await
-                .expect("bounded double-failure exit")
-                .unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(15), output)
+            .await
+            .expect("bounded double-failure exit")
+            .unwrap();
         server.abort();
         assert_eq!(output.status.signal(), None);
         assert_eq!(

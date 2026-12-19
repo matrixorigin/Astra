@@ -147,7 +147,11 @@ Reason snippets can contain tool output, so digest exports need the same care
 as their source journals. The full focus retains the detailed events.
 Terminal usage is decoded by the same accounting
 validation as event ingestion; contradictory witnesses cannot certify totals.
-Terminal turn usage is the qualified accounting source; `LlmRound` tokens are a separate diagnostic observation. Digest, diff,
+Terminal turn usage is the qualified accounting source. Round journals and
+step events preserve each measured token count, including zero, and omit
+unknown counts. Run feedback publishes a total only when all four token
+counts are known. A partial report cannot establish a cache hit rate.
+Digest, diff,
 and tree's root self totals share the same root `Turn`/`TurnError` accounting;
 neither round replays nor child completions add to those buckets. Delegation
 completion does not carry qualified usage or execution totals, so tree reports
@@ -415,8 +419,11 @@ transport handoff the runtime measures dispatch and records
 preparation and scheduling. A replay or admission rejection has no new
 dispatch. If a route fails before handoff, Explain closes the admission
 with the failure reason and leaves tool execution time unset.
-Edge execution duration comes from the authenticated receipt and
-has no inferred server start offset.
+For fresh Edge requests, the start and terminal events carry the same
+server dispatch time keyed by call ID. Event creation times can be much
+later because the server records the pair when processing a receipt.
+Use the authenticated receipt's elapsed time for Edge execution duration.
+It does not establish when the client started on the server clock.
 Summed tool durations may overlap, so neither subtracting them from elapsed
 time nor comparing them with it establishes the dominant phase. Missing or
 unknown execution durations remain unknown.
@@ -669,6 +676,11 @@ delivery order. If an observer remains unable to receive events, the client
 stops the physical stream with an explicit observer error; the error does not
 assert that remote work stopped or that already-started tools had no effects.
 Partial execution and the durable run remain available for reconciliation.
+
+The one-shot `--stream-events` file records a secondary copy. If a write
+fails, the CLI stops writing and drains the bounded channel so the primary
+stream can still process identity changes and terminal events. The command
+reports the file error alongside any execution error at settlement.
 
 Transcript progress is described by item sequence and committed cursor.
 Physical page counts, page high watermarks, and page lag are not exposed.

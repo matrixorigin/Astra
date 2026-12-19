@@ -3632,7 +3632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redacted_read_reports_when_safety_withholds_following_content() {
+    async fn redacted_read_keeps_following_source_and_its_continuation() {
         let dir = tempfile::tempdir().unwrap();
         let mut source = String::from(
             "password=example-secret-value-1234567890\napi_key=another-fake-secret-value\npublic evidence 界",
@@ -3662,10 +3662,10 @@ mod tests {
         );
         assert!(!result.is_error);
         assert!(model.contains("[tool output safety]"));
-        assert!(model.contains("remaining output withheld"), "{model}");
+        assert!(!model.contains("remaining output withheld"), "{model}");
         assert!(!model.contains("example-secret-value-1234567890"));
         assert!(!model.contains("another-fake-secret-value"));
-        assert!(!model.contains("public evidence 界"));
+        assert!(model.contains("public evidence 界"));
         assert!(model.chars().count() <= MAX_READ_FILE_RESULT_CHARS);
         assert_eq!(
             astra_turn_core::tool_result_sanitize::tool_result_content_for_model(

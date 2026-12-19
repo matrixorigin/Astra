@@ -248,6 +248,7 @@ struct PendingDurableToolCompletion {
 }
 
 pub(crate) struct PendingRuntimeToolCompletion {
+    pub(crate) agent_delivery: Option<crate::orchestration::agent_tool::AgentDelivery>,
     boundary: crate::server::tool_route_boundary::ToolRouteBoundary,
     binding_fields: Map<String, Value>,
     durable: Option<PendingDurableToolCompletion>,
@@ -1333,58 +1334,23 @@ impl RuntimeToolExecutor {
         self
     }
 
-    /// Fresh opening only. A miss never becomes evidence that a note is absent.
     pub(super) async fn opening_memory(
         &self,
-        health: &astra_tools::memoria::OpeningMemoryHealth,
-    ) -> (
-        Vec<astra_turn_core::context_sources::MemoryEntry>,
-        Option<String>,
-    ) {
-        use astra_turn_core::context_sources::MemoryEntry;
-        let index = match self
-            .memoria_client
-            .opening_index(health, std::time::Duration::from_millis(250))
+        runtime: &astra_tools::memoria::MemoryIndexRuntime,
+    ) -> Result<astra_tools::memoria::OpeningIndex, astra_tools::memoria::IndexError> {
+        self.memoria_client
+            .opening_index(
+                &self.user_id,
+                &self.session_id,
+                runtime,
+                crate::turn::cloud::memoria_compact::OPTIONAL_MEMORY_TIMEOUT,
+            )
             .await
-        {
-            Ok(index) => index,
-            Err(reason) => {
-                tracing::debug!(target:"astra::memory", ?reason, "optional memory index unavailable");
-                return (Vec::new(), Some(reason.to_string()));
-            }
-        };
-        let issue = index
-            .partial
-            .map(|(page, reason)| format!("{page} · {reason}"));
-        let entries = index
-            .notes
-            .into_iter()
-            .map(|note| {
-                let excerpt = if note.truncated { " excerpt" } else { "" };
-                let (text, source) = match note.project {
-                    Some(name) => (
-                        format!("Saved project{excerpt} ({name}): {}", note.content),
-                        "memoria.project",
-                    ),
-                    None => (
-                        format!("Saved preference{excerpt}: {}", note.content),
-                        "memoria.profile",
-                    ),
-                };
-                let mut entry = MemoryEntry::new(text)
-                    .with_memory_identity(note.memory_id, note.memory_type)
-                    .with_source(source);
-                entry.preview_range.start = entry.content.len() - note.content.len();
-                entry.profile_cursor = note.profile_cursor;
-                entry
-            })
-            .collect();
-        (entries, issue)
     }
 
     pub(super) async fn session_memory_index(
         &self,
-    ) -> Result<Vec<astra_tools::memoria::ContextNote>, astra_tools::memoria::IndexError> {
+    ) -> Result<astra_tools::memoria::SessionIndex, astra_tools::memoria::IndexError> {
         self.memoria_client
             .session_index(&self.session_id, std::time::Duration::from_secs(3))
             .await
@@ -3674,6 +3640,25 @@ impl RuntimeToolExecutor {
         astra_core::sync_poison::recover_rwlock_read(&self.agent_tool_context).clone()
     }
 
+    pub(crate) fn stage_agent_delivery(
+        &self,
+        completion: &astra_turn_types::ToolInvocationCompletionRef,
+        original: Option<crate::orchestration::agent_tool::AgentDelivery>,
+    ) -> Option<crate::orchestration::agent_tool::AgentDelivery> {
+        let context = astra_core::sync_poison::recover_rwlock_read(&self.agent_tool_context);
+        let context = context.as_ref()?;
+        if context.run_id != completion.identity.run_id
+            || context.fanout_admission.parent_run_id() != context.run_id
+        {
+            return None;
+        }
+        crate::orchestration::agent_tool::AgentDelivery::stage(
+            &context.spawner,
+            completion,
+            original,
+        )
+    }
+
     pub(crate) fn has_retained_agent_result(&self, args: &Value) -> bool {
         if args["action"] != "get_result" {
             return false;
@@ -5156,6 +5141,7 @@ impl RuntimeToolExecutor {
                 boundary,
                 result,
                 accepted_send: None,
+                agent_delivery: None,
             }
         } else {
             execute_tool_route_before_completion_events(&route_context, request, route, batch).await
@@ -5193,6 +5179,7 @@ impl RuntimeToolExecutor {
             accepted_send: executed.accepted_send,
             result: executed.result,
             pending: Some(PendingRuntimeToolCompletion {
+                agent_delivery: executed.agent_delivery,
                 boundary: executed.boundary,
                 binding_fields: route_context.binding_fields,
                 durable,
@@ -5277,6 +5264,7 @@ impl RuntimeToolExecutor {
             return result.into();
         };
         let PendingRuntimeToolCompletion {
+            agent_delivery: _,
             boundary,
             binding_fields,
             durable,
@@ -5798,11 +5786,14 @@ impl RuntimeToolExecutor {
 
         // The agent handler carries private execution facts through the same
         // local policy, cancellation and workspace authority boundary.
+        // Keep large child-dispatch futures out of the shared local executor
+        // frame: even unrelated tools reserve space for the largest match arm.
         let mut accepted_send = None;
+        let mut agent_delivery = None;
         let mut result = match name {
             "agent" => {
                 let context = self.agent_tool_context_snapshot();
-                let outcome = astra_tools::tool_engine::execute_tool_with_panic_boundary(
+                let outcome = Box::pin(astra_tools::tool_engine::execute_tool_with_panic_boundary(
                     name,
                     crate::server::tool_agent_runtime::execute_agent_tool(
                         &self.default_executor,
@@ -5812,9 +5803,26 @@ impl RuntimeToolExecutor {
                         non_empty_identity(&request.tool_call_id),
                         request.policy.delegation_model_admission.as_ref(),
                     ),
-                )
+                ))
                 .await;
                 accepted_send = outcome.accepted_send;
+                agent_delivery = outcome.agent_delivery;
+                outcome.result
+            }
+            "agent_fanout" => {
+                let context = self.agent_tool_context_snapshot();
+                let outcome = Box::pin(astra_tools::tool_engine::execute_tool_with_panic_boundary(
+                    name,
+                    crate::server::tool_agent_runtime::execute_agent_fanout_tool(
+                        context.as_ref(),
+                        args,
+                        non_empty_identity(&request.tool_call_id),
+                        request.policy.delegation_model_admission.as_ref(),
+                        cancel_token,
+                    ),
+                ))
+                .await;
+                agent_delivery = outcome.agent_delivery;
                 outcome.result
             }
             _ if self.tool_engine.contains(name) => {
@@ -5991,6 +5999,7 @@ impl RuntimeToolExecutor {
         crate::server::tool_local_transport::RuntimeToolExecutionResult {
             result: lifecycle.finish(name, &call_id, result).await,
             accepted_send,
+            agent_delivery,
         }
     }
 
@@ -9700,8 +9709,10 @@ pub(crate) mod tests {
         // Agent dispatch carries private execution facts outside ToolEngine.
         // Its real route is exercised by agent_tools_execute_through_canonical_runtime_dispatch
         // and admitted_nonbuiltin_profile_reaches_child_executor_through_public_tool_boundary.
-        assert!(schema_names.remove("agent"));
-        assert!(!exec.tool_engine.contains("agent"));
+        for name in ["agent", "agent_fanout"] {
+            assert!(schema_names.remove(name));
+            assert!(!exec.tool_engine.contains(name));
+        }
 
         // Every handler has a schema unless its capability is unavailable.
         let handler_names: Vec<_> = exec.tool_engine.handler_names().map(String::from).collect();
@@ -13698,7 +13709,7 @@ pub(crate) mod tests {
             !exec.tool_engine.contains("agent"),
             "agent must use typed runtime dispatch, not a second ToolEngine handler"
         );
-        assert!(exec.tool_engine.contains("agent_fanout"));
+        assert!(!exec.tool_engine.contains("agent_fanout"));
 
         let delegate = exec
             .execute_with_metadata(
@@ -13747,7 +13758,7 @@ pub(crate) mod tests {
                 .metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.contains_key("runtime_environment")),
-            "ToolEngine agent_fanout errors should still receive execution metadata"
+            "Typed agent_fanout dispatch errors should still receive execution metadata"
         );
     }
 

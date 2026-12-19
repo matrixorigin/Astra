@@ -324,7 +324,7 @@ fn history_window(
                     {
                         (
                             next + earliest.len(),
-                            "For original evidence near the start, use Earliest linked history. For intermediate turns, use Recoverable history. The offset moves forward here. ",
+                            "For original evidence near the start, use Earliest linked history. For intermediate turns, follow the preceding link. The offset moves forward here. ",
                         )
                     }
                     _ => (

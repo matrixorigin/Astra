@@ -77,17 +77,28 @@ pub enum MemoriaHealth {
     Disabled,
 }
 
-#[derive(Clone, Debug)]
-struct CachedMemoriaHealth {
-    value: MemoriaHealth,
-    refreshed_at: Option<std::time::Instant>,
+struct MemoriaHealthProbe {
+    cached: std::sync::RwLock<CachedMemoriaHealth>,
+    refresh: tokio::sync::Mutex<()>,
+    requested: tokio::sync::Notify,
 }
 
-impl CachedMemoriaHealth {
+struct CachedMemoriaHealth {
+    value: MemoriaHealth,
+    refreshed_at: Option<tokio::time::Instant>,
+}
+
+impl MemoriaHealthProbe {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn new(value: MemoriaHealth) -> Self {
         Self {
-            value,
-            refreshed_at: None,
+            cached: std::sync::RwLock::new(CachedMemoriaHealth {
+                value,
+                refreshed_at: None,
+            }),
+            refresh: tokio::sync::Mutex::new(()),
+            requested: tokio::sync::Notify::new(),
         }
     }
 }
@@ -202,8 +213,7 @@ pub struct AppState {
     /// master only when a user's scoped credential lookup reports no binding.
     /// Persisted consent and lookup errors never select this fallback.
     pub(crate) memoria_self_hosted_fallback_enabled: bool,
-    memoria_health_cache: Arc<std::sync::RwLock<CachedMemoriaHealth>>,
-    memoria_health_refresh: Arc<tokio::sync::Mutex<()>>,
+    memoria_health: Arc<MemoriaHealthProbe>,
     pub shared_pool: Option<SharedPool>,
     /// Auxiliary database pools owned by the application lifecycle, such as
     /// the bounded control-plane reservation used by auth and health checks.
@@ -307,10 +317,7 @@ impl AppState {
             memoria_forwarder: Arc::new(NoopMemoriaForwarder),
             memoria_forwarder_is_override: false,
             memoria_self_hosted_fallback_enabled: false,
-            memoria_health_cache: Arc::new(std::sync::RwLock::new(CachedMemoriaHealth::new(
-                MemoriaHealth::Disabled,
-            ))),
-            memoria_health_refresh: Arc::new(tokio::sync::Mutex::new(())),
+            memoria_health: Arc::new(MemoriaHealthProbe::new(MemoriaHealth::Disabled)),
             shared_pool: None,
             auxiliary_pools: Vec::new(),
             matrix_cloud_runtime: None,
@@ -389,22 +396,17 @@ impl AppState {
         master_key: Option<String>,
     ) -> Self {
         let base_url = base_url.into();
-        let key = master_key.clone().unwrap_or_default();
-        self.memoria_forwarder = if key.is_empty() {
-            Arc::new(NoopMemoriaForwarder)
+        let initial = if let Some(key) = master_key.as_ref().filter(|key| !key.is_empty()) {
+            self.memoria_forwarder =
+                Arc::new(ReqwestMemoriaForwarder::new(base_url.clone(), key.clone()));
+            MemoriaHealth::Unavailable("probe pending".to_string())
         } else {
-            Arc::new(ReqwestMemoriaForwarder::new(base_url.clone(), key))
+            self.memoria_forwarder = Arc::new(NoopMemoriaForwarder);
+            MemoriaHealth::Disabled
         };
         self.memoria_forwarder_is_override = false;
         self.memoria_self_hosted_fallback_enabled = false;
-        *astra_core::sync_poison::recover_rwlock_write(&self.memoria_health_cache) =
-            CachedMemoriaHealth::new(
-                if master_key.as_deref().is_some_and(|key| !key.is_empty()) {
-                    MemoriaHealth::Unavailable("probe pending".to_string())
-                } else {
-                    MemoriaHealth::Disabled
-                },
-            );
+        self.memoria_health = Arc::new(MemoriaHealthProbe::new(initial));
         self.memoria_base_url = base_url;
         self.memoria_master_key = master_key;
         self
@@ -423,15 +425,36 @@ impl AppState {
     pub fn with_memoria_forwarder(mut self, forwarder: Arc<dyn MemoriaForwarder>) -> Self {
         self.memoria_forwarder = forwarder;
         self.memoria_forwarder_is_override = true;
-        *astra_core::sync_poison::recover_rwlock_write(&self.memoria_health_cache) =
-            CachedMemoriaHealth::new(MemoriaHealth::Unavailable("probe pending".to_string()));
+        self.memoria_health = Arc::new(MemoriaHealthProbe::new(MemoriaHealth::Unavailable(
+            "probe pending".to_string(),
+        )));
         self
     }
 
     pub fn cached_memoria_health(&self) -> MemoriaHealth {
-        astra_core::sync_poison::recover_rwlock_read(&self.memoria_health_cache)
+        astra_core::sync_poison::recover_rwlock_read(&self.memoria_health.cached)
             .value
             .clone()
+    }
+
+    /// Only explicit diagnostics can wake the probe. Notify holds at most one
+    /// pending request, even if many readers observe the same stale result.
+    pub(crate) fn memoria_health_for_diagnostics(&self) -> (MemoriaHealth, Option<u64>) {
+        let cached = astra_core::sync_poison::recover_rwlock_read(&self.memoria_health.cached);
+        if cached.value == MemoriaHealth::Disabled {
+            return (MemoriaHealth::Disabled, None);
+        }
+        let age = cached.refreshed_at.map(|at| at.elapsed());
+        if age.is_none_or(|age| age >= MemoriaHealthProbe::MAX_AGE) {
+            self.memoria_health.requested.notify_one();
+        }
+        (cached.value.clone(), age.map(|age| age.as_secs()))
+    }
+
+    pub(crate) async fn refresh_requested_memoria_health(&self) {
+        self.memoria_health.requested.notified().await;
+        self.refresh_memoria_health_if_stale(MemoriaHealthProbe::MAX_AGE)
+            .await;
     }
 
     /// Refresh a capability probe at most once per `max_age`. The lock is
@@ -441,18 +464,18 @@ impl AppState {
         &self,
         max_age: std::time::Duration,
     ) -> MemoriaHealth {
-        let _refresh = self.memoria_health_refresh.lock().await;
+        let _refresh = self.memoria_health.refresh.lock().await;
         {
-            let cached = astra_core::sync_poison::recover_rwlock_read(&self.memoria_health_cache);
+            let cached = astra_core::sync_poison::recover_rwlock_read(&self.memoria_health.cached);
             if cached.refreshed_at.is_some_and(|at| at.elapsed() < max_age) {
                 return cached.value.clone();
             }
         }
         let value = self.memoria_forwarder.health().await;
-        *astra_core::sync_poison::recover_rwlock_write(&self.memoria_health_cache) =
+        *astra_core::sync_poison::recover_rwlock_write(&self.memoria_health.cached) =
             CachedMemoriaHealth {
                 value: value.clone(),
-                refreshed_at: Some(std::time::Instant::now()),
+                refreshed_at: Some(tokio::time::Instant::now()),
             };
         value
     }

@@ -102,6 +102,7 @@ pub fn is_tool_concurrency_safe(tool: &str, args: Option<&serde_json::Value>) ->
             | "env"
             | "brief"
             | "tool_search"
+            | "task_output"
             | "get_agent_info"
             | "reflect"
             | "web_fetch"

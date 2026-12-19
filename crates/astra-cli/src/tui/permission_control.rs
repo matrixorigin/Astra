@@ -122,11 +122,18 @@ impl ActivePermissionControl {
     }
 
     pub(super) fn bind_session(&self, session_id: &str) {
+        if session_id.trim().is_empty() {
+            return;
+        }
         let mut bound = recover_mutex_lock(&self.session_id);
         if bound.is_none() {
             *bound = Some(session_id.to_owned());
             self.session_bound.notify_one();
         }
+    }
+
+    pub(super) fn bound_session_id(&self) -> Option<String> {
+        recover_mutex_lock(&self.session_id).clone()
     }
 
     pub(super) fn session_binding(&self) -> Arc<Mutex<Option<String>>> {

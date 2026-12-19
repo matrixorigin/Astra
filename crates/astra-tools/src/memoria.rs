@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 mod context_index;
-pub use context_index::{ContextNote, IndexError, OpeningIndex};
+pub use astra_memoria::ContextNote;
+pub use context_index::{IndexError, OpeningIndex, SessionIndex};
 
 /// HTTP method for Memoria API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,14 @@ pub fn contains_sensitive_memory_content(text: &str) -> bool {
         }
     }
     lower.contains("bearer ")
+}
+
+/// IDs cross into evidence markers and request diagnostics as plain text.
+pub fn safe_memory_context_id(id: &str) -> bool {
+    id.len() <= 128
+        && !id.contains(['[', ']'])
+        && astra_memoria::validate_memory_id(id).is_ok()
+        && !contains_sensitive_memory_content(id)
 }
 
 const PROFILE_INDEX_LIMIT: usize = 5;
@@ -416,10 +425,29 @@ impl Default for MemoryCircuitBreaker {
     }
 }
 
-/// Shared by openings on the same server. A successful lookup on one path
-/// cannot hide a different outage. Holds no account or memory data.
+/// Pool by proxy policy. Reqwest separates origins; credentials, owners and
+/// deadlines always belong to a single request. Never redirect an authenticated
+/// request (including its custom owner header) to a different endpoint.
+async fn memoria_client(endpoint: &str) -> Result<&'static reqwest::Client, reqwest::Error> {
+    use tokio::sync::OnceCell;
+    static LOOPBACK: OnceCell<reqwest::Client> = OnceCell::const_new();
+    static REMOTE: OnceCell<reqwest::Client> = OnceCell::const_new();
+    let pool = if astra_core::net::url_is_loopback(endpoint) {
+        &LOOPBACK
+    } else {
+        &REMOTE
+    };
+    pool.get_or_try_init(|| async {
+        astra_core::net::client_builder_for_target(endpoint)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    })
+    .await
+}
+
+/// Independent failure circuits for one server's optional reads.
 #[derive(Default)]
-pub struct OpeningMemoryHealth {
+pub struct MemoryIndexRuntime {
     grants: MemoryCircuitBreaker,
     profile: MemoryCircuitBreaker,
     project: MemoryCircuitBreaker,
@@ -437,58 +465,6 @@ pub struct MemoriaToolGateway {
     git_project: Option<String>,
     composition_port_required: bool,
     circuit: MemoryCircuitBreaker,
-}
-
-struct RecallInvocationGuard {
-    session_id: String,
-    user_id: Option<String>,
-    producer_id: String,
-    turn: u32,
-    token: Option<String>,
-    previous_ids: Vec<String>,
-}
-
-impl RecallInvocationGuard {
-    fn begin(
-        session_id: &str,
-        user_id: Option<&str>,
-        producer_id: &str,
-        turn: u32,
-    ) -> Option<Self> {
-        let (token, previous_ids) = astra_memoria::memoria_runtime_state()
-            .begin_recall_with_previous_ids(session_id, user_id)?;
-        Some(Self {
-            previous_ids,
-            session_id: session_id.to_string(),
-            user_id: user_id
-                .map(str::trim)
-                .filter(|user_id| !user_id.is_empty())
-                .map(str::to_string),
-            producer_id: producer_id.to_string(),
-            turn,
-            token: Some(token),
-        })
-    }
-
-    fn complete(&mut self, memory_ids: Vec<String>) {
-        let Some(token) = self.token.take() else {
-            return;
-        };
-        MemoriaToolGateway::complete_recall_for_producer(
-            &self.session_id,
-            self.user_id.as_deref(),
-            &self.producer_id,
-            self.turn,
-            &token,
-            memory_ids,
-        );
-    }
-}
-
-impl Drop for RecallInvocationGuard {
-    fn drop(&mut self) {
-        self.complete(Vec::new());
-    }
 }
 
 pub fn memoria_output_is_error(output: &str) -> bool {
@@ -703,20 +679,7 @@ pub fn memory_write_receipt(
             let Ok(outcome) = astra_memoria::exact_purge_outcome(&response, targets) else {
                 return invalid();
             };
-            receipt["status"] = json!(outcome.status);
-            for key in [
-                "purged",
-                "deleted_count",
-                "requested_count",
-                "unresolved_count",
-            ] {
-                if let Some(count) = response.get(key) {
-                    let Some(count) = count.as_u64() else {
-                        return invalid();
-                    };
-                    receipt[key] = json!(count);
-                }
-            }
+            receipt = json!(outcome);
         }
         if let Some(warning) = purge_warning(&response) {
             receipt["warning"] = json!(warning);
@@ -1077,41 +1040,6 @@ impl MemoriaToolGateway {
         projected
     }
 
-    /// Record a producer-owned selection for a later referential action.
-    pub fn record_recall_for_producer(
-        session_id: &str,
-        user_id: Option<&str>,
-        producer_id: &str,
-        turn: u32,
-        memory_ids: Vec<String>,
-    ) {
-        astra_memoria::memoria_runtime_state().record_recall_for_producer(
-            session_id,
-            user_id,
-            producer_id,
-            turn,
-            memory_ids,
-        );
-    }
-
-    pub fn complete_recall_for_producer(
-        session_id: &str,
-        user_id: Option<&str>,
-        producer_id: &str,
-        turn: u32,
-        invocation_token: &str,
-        memory_ids: Vec<String>,
-    ) {
-        astra_memoria::memoria_runtime_state().complete_recall_for_producer(
-            session_id,
-            user_id,
-            producer_id,
-            turn,
-            invocation_token,
-            memory_ids,
-        );
-    }
-
     /// Latest non-consuming selection receipt for a session.
     pub fn latest_recall(session_id: &str) -> Option<RecallSnapshot> {
         astra_memoria::memoria_runtime_state().latest_recall(session_id)
@@ -1186,49 +1114,8 @@ impl MemoriaToolGateway {
         astra_memoria::memoria_runtime_state().reset_session(session_id);
     }
 
-    /// Post-process an explicit `recall` response for the model.
-    ///
-    /// 1. **Freshness suffix** appended to each memory's `content`
-    ///    (e.g. ` (this week)`, ` (stale — verify first)`) — derived
-    ///    from `observed_at`/`updated_at` and the memory's `trust_tier`.
-    /// 2. **Per-response identity dedup**: duplicate `memory_id` values in
-    ///    one backend response are reduced to the first result. A prior
-    ///    session recall is deliberately not an admission filter: explicit
-    ///    reads must remain repeatable and `[]` must mean a real empty result.
-    ///
-    /// Input `raw_text` is the HTTP body from Memoria's retrieve
-    /// endpoint — expected to be a top-level array or a `{memories: [...]}` /
-    /// `{items: [...]}` / `{results: [...]}` envelope. Unsupported bodies are never evidence.
-    ///
-    /// Pure so the wiring + the decoration logic stay testable in
-    /// isolation. `returned_memory_ids` receives the unique IDs in the
-    /// final (post-dedup) output so the caller can record this invocation's
-    /// selection.
-    pub fn decorate_recall_response(
-        raw_text: &str,
-        returned_memory_ids: &mut Vec<String>,
-    ) -> String {
-        let Ok(parsed) = serde_json::from_str(raw_text) else {
-            return invalid_read("recall").to_string();
-        };
-        Self::decorate_recall_response_with_view(parsed, returned_memory_ids, &Value::Null, None)
-    }
-
-    fn decorate_recall_response_with_view(
-        parsed: Value,
-        returned_memory_ids: &mut Vec<String>,
-        args: &Value,
-        subject: Option<&str>,
-    ) -> String {
-        Self::decorate_recall(
-            parsed,
-            returned_memory_ids,
-            args,
-            subject,
-            RecallHints::default(),
-        )
-    }
-
+    /// Validate and rank the complete response before projecting it. Only IDs
+    /// actually returned to this caller can become its deletion selection.
     fn decorate_recall(
         mut parsed: Value,
         returned_memory_ids: &mut Vec<String>,
@@ -1278,19 +1165,17 @@ impl MemoriaToolGateway {
                     item["previously_recalled_id"] = Value::Bool(true);
                 }
             }
-            let days = item
-                .get("observed_at")
-                .or_else(|| item.get("updated_at"))
-                .and_then(Value::as_str)
-                .and_then(astra_turn_types::rfc3339_days_ago);
-            if let Some(days) = days {
-                let suffix =
-                    astra_turn_types::freshness_suffix_for(days, item["trust_tier"].as_str());
-                if !suffix.is_empty()
-                    && let Value::String(content) = &mut item["content"]
-                {
-                    content.push_str(&suffix);
-                }
+            // This hint is derived locally even in full view. Never append
+            // it to evidence or trust a backend-supplied label.
+            let freshness = astra_memoria::memory_freshness(
+                item["observed_at"].as_str(),
+                item["updated_at"].as_str(),
+                item["trust_tier"].as_str(),
+            );
+            if let Some(label) = freshness {
+                item["freshness"] = Value::String(label.into());
+            } else if let Some(row) = item.as_object_mut() {
+                row.remove("freshness");
             }
         }
         // Some backends include debug data or duplicate the full notes outside
@@ -1405,24 +1290,18 @@ impl MemoriaToolGateway {
         }
 
         let owner = args["user_id"].as_str();
-        let mut recall_lifecycle = if op == "recall" {
-            let session_id = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let producer_id = args
-                .get("_attribution_id")
-                .and_then(Value::as_str)
+        let recall_lifecycle = if op == "recall" {
+            let session_id = args["session_id"].as_str().unwrap_or_default();
+            let producer_id = args["_attribution_id"]
+                .as_str()
                 .map(str::trim)
-                .filter(|producer_id| !producer_id.is_empty())
-                .unwrap_or("session")
-                .to_string();
-            let turn = args.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32;
-            RecallInvocationGuard::begin(
-                &session_id,
-                args.get("user_id").and_then(Value::as_str),
-                &producer_id,
+                .filter(|id| !id.is_empty())
+                .unwrap_or("session");
+            let turn = args["turn"].as_u64().unwrap_or(0) as u32;
+            astra_memoria::memoria_runtime_state().begin_recall(
+                session_id,
+                owner,
+                producer_id,
                 turn,
             )
         } else {
@@ -1558,10 +1437,7 @@ impl MemoriaToolGateway {
             }
         }
 
-        let Ok(client) = astra_core::net::client_builder_for_target(&endpoint)
-            .timeout(timeout)
-            .build()
-        else {
+        let Ok(client) = memoria_client(&endpoint).await else {
             return memory_unavailable(op, "Could not initialize the memory client.");
         };
         let req = match method {
@@ -1569,7 +1445,7 @@ impl MemoriaToolGateway {
             HttpMethod::Put => client.put(&endpoint),
             HttpMethod::Post => client.post(&endpoint),
         };
-        let req = req.header("Authorization", &auth_header);
+        let req = req.timeout(timeout).header("Authorization", &auth_header);
         let direct_owner = if let Some(transport) = tool_transport.as_ref() {
             if let Some(payload) = payload.as_object_mut() {
                 payload.remove("user_id");
@@ -1761,7 +1637,7 @@ impl MemoriaToolGateway {
                 git_project: self.git_project.as_deref(),
                 previous_ids: recall_lifecycle
                     .as_ref()
-                    .map(|guard| guard.previous_ids.as_slice())
+                    .map(|guard| guard.previous_ids())
                     .unwrap_or_default(),
             }
         } else {
@@ -1774,7 +1650,7 @@ impl MemoriaToolGateway {
         // Keep the full document for recovery, but never offer a bulk
         // selection for a preview. Dropping the guard settles an empty read.
         let limit = astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
-        if let Some(lifecycle) = recall_lifecycle.as_mut()
+        if let Some(lifecycle) = recall_lifecycle
             && (decorated.len() <= limit || decorated.chars().nth(limit).is_none())
         {
             lifecycle.complete(returned_memory_ids);
@@ -1807,12 +1683,11 @@ impl MemoriaToolGateway {
         let limit = recall_limit(args).min(astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS);
         let limit_text = limit.to_string();
         let url = format!("{}/v1/memories", base_url.trim_end_matches('/'));
-        let client = astra_core::net::client_builder_for_target(&url)
-            .timeout(timeout)
-            .build()
-            .ok()?;
-        let mut request = client
+        let mut request = memoria_client(&url)
+            .await
+            .ok()?
             .get(url)
+            .timeout(timeout)
             .header("Authorization", authorization)
             .header("X-User-Id", &user_id)
             .query(&[
@@ -1913,50 +1788,45 @@ impl MemoriaToolGateway {
         name: &str,
         tool_transport: Option<&astra_memoria::MemoriaToolTransport>,
     ) -> Result<(), String> {
-        if let Some(transport) = tool_transport {
-            let url = format!("{}/v1/snapshots", transport.base_url.trim_end_matches('/'));
-            let client = astra_core::net::client_builder_for_target(&url)
-                .timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|e| format!("build client: {e}"))?;
-            let response = client
-                .post(url)
-                .header("Authorization", transport.authorization_header())
-                .header("X-User-Id", &transport.owner_user_id)
-                .json(&json!({"name": name}))
-                .send()
-                .await
-                .map_err(snapshot_transport_error)?;
-            if response.status().is_success() {
-                return Ok(());
-            }
-            let status = response.status();
-            return Err(format!("memoria snapshot request failed: status={status}"));
-        }
-        let Some((cloud_base, token)) = self.cloud_base.as_deref().zip(self.cloud_token.as_deref())
-        else {
-            // Legacy standalone transports have unstructured diagnostics.
-            // This best-effort pre-op caller logs only a local failure marker.
-            return memoria_snapshot_create(name)
-                .await
-                .map(|_| ())
-                .map_err(|_| "memoria snapshot request failed".to_string());
+        astra_memoria::validate_snapshot_name(name).map_err(str::to_owned)?;
+        let (url, authorization) = if let Some(transport) = tool_transport {
+            (
+                format!("{}/v1/snapshots", transport.base_url.trim_end_matches('/')),
+                transport.authorization_header(),
+            )
+        } else if let Some((base, token)) =
+            self.cloud_base.as_deref().zip(self.cloud_token.as_deref())
+        {
+            (
+                format!("{}/memory/snapshots", base.trim_end_matches('/')),
+                format!("Bearer {token}"),
+            )
+        } else {
+            let mem = astra_core::MemoriaSettings::from_env();
+            let key = mem.master_key.ok_or("Memoria not configured")?;
+            (
+                format!("{}/v1/snapshots", mem.base_url.trim_end_matches('/')),
+                format!("Bearer {key}"),
+            )
         };
-        let client = astra_core::net::client_builder_for_target(cloud_base)
+        let mut request = memoria_client(&url)
+            .await
+            .map_err(snapshot_transport_error)?
+            .post(url)
             .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| format!("build client: {e}"))?;
-        let resp = client
-            .post(format!("{cloud_base}/memory/snapshots"))
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&json!({ "name": name }))
+            .header("Authorization", authorization);
+        if let Some(transport) = tool_transport {
+            request = request.header("X-User-Id", &transport.owner_user_id);
+        }
+        let response = request
+            .json(&json!({"name": name}))
             .send()
             .await
             .map_err(snapshot_transport_error)?;
-        if resp.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
             Ok(())
         } else {
-            let status = resp.status();
             Err(format!("memoria snapshot request failed: status={status}"))
         }
     }
@@ -2397,131 +2267,18 @@ fn correction_fields(args: &Value) -> Result<(&str, &str, &str), Value> {
     Ok((id, content, reason))
 }
 
-/// Build a one-shot Memoria HTTP client + auth header.
-pub fn memoria_oneshot_client(timeout_secs: u64) -> Option<(reqwest::Client, String, String)> {
-    let mem = astra_core::MemoriaSettings::from_env();
-    let key = mem.master_key?;
-    let client = astra_core::net::client_builder_for_target(&mem.base_url)
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .ok()?;
-    Some((client, mem.base_url, key))
-}
-
-// ── Cloud memory helpers (shared between CLI and server) ────────────────
-
-/// Generic Memoria API request for cloud management operations.
-pub async fn memoria_cloud_request(
-    method: HttpMethod,
-    path: &str,
-    timeout_secs: u64,
-    body: Option<serde_json::Value>,
-) -> Result<String, String> {
-    let (client, base, key) =
-        memoria_oneshot_client(timeout_secs).ok_or("Memoria not configured")?;
-    let url = format!("{base}{path}");
-    let req = match method {
-        HttpMethod::Get => client.get(&url),
-        HttpMethod::Put => client.put(&url),
-        HttpMethod::Post => client.post(&url),
-    };
-    let req = req.header("Authorization", format!("Bearer {key}"));
-    let req = if let Some(b) = body {
-        req.json(&b)
-    } else {
-        req
-    };
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = resp.status();
-    let resp_body = resp.text().await.unwrap_or_default();
-    if status.is_success() {
-        Ok(resp_body)
-    } else {
-        Err(format!("({status}) {resp_body}"))
-    }
-}
-
 /// Build the deterministic snapshot name used by the auto-snapshot
 /// that brackets `forget` / `update`. Pure; returns `pre_<op>_<ms>`.
-pub fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
+fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
     format!("pre_{op}_{ts_ms}")
 }
 
-pub async fn memoria_snapshot_create(name: &str) -> Result<String, String> {
-    astra_memoria::validate_snapshot_name(name).map_err(str::to_owned)?;
-    memoria_cloud_request(
-        HttpMethod::Post,
-        "/v1/snapshots",
-        5,
-        Some(json!({"name": name})),
-    )
-    .await
-}
-pub async fn memoria_snapshot_rollback(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        &format!("/v1/snapshots/{name}/rollback"),
-        10,
-        None,
-    )
-    .await
-}
-pub async fn memoria_snapshot_diff(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Get,
-        &format!("/v1/snapshots/{name}/diff"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_snapshots_list() -> Result<String, String> {
-    memoria_cloud_request(HttpMethod::Get, "/v1/snapshots", 5, None).await
-}
-pub async fn memoria_branch_create(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        "/v1/branches",
-        5,
-        Some(json!({"name": name})),
-    )
-    .await
-}
-pub async fn memoria_branch_checkout(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        &format!("/v1/branches/{name}/checkout"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_branch_merge(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        &format!("/v1/branches/{name}/merge"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_branch_diff(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Get,
-        &format!("/v1/branches/{name}/diff"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_branches_list() -> Result<String, String> {
-    memoria_cloud_request(HttpMethod::Get, "/v1/branches", 5, None).await
-}
-pub async fn memoria_health() -> Result<String, String> {
-    memoria_cloud_request(HttpMethod::Get, "/v1/health/analyze", 5, None).await
+// Wiremock's default pool can reassign an origin to a different test while
+// the shared HTTP client still has a connection driven by the old Tokio runtime.
+// Give each fixture its own listener. Calls within it still share connections.
+#[cfg(test)]
+async fn memory_server() -> wiremock::MockServer {
+    wiremock::MockServer::builder().start().await
 }
 
 #[cfg(test)]
@@ -2529,7 +2286,7 @@ mod tests {
     use super::*;
     use serial_test::serial;
     use wiremock::matchers::{header, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, ResponseTemplate};
 
     struct ToolTransportPort {
         transport: astra_memoria::MemoriaToolTransport,
@@ -2565,6 +2322,8 @@ mod tests {
             write: bool,
         ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
             self.admission.lock().unwrap().push(write);
+            // Keep grant dispatch and completion independently observable.
+            tokio::task::yield_now().await;
             if write
                 && let Some((snapshotted, refreshed)) = &self.after_snapshot
                 && snapshotted.load(std::sync::atomic::Ordering::SeqCst)
@@ -2598,7 +2357,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         for operation in ["forget", "update"] {
             for outcome in ["revoked", "changed scope", "rotated key"] {
-                let server = MockServer::start().await;
+                let server = memory_server().await;
                 let snapshot_completed = Arc::new(AtomicBool::new(false));
                 let received_snapshot = snapshot_completed.clone();
                 Mock::given(method("POST"))
@@ -2675,7 +2434,7 @@ mod tests {
     #[tokio::test]
     async fn write_tools_expose_only_receipts_without_requiring_read_access() {
         for denied in [Some(false), None] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/v1/snapshots"))
                 .respond_with(ResponseTemplate::new(201))
@@ -2705,7 +2464,7 @@ mod tests {
                     "/v1/memories/purge",
                     json!({"memory_id":"mem-before","reason":"user request"}),
                     json!({"purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","content":"PRIVATE-EXISTING-FACT","warning":"PRIVATE-EXISTING-FACT"}),
-                    json!({"status":"completed","purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning. Check the result before retrying."}),
+                    json!({"status":"completed","deleted_count":1,"requested_count":1,"unresolved_count":0,"identity_resolution":"all_requested_confirmed","snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning. Check the result before retrying."}),
                 ),
                 (
                     "feedback",
@@ -2770,7 +2529,7 @@ mod tests {
             (429, "PRIVATE-EXISTING-FACT", true),
             (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#, true),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             let (operation, verb, endpoint, args) = if body.starts_with("Blocked:") {
                 Mock::given(method("POST"))
                     .and(path("/memory/snapshots"))
@@ -2840,7 +2599,7 @@ mod tests {
     async fn snapshot_errors_omit_upstream_content_before_logging() {
         for mode in ["proxy", "direct", "legacy"] {
             let direct = mode == "direct";
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path(if direct || mode == "legacy" {
                     "/v1/snapshots"
@@ -2899,7 +2658,7 @@ mod tests {
                 json!({"status":"completed","memory_id":"new-id","replaces_memory_id":"old-id"}),
             ),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/snapshots"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name":"fixture"})))
@@ -2943,7 +2702,7 @@ mod tests {
                 unknown_write("remember"),
             ),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(backend))
@@ -2961,7 +2720,7 @@ mod tests {
 
     #[tokio::test]
     async fn reflection_requires_confirmed_candidates_or_a_pending_receipt() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         for (body, expected_error) in [
             (
                 json!({"status":"failed","success":false,"candidates":[]}),
@@ -2992,7 +2751,7 @@ mod tests {
 
     #[tokio::test]
     async fn reflection_requires_read_and_write_before_revealing_candidates() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/reflect"))
             .and(wiremock::matchers::body_partial_json(
@@ -3026,13 +2785,10 @@ mod tests {
             });
             let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
             let sibling = "before-reflection";
-            MemoriaToolGateway::record_recall_for_producer(
-                sibling,
-                Some(sibling),
-                "test",
-                1,
-                vec!["prior".into()],
-            );
+            astra_memoria::memoria_runtime_state()
+                .begin_recall(sibling, Some(sibling), "test", 1)
+                .unwrap()
+                .complete(vec!["prior".into()]);
             let output = gateway.call("reflect", &json!({"user_id":sibling})).await;
             assert_eq!(
                 MemoriaToolGateway::latest_recall(sibling).is_none(),
@@ -3057,16 +2813,26 @@ mod tests {
     }
 
     fn index_gateway(
-        server: &MockServer,
+        server: &wiremock::MockServer,
         admission: &Arc<std::sync::Mutex<Vec<bool>>>,
     ) -> MemoriaToolGateway {
-        let port = Arc::new(ToolTransportPort {
-            transport: astra_memoria::MemoriaToolTransport {
+        index_gateway_for(
+            astra_memoria::MemoriaToolTransport {
                 base_url: server.uri(),
                 credential: "scoped-key".into(),
                 owner_user_id: "memoria-owner".into(),
                 owner_scoped_master: false,
             },
+            admission,
+        )
+    }
+
+    fn index_gateway_for(
+        transport: astra_memoria::MemoriaToolTransport,
+        admission: &Arc<std::sync::Mutex<Vec<bool>>>,
+    ) -> MemoriaToolGateway {
+        let port = Arc::new(ToolTransportPort {
+            transport,
             admission: Arc::clone(admission),
             denied: None,
             write_owner: None,
@@ -3076,9 +2842,284 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pooled_connection_uses_each_grant_and_never_follows_redirects() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let server = memory_server().await;
+        // Accept exactly one connection so rebuilding a client per reader
+        // fails this test even when the request headers are otherwise right.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = *server.address();
+        let relay = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut backend = TcpStream::connect(upstream).await.unwrap();
+            tokio::io::copy_bidirectional(&mut client, &mut backend).await
+        });
+        let runtime = MemoryIndexRuntime::default();
+        let admission = Arc::default();
+        let gateway = |owner: &str, owner_scoped_master| {
+            index_gateway_for(
+                astra_memoria::MemoriaToolTransport {
+                    base_url: base_url.clone(),
+                    credential: format!("test-{owner}"),
+                    owner_user_id: owner.into(),
+                    owner_scoped_master,
+                },
+                &admission,
+            )
+        };
+        let session = "index-connection-rebinding";
+        let budget = Duration::from_secs(2);
+        for (owner, scheme) in [("alice", "Bearer"), ("bob", "Memoria-Owner")] {
+            let _allowed = Mock::given(method("GET"))
+                .and(path("/v1/memories"))
+                .and(header("x-user-id", owner))
+                .and(header("authorization", format!("{scheme} test-{owner}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":[], "next_cursor":null})),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let opened = gateway(owner, scheme == "Memoria-Owner")
+                .opening_index("astra-user", session, &runtime, budget)
+                .await
+                .unwrap();
+            assert!(!opened.reused && opened.notes.is_empty());
+        }
+        // Explicit session reads and tool calls reuse the same socket as the
+        // opening index, even across gateway instances and rotated grants.
+        {
+            let _session = Mock::given(method("GET"))
+                .and(path("/v1/memories"))
+                .and(header("authorization", "Bearer test-carol"))
+                .and(header("x-user-id", "carol"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":[], "next_cursor":null})),
+                )
+                .expect(2)
+                .mount_as_scoped(&server)
+                .await;
+            let direct = gateway("carol", false);
+            assert!(
+                direct
+                    .session_index(session, budget)
+                    .await
+                    .unwrap()
+                    .notes
+                    .is_empty()
+            );
+            let result = direct
+                .call_with_timeout("profile", &json!({}), budget)
+                .await;
+            assert!(!memoria_output_is_error(&result), "{result}");
+        }
+        let _redirect = Mock::given(path("/v1/memories"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/unexpected"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        assert!(matches!(
+            gateway("alice", false)
+                .opening_index("astra-user", session, &runtime, budget)
+                .await,
+            Err(IndexError::InvalidPage)
+        ));
+        assert_eq!(*admission.lock().unwrap(), [false; 5]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn verified_index_hits_skip_http_and_a_write_retires_all_sibling_hints() {
+        let server = memory_server().await;
+        let admission = Arc::default();
+        let gateway = index_gateway(&server, &admission);
+        let health = MemoryIndexRuntime::default();
+        let budget = Duration::from_secs(2);
+        let owner = "index-write-owner";
+        let session = "index-write-reader";
+        let open = || gateway.opening_index(owner, session, &health, budget);
+        let row = json!({"user_id":"memoria-owner", "memory_id":"pref",
+            "memory_type":"profile", "content":"Prefer short answers"});
+        let before = {
+            let _get = Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":[], "next_cursor":null})),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let first = open().await.unwrap();
+            assert!(!first.reused);
+            for _ in 0..100 {
+                let next = open().await.unwrap();
+                assert!(next.reused && next.notes.is_empty());
+            }
+            // Run scheduled timers past the reuse window without issuing
+            // another input. Neither grants nor list reads should recur.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            tokio::time::resume();
+            assert_eq!(*admission.lock().unwrap(), vec![false; 101]);
+            first.index
+        };
+        // The sibling can still be resolving its first grant when the
+        // write completes. Its late result must not initiate a list read.
+        let mut pending = std::pin::pin!(gateway.opening_index(
+            owner,
+            "index-write-authorizing",
+            &health,
+            budget
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+        Mock::given(method("POST"))
+            .and(path("/v1/memories"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&row))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let saved = gateway
+            .call(
+                "remember",
+                &json!({
+                    "user_id":owner, "session_id":"index-write-sibling",
+                    "content":row["content"], "memory_type":"profile"
+                }),
+            )
+            .await;
+        assert!(!memoria_output_is_error(&saved), "{saved}");
+        assert!(!before.is_current());
+        assert!(matches!(pending.await, Err(IndexError::Changed)));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[row], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fresh = open().await.unwrap();
+        assert!(!fresh.reused);
+        assert_eq!(fresh.notes[0].memory_id, "pref");
+        assert!(open().await.unwrap().reused);
+        assert_eq!(
+            &admission.lock().unwrap()[101..],
+            &[false, true, false, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_reads_only_the_missing_index_page() {
+        use wiremock::matchers::query_param;
+        let server = memory_server().await;
+        let admission = Arc::default();
+        let subject = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let gateway = index_gateway(&server, &admission).with_git_project(Some(subject));
+        let health = MemoryIndexRuntime::default();
+        let open = || {
+            gateway.opening_index(
+                "partial-owner",
+                "partial-session",
+                &health,
+                Duration::from_secs(2),
+            )
+        };
+        let profile = json!({"user_id":"memoria-owner", "memory_id":"pref",
+            "memory_type":"profile", "content":"Use brief examples"});
+        Mock::given(method("GET"))
+            .and(query_param("memory_type", "profile"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[profile], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        {
+            let _failed = Mock::given(method("GET"))
+                .and(query_param("subject_id", subject))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let first = open().await.unwrap();
+            assert_eq!(first.partial, Some(("Project", IndexError::Unavailable)));
+            assert_eq!(first.notes[0].memory_id, "pref");
+        }
+        let decision = json!({"user_id":"memoria-owner", "memory_id":"decision",
+            "memory_type":"semantic", "subject_id":subject, "content":"Roll out in stages"});
+        Mock::given(method("GET"))
+            .and(query_param("subject_id", subject))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[decision], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (a, b) = tokio::join!(open(), open());
+        for recovered in [a.unwrap(), b.unwrap()] {
+            assert!(recovered.partial.is_none());
+            assert_eq!(
+                recovered
+                    .notes
+                    .iter()
+                    .map(|n| n.memory_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["pref", "decision"]
+            );
+        }
+        assert!(open().await.unwrap().reused);
+        assert_eq!(*admission.lock().unwrap(), [false; 4]);
+    }
+
+    #[tokio::test]
+    async fn denied_page_retires_even_a_previously_authorized_sibling() {
+        use wiremock::matchers::query_param;
+        let server = memory_server().await;
+        let subject = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let gateway = index_gateway(&server, &Arc::default()).with_git_project(Some(subject));
+        let health = MemoryIndexRuntime::default();
+        let open =
+            || gateway.opening_index("owner", "index-revoked", &health, Duration::from_secs(2));
+        let note = json!({"user_id":"memoria-owner", "memory_id":"project-note",
+            "memory_type":"semantic", "subject_id":subject, "content":"Archived decision"});
+        Mock::given(method("GET"))
+            .and(query_param("subject_id", subject))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[note], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let profile = |code| {
+            Mock::given(method("GET"))
+                .and(query_param("memory_type", "profile"))
+                .respond_with(ResponseTemplate::new(code))
+                .expect(1)
+        };
+        let first = {
+            let _outage = profile(503).mount_as_scoped(&server).await;
+            open().await.unwrap()
+        };
+        assert_eq!(first.notes[0].memory_id, "project-note");
+        profile(403).mount(&server).await;
+        assert_eq!(open().await.unwrap_err(), IndexError::Access);
+        assert!(!first.index.is_current());
+    }
+
+    #[tokio::test]
     async fn git_project_binds_the_actual_write_opening_and_recall_to_one_subject() {
         use wiremock::matchers::{body_partial_json, query_param};
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let other = "git:00000000000000000000000000000000:Juniper";
@@ -3117,16 +3158,20 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let health = OpeningMemoryHealth::default();
+        let health = MemoryIndexRuntime::default();
         let budget = Duration::from_secs(2);
-        let notes = gateway.opening_index(&health, budget).await.unwrap().notes;
+        let notes = gateway
+            .opening_index("astra-owner", "index-subject", &health, budget)
+            .await
+            .unwrap()
+            .notes;
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].project.as_deref(), Some("Juniper"));
         // A plain label cannot trigger an automatic project read.
         assert!(
             index_gateway(&server, &admission)
                 .with_git_project(Some("Juniper"))
-                .opening_index(&health, budget)
+                .opening_index("astra-owner", "index-subject", &health, budget)
                 .await
                 .unwrap()
                 .notes
@@ -3153,8 +3198,8 @@ mod tests {
             .mount(&server)
             .await;
         let session = gateway.session_index("s", budget).await.unwrap();
-        assert_eq!(session.len(), 3);
-        for (i, note) in session.iter().enumerate() {
+        assert_eq!(session.notes.len(), 3);
+        for (i, note) in session.notes.iter().enumerate() {
             assert_eq!(note.project.as_deref(), Some("Juniper"));
             assert_eq!(note.different_project_scope, i != 0);
             assert!(!json!(note).to_string().contains("git:"));
@@ -3184,7 +3229,7 @@ mod tests {
 
     #[tokio::test]
     async fn opening_index_filters_before_limiting_without_another_read() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let gateway = index_gateway(&server, &admission).with_git_project(Some(git));
@@ -3215,11 +3260,20 @@ mod tests {
                     ResponseTemplate::new(200).set_body_json(json!({"items":rows,"next_cursor":null}))
                 }).expect(2).mount_as_scoped(&server).await;
             let notes = gateway
-                .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
+                .opening_index(
+                    "astra-owner",
+                    if crowded {
+                        "index-crowded"
+                    } else {
+                        "index-filtered"
+                    },
+                    &MemoryIndexRuntime::default(),
+                    Duration::from_secs(2),
+                )
                 .await
                 .unwrap()
                 .notes;
-            assert_eq!(notes.len(), 8);
+            assert_eq!(notes.len(), if crowded { 8 } else { 14 });
             assert_eq!(
                 notes[0].content,
                 if crowded { "profile 5" } else { "profile 0" }
@@ -3236,7 +3290,11 @@ mod tests {
                 notes[7].content,
                 if crowded { "semantic 5" } else { "semantic 3" }
             );
-            assert_eq!(notes[4].profile_cursor, !crowded);
+            assert!(!notes.iter().any(|note| note.profile_cursor));
+            if !crowded {
+                assert_eq!(notes[8].content, "profile 6");
+                assert_eq!(notes[13].content, "semantic 5");
+            }
             assert!(!notes.iter().any(|note| note.memory_type == "working"));
         }
         assert_eq!(admission.lock().unwrap().len(), 2);
@@ -3245,7 +3303,7 @@ mod tests {
     #[tokio::test]
     async fn opening_index_spends_each_scope_on_distinct_complete_notes() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let gateway = index_gateway(&server, &Arc::default()).with_git_project(Some(git));
         for (key, filter, subject, count) in [
@@ -3269,7 +3327,12 @@ mod tests {
                 .await;
         }
         let notes = gateway
-            .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
+            .opening_index(
+                "astra-owner",
+                "index-distinct",
+                &MemoryIndexRuntime::default(),
+                Duration::from_secs(2),
+            )
             .await
             .unwrap()
             .notes;
@@ -3279,10 +3342,11 @@ mod tests {
                 .map(|note| note.content.as_str())
                 .collect::<Vec<_>>(),
             [
-                "Rule 0", "Rule 2", "Rule 3", "Rule 4", "Rule 5", "Rule 0", "Rule 2", "Rule 3"
+                "Rule 0", "Rule 2", "Rule 3", "Rule 4", "Rule 5", "Rule 0", "Rule 2", "Rule 3",
+                "Rule 6"
             ]
         );
-        assert!(notes[4].profile_cursor);
+        assert!(!notes.iter().any(|note| note.profile_cursor));
         assert_eq!(notes[4].memory_id, format!("{:032x}", 95));
         assert!(notes[0].project.is_none());
         assert_eq!(notes[5].project.as_deref(), Some("Juniper"));
@@ -3291,13 +3355,13 @@ mod tests {
     #[tokio::test]
     async fn opening_index_backs_off_across_gateways_and_recovers_with_a_fresh_grant() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let health = OpeningMemoryHealth::default();
+        let health = MemoryIndexRuntime::default();
         let budget = Duration::from_secs(2);
         let open = || async {
             index_gateway(&server, &admission)
-                .opening_index(&health, budget)
+                .opening_index("astra-owner", "index-backoff", &health, budget)
                 .await
         };
         for (code, reason) in [
@@ -3330,7 +3394,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
             )
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
         assert!(open().await.unwrap().notes.is_empty());
@@ -3367,12 +3431,19 @@ mod tests {
             }
         }
 
-        let health = OpeningMemoryHealth::default();
+        let health = MemoryIndexRuntime::default();
         let resolver = Arc::new(Resolver(AtomicU32::new(0)));
         let slow = MemoriaToolGateway::new(None, None)
             .with_memoria_port(resolver.clone())
             .with_git_project(Some("git:0123456789abcdef0123456789abcdef:Juniper"));
-        let open = || slow.opening_index(&health, Duration::from_millis(10));
+        let open = || {
+            slow.opening_index(
+                "astra-owner",
+                "index-stalled",
+                &health,
+                Duration::from_millis(10),
+            )
+        };
         for expected in [
             IndexError::Access,
             IndexError::Access,
@@ -3384,7 +3455,7 @@ mod tests {
         }
         assert_eq!(resolver.0.load(Ordering::Relaxed), 4);
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("GET"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
@@ -3395,8 +3466,15 @@ mod tests {
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
         let healthy = index_gateway(&server, &admission);
         let budget = Duration::from_secs(2);
-        let fresh = || healthy.opening_index(&health, budget);
-        assert!(healthy.session_index("s", budget).await.unwrap().is_empty());
+        let fresh = || healthy.opening_index("astra-owner", "index-stalled", &health, budget);
+        assert!(
+            healthy
+                .session_index("s", budget)
+                .await
+                .unwrap()
+                .notes
+                .is_empty()
+        );
         // The first probe is still resolving. A concurrent opening must not
         // perform a second grant lookup, even on another gateway.
         health
@@ -3418,7 +3496,7 @@ mod tests {
     #[tokio::test]
     async fn context_index_distinguishes_empty_from_failed_or_out_of_scope_memoria_pages() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
         let gateway = index_gateway(&server, &admission);
         let page = |items: Value| {
@@ -3428,9 +3506,21 @@ mod tests {
         let mut conflict = row.clone();
         conflict["content"] = json!("different");
         for (response, expected) in [
-            (page(json!([])), Ok(0)),
-            (page(json!([row])), Ok(1)),
-            (page(json!([row, row])), Ok(1)),
+            (page(json!([])), Ok((0, false))),
+            (page(json!([row])), Ok((1, false))),
+            (page(json!([row, row])), Ok((1, false))),
+            (
+                page(
+                    json!([{ "content": "x".repeat(300), "memory_id":"m","memory_type":"profile","session_id":"s","user_id":"memoria-owner" }]),
+                ),
+                Ok((1, true)),
+            ),
+            (
+                page(
+                    json!([{ "content": "password=hidden", "memory_id":"m","memory_type":"profile","session_id":"s","user_id":"memoria-owner" }]),
+                ),
+                Ok((0, true)),
+            ),
             (page(json!([row, conflict])), Err(IndexError::InvalidPage)),
             (
                 page(
@@ -3461,14 +3551,17 @@ mod tests {
                 .mount_as_scoped(&server)
                 .await;
             let actual = gateway.session_index("s", Duration::from_secs(2)).await;
-            assert_eq!(actual.map(|notes| notes.len()), expected);
+            assert_eq!(
+                actual.map(|page| (page.notes.len(), page.limited)),
+                expected
+            );
         }
         assert!(admission.lock().unwrap().iter().all(|write| !write));
     }
 
     #[tokio::test]
     async fn composition_owned_port_supplies_scoped_tool_transport() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .and(header("authorization", "Bearer scoped-key"))
@@ -3522,7 +3615,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_recall_surfaces_current_listed_memory_through_tool() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
@@ -3578,7 +3671,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_recall_retains_ranked_result_when_working_list_is_malformed() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
@@ -3657,7 +3750,7 @@ mod tests {
     #[tokio::test]
     async fn strict_recall_preserves_scope_and_limit_and_reports_degraded_reads() {
         use wiremock::matchers::{body_partial_json, query_param};
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let ranked: Vec<_> = (0..80).map(|n| json!({
             "memory_id": format!("m{n}"), "memory_type": "working", "content": format!("item {n}"),
             "user_id": "u", "session_id": "large", "retrieval_score": 0.9
@@ -3804,7 +3897,7 @@ mod tests {
 
     #[tokio::test]
     async fn composition_owned_master_transport_uses_owner_only_authentication() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .and(header("authorization", "Memoria-Owner master-key"))
@@ -3845,7 +3938,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn required_composition_port_never_falls_back_to_master_key_environment() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let _env = MemoriaEnvGuard::set(&server.uri(), "must-not-be-used");
         let gateway = MemoriaToolGateway::new(None, None).require_composition_port();
 
@@ -4060,11 +4153,12 @@ mod tests {
         assert_eq!(body["session_scope"], "only");
         let note = json!({"memory_id":"n","memory_type":"semantic","subject_id":"project:North","content":"release"});
         let read = |rows: Value, ids: &mut Vec<String>| {
-            MemoriaToolGateway::decorate_recall_response_with_view(
+            MemoriaToolGateway::decorate_recall(
                 rows,
                 ids,
                 &args,
                 body["subject_id"].as_str(),
+                RecallHints::default(),
             )
         };
         let mut ids = Vec::new();
@@ -4128,7 +4222,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_uses_one_scoped_page_and_exposes_only_expandable_previews() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let args = json!({"session_id":"current","user_id":"local"});
         let (url, params, verb) =
             MemoriaToolGateway::build_direct_request("http://mem", "profile", &args);
@@ -4185,13 +4279,45 @@ mod tests {
 
     #[tokio::test]
     async fn new_sessions_browse_expand_correct_and_forget_the_same_preference() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let note = std::sync::Mutex::new(None::<Value>);
+        let reads = Arc::default();
+        let reader = index_gateway_for(
+            astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "scoped".into(),
+                owner_user_id: "memoria-owner".into(),
+                owner_scoped_master: false,
+            },
+            &reads,
+        );
+        let runtime = MemoryIndexRuntime::default();
+        let open = async |session: &str| {
+            reader
+                .opening_index(
+                    "preference-lifecycle-owner",
+                    session,
+                    &runtime,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+        };
         Mock::given(header("authorization", "Bearer scoped"))
             .respond_with(move |request: &wiremock::Request| {
                 let mut note = note.lock().unwrap();
                 let body = || request.body_json::<Value>().unwrap();
                 let response = match request.url.path() {
+                    "/v1/memories" => {
+                        // Put the target beyond the detailed preference window.
+                        let mut items = (0..5).map(|i| json!({"user_id":"memoria-owner",
+                            "memory_type":"profile","memory_id":format!("other-{i}"),"content":format!("Unrelated {i}")})).collect::<Vec<_>>();
+                        if let Some(mut row) = note.clone() {
+                            row["user_id"] = json!("memoria-owner");
+                            items.push(row);
+                        }
+                        json!({"items":items,"next_cursor":null})
+                    }
                     "/memory/store" => {
                         let row = json!({"memory_type":body()["memory_type"],"content":body()["content"],"memory_id":"first"});
                         assert!(note.replace(row).is_none());
@@ -4231,13 +4357,10 @@ mod tests {
             uuid::Uuid::new_v4()
         );
         let sibling = "store-may-supersede";
-        MemoriaToolGateway::record_recall_for_producer(
-            sibling,
-            Some("preference-lifecycle-owner"),
-            "old",
-            1,
-            vec!["prior".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(sibling, Some("preference-lifecycle-owner"), "old", 1)
+            .unwrap()
+            .complete(vec!["prior".into()]);
         let saved = call(
             "a",
             "remember",
@@ -4247,17 +4370,34 @@ mod tests {
         assert!(MemoriaToolGateway::latest_recall(sibling).is_none());
         assert_eq!(saved["status"], "completed");
         assert_eq!(saved, json!({"memory_id":"first","status":"completed"}));
+        let original = open("preference-lifecycle-reader").await;
+        let topic = original.notes.last().unwrap();
+        assert!(topic.is_topic && topic.truncated);
+        assert_eq!(topic.memory_id, saved["memory_id"]);
+        assert!(open("preference-lifecycle-reader").await.reused);
         let index = call("b", "profile", json!({})).await;
         let preview = &index["items"][0];
         assert_eq!(preview["memory_id"], saved["memory_id"]);
         assert_eq!(preview["truncated"], true);
         assert_ne!(preview["content"], fact);
-        let full = call("b", "expand", json!({"memory_id":preview["memory_id"]})).await;
+        let full = call("b", "expand", json!({"memory_id":topic.memory_id})).await;
         assert_eq!(full["content"], fact);
         call("b", "recall", json!({"query":"review"})).await;
         let selection = MemoriaToolGateway::latest_recall("b").unwrap();
         assert_eq!(selection.memory_ids, ["first", "other"]);
         let revised = call("b","update",json!({"memory_id":full["memory_id"], "content":"Astra review: include scope", "reason":"user correction"})).await;
+        assert!(!original.index.is_current());
+        let corrected = open("preference-lifecycle-reader").await;
+        assert!(!corrected.reused);
+        assert!(!corrected.notes.iter().any(|n| n.memory_id == "first"));
+        assert_eq!(
+            corrected.notes.last().unwrap().memory_id,
+            revised["memory_id"]
+        );
+        assert_eq!(
+            corrected.notes.last().unwrap().content,
+            "Astra review: include scope"
+        );
         assert!(MemoriaToolGateway::latest_selection_context("b").is_none());
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
         let stale = gateway.call("forget", &json!({"session_id":"b","user_id":"preference-lifecycle-owner","selection_id":selection.selection_id(),"reason":"selected"})).await;
@@ -4274,12 +4414,24 @@ mod tests {
         )
         .await;
         assert_eq!(removed["status"], "completed");
+        assert!(!corrected.index.is_current());
+        for session in ["preference-lifecycle-reader", "preference-lifecycle-new"] {
+            let fresh = open(session).await;
+            assert!(!fresh.reused);
+            assert_eq!(fresh.notes.len(), 5);
+            assert!(
+                fresh
+                    .notes
+                    .iter()
+                    .all(|n| n.memory_id.starts_with("other-"))
+            );
+        }
         assert_eq!(call("d", "profile", json!({})).await["items"], json!([]));
     }
 
     #[tokio::test]
     async fn disabled_and_unavailable_profiles_do_not_look_empty_or_poison_later_reads() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         for (status, body, code) in [
             (
@@ -4316,7 +4468,7 @@ mod tests {
 
     #[tokio::test]
     async fn lost_update_response_retires_other_session_selection_and_marks_unknown_execution() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/memory/snapshots"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -4334,13 +4486,10 @@ mod tests {
             .await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         let session = "recall-before-timeout";
-        MemoriaToolGateway::record_recall_for_producer(
-            session,
-            Some("owner-timeout"),
-            "test",
-            1,
-            vec!["old".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session, Some("owner-timeout"), "test", 1)
+            .unwrap()
+            .complete(vec!["old".into()]);
         let result = memory_tool_result(gateway.call_with_timeout("update",&json!({
             "user_id":"owner-timeout","session_id":"writer","memory_id":"old","content":"revised","reason":"correction"
         }),Duration::from_millis(200)).await);
@@ -4359,7 +4508,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_memory_reads_back_off_without_leaking_transport_details() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("GET"))
             .and(path("/memory/list"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
@@ -4507,9 +4656,9 @@ mod tests {
     #[tokio::test]
     async fn explicit_feedback_still_reaches_the_memory_service() {
         use wiremock::matchers::{body_partial_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/memory/feedback/memory-1"))
             .and(header("authorization", "Bearer token"))
@@ -4597,7 +4746,7 @@ mod tests {
     #[tokio::test]
     async fn strict_recall_checks_each_page_before_limiting_results_or_listing_omitted_ids() {
         use wiremock::matchers::{body_partial_json, query_param};
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let gateway = index_gateway(&server, &admission);
         let args = json!({"query":"release","scope":"session","session_id":"s",
@@ -4780,11 +4929,12 @@ mod tests {
                 .unwrap();
         assert_eq!(body["memory_types"], json!(["procedural"]));
         let mut ids = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response_with_view(
+        let out = MemoriaToolGateway::decorate_recall(
             json!([{"memory_id":"a","memory_type":"working","content":"wrong row"}]),
             &mut ids,
             &args,
             None,
+            RecallHints::default(),
         );
         assert!(memoria_output_is_error(&out));
         assert!(ids.is_empty());
@@ -4850,13 +5000,16 @@ mod tests {
 
     #[tokio::test]
     async fn direct_snapshot_create_rejects_names_memoria_would_rewrite() {
-        let error = memoria_snapshot_create(&"s".repeat(41)).await.unwrap_err();
+        let error = MemoriaToolGateway::new(None, None)
+            .proxy_snapshot_create(&"s".repeat(41), None)
+            .await
+            .unwrap_err();
         assert!(error.contains("40 UTF-8 bytes"), "{error}");
     }
 
     #[tokio::test]
     async fn invalid_memory_requests_never_reach_the_backend_or_create_snapshots() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
         for tier in ["T1", "user-explicit"] {
             let args =
@@ -4981,7 +5134,7 @@ mod tests {
                 "unknown",
             ),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
                 .respond_with(ResponseTemplate::new(status).set_body_string(body))
@@ -5126,7 +5279,7 @@ mod tests {
     #[tokio::test]
     async fn remember_requires_a_confirmed_http_write_receipt() {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
         for body in [
             "",
             "{}",
@@ -5140,7 +5293,7 @@ mod tests {
             r#"{"memory_id":"mem-ok","session_id":"current","created_at":"2026-01-01","retrieval_score":null}"#,
             r#"{"memory_id":"mem-ok","session_id":"current","created_in_session":true}"#,
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
                 .respond_with(ResponseTemplate::new(201).set_body_string(body))
@@ -5177,9 +5330,9 @@ mod tests {
     #[serial]
     async fn direct_remember_writes_once_without_retrieve_preflight() {
         use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         // A high, intentionally unbounded ranking score must not redirect a
         // write: retrieval is not a duplicate-probability oracle and should
         // not be contacted by the direct remember path at all.
@@ -5231,13 +5384,13 @@ mod tests {
     #[serial]
     async fn direct_remember_preserves_accepted_with_or_without_an_id() {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
         for body in [
             json!({}),
             json!({"memory_id": "mem-new", "status": "completed"}),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/v1/memories"))
                 .respond_with(ResponseTemplate::new(202).set_body_json(&body))
@@ -5313,7 +5466,7 @@ mod tests {
 mod memoria_http_client_tests {
     use super::*;
     use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, ResponseTemplate};
 
     #[test]
     fn runtime_context_replaces_prompt_owned_identity_fields() {
@@ -5344,11 +5497,15 @@ mod memoria_http_client_tests {
     fn exact_forget_requires_consistent_terminal_evidence() {
         let ids = ["first".to_owned(), "second".to_owned()];
         let project = |body| memory_write_receipt("forget", &ids, reqwest::StatusCode::OK, body);
-        for (count, status) in [(0, "not_found"), (1, "partial"), (2, "completed")] {
-            assert_eq!(
-                project(json!({"purged":count})),
-                json!({"status":status,"purged":count})
-            );
+        for (count, status, resolution) in [
+            (0, "not_found", "none_requested_confirmed"),
+            (1, "partial", "aggregate_count_only"),
+            (2, "completed", "all_requested_confirmed"),
+        ] {
+            let expected = json!({"status":status,"requested_count":2,"deleted_count":count,
+                                  "unresolved_count":2-count,"identity_resolution":resolution});
+            assert_eq!(project(json!({"purged":count})), expected);
+            assert_eq!(project(expected.clone()), expected);
         }
         for body in [
             json!({}),
@@ -5387,72 +5544,47 @@ mod memoria_http_client_tests {
         ));
     }
 
-    // ── P6: decorate_recall_response (freshness + per-response identity) ──
-
-    fn days_ago_ts(days: i64) -> String {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let total_days = secs / 86_400 - days;
-        // Inverse Howard-Hinnant
-        let z = total_days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-        let y = if m <= 2 { y + 1 } else { y };
-        format!("{y:04}-{m:02}-{d:02}T00:00:00Z")
+    fn recall_body(raw: &str, ids: &mut Vec<String>) -> String {
+        match serde_json::from_str(raw) {
+            Ok(page) => MemoriaToolGateway::decorate_recall(
+                page,
+                ids,
+                &Value::Null,
+                None,
+                RecallHints::default(),
+            ),
+            Err(_) => invalid_read("recall").to_string(),
+        }
     }
 
     #[test]
-    fn decorate_recall_appends_freshness_suffix_per_memory() {
-        use super::*;
-        let raw = serde_json::json!([
-            {
-                "memory_id": "m1",
-                "content": "fresh memory",
-                "observed_at": days_ago_ts(0),
-                "trust_tier": "T1",
-            },
-            {
-                "memory_id": "m2",
-                "content": "mid memory",
-                "observed_at": days_ago_ts(10),
-                "trust_tier": "T3",
-            },
-            {
-                "memory_id": "m3",
-                "content": "stale memory",
-                "observed_at": days_ago_ts(200),
-                "trust_tier": "T3",
-            },
-        ])
-        .to_string();
-        let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut newly);
-        let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
-        assert_eq!(arr.len(), 3);
-        assert_eq!(
-            arr[0]["content"].as_str().unwrap(),
-            "fresh memory",
-            "≤1 day → no suffix"
-        );
-        let c2 = arr[1]["content"].as_str().unwrap();
-        assert!(
-            c2.ends_with(" (within the two months)"),
-            "T3 10d bucket mismatch: {c2}"
-        );
-        let c3 = arr[2]["content"].as_str().unwrap();
-        assert!(
-            c3.ends_with(" (stale — verify first)"),
-            "T3 200d → stale, got {c3}"
-        );
-        assert_eq!(newly, vec!["m1", "m2", "m3"]);
+    fn recall_reports_freshness_separately_from_evidence_in_every_view() {
+        let ago = |days| (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let page = json!([
+            {"memory_id":"m1", "content":"fresh memory", "observed_at":ago(0), "updated_at":ago(200), "freshness":"spoofed"},
+            {"memory_id":"m2", "content":"mid memory", "observed_at":ago(10), "trust_tier":"T3"},
+            {"memory_id":"m3", "content":"stale memory", "observed_at":null, "updated_at":ago(200), "trust_tier":"T3"},
+            {"memory_id":"m4", "content":"undated memory", "observed_at":"2023-02-29T00:00:00Z", "freshness":"spoofed"},
+        ]);
+        for view in ["overview", "compact", "full"] {
+            let mut ids = Vec::new();
+            let result = MemoriaToolGateway::decorate_recall(
+                page.clone(),
+                &mut ids,
+                &json!({"view":view}),
+                None,
+                RecallHints::default(),
+            );
+            let rows: Vec<Value> = serde_json::from_str(&result).unwrap();
+            assert_eq!(ids, ["m1", "m2", "m3", "m4"]);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["content"], page[i]["content"]);
+            }
+            assert!(rows[0].get("freshness").is_none());
+            assert_eq!(rows[1]["freshness"], "within the two months");
+            assert_eq!(rows[2]["freshness"], "stale — verify first");
+            assert!(rows[3].get("freshness").is_none());
+        }
     }
 
     #[test]
@@ -5465,7 +5597,7 @@ mod memoria_http_client_tests {
         ])
         .to_string();
         let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut newly);
+        let out = recall_body(&raw, &mut newly);
         let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(
             arr.len(),
@@ -5479,7 +5611,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn broad_recall_prefers_exact_git_and_global_preferences_without_filtering() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let other = "git:00000000000000000000000000000000:Juniper";
         let session = "broad-recall-project";
@@ -5536,7 +5668,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn broad_recall_marks_previous_ids_without_suppressing_corrections() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         for (turn, text) in [(1, "ask before publishing"), (2, "never publish")] {
             let _read = Mock::given(method("POST"))
@@ -5564,8 +5696,8 @@ mod memoria_http_client_tests {
     #[tokio::test]
     async fn recall_diversifies_before_limiting_and_selects_only_visible_ids() {
         use wiremock::matchers::{body_partial_json, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
+        use wiremock::{Mock, ResponseTemplate};
+        let server = memory_server().await;
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let other = "git:00000000000000000000000000000000:Juniper";
         let session = "recall-diversity";
@@ -5634,11 +5766,12 @@ mod memoria_http_client_tests {
         ]);
         let read = |args: Value| {
             let mut ids = Vec::new();
-            MemoriaToolGateway::decorate_recall_response_with_view(
+            MemoriaToolGateway::decorate_recall(
                 page.clone(),
                 &mut ids,
                 &args,
                 None,
+                RecallHints::default(),
             );
             ids
         };
@@ -5672,7 +5805,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn incomplete_and_conflicting_reads_never_create_a_selection() {
-        let server = wiremock::MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         let session = "unconfirmed-read";
         let row = json!({"memory_id":"a","content":"first"});
@@ -5705,13 +5838,10 @@ mod memoria_http_client_tests {
     fn latest_selection_receipt_resolves_without_model_copying_identities() {
         let session_id = "selection-receipt-resolution";
         MemoriaToolGateway::reset_session_process_state(session_id);
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            Some(session_id),
-            "test",
-            4,
-            vec!["m1".into(), "m2".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session_id, Some(session_id), "test", 4)
+            .unwrap()
+            .complete(vec!["m1".into(), "m2".into()]);
         let selection = MemoriaToolGateway::latest_recall(session_id).unwrap();
 
         let (resolved, _) = MemoriaToolGateway::resolve_selection_reference(
@@ -5741,9 +5871,9 @@ mod memoria_http_client_tests {
     #[tokio::test]
     async fn selection_must_still_match_after_the_safety_snapshot() {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let session = "forget-during-correction";
         let owner = Some("snapshot-race-owner");
         let state = astra_memoria::memoria_runtime_state();
@@ -5761,13 +5891,10 @@ mod memoria_http_client_tests {
             .expect(0)
             .mount(&server)
             .await;
-        state.record_recall_for_producer(
-            session,
-            owner,
-            "test",
-            1,
-            vec!["old".into(), "other".into()],
-        );
+        state
+            .begin_recall(session, owner, "test", 1)
+            .unwrap()
+            .complete(vec!["old".into(), "other".into()]);
         let selection = state.latest_recall(session).unwrap();
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         let output = gateway
@@ -5785,7 +5912,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn invalid_deletion_targets_never_reach_the_snapshot_or_backend() {
-        let server = wiremock::MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
         for mut args in [
             json!({}),
@@ -5818,9 +5945,9 @@ mod memoria_http_client_tests {
     #[tokio::test]
     async fn selection_receipt_executes_one_confirmed_bulk_mutation() {
         use wiremock::matchers::{body_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/memory/snapshots"))
             .and(header("authorization", "Bearer token"))
@@ -5853,7 +5980,10 @@ mod memoria_http_client_tests {
             (session_id, vec!["m1".into(), "m2".into()]),
             (sibling, vec!["m2".into()]),
         ] {
-            MemoriaToolGateway::record_recall_for_producer(session, Some(owner), "test", 4, ids);
+            astra_memoria::memoria_runtime_state()
+                .begin_recall(session, Some(owner), "test", 4)
+                .unwrap()
+                .complete(ids);
         }
         let selection_id = MemoriaToolGateway::latest_recall(session_id)
             .unwrap()
@@ -5891,9 +6021,9 @@ mod memoria_http_client_tests {
     async fn recall_only_issues_a_selection_for_the_entire_visible_set() {
         use astra_memoria::MAX_EXACT_PURGE_IDS as LIMIT;
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
         let session = "selection-size-boundary";
         for (count, content, selectable) in [
@@ -5939,23 +6069,17 @@ mod memoria_http_client_tests {
     fn stale_selection_receipt_cannot_target_a_newer_selection() {
         let session_id = "selection-stale-rejection";
         MemoriaToolGateway::reset_session_process_state(session_id);
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            Some(session_id),
-            "test",
-            1,
-            vec!["m1".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session_id, Some(session_id), "test", 1)
+            .unwrap()
+            .complete(vec!["m1".into()]);
         let stale = MemoriaToolGateway::latest_recall(session_id)
             .unwrap()
             .selection_id();
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            Some(session_id),
-            "test",
-            2,
-            vec!["m2".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session_id, Some(session_id), "test", 2)
+            .unwrap()
+            .complete(vec!["m2".into()]);
 
         let error = MemoriaToolGateway::resolve_selection_reference(
             "forget",
@@ -6003,26 +6127,6 @@ mod memoria_http_client_tests {
     }
 
     #[test]
-    fn dropped_recall_invocation_releases_its_lifecycle_token() {
-        let session_id = "cancelled-recall-guard";
-        MemoriaToolGateway::reset_session_process_state(session_id);
-
-        let guard = RecallInvocationGuard::begin(session_id, None, "run-1", 1).unwrap();
-        assert_eq!(
-            astra_memoria::memoria_runtime_state().in_flight_recall_count(session_id),
-            1
-        );
-
-        drop(guard);
-
-        assert_eq!(
-            astra_memoria::memoria_runtime_state().in_flight_recall_count(session_id),
-            0
-        );
-        MemoriaToolGateway::reset_session_process_state(session_id);
-    }
-
-    #[test]
     fn decorate_recall_preserves_supported_object_envelopes() {
         use super::*;
         for key in ["memories", "items", "results"] {
@@ -6033,7 +6137,7 @@ mod memoria_http_client_tests {
             })
             .to_string();
             let mut returned = Vec::new();
-            let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut returned);
+            let out = recall_body(&raw, &mut returned);
             let parsed: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(parsed[key].as_array().map(Vec::len), Some(1));
             assert_eq!(parsed["total"], 1);
@@ -6042,9 +6146,10 @@ mod memoria_http_client_tests {
         }
         let ambiguous = r#"{"items":[],"results":[{"memory_id":"m"}]}"#;
         let mut returned = Vec::new();
-        assert!(memoria_output_is_error(
-            &MemoriaToolGateway::decorate_recall_response(ambiguous, &mut returned)
-        ));
+        assert!(memoria_output_is_error(&recall_body(
+            ambiguous,
+            &mut returned
+        )));
         assert!(returned.is_empty());
     }
 
@@ -6058,11 +6163,12 @@ mod memoria_http_client_tests {
             (json!({"top_k":1,"view":"compact"}), 96),
         ] {
             let mut selected = Vec::new();
-            let out = MemoriaToolGateway::decorate_recall_response_with_view(
+            let out = MemoriaToolGateway::decorate_recall(
                 raw.clone(),
                 &mut selected,
                 &args,
                 None,
+                RecallHints::default(),
             );
             assert_eq!(selected, ["m1"]);
             assert!(!out.contains("end-of-record"));
@@ -6097,11 +6203,12 @@ mod memoria_http_client_tests {
             serde_json::from_str::<Value>(&detail).unwrap()["content"],
             text
         );
-        let full = MemoriaToolGateway::decorate_recall_response_with_view(
+        let full = MemoriaToolGateway::decorate_recall(
             raw,
             &mut Vec::new(),
             &json!({"view":"full"}),
             None,
+            RecallHints::default(),
         );
         assert_eq!(
             serde_json::from_str::<Value>(&full).unwrap()[0]["content"],
@@ -6135,7 +6242,7 @@ mod memoria_http_client_tests {
             r#"[{"memory_id":"m1","content":"  "}]"#,
         ] {
             let mut returned = Vec::new();
-            let out = MemoriaToolGateway::decorate_recall_response(body, &mut returned);
+            let out = recall_body(body, &mut returned);
             assert!(memoria_output_is_error(&out));
             assert!(!out.contains("private"));
             assert!(returned.is_empty());
@@ -6146,7 +6253,7 @@ mod memoria_http_client_tests {
     fn decorate_recall_empty_array_is_noop() {
         use super::*;
         let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response("[]", &mut newly);
+        let out = recall_body("[]", &mut newly);
         let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         assert!(arr.is_empty());
         assert!(newly.is_empty());

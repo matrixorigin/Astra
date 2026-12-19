@@ -579,6 +579,7 @@ fn health_response_serializes() {
         status: "ok".into(),
         database: "connected".into(),
         memoria: "connected".into(),
+        memoria_probe_age_secs: Some(12),
         interaction_api_major: AGENT_INTERACTION_API_MAJOR.to_string(),
         build_git_sha: "a".repeat(40),
         build_git_dirty: true,
@@ -587,6 +588,7 @@ fn health_response_serializes() {
     assert_eq!(v["status"], "ok");
     assert_eq!(v["database"], "connected");
     assert_eq!(v["memoria"], "connected");
+    assert_eq!(v["memoria_probe_age_secs"], 12);
     assert!(v.get("persist_ok").is_none());
     assert!(v.get("persist_fail").is_none());
     assert_eq!(v["interaction_api_major"], AGENT_INTERACTION_API_MAJOR);

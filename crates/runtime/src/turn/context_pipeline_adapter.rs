@@ -466,7 +466,7 @@ fn memory_entry_from_value(value: &Value) -> Option<MemoryEntry> {
         return None;
     }
     let protocol = astra_prompts::memory_proto::MemoryEntry::parse(content)?;
-    if astra_prompts::memory_proto::ns_to_memory_type(&protocol.ns) != memory_type {
+    if protocol.memory_type() != memory_type {
         return None;
     }
     let mut entry = MemoryEntry::scored(
@@ -595,11 +595,7 @@ mod tests {
         serde_json::json!({
             "memory_id": memory_id,
             "memory_type": memory_type,
-            "content": astra_prompts::memory_proto::MemoryEntry::new(
-                namespace,
-                astra_prompts::memory_proto::ST_ACTIVE,
-                content,
-            ).encode(),
+            "content": format!("[@{namespace}/active] {content}"),
             "relevance_score": 0.9,
             "token_estimate": 7,
             "freshness_turn": 3,
@@ -883,10 +879,11 @@ mod tests {
             Value::Array(vec![
                 typed_edge_memory(
                     "m1",
-                    astra_prompts::memory_proto::NS_KNOWLEDGE,
+                    "knowledge",
                     "semantic",
                     "Fresh structured memory survives the runtime boundary",
                 ),
+                typed_edge_memory("wrong-kind", "pref", "semantic", "Mismatched profile"),
                 Value::String("ranked fallback string".into()),
                 serde_json::json!({
                     "memory_id": "m2",
@@ -1232,7 +1229,7 @@ mod tests {
             "memory_entries".into(),
             Value::Array(vec![typed_edge_memory(
                 "pref-1",
-                astra_prompts::memory_proto::NS_PREF,
+                "pref",
                 "profile",
                 "The user prefers terse answers for routine code reviews",
             )]),
@@ -1593,7 +1590,7 @@ mod tests {
             "memory_entries".into(),
             Value::Array(vec![typed_edge_memory(
                 "pref-rustfmt",
-                astra_prompts::memory_proto::NS_PREF,
+                "pref",
                 "profile",
                 "The user expects rustfmt output for all Rust source changes",
             )]),

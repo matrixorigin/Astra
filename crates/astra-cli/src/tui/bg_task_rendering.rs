@@ -974,7 +974,6 @@ pub(crate) fn render_background_task_rows_xml(
         let elapsed_ms = members.iter().map(|row| row.elapsed_ms).max().unwrap_or(0);
         let result_ref = format!("agent_fanout:{group_id}");
         let get_results_call = format!("agent_fanout(action='get_results', group_id='{group_id}')");
-        let task_output_call = format!("task_output(task_id='{group_id}')");
         let instruction = if active > 0 {
             "Treat this fanout as one running work unit. Do not poll child agents or infer completion from individual events; the runtime owns one terminal group update."
         } else {
@@ -1000,7 +999,6 @@ pub(crate) fn render_background_task_rows_xml(
             ("waiting_for_input", waiting_for_input.to_string()),
             ("result_ref", xml_escape_attr(&result_ref)),
             ("get_results_call", xml_escape_attr(&get_results_call)),
-            ("task_output_call", xml_escape_attr(&task_output_call)),
             ("instruction", xml_escape_attr(instruction)),
         ];
         out.push_str("\n<task");

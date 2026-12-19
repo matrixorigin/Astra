@@ -829,29 +829,34 @@ fn unparsed_credential_json(text: &str) -> Option<(usize, Option<&str>)> {
         return candidate;
     }
     static ESCAPED_KEY: OnceLock<Regex> = OnceLock::new();
-    static KEY: OnceLock<Regex> = OnceLock::new();
     static DELIMITER: OnceLock<Regex> = OnceLock::new();
+    // Match complete keys before fragments. An escape in an ordinary field
+    // name need not discard the rest of a source file. Encoded delimiters,
+    // nested quoting, malformed keys and possible credentials stay closed.
     let escaped_key = ESCAPED_KEY
         .get_or_init(|| {
-            Regex::new(r#""(?P<key>(?:\\.|[^"\\\r\n])*?\\.(?:\\.|[^"\\\r\n])*?)"\s*:"#)
-                .expect("JSON key escape regex")
+            Regex::new(concat!(
+                r#"(?P<key>"(?:\\.|[^"\\\r\n])*?\\.(?:\\.|[^"\\\r\n])*?")\s*:"#,
+                r#"|\\u[0-9a-fA-F]{4}(?:[^"\\]|\\[^"])*\\*"\s*:"#,
+            ))
+            .expect("JSON key escape regex")
         })
         .captures_iter(prefix)
         .find_map(|captures| {
-            let whole = captures.get(0)?;
-            if whole.start() > 0 && prefix.as_bytes()[whole.start() - 1] == b'\\' {
+            let Some(key) = captures.name("key") else {
+                return Some(captures.get(0)?.start());
+            };
+            if !prefix[..key.start()].ends_with('\\')
+                && let Ok(name) = serde_json::from_str::<String>(key.as_str())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && !is_high_confidence_secret_key(Some(&name), "01234567890123456789")
+            {
                 return None;
             }
-            let key = captures.name("key")?;
             Some(key.start() + key.as_str().find('\\')?)
         });
-    let key = KEY
-        .get_or_init(|| {
-            Regex::new(r#"\\u[0-9a-fA-F]{4}(?:[^"\\]|\\[^"])*\\*"\s*:"#)
-                .expect("escaped JSON key regex")
-        })
-        .find(prefix)
-        .map(|matched| matched.start());
     // An encoded quote, colon, backslash, or bracket can conceal the
     // boundaries of an embedded key until a surrounding JSON string decodes.
     let delimiter = DELIMITER
@@ -861,7 +866,7 @@ fn unparsed_credential_json(text: &str) -> Option<(usize, Option<&str>)> {
         })
         .find(prefix)
         .map(|matched| matched.start());
-    if let Some(index) = escaped_key.into_iter().chain(key).chain(delimiter).min() {
+    if let Some(index) = escaped_key.into_iter().chain(delimiter).min() {
         Some((index, None))
     } else {
         candidate
@@ -964,6 +969,21 @@ pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool)
         let offset = cursor + offset;
         rendered.push_str(&text[cursor..offset]);
         if let Some(key) = key {
+            // A previous pass may have replaced a scalar with a bare marker.
+            // Only a complete, standalone marker can end this field.
+            let tail = &text[offset..];
+            if tail.starts_with(MARKER_PREFIX)
+                && let Some(end) = tail.find(']')
+            {
+                let (marker, rest) = tail.split_at(end + 1);
+                if (rest.is_empty() || rest.starts_with([',', '}', ']', '\r', '\n']))
+                    && (is_exact_opaque_reference(marker) || is_display_marker(marker))
+                {
+                    rendered.push_str(marker);
+                    cursor = offset + marker.len();
+                    continue;
+                }
+            }
             // Decode one complete field, not the surrounding prose or
             // later text blocks. Its original key supplies the policy context.
             let mut stream =
@@ -1703,6 +1723,18 @@ impl RedactionEnvelopeIndex {
     }
 }
 
+fn is_display_marker(marker: &str) -> bool {
+    marker
+        .strip_prefix(MARKER_PREFIX)
+        .and_then(|value| value.strip_suffix(']'))
+        .is_some_and(|label| {
+            label == "PRIVATE_KEY"
+                || credential_patterns()
+                    .iter()
+                    .any(|pattern| pattern.label == label)
+        })
+}
+
 fn redaction_envelope_index(text: &str) -> RedactionEnvelopeIndex {
     if !text.contains(MARKER_PREFIX) {
         return RedactionEnvelopeIndex(Vec::new());
@@ -1710,18 +1742,11 @@ fn redaction_envelope_index(text: &str) -> RedactionEnvelopeIndex {
     let mut ranges: Vec<_> = marker_regex()
         .find_iter(text)
         .filter(|marker| opaque_reference(marker.as_str()))
-        .chain(display_marker_regex().find_iter(text).filter(|marker| {
-            marker
-                .as_str()
-                .strip_prefix(MARKER_PREFIX)
-                .and_then(|value| value.strip_suffix(']'))
-                .is_some_and(|label| {
-                    label == "PRIVATE_KEY"
-                        || credential_patterns()
-                            .iter()
-                            .any(|pattern| pattern.label == label)
-                })
-        }))
+        .chain(
+            display_marker_regex()
+                .find_iter(text)
+                .filter(|marker| is_display_marker(marker.as_str())),
+        )
         .map(|marker| (marker.start(), marker.end()))
         .collect();
     ranges.sort_unstable_by_key(|&(start, _)| start);
@@ -3337,6 +3362,29 @@ mod tests {
         assert!(full.contains("123"));
         assert!(redact_unparsed_credential_json(&mut fragment, true) > 0);
         assert!(!fragment.contains("123"));
+    }
+
+    #[test]
+    fn unparsed_fields_preserve_safe_source_and_keep_ambiguous_values_closed() {
+        let mut source = r#"prefix {"t\u0079pe":"", "password": [REDACTED:SECRET_ASSIGNMENT]}
+next line {"api_key": 473829} after"#
+            .to_string();
+        assert_eq!(redact_unparsed_credential_json(&mut source, false), 1);
+        assert!(source.contains("next line"));
+        assert!(source.ends_with(" after"));
+        assert!(!source.contains("473829"));
+        for fragment in [
+            r#"{"pass\u0077ord":"fake-secret"#,
+            r#"{"password":[REDACTED:SECRET_ASSIGNMENT]fake-secret"#,
+            r#"{"password":[REDACTED:UNKNOWN],fake-secret"#,
+            r#"{"password":[REDACTED:LABEL,fake-secret"#,
+            r#"{"t\u0079pe":"", "\u0070assword":"fake-secret"}"#,
+            r#"{"t\u0079pe":"", \"\u0070assword\":\"fake-secret\"}"#,
+        ] {
+            let mut text = fragment.to_owned();
+            assert!(redact_unparsed_credential_json(&mut text, false) > 0);
+            assert!(!text.contains("fake-secret"), "{text}");
+        }
     }
 
     #[test]

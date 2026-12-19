@@ -983,7 +983,18 @@ fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
     state.stall.cache_waste_advisory_emitted = false;
     state.stall.active_policy_feedback = Default::default();
     state.stall.runtime_policy_evaluation = Default::default();
-    state.hooks.completion_settlement = Default::default();
+    // The terminal checkpoint is written after this reset. Preserve unread
+    // evidence for same-run recovery, not stale success templates or tool limits.
+    // New semantic guidance clears the entire settlement at input admission.
+    let settlement = &mut state.hooks.completion_settlement;
+    let unread = settlement.foreground_fanout_pagination.take();
+    *settlement = Default::default();
+    if state.interruption.as_ref().is_some_and(|record| {
+        record.kind.is_resumable()
+            && record.kind != astra_turn_core::interruption::InterruptionKind::UserCancelled
+    }) {
+        settlement.foreground_fanout_pagination = unread;
+    }
     // Hard tool restrictions are owned by capability/permission boundaries.
     // Behavioral advisories no longer add entries here, so finalization must
     // not broaden the surface by clearing the set.

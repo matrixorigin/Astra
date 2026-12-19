@@ -72,7 +72,7 @@ pub fn memory_action_from_args(args: &Value) -> Result<MemoryAction, String> {
 pub fn correction_target(args: &Value) -> Result<&str, &'static str> {
     let id = args["memory_id"]
         .as_str()
-        .ok_or("Update requires the exact memory_id returned by recall.")?;
+        .ok_or("Update requires the current memory_id. Recall the note if its ID is missing.")?;
     validate_correction_request(args, Some(id))?;
     Ok(id)
 }
@@ -102,9 +102,7 @@ pub fn validate_correction_request(args: &Value, target: Option<&str>) -> Result
         }
     };
     if mixed || !valid {
-        return Err(
-            "Use one exact memory_id for update. Recall first, then omit query, selection and scope.",
-        );
+        return Err("Use one current memory_id for update. Omit query, selection and scope.");
     }
     Ok(())
 }

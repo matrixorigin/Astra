@@ -77,8 +77,9 @@ parent retains the runtime's existing text-only final-convergence window after
 the child settles. A terminal child result is available evidence, not authority
 for an immediate text-only boundary. The parent may continue permitted
 verification while its ordinary work budget remains; existing deadline and
-Work settlement owners decide when final convergence is required. Exact unread
-fanout pages retain their existing admission barrier until consumed. Optional
+Work settlement owners decide when final convergence is required. Unread
+foreground results block completion and a replacement fanout. The parent can
+still perform independent work and inspect other groups. Optional
 parent verification is not reserved by shortening every child's deadline. The
 child receives the earlier absolute deadline and must retain one ordinary
 provider-action window plus its own final-convergence window. Fanout siblings
@@ -254,6 +255,17 @@ An explicit slot read may report all slots delivered only when it covers every
 successful slot and returns the complete byte window. A suffix, truncated page,
 or slot subset cannot make that claim. This does not change historical observation
 mode, parent ownership, or pagination accounting.
+
+Only a terminal foreground result page establishes pending reads. A concurrent
+launch receipt never does, even when every child finishes before it returns.
+Live and session-journal pages echo the requested slot and offset. Journal
+history confirms a terminal group only when every slot has a terminal record.
+Each nonzero offset in the execution checkpoint identifies the child run and
+its complete governed result. If that identity changes or cannot be verified,
+the parent receives a request to reread just that slot from byte zero. Other
+slots keep their progress. Only pages delivered intact to the model advance
+the checkpoint.
+
 When a later durable child state corrects a terminal result, it refines the same
 parent-owned group receipt (live or evicted) and invalidates the rendered result;
 ordinary executor callbacks cannot overturn that durable terminal truth. Auto-ID

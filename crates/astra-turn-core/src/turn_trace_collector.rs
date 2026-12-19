@@ -606,8 +606,6 @@ mod tests {
             base_persona_tokens: 8000,
             environment_tokens: 300,
             user_preferences_tokens: 100,
-            context_signals: Default::default(),
-            guidance_signals: Default::default(),
             skills_injected: vec![SkillInjection {
                 skill_name: "review".into(),
                 skill_version: Some("1.0".into()),
@@ -615,8 +613,8 @@ mod tests {
                 selection_reason: "user_invoked".into(),
             }],
             memory_admission_recorded: true,
-            memory_opening_issue: None,
             repository_memories: vec![MemoryInjection {
+                is_topic: false,
                 memory_id: "m-42".into(),
                 memory_type: "hybrid".into(),
                 tokens: 200,
@@ -624,6 +622,7 @@ mod tests {
                 content_preview: "prefers concise code".into(),
             }],
             total_tokens: 9100,
+            ..Default::default()
         };
         collector.record_system_prompt(breakdown);
         let trace = collector.finalize();

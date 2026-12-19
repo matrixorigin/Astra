@@ -429,8 +429,10 @@ dependencies = [
  "astra-turn-types",
  "async-trait",
  "chrono",
+ "lru",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -909,7 +911,6 @@ name = "astra-turn-types"
 version = "0.2.19"
 dependencies = [
  "astra-core",
- "astra-prompts",
  "regex",
  "serde",
  "serde_json",

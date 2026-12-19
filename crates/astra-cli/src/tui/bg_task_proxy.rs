@@ -951,10 +951,19 @@ mod tests {
             temp.path().join("tasks"),
         );
         let (writer, runtime, mut errors) = super::super::file_writer::spawn();
+        let control = super::super::permission_control::ActivePermissionControl::new(
+            astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap(),
+            crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
+            tokio::sync::watch::channel(None).1,
+            tokio::sync::watch::channel(None).1,
+            crate::cli::permission_manager::PermissionManager::new(false)
+                .permission_control_signal(),
+        );
+        control.bind_session(" ");
         let mut cache = Vec::new();
         super::persist_background_task_projections_if_changed(
             &mut registry,
-            None,
+            control.bound_session_id().as_deref(),
             None,
             &mut cache,
             Some(&writer),
@@ -985,7 +994,7 @@ mod tests {
         for _ in 0..2 {
             super::persist_background_task_projections_if_changed(
                 &mut registry,
-                None,
+                control.bound_session_id().as_deref(),
                 None,
                 &mut cache,
                 Some(&writer),
@@ -1008,9 +1017,11 @@ mod tests {
         );
         assert!(first.path.as_os_str().is_empty());
         assert!(first.user_message().contains("no session is bound yet"));
+        control.bind_session("bound-unknown-task");
+        control.bind_session("unrelated-session");
         super::persist_background_task_projections_if_changed(
             &mut registry,
-            Some("bound-unknown-task"),
+            control.bound_session_id().as_deref(),
             None,
             &mut cache,
             Some(&writer),

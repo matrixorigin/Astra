@@ -1979,6 +1979,7 @@ pub(crate) fn test_runtime_feedback(
             run_id: "run-1".into(),
             agent_id: "agent-1".into(),
             model_id: "deepseek-v4-flash".into(),
+            offering_id: None,
             topology: astra_services::ModelRequestTopology::ServerOnly,
             request: None,
         },

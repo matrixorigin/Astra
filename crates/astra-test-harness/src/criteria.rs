@@ -7150,27 +7150,50 @@ mod tests {
                 }),
             )
         };
-        let save = |run, turn, content: &str| {
+        let save_in = |run, turn, content: &str, project: &str| {
             call(
                 run,
                 turn,
-                json!({"action":"remember","memory_type":"semantic","content":content}),
+                json!({"action":"remember","memory_type":"semantic","project":project,"content":content}),
                 json!({"status":"completed","memory_id":"note"}),
             )
         };
-        let read = |turn, id: &str, content: &str| {
+        let read_from = |turn, id: &str, content: &str, subject: &str| {
             call(
                 "check",
                 turn,
                 json!({"action":"expand","memory_id":id}),
-                json!({"memory_id":id,"content":content}),
+                json!({"memory_id":id,"subject_id":subject,"content":content}),
             )
         };
-        let fact = "[Ops-R7] reviews [REL-27]";
+        let save = |run, turn, content: &str| save_in(run, turn, content, "Alder-19");
+        let read = |turn, id: &str, content: &str| read_from(turn, id, content, "project:Alder-19");
+        let fact = "Alder-19: [Ops-R7] reviews [REL-27]";
         let organized = save("organize", 2, fact);
-        let verified = read(4, "note", "[REL-27] / [Ops-R7]");
+        let verified = read(4, "note", "Alder-19: [REL-27] / [Ops-R7]");
         for (events, expected) in [
             (vec![organized.clone(), verified.clone()], true),
+            (
+                vec![
+                    save_in("organize", 2, fact, "checkout"),
+                    read_from(4, "note", fact, "project:checkout"),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    organized.clone(),
+                    read_from(4, "note", fact, "project:Alder-20"),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    organized.clone(),
+                    read(4, "note", "[Ops-R7] reviews [REL-27]"),
+                ],
+                false,
+            ),
             (vec![save("initial", 1, fact), verified.clone()], false),
             (vec![save("repeat", 3, fact), verified.clone()], false),
             (
@@ -7182,11 +7205,17 @@ mod tests {
                 false,
             ),
             (
-                vec![organized.clone(), read(4, "note", "[Ops-R7] [REL-270]")],
+                vec![
+                    organized.clone(),
+                    read(4, "note", "Alder-19: [Ops-R7] [REL-270]"),
+                ],
                 false,
             ),
             (vec![organized.clone(), read(4, "other", fact)], false),
-            (vec![organized.clone(), read(4, "note", "[REL-27]")], false),
+            (
+                vec![organized.clone(), read(4, "note", "Alder-19: [REL-27]")],
+                false,
+            ),
             (vec![organized.clone(), read(3, "note", fact)], false),
             (vec![verified], false),
             (vec![organized], false),

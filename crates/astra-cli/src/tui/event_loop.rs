@@ -12834,8 +12834,6 @@ pub(crate) async fn run_tui_session(
                                         ) = Some(preinstalled_run_control.clone());
                                         let foreground_wait_control_for_ctrl_b =
                                             state.foreground_wait_control.clone();
-                                        let background_registry_turn_session_id =
-                                            state.session_id.clone();
                                         let background_registry_turn_model = state.model.as_deref().map(str::to_string);
                                         let bg_task_list_cache_for_turn =
                                             state.bg_task_list_cache.clone();
@@ -13268,7 +13266,7 @@ pub(crate) async fn run_tui_session(
                                                                 &receipt.intent_id, receipt.event_index,
                                                             );
                                                             if turn_projection_drained {
-                                                                let session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                let session = permission_control.bound_session_id();
                                                                 if let Some(session) = session {
                                                                     let _ = spawn_primary_guidance_reconciliation(
                                                                         api.clone().without_bearer_provider(), turn_model_owner.clone(),
@@ -13672,7 +13670,7 @@ pub(crate) async fn run_tui_session(
                                                                         }
                                                                         let (command, args) = slash_dispatch::resolved_slash(&queued_text);
                                                                         if !command.is_empty() {
-                                                                            let bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                            let bound_session = permission_control.bound_session_id();
                                                                             let session_id = bound_session.as_deref().or(turn_session_id.as_deref());
                                                                             let result = slash_dispatch::dispatch_panel(command, args, &mut slash_dispatch::PanelContext {
                                                                                 api: turn_api, profile, session_id, attachment_epoch: live_session_attachment_epoch, owner: &turn_model_owner,
@@ -14276,7 +14274,7 @@ pub(crate) async fn run_tui_session(
                                                     }
                                                     if let TuiAppEvent::SessionBound(session_id) = &ae {
                                                         permission_control.bind_session(session_id);
-                                                        let bound = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session);
+                                                        let bound = permission_control.bound_session_id();
                                                         let Some(epoch) = live_turn_attachment_epoch(
                                                             turn_session_id.as_deref(), turn_session_attachment_epoch,
                                                             bound.as_deref(), session_id,
@@ -14284,6 +14282,20 @@ pub(crate) async fn run_tui_session(
                                                             tracing::warn!("ignored conflicting session binding on active turn");
                                                             continue;
                                                         };
+                                                        if live_session_attachment_epoch != epoch {
+                                                            // A shell may have already finished before its
+                                                            // first session identity reached the foreground.
+                                                            background_registry.rebind_output_dir_for_new_tasks(
+                                                                background_task_output_dir(bound.as_deref()),
+                                                            );
+                                                            persist_background_task_projections_if_changed(
+                                                                &mut background_registry,
+                                                                bound.as_deref(),
+                                                                background_registry_turn_model.as_deref(),
+                                                                &mut background_task_projection_cache,
+                                                                Some(&file_writer),
+                                                            ).await;
+                                                        }
                                                         live_session_attachment_epoch = epoch;
                                                     }
                                                     if let TuiAppEvent::RunBound(run_id) = &ae
@@ -14327,7 +14339,7 @@ pub(crate) async fn run_tui_session(
                                                         // finalized by the immediately following
                                                         // TurnComplete/TurnError reducer.
                                                         turn_projection_drained = true;
-                                                        let session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                        let session = permission_control.bound_session_id();
                                                         let run_id = active_remote_run_rx.borrow().clone();
                                                         let auth = preinstalled_run_control.admitted_auth().borrow().clone();
                                                         if let (Some(session), Some(run_id), Some(auth)) = (session, run_id, auth) {
@@ -14674,7 +14686,7 @@ pub(crate) async fn run_tui_session(
                                                                 background_registry.owner_scope(),
                                                                 &local_agent_snapshot,
                                                                 &restored_local_agent_task_projections,
-                                                                background_registry_turn_session_id.as_deref(),
+                                                                permission_control.bound_session_id().as_deref(),
                                                                 background_registry_turn_model.as_deref(),
                                                                 &mut background_local_agent_projection_cache,
                                                                 Some(&file_writer),
@@ -14729,7 +14741,7 @@ pub(crate) async fn run_tui_session(
                                                     if background_commands_mutated || !bg_events.is_empty() {
                                                         persist_background_task_projections_if_changed(
                                                             &mut background_registry,
-                                                            background_registry_turn_session_id.as_deref(),
+                                                            permission_control.bound_session_id().as_deref(),
                                                             background_registry_turn_model.as_deref(),
                                                             &mut background_task_projection_cache,
                                                             Some(&file_writer),
@@ -14855,7 +14867,7 @@ pub(crate) async fn run_tui_session(
                                     };
 
                                     drop(active_remote_run_id);
-                                    let first_bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                    let first_bound_session = permission_control.bound_session_id();
                                     let presented_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
                                     let same_turn_scope = turn_model_owner == presented_owner && turn_model_owner.is_current() && model_selection_attachment_matches(
                                         turn_model_session.as_deref(), turn_model_epoch,
@@ -15162,6 +15174,17 @@ pub(crate) async fn run_tui_session(
                                                 .and(state.total_session_cost),
                                         };
                                         finish_turn_projection(&mut chat_widget, ctx, &turn_result);
+                                        if turn_succeeded && same_turn_scope
+                                            && let Some(summary) = slash_dispatch::new_organization_summary(
+                                                &state,
+                                                bottom_pane.footer.recovered_request_context,
+                                                pre_cached_context_trace_turn_id.as_deref(),
+                                            )
+                                        {
+                                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                                format!("{summary} · /memory context"),
+                                            ));
+                                        }
                                     }
                                     // Flush everything new from the widget
                                     // (assistant cell + tool cells +
