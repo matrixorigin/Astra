@@ -546,7 +546,13 @@ fn registration_error(operation: &'static str, error: &RegistrationFailure) -> S
         RegistrationFailure::Request(ThinClientError::Api { status, .. }) => (
             "server",
             Some(status.as_u16()),
-            "Retry /login or restart Astra before chatting; check the server registration service if the error persists.",
+            match status.as_u16() {
+                403 => "Check your account's workspace access before retrying /login.",
+                429 => "Wait for the server's rate limit to clear, then retry /login.",
+                _ => {
+                    "Retry /login or restart Astra. If the issue persists, check the server registration service."
+                }
+            },
         ),
         RegistrationFailure::Request(ThinClientError::Http(_)) => (
             "transport",
@@ -556,11 +562,14 @@ fn registration_error(operation: &'static str, error: &RegistrationFailure) -> S
         _ => (
             "response_or_credentials",
             None,
-            "Retry /login or restart Astra before chatting; check the server registration service if the error persists.",
+            "Retry /login or restart Astra. If the issue persists, check the server registration service.",
         ),
     };
     tracing::warn!(target: "astra.edge.registration", operation, failure_kind = kind, http_status = status, "Edge registration failed");
-    format!("Astra local execution registration failed ({kind}). {recovery}")
+    let status = status
+        .map(|code| format!(" (HTTP {code})"))
+        .unwrap_or_default();
+    format!("Astra's local execution registration failed{status}. {recovery}")
 }
 
 pub(crate) async fn stop_heartbeat(heartbeat: &mut Option<tokio::task::JoinHandle<()>>) {
@@ -945,6 +954,7 @@ mod tests {
             } else {
                 let warning = result.unwrap_err();
                 assert!(warning.contains("/login"));
+                assert!(warning.contains(&format!("HTTP {first}")));
                 assert!(!warning.contains("private-upstream-body"));
             }
         }
