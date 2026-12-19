@@ -1177,12 +1177,15 @@ fn format_background_task_output(
         );
     }
     if live_shell {
-        result["note"] = json!(
-            "Live snapshot may omit earlier or sensitive output. Use block=true to wait for completion."
-        );
-        if let Some(revision) = snapshot.output_revision {
+        let wait = "Live snapshot may omit earlier or sensitive output. For completion use block=true without wake_on_output.";
+        result["note"] = if let Some(revision) = snapshot.output_revision {
             result["output_revision"] = json!(revision);
-        }
+            json!(format!(
+                "{wait} For new output use block=true, wake_on_output=true, after_output_revision={revision}."
+            ))
+        } else {
+            json!(wait)
+        };
     } else if snapshot.output_complete == Some(false)
         && kind == "shell"
         && read_mode == BgTaskOutputReadMode::Current

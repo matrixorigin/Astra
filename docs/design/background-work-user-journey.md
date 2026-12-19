@@ -92,6 +92,11 @@ Once delivery is acknowledged, the TUI still displays the event but does not
 send its preview again, even if it was queued before the acknowledgement.
 A missing handle or a wait timeout is not a delivery acknowledgement.
 
+On the first turn, shell and local agent history follow the session identity
+accepted by the active turn. Binding flushes any pending shell history without
+waiting for the assistant to finish. A genuinely unbound, unsettled shell
+still triggers a warning. A later conflicting identity cannot redirect writes.
+
 `task_output` returns a structured observation with separate task status,
 terminal flag, output and available execution facts. An observation can
 succeed even when the task fails. Structured shell output omits the task title,

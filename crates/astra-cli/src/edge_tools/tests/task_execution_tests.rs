@@ -1479,9 +1479,13 @@ async fn interactive_wait_can_follow_new_activity_without_replaying_old_prompt()
     let (first, first_code) = observe_challenge(&executor, &id, "FIRST> ", None).await;
     let mut revision = first.tool_result_fields.as_ref().unwrap()["background_task_observation"]
         ["output_revision"].as_u64().unwrap();
+    let snapshot: Value = serde_json::from_str(&first.output).unwrap();
+    assert_eq!(snapshot["output_revision"], revision);
     assert!(
-        serde_json::from_str::<Value>(&first.output).unwrap()["output_revision"] == revision,
-        "{first:?}"
+        snapshot["note"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("after_output_revision={revision}"))
     );
 
     // The snapshot can include bytes that raced with its sampled revision.

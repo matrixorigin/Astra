@@ -636,6 +636,11 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                     ));
                 }
             }
+            if !pending.is_empty()
+                && let Some(release) = &state.held_response_release
+            {
+                release.notified().await;
+            }
             let body = match state.scenario {
                 MockScenario::ToolThenComplete => body_tool_then_complete(
                     request
@@ -1824,8 +1829,12 @@ impl MockLlmServer {
             MockScenario::AgentThenComplete
                 | MockScenario::FanoutThenComplete
                 | MockScenario::FanoutPartialThenComplete
+                | MockScenario::BackgroundThenQuestion
         ) {
-            return Err("held orchestration requires an agent or fanout scenario".to_string());
+            return Err(
+                "held orchestration requires an agent, fanout or background task scenario"
+                    .to_string(),
+            );
         }
         Self::start_inner(scenario, true, hold_binding, routes).await
     }

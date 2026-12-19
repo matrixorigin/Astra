@@ -562,6 +562,39 @@ fn seed_trusted_workspace(home: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_turn_persists_background_completion_before_the_assistant_finishes() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_orchestration(MockScenario::BackgroundThenQuestion)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Start the task and ask me what to do next.");
+    astra.wait_for("Approval · Bash", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for_screen("detached shell callback", UI_TRANSITION_TIMEOUT, |_| {
+        !mock.tool_results().is_empty()
+    });
+    std::fs::write(home.path().join("release-background"), "go").unwrap();
+    // No turn-end flush is possible until we release the mock response.
+    astra.wait_for_screen("terminal shell history in the first session", UI_TRANSITION_TIMEOUT, |_| {
+        std::fs::read_dir(home.path().join(".astra/sessions/v1/users")).unwrap()
+            .flatten()
+            .filter_map(|owner| {
+                let path = owner.path().join("sessions/mock-session/workspace.yaml");
+                serde_yaml_ng::from_slice::<astra_services::session_workspace::WorkspaceMetadata>(
+                    &std::fs::read(path).ok()?).ok()
+            })
+            .any(|workspace| workspace.background_shell_tasks.iter().any(|task| task.status == "completed"))
+    });
+    mock.release_held_response();
+    astra.wait_for("Which option should I choose?", UI_TRANSITION_TIMEOUT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_turn_does_not_restart_when_background_shell_finishes() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
