@@ -8,6 +8,24 @@ fn append_group(session: &str, parent: &str, group: &str, output: &str) {
 }
 
 fn append_slots(session: &str, parent: &str, group: &str, output: &str, finish_both: bool) {
+    append_with_transcript(
+        session,
+        parent,
+        group,
+        output,
+        finish_both,
+        "transcript evidence",
+    );
+}
+
+fn append_with_transcript(
+    session: &str,
+    parent: &str,
+    group: &str,
+    output: &str,
+    finish_both: bool,
+    transcript: &str,
+) {
     let writer = JournalWriter::new(session).unwrap();
     for index in [1, 0] {
         let agent = format!("agent-{parent}-{index}");
@@ -34,7 +52,7 @@ fn append_slots(session: &str, parent: &str, group: &str, output: &str, finish_b
                     &run,
                     &agent,
                     1,
-                    &json!({"role":"assistant","content":"transcript evidence"}),
+                    &json!({"role":"assistant","content":transcript}),
                 )
                 .unwrap(),
             )
@@ -61,6 +79,27 @@ fn append_slots(session: &str, parent: &str, group: &str, output: &str, finish_b
         }
         writer.append(&terminal).unwrap();
     }
+}
+
+#[tokio::test]
+async fn journal_fanout_terminal_markers_are_not_delivered_results() {
+    let dir = crate::tests::test_temp_dir();
+    let _guard = JournalDirGuard::new(dir.path());
+    let session = "private-fanout";
+    let marker = astra_services::session_journal::journal_content_marker("private");
+    append_with_transcript(session, "parent", "review", &marker, true, &marker);
+    let executor = ToolExecutor::new(dir.path()).with_active_session_id(session);
+    executor.set_current_tool_surface(&crate::edge_tools::local_tool_schemas(), Default::default());
+    let output = executor
+        .execute(
+            "agent_fanout",
+            &json!({"action":"get_results","group_id":"review","slot_index":0}),
+        )
+        .await;
+    let group: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(group["status"], "completed_with_issues", "{output}");
+    assert_eq!(group["incomplete_results"], 2);
+    assert!(astra_turn_core::orchestration::agent_result_wire::agent_fanout_result_has_recoverable_issue(&group));
 }
 
 #[tokio::test]

@@ -320,6 +320,15 @@ fn sanitize_json_value_for_llm(value: &mut Value) -> usize {
     }
 }
 
+/// Stop at the first surviving character when only availability is needed.
+/// Credential redaction replaces text with markers and never erases a line.
+pub fn first_visible_tool_output_char(output: &str) -> Option<char> {
+    output.lines().find_map(|line| {
+        let ch = line.trim_start().chars().next()?;
+        (!tool_output_line_matches_prompt_injection(line)).then_some(ch)
+    })
+}
+
 fn sanitize_tool_output_plaintext(output: &str) -> (String, usize) {
     let mut kept = String::with_capacity(output.len());
     let mut stripped_lines = 0usize;

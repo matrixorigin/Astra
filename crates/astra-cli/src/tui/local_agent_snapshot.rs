@@ -472,7 +472,7 @@ mod tests {
         };
         assert!(uncollected.notification_still_requires_reconciliation(&notification));
 
-        assert!(group.mark_result_collected("reviewer@run-review"));
+        assert!(group.mark_result_collected("reviewer@run-review", "run-review"));
         let collected = LocalAgentSnapshot {
             available: true,
             fanout_groups: vec![group],

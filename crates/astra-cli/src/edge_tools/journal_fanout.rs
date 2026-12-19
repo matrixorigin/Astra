@@ -295,18 +295,10 @@ impl Index {
         if observed == 0 {
             return Ok(None);
         }
-        let status = if observed < target_count {
-            WorkUnitStatus::Unavailable
-        } else if recovered.iter().all(|slot| slot["status"] == "completed") {
-            WorkUnitStatus::Completed
-        } else {
-            WorkUnitStatus::CompletedWithIssues
-        };
         let mut output = json!({
             "type": "agent_fanout_group",
             "group_id": group_id,
             "title": group_id,
-            "status": status.as_str(),
             "target_count": target_count,
             "recovered_slots": recovered,
             "recovery": {
@@ -321,6 +313,31 @@ impl Index {
         // Govern the complete historical group before any result or task-output
         // window. Both routes share the same safety owner as live fanout.
         let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut output);
+        // Count governed bodies before paging. A terminal event can outlive
+        // its text (for example when journal privacy is enabled).
+        let delivered = output["recovered_slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|slot| {
+                slot["status"] == "completed"
+                    && !astra_turn_core::orchestration::types::agent_completion_is_interrupted(
+                        slot["terminal_reason"].as_str(),
+                    )
+                    && slot["result"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+            .count();
+        let status = if observed < target_count {
+            WorkUnitStatus::Unavailable
+        } else if delivered == target_count {
+            WorkUnitStatus::Completed
+        } else {
+            WorkUnitStatus::CompletedWithIssues
+        };
+        output["status"] = json!(status.as_str());
+        output["incomplete_results"] = json!(target_count - delivered);
         Ok(Some(Group {
             positions,
             id: group_id.to_owned(),

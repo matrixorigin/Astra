@@ -5391,17 +5391,6 @@ impl DynamicAgentSpawner {
     /// Result observation is session-scoped; admission and cancellation stay
     /// bound to the exact parent run. Retain the owner through an async read so
     /// an evicted terminal receipt and its cache cannot disappear mid-render.
-    pub async fn fanout_group_for_session_result(
-        &self,
-        current_parent: &Arc<FanoutParentAdmission>,
-        group_id: &str,
-    ) -> Option<(Arc<FanoutParentAdmission>, AgentFanoutGroupProjection)> {
-        self.resolve_session_fanout_result(current_parent, group_id)
-            .await
-            .ok()
-            .flatten()
-    }
-
     /// Only a genuine miss authorizes another source of historical results.
     /// Ambiguous IDs and invalid ownership must fail closed, not look absent.
     pub async fn resolve_session_fanout_result(
@@ -6548,24 +6537,27 @@ impl DynamicAgentSpawner {
         }
     }
 
-    async fn mark_fanout_result_collected(&self, state: &SpawnedAgentState) {
-        let Some(identity) = state.fanout_slot.as_ref() else {
+    async fn mark_fanout_result_collected(
+        &self,
+        parent_run_id: &str,
+        agent_id: &str,
+        child_run_id: &str,
+    ) {
+        // The parent's group and slot identities outlive the bounded agent archive.
+        let parent = self.fanout_parent(parent_run_id);
+        let mut groups = self.fanout_groups.write().await;
+        let mut parent = astra_core::sync_poison::recover_mutex_lock(&parent.state);
+        let Some(group) = parent
+            .group_id
+            .as_ref()
+            .and_then(|id| groups.get_mut(id))
+            .filter(|group| group.parent_run_id.as_deref() == Some(parent_run_id))
+            .or(parent.retired_group.as_mut())
+        else {
             return;
         };
-        let mut groups = self.fanout_groups.write().await;
-        let parent = self.fanout_parent(&state.parent_run_id);
-        let mut parent = astra_core::sync_poison::recover_mutex_lock(&parent.state);
-        if let Some(group) = groups
-            .get_mut(&identity.group_id)
-            .filter(|group| group.parent_run_id.as_deref() == Some(&state.parent_run_id))
-            .or_else(|| {
-                parent
-                    .retired_group
-                    .as_mut()
-                    .filter(|group| group.group_id == identity.group_id)
-            })
-        {
-            group.mark_result_collected(&state.agent_id);
+        let revision = group.revision;
+        if group.mark_result_collected(agent_id, child_run_id) && group.revision != revision {
             group.touch();
             self.publish_fanout_group(group);
         }
@@ -10152,15 +10144,20 @@ impl DynamicAgentSpawner {
         {
             return;
         }
-        if let Some(state) = state.as_ref() {
-            self.mark_fanout_result_collected(state).await;
-        }
         let child_run_id = accepted_child
             .map(|child| child.run_id.as_str())
             .or_else(|| state.as_ref().map(|state| state.run_id.as_str()));
         let Some(child_run_id) = child_run_id else {
             return;
         };
+        if accepted_child.is_some()
+            || state
+                .as_ref()
+                .is_some_and(|state| state.fanout_slot.is_some())
+        {
+            self.mark_fanout_result_collected(parent_run_id, agent_id, child_run_id)
+                .await;
+        }
         let Some(trace) = state
             .as_ref()
             .and_then(|state| state.trace_context.as_ref())
@@ -14549,8 +14546,9 @@ pub(crate) mod tests {
         );
         for (parent, expected) in [(&old_parent, "old-parent"), (&new_parent, "new-parent")] {
             let (_, group) = spawner
-                .fanout_group_for_session_result(parent, "review")
+                .resolve_session_fanout_result(parent, "review")
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(group.parent_run_id.as_deref(), Some(expected));
         }
@@ -21846,6 +21844,7 @@ pub(crate) mod tests {
         let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(page["results"][0]["result"]["result"], "ok", "{raw}");
         assert_eq!(page["provenance"]["normal_results_available"], 2, "{raw}");
+        assert_eq!(page["fanout"]["collected"], 1, "{raw}");
     }
 
     #[tokio::test]
@@ -21920,7 +21919,7 @@ pub(crate) mod tests {
             observer.run_id = "later-parent-run".into();
             observer.fanout_admission = spawner.fanout_parent(&observer.run_id);
             let observed = handle_agent_fanout_tool(
-                &json!({"action": "get_results", "group_id": "historical-read", "slot_index": 0}),
+                &json!({"action": "get_results", "group_id": "historical-read"}),
                 Some(&observer),
             )
             .await;
@@ -21986,10 +21985,16 @@ pub(crate) mod tests {
             // Recovery may change display IDs; the same parent run still owns
             // the result, including an actually delivered failed child result.
             owner.agent_id = "recovered-parent-display".into();
-            let collected =
-                handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&owner)).await;
+            let collected = handle_agent_fanout_tool(
+                &json!({"action": "get_results", "group_id": "historical-read"}),
+                Some(&owner),
+            )
+            .await;
             let collected: serde_json::Value = serde_json::from_str(&collected).unwrap();
-            assert_eq!(collected["status"], expected_status, "{collected}");
+            assert_eq!(
+                collected["results"][0]["result"]["status"], expected_status,
+                "{collected}"
+            );
             let after_collection = spawner
                 .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
                 .await

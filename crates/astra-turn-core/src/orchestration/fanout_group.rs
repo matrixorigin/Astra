@@ -552,7 +552,7 @@ impl AgentFanoutGroupProjection {
         self.revision = self.revision.saturating_add(1);
     }
 
-    pub fn mark_result_collected(&mut self, agent_id: &str) -> bool {
+    pub fn mark_result_collected(&mut self, agent_id: &str, run_id: &str) -> bool {
         let Some(slot_index) = self.agent_slot_index.get(agent_id).copied() else {
             return false;
         };
@@ -560,7 +560,7 @@ impl AgentFanoutGroupProjection {
             self.agent_slot_index.remove(agent_id);
             return false;
         };
-        if !slot.status.is_terminal() {
+        if slot.run_id.as_deref() != Some(run_id) || !slot.status.is_terminal() {
             return false;
         }
         if !slot.result_collected {
@@ -936,15 +936,17 @@ mod tests {
             .set_slot_request(0, None, "reviewer", "Review auth")
             .unwrap();
         assert_eq!(group.revision, 2);
-        group.record_spawn_accepted(0, "reviewer@run-1").unwrap();
+        group
+            .record_spawn_accepted_with_run(0, "reviewer@run-1", Some("run-1".into()))
+            .unwrap();
         assert_eq!(group.revision, 3);
         group
             .record_terminal_by_agent("reviewer@run-1", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
         assert_eq!(group.revision, 4);
-        assert!(group.mark_result_collected("reviewer@run-1"));
+        assert!(group.mark_result_collected("reviewer@run-1", "run-1"));
         assert_eq!(group.revision, 5);
-        assert!(group.mark_result_collected("reviewer@run-1"));
+        assert!(group.mark_result_collected("reviewer@run-1", "run-1"));
         assert_eq!(
             group.revision, 5,
             "idempotent collection cannot manufacture progress"
@@ -1339,14 +1341,18 @@ mod tests {
     #[test]
     fn result_collection_is_tracked_separately_from_terminal_status() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
+        group
+            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
+            .unwrap();
         group.record_spawn_accepted(1, "api@bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
 
-        assert!(group.mark_result_collected("auth@aaa"));
-        assert!(!group.mark_result_collected("missing@id"));
+        assert!(!group.mark_result_collected("auth@aaa", "other"));
+        assert_eq!(group.summary().collected, 0);
+        assert!(group.mark_result_collected("auth@aaa", "aaa"));
+        assert!(!group.mark_result_collected("missing@id", "id"));
         let summary = group.summary();
         assert_eq!(summary.completed, 1);
         assert_eq!(summary.collected, 1);
@@ -1357,10 +1363,12 @@ mod tests {
     #[test]
     fn running_slots_cannot_be_marked_result_collected() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
+        group
+            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
+            .unwrap();
 
         assert!(
-            !group.mark_result_collected("auth@aaa"),
+            !group.mark_result_collected("auth@aaa", "aaa"),
             "result collection must only apply after a slot is terminal"
         );
         let summary = group.summary();
@@ -1372,7 +1380,9 @@ mod tests {
     #[test]
     fn uncollected_terminal_slots_are_first_class_summary_state() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
+        group
+            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
+            .unwrap();
         group.record_spawn_accepted(1, "api@bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
@@ -1390,7 +1400,7 @@ mod tests {
             "2-agent fanout finished: 1 completed, 1 failed, 2 uncollected."
         );
 
-        group.mark_result_collected("auth@aaa");
+        group.mark_result_collected("auth@aaa", "aaa");
         let summary = group.summary();
         assert_eq!(summary.collected, 1);
         assert_eq!(summary.uncollected, 1);
@@ -1424,7 +1434,7 @@ mod tests {
         group
             .record_terminal_by_agent("child", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
-        assert!(group.mark_result_collected("child"));
+        assert!(group.mark_result_collected("child", "run"));
         let revision = group.revision;
 
         group
@@ -1477,7 +1487,9 @@ mod tests {
     #[test]
     fn repeated_terminal_or_collection_updates_do_not_double_count_summary() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
+        group
+            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
+            .unwrap();
         group.record_spawn_accepted(1, "api@bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
@@ -1492,8 +1504,8 @@ mod tests {
                 .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Failed, None)
                 .is_err()
         );
-        assert!(group.mark_result_collected("auth@aaa"));
-        assert!(group.mark_result_collected("auth@aaa"));
+        assert!(group.mark_result_collected("auth@aaa", "aaa"));
+        assert!(group.mark_result_collected("auth@aaa", "aaa"));
 
         let summary = group.summary();
         assert_eq!(summary.accepted, 2);
