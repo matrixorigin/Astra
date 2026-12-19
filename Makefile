@@ -1220,7 +1220,7 @@ test-workspace: sweep test-mcp-fixture
 # Each lane fails independently on an empty selection. Keep provider hooks
 # local to the runtime suite; all fixtures run offline.
 .PHONY: test-agent-continuity
-test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(compact_requires_the_same_root_receipt_) | test(manual_compaction_captures_) | test(edge_profile_advisory_delivery_) | test(core_prompt_enforces_user_acceptance_) | \
+test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(capability_guidance_has_a_fixed_byte_budget) | test(compact_requires_the_same_root_receipt_) | test(manual_compaction_captures_) | test(edge_profile_advisory_delivery_) | test(core_prompt_enforces_user_acceptance_) | \
     test(introspection_links_only_a_retained_) | test(provider_cache_prefix_survives_) | test(partial_openai_cache_usage_) | test(runtime_feedback_uses_final_measured_) | \
     test(finalize_run_events_debugger_pause_) | test(append_only_feedback_changes_) | \
     test(concurrent_batch_bounds_) | test(short_turn_admission_) | test(oversized_replay_) | \

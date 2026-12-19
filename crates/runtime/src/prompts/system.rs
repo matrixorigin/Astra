@@ -682,11 +682,11 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - After spawn, do independent requested work, then observe or wait for child results. For an active mailbox use `send_message` (message_type=question), then `wait` if blocked. Reply with `message_type=answer` and the incoming `request_id`. A text message leaves the question open. Final prose is not a coordination message. Confirm stops from runtime outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection; never guess. Unstarted or running is not failure.\n",
+            "         - After spawn, do independent requested work, then observe or wait for child results. For an active mailbox use `send_message` (message_type=question), then `wait` if blocked. Reply with `message_type=answer` and the incoming `request_id`. Plain text leaves it open. Final prose is not a coordination message. Confirm stops from runtime outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection; never guess. Unstarted or running is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
-        body.push_str("         - Prefer structured grep for names in large files. Use context_lines for nearby evidence and read wider ranges as needed. No matches is not an error.\n");
+        body.push_str("         - Prefer structured grep in large files. Use context_lines for nearby lines, then read more as needed. No matches is not an error.\n");
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
