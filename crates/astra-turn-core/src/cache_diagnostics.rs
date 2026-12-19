@@ -59,6 +59,13 @@ pub enum CacheBreakReason {
     TtlExpired { gap_seconds: u64 },
     /// Cache turned cold but no stable attribution is available.
     UnknownColdStart,
+    /// Stable system and tool prefix, but reuse of the longer context fell.
+    /// Provider usage does not establish which party changed the prefix.
+    ReuseDrop {
+        previous_read: u64,
+        current_read: u64,
+        newly_cached: u64,
+    },
     /// Multiple causes at once.
     Multiple(Vec<CacheBreakReason>),
 }
@@ -93,6 +100,14 @@ impl std::fmt::Display for CacheBreakReason {
             Self::ProviderChanged { from, to } => write!(f, "ProviderChanged({from}->{to})"),
             Self::TtlExpired { gap_seconds } => write!(f, "TtlExpired({}m)", gap_seconds / 60),
             Self::UnknownColdStart => write!(f, "UnknownColdStart"),
+            Self::ReuseDrop {
+                previous_read,
+                current_read,
+                newly_cached,
+            } => write!(
+                f,
+                "cache reads fell from {previous_read} to {current_read} tokens with {newly_cached} newly cached. The system and tool prefix was stable. The cause is unknown"
+            ),
             Self::Multiple(reasons) => {
                 let joined = reasons
                     .iter()
@@ -1039,7 +1054,7 @@ impl CacheBreakDetector {
                             .into(),
                     );
                 }
-                CacheBreakReason::Multiple(_) => {}
+                CacheBreakReason::ReuseDrop { .. } | CacheBreakReason::Multiple(_) => {}
             }
         }
         None
