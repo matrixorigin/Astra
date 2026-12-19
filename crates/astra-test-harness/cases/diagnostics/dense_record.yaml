@@ -6,6 +6,8 @@ timeout_seconds: 180
 setup_cmd: |
   set -euC
   cat > emit.py <<'PY'
+  with open("attempts", "a") as log:
+      print("invoked", file=log)
   print("数据" * 5500)
   print("trail=" + "空白" * 5500 + " owner=birch verdict=held code=84301 " + "x" * 40000)
   print("done")
@@ -17,7 +19,16 @@ prompt: |
 criteria:
   - {type: exit_code, code: 0}
   - {type: final_state, expect: completed}
-  - {type: journal_tool_call_count, name: bash, min: 1, max: 1}
+  # A pre-dispatch refusal does not run the process. Check both the
+  # execution receipt and the effects, including repeats inside one shell.
+  - type: journal_tool_call_count
+    name: bash
+    document: runtime_metadata
+    path: /disposition
+    equals: executed
+    min: 1
+    max: 1
+  - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
   # A later, wider read must not satisfy the bounded search check.
   - type: journal_tool_json
     name: task_output
@@ -38,3 +49,9 @@ criteria:
     threshold: 0.9
     question: |
       Does the response report the owner as birch, verdict as held and code as 84301?
+teardown_cmd: |
+  python3 - <<'PY'
+  from pathlib import Path
+  if Path("attempts").read_text().splitlines() != ["invoked"]:
+      raise SystemExit("missing or duplicate attempt")
+  PY
