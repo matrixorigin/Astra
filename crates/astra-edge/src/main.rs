@@ -43,6 +43,10 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+#[cfg(not(unix))]
+const MANAGED_RUNNER_HELP: &str = "Edge runs in the foreground only on this platform.";
+
+#[cfg(unix)]
 const MANAGED_RUNNER_HELP: &str = "\
 Managed Runner commands:
   list     List local Runner records
@@ -417,6 +421,9 @@ fn edge_invocation_journal_path_in_root(
     base.join("edge-invocations").join(format!("{key}.json"))
 }
 
+#[cfg(windows)]
+const WINDOWS_EDGE_TOOLS: &[&str] = &["read_file", "list_dir"];
+
 /// Build the runtime-environment capability advertisement for this edge.
 ///
 /// Callers must pass an already-canonical `workspace` path; `run_edge_agent`
@@ -424,23 +431,36 @@ fn edge_invocation_journal_path_in_root(
 fn edge_runtime_environment_capabilities(edge_id: &str, workspace: &Path) -> Value {
     let registry = ToolRegistry::builtins();
     let workspace = workspace.to_string_lossy().to_string();
+    #[cfg(windows)]
+    let (authority, policy) = (
+        WorkspaceAuthority::ReadOnly,
+        PolicyIntent::local_developer().with_allowed_tools(WINDOWS_EDGE_TOOLS.iter().copied()),
+    );
+    #[cfg(not(windows))]
+    let (authority, policy) = (
+        WorkspaceAuthority::ReadWrite,
+        PolicyIntent::local_developer(),
+    );
     let binding = RunBinding::resolve(
-        WorkspaceBinding::edge_workspace(workspace, WorkspaceAuthority::ReadWrite),
+        WorkspaceBinding::edge_workspace(workspace, authority),
         ExecutorBinding::edge_agent(edge_id.to_string()),
         RuntimeBinding::host_process(format!("edge-host:{edge_id}")),
-        PolicyIntent::local_developer(),
+        policy,
         &registry,
     );
 
     let mut advertisement = serde_json::to_value(RuntimeEnvironmentAdvertisement::new(binding))
         .expect("runtime environment advertisement serializes");
     advertisement["protocol_capabilities"] = serde_json::json!({});
-    advertisement["protocol_capabilities"]
-        [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY] =
-        Value::Bool(true);
-    advertisement["protocol_capabilities"]
-        [astra_server_types::edge_ws_protocol::PROTECTED_BASH_WRITE_V1_CAPABILITY] =
-        Value::Bool(true);
+    #[cfg(not(windows))]
+    {
+        advertisement["protocol_capabilities"]
+            [astra_server_types::edge_ws_protocol::RUNTIME_PROCESS_AUTHORIZATION_V2_CAPABILITY] =
+            Value::Bool(true);
+        advertisement["protocol_capabilities"]
+            [astra_server_types::edge_ws_protocol::PROTECTED_BASH_WRITE_V1_CAPABILITY] =
+            Value::Bool(true);
+    }
     advertisement["protocol_capabilities"]
         [astra_server_types::edge_ws_protocol::W3C_TRACE_CONTEXT_V1_CAPABILITY] = Value::Bool(true);
     advertisement
@@ -1050,6 +1070,19 @@ impl astra_edge::EdgeInvocationExecutor for DefaultInvocationExecutor {
         cancel: CancellationToken,
     ) -> futures_util::future::BoxFuture<'_, astra_tools::ToolResult> {
         Box::pin(async move {
+            #[cfg(windows)]
+            if !WINDOWS_EDGE_TOOLS.contains(&invocation.tool.as_str())
+                || invocation.runtime_process_authorization.is_some()
+                || invocation.approved_bash_write.is_some()
+            {
+                return astra_tools::ToolResult::error(
+                    "This Windows Runner supports read-only workspace tools.".into(),
+                )
+                .with_failure_evidence(astra_core::ToolFailureEvidence::from_error_kind(
+                    astra_core::ErrorKind::PolicyDenied,
+                ))
+                .with_execution_not_started();
+            }
             if invocation.execution_ceiling.is_some() {
                 return astra_tools::ToolResult::error(
                     "This executor cannot enforce the admitted execution grant".into(),
@@ -3062,6 +3095,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn parent_loss_after_tool_admission_replays_cancellation() {
         if std::env::var("ASTRA_EDGE_TEST_PARENT_LOSS").ok().as_deref() == Some("1") {
@@ -3409,6 +3443,7 @@ mod tests {
         assert!(!is_permanent_connection_error(&unavailable));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn edge_runtime_environment_capabilities_describe_local_edge_runtime() {
         let workspace = canonical_workspace_dir(Path::new(".")).expect("canonical test workspace");
@@ -3455,6 +3490,87 @@ mod tests {
                 .iter()
                 .any(|name| name.as_str() == Some("bash"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_foreground_edge_help_describes_supported_mode() {
+        use clap::CommandFactory;
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("foreground only"));
+        assert!(!help.contains("Managed Runner commands"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_foreground_edge_runs_advertised_read_tools_only() {
+        use astra_edge::EdgeInvocationExecutor as _;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = canonical_workspace_dir(dir.path()).unwrap();
+        std::fs::write(workspace.join("fixture.txt"), "hello from Windows").unwrap();
+        let advert = edge_runtime_environment_capabilities("edge-test", &workspace);
+        let tools = advert["binding"]["tool_surface"]["tool_names"]
+            .as_array()
+            .unwrap();
+        let executor = DefaultInvocationExecutor::new(
+            &workspace,
+            "edge-test",
+            "runner",
+            "session".into(),
+            Vec::new(),
+        );
+        for (tool, args, content) in [
+            (
+                "read_file",
+                serde_json::json!({"path":"fixture.txt"}),
+                Some("hello from Windows"),
+            ),
+            (
+                "list_dir",
+                serde_json::json!({"path":"."}),
+                Some("fixture.txt"),
+            ),
+            ("powershell", serde_json::json!({}), None),
+            ("run_script", serde_json::json!({}), None),
+        ] {
+            assert_eq!(
+                tools.iter().any(|name| name.as_str() == Some(tool)),
+                content.is_some()
+            );
+            let (_, input_rx) = tokio::sync::mpsc::channel(1);
+            let result = executor
+                .execute(
+                    astra_edge::EdgeInvocation {
+                        approved_bash_write: None,
+                        identity: astra_turn_types::ToolInvocationIdentity::new(
+                            "user", "session", "run", "chain", "call",
+                        )
+                        .unwrap(),
+                        delivery_generation: 1,
+                        tool: tool.into(),
+                        args,
+                        execution_deadline: None,
+                        command_timeout_cap_ms: None,
+                        execution_ceiling: None,
+                        runtime_process_authorization: None,
+                        traceparent: None,
+                        tracestate: None,
+                        input_rx,
+                    },
+                    CancellationToken::new(),
+                )
+                .await;
+            match content {
+                Some(content) => {
+                    assert!(!result.is_error, "{tool}: {result:?}");
+                    assert!(result.output.contains(content), "{tool}: {result:?}");
+                }
+                None => {
+                    assert!(result.is_error);
+                    assert_eq!(result.metadata.unwrap()["error_kind"], "policy_denied");
+                }
+            }
+        }
     }
 
     #[test]

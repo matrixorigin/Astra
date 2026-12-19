@@ -16,6 +16,8 @@ pub(crate) use device_code::login_device_code;
 pub(crate) struct LoginInterrupt {
     #[cfg(unix)]
     signal: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    signal: tokio::signal::windows::CtrlC,
 }
 
 impl LoginInterrupt {
@@ -27,7 +29,14 @@ impl LoginInterrupt {
                     .map_err(|_| "Could not observe sign-in cancellation")?,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                signal: tokio::signal::windows::ctrl_c()
+                    .map_err(|_| "Could not observe sign-in cancellation")?,
+            })
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             Err("MOI native authentication currently supports macOS and Linux".into())
         }
@@ -38,7 +47,11 @@ impl LoginInterrupt {
         {
             self.signal.recv().await;
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.signal.recv().await;
+        }
+        #[cfg(all(not(unix), not(windows)))]
         std::future::pending::<()>().await;
     }
 }

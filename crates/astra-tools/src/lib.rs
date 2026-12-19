@@ -40,6 +40,9 @@ pub mod memory_tool_contract;
 pub mod relevance_score;
 #[cfg(unix)]
 pub mod rpc_bridge;
+#[cfg(not(unix))]
+#[path = "rpc_bridge_non_unix.rs"]
+pub mod rpc_bridge;
 #[cfg(unix)]
 pub mod run_script;
 pub mod shell_ops;
