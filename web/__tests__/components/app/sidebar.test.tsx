@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Sidebar } from "@/components/app/sidebar";
+import { getChat } from "@/lib/api/chats";
 import { getSidebarData } from "@/lib/api/sidebar";
+import type { ChatDetail } from "@/lib/api/types";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 
 vi.mock("next/link", () => ({
@@ -140,4 +142,66 @@ test("offers a manual retry after the first sidebar read fails", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("No recent chats")).toBeVisible();
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+
+test.each(["older response", "older failure", "early failure"])("keeps a ready session despite an %s", async (completion) => {
+  vi.useFakeTimers();
+  const chat = vi.mocked(getChat);
+  chat.mockReset();
+  const time = "2026-12-19T00:00:00Z";
+  vi.mocked(getSidebarData).mockResolvedValueOnce({
+    recentProjectGroups: [],
+    recentOtherChats: [{
+      kind: "chat", id: "chat-session", title: "Session chat",
+      href: "/chats/chat-session", updatedAt: time,
+    }],
+    untitled: [],
+    archivedChats: [],
+    user: { id: "u", name: "User", plan: "free" },
+  });
+
+  const detail = (backendSessionId: string | null): ChatDetail => ({
+    chat: {
+      id: "chat-session", title: "Session chat", projectId: null, createdAt: time, updatedAt: time,
+    },
+    session: { chatId: "chat-session", backendSessionId, persisted: true, messageCount: 0 },
+    messages: [],
+  });
+
+  let resolveOld!: (value: ChatDetail) => void;
+  let rejectOld!: (reason: Error) => void;
+  let resolveReady!: (value: ChatDetail) => void;
+  chat.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    resolveOld = resolve;
+    rejectOld = reject;
+  })).mockImplementationOnce(() => new Promise((resolve) => { resolveReady = resolve; }));
+
+  const rendered = render(<Sidebar onSearch={vi.fn()} />);
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole("button", { name: "Show session info for Session chat" }));
+    expect(chat).toHaveBeenCalledOnce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(chat).toHaveBeenCalledTimes(2);
+    if (completion === "early failure") {
+      await act(async () => { rejectOld(new Error("stale session error")); });
+    }
+    await act(async () => { resolveReady(detail("runtime-ready")); });
+    expect(screen.getByText("runtime-ready")).toBeVisible();
+
+    await act(async () => {
+      if (completion === "older failure") rejectOld(new Error("stale session error"));
+      else if (completion === "older response") resolveOld(detail(null));
+    });
+    expect(screen.getByText("runtime-ready")).toBeVisible();
+    expect(screen.queryByText("Not created yet")).not.toBeInTheDocument();
+    expect(screen.queryByText("stale session error")).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(chat).toHaveBeenCalledTimes(2);
+  } finally {
+    rendered.unmount();
+    chat.mockReset();
+    vi.useRealTimers();
+  }
 });
