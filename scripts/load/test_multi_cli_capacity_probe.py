@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("multi_cli_capacity_probe.py")
@@ -247,6 +248,49 @@ class CapacityProbeTests(unittest.TestCase):
         probe.validate_args(args)
 
         self.assertIsNone(args.max_control_plane_polls_per_worker_per_sec)
+
+    def test_cli_rejects_invalid_sizes_and_nonfinite_limits_before_starting_probe(self) -> None:
+        flags = [
+            "--concurrency=0", "--concurrency=-1", "--total=0", "--total=-1",
+            "--register-concurrency=0",
+        ] + [
+            f"--{option}={value}"
+            for option in (
+                "connect-timeout-secs", "request-timeout-secs", "metrics-interval-secs",
+                "max-control-plane-polls-per-worker-per-sec", "max-edge-dispatch-errors-per-sec",
+            )
+            for value in ("nan", "inf", "-inf")
+        ]
+        with patch.object(probe, "run_probe", side_effect=AssertionError("must not start probe")) as run:
+            for mode in ("--dry-run", "--skip-nofile-check"):
+                for flag in flags:
+                    with self.subTest(mode=mode, flag=flag):
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            self.assertEqual(probe.main([mode, flag]), 1)
+                        self.assertEqual(out.getvalue(), "")
+                        self.assertIn(flag.split("=", 1)[0], err.getvalue())
+            run.assert_not_called()
+
+    def test_dry_run_keeps_defaults_explicit_limits_and_disable_sentinel(self) -> None:
+        for profile, default in (("100-cli", 100), ("500-cli", 500)):
+            for flags, concurrency, total, control_limit, edge_limit in (
+                ([], default, default, 8.0, None),
+                (["--concurrency=3", "--total=7", "--metrics-interval-secs=0.5"], 3, 7, 8.0, None),
+                (
+                    ["--max-control-plane-polls-per-worker-per-sec=-1", "--max-edge-dispatch-errors-per-sec=0"],
+                    default, default, None, 0.0,
+                ),
+            ):
+                with self.subTest(profile=profile, flags=flags):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(probe.main(["--dry-run", "--profile", profile, *flags]), 0)
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["concurrency"], concurrency)
+                    self.assertEqual(report["total"], total)
+                    self.assertEqual(report["max_control_plane_polls_per_worker_per_sec"], control_limit)
+                    self.assertEqual(report["max_edge_dispatch_errors_per_sec"], edge_limit)
 
     def test_run_probe_records_final_metrics_sample_after_workers_finish(self) -> None:
         async def run_case(output_dir: Path) -> int:

@@ -933,8 +933,10 @@ async def metrics_sampler(
 
 async def run_probe(args: argparse.Namespace) -> int:
     defaults = PROFILE_DEFAULTS[args.profile]
-    args.concurrency = args.concurrency or defaults["concurrency"]
-    args.total = args.total or defaults["total"]
+    if args.concurrency is None:
+        args.concurrency = defaults["concurrency"]
+    if args.total is None:
+        args.total = defaults["total"]
     args.output_dir = args.output_dir or default_output_dir(args.profile)
     template = load_body_template(args.body_template)
     if not args.dry_run:
@@ -1680,7 +1682,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=8.0,
         help=(
             "fail when run_control + WS run stream poll attempts exceed this per active worker; "
-            "set to a negative value to disable"
+            "set to a finite negative value to disable"
         ),
     )
     parser.add_argument(
@@ -1701,26 +1703,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 def validate_args(args: argparse.Namespace) -> None:
     defaults = PROFILE_DEFAULTS[args.profile]
-    concurrency = args.concurrency or defaults["concurrency"]
-    total = args.total or defaults["total"]
+    concurrency = defaults["concurrency"] if args.concurrency is None else args.concurrency
+    total = defaults["total"] if args.total is None else args.total
     if concurrency <= 0:
         raise ProbeError("--concurrency must be positive")
     if total <= 0:
         raise ProbeError("--total must be positive")
     if args.register_concurrency <= 0:
         raise ProbeError("--register-concurrency must be positive")
-    if args.connect_timeout_secs <= 0 or args.request_timeout_secs <= 0:
-        raise ProbeError("timeouts must be positive")
-    if args.metrics_interval_secs <= 0:
-        raise ProbeError("--metrics-interval-secs must be positive")
+    for name in ("connect_timeout_secs", "request_timeout_secs", "metrics_interval_secs"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value <= 0:
+            raise ProbeError(f"--{name.replace('_', '-')} must be positive and finite")
     if args.max_control_plane_polls_per_worker_per_sec is not None:
+        if not math.isfinite(args.max_control_plane_polls_per_worker_per_sec):
+            raise ProbeError("--max-control-plane-polls-per-worker-per-sec must be finite")
         if args.max_control_plane_polls_per_worker_per_sec < 0:
             args.max_control_plane_polls_per_worker_per_sec = None
-    if (
-        args.max_edge_dispatch_errors_per_sec is not None
-        and args.max_edge_dispatch_errors_per_sec < 0
-    ):
-        raise ProbeError("--max-edge-dispatch-errors-per-sec must be non-negative")
+    edge_limit = args.max_edge_dispatch_errors_per_sec
+    if edge_limit is not None and (not math.isfinite(edge_limit) or edge_limit < 0):
+        raise ProbeError("--max-edge-dispatch-errors-per-sec must be non-negative and finite")
     if not args.dry_run and not args.skip_nofile_check:
         validate_nofile_capacity(concurrency)
 
