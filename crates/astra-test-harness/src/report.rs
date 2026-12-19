@@ -746,7 +746,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
         },
     };
     s.push_str(&format!(
-        "total={} passed={} failed={} cancelled={} unavailable={} | observed root tokens: {} fresh-in/{}out cache-read={} cache-write={} (not full model cost) | {} | {} | wall: {}m{}s (sum: {}m{}s)\n\n",
+        "total={} passed={} failed={} cancelled={} unavailable={} | observed root token subtotals: {} fresh-in/{}out cache-read={} cache-write={} (not full model cost) | {} | {} | wall: {}m{}s (sum: {}m{}s)\n\n",
         report.total(),
         report.passed(),
         report.failed(),
@@ -2103,7 +2103,7 @@ mod tests {
         };
         let out = render_text(&r, false);
         assert!(
-            out.contains("observed root tokens: 0 fresh-in/0out"),
+            out.contains("observed root token subtotals: 0 fresh-in/0out"),
             "missing token summary: {out}"
         );
         assert!(out.contains("root-usage-coverage=unknown (1 execution(s))"));
@@ -2124,7 +2124,7 @@ mod tests {
         });
 
         let output = render_text(&report, false);
-        assert!(output.contains("observed root tokens: 12 fresh-in/4out"));
+        assert!(output.contains("observed root token subtotals: 12 fresh-in/4out"));
         assert!(output.contains("root-usage-coverage=2/2 provider-reported, 0 unavailable"));
         assert!(!output.contains("task tokens:"));
     }
@@ -2184,7 +2184,7 @@ mod tests {
         report.runs[0].outcome.completion_tokens = 5;
 
         let output = render_text(&report, false);
-        assert!(output.contains("observed root tokens: 18 fresh-in/5out"));
+        assert!(output.contains("observed root token subtotals: 18 fresh-in/5out"));
         assert!(output.contains(
             "root-usage-coverage=1/2 provider-reported, 1 unavailable; 1 execution(s) unknown"
         ));
@@ -2223,7 +2223,7 @@ mod tests {
         ];
 
         let output = render_text(&report, false);
-        assert!(output.contains("observed root tokens: 5 fresh-in/3out"));
+        assert!(output.contains("observed root token subtotals: 5 fresh-in/3out"));
         assert!(output.contains(
             "root-usage-coverage=1/1 provider-reported, 0 unavailable; 1 execution(s) unknown"
         ));
@@ -2277,7 +2277,7 @@ mod tests {
         let out = render_text(&r, false);
         assert!(
             out.contains(
-                "observed root tokens: 200 fresh-in/50out cache-read=800 cache-write=0 (not full model cost)"
+                "observed root token subtotals: 200 fresh-in/50out cache-read=800 cache-write=0 (not full model cost)"
             ),
             "reported root cache counts must remain visible: {out}"
         );

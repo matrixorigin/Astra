@@ -817,13 +817,21 @@ pub(crate) fn parse_strict_cli_outcome(stdout: &str, model: &str) -> Result<RunO
         .get("cache")
         .and_then(serde_json::Value::as_object)
         .ok_or("terminal outcome missing object 'cache'")?;
-    let cache_valid = cache.get("hit").is_some_and(serde_json::Value::is_boolean)
-        && cache
-            .get("read_tokens")
-            .is_some_and(serde_json::Value::is_u64)
-        && cache
-            .get("creation_tokens")
-            .is_some_and(serde_json::Value::is_u64);
+    // The CLI preserves unknown reads as null after an unmetered attempt,
+    // even if a retry completed the task. Keep the typed terminal and journal.
+    let read = cache.get("read_tokens").and_then(serde_json::Value::as_u64);
+    let hit = cache.get("hit");
+    if !matches!(
+        (hit, read),
+        (Some(serde_json::Value::Null), Some(0))
+            | (Some(serde_json::Value::Bool(false)), Some(0))
+            | (Some(serde_json::Value::Bool(true)), Some(1..))
+    ) || !cache
+        .get("creation_tokens")
+        .is_some_and(serde_json::Value::is_u64)
+    {
+        return Err("terminal outcome has invalid cache hit or token counts".into());
+    }
     let class_counts_valid = object
         .get("tool_result_class_counts")
         .and_then(serde_json::Value::as_object)
@@ -861,14 +869,13 @@ pub(crate) fn parse_strict_cli_outcome(stdout: &str, model: &str) -> Result<RunO
             .get("success")
             .is_some_and(serde_json::Value::is_boolean)
         && has_string_or_null
-        && cache_valid
         && class_counts_valid
         && llm_rounds_valid;
     if !fields_valid {
         return Err(
             "terminal outcome missing or mistyping required typed fields: \
              trace_id/request_id/run_id/session_id, text, final_state, interruption_kind, \
-             tool_result_class_counts, prompt_tokens/fresh_prompt_tokens, cache, \
+             tool_result_class_counts, prompt_tokens/fresh_prompt_tokens, \
              completion_tokens, llm_rounds, tool_calls_count, tools_used, exit_code, \
              success, persistence_error, error_kind"
                 .to_string(),
@@ -950,7 +957,6 @@ pub(crate) fn parse_strict_cli_outcome(stdout: &str, model: &str) -> Result<RunO
     if outcome.server_admission_not_dispatched
         && (!outcome.is_pre_execution_failure()
             || object["prompt_tokens"].as_u64() != Some(0)
-            || object["cache"]["hit"].as_bool() != Some(false)
             || object["cache"]["read_tokens"].as_u64() != Some(0)
             || object["cache"]["creation_tokens"].as_u64() != Some(0)
             || object
@@ -1249,6 +1255,61 @@ mod tests {
             "success": true,
             "error_kind": null
         })
+    }
+
+    #[test]
+    fn strict_terminal_keeps_session_after_unmetered_attempt_and_validates_cache_evidence() {
+        use serde_json::json;
+
+        let mut terminal = strict_outcome_fixture();
+        terminal["llm_rounds"] = json!(2);
+        terminal["cache"]["hit"] = json!(null);
+        let outcome = parse_strict_cli_outcome(&terminal.to_string(), "m").unwrap();
+        assert_eq!(
+            outcome.session_id.as_deref(),
+            terminal["session_id"].as_str()
+        );
+        assert_eq!(outcome.exit_code, 0);
+        for (hit, read) in [
+            (json!(null), 9),
+            (json!(false), 9),
+            (json!(true), 0),
+            (json!("true"), 9),
+        ] {
+            terminal["cache"]["hit"] = hit;
+            terminal["cache"]["read_tokens"] = json!(read);
+            assert!(
+                parse_strict_cli_outcome(&terminal.to_string(), "m")
+                    .unwrap_err()
+                    .contains("cache")
+            );
+        }
+        terminal["cache"]["hit"] = json!(true);
+        assert_eq!(
+            parse_strict_cli_outcome(&terminal.to_string(), "m")
+                .unwrap()
+                .cached_input_tokens,
+            9
+        );
+        terminal["cache"].as_object_mut().unwrap().remove("hit");
+        assert!(parse_strict_cli_outcome(&terminal.to_string(), "m").is_err());
+
+        let mut rejected = strict_outcome_fixture();
+        rejected["cache"]["hit"] = json!(null);
+        rejected["exit_code"] = json!(1);
+        rejected["success"] = json!(false);
+        rejected["run_id"] = json!(null);
+        rejected["text"] = json!("");
+        rejected["final_state"] = json!("failed");
+        rejected["error_kind"] = json!("tool_unavailable");
+        rejected["server_admission_not_dispatched"] = json!(true);
+        assert!(
+            parse_strict_cli_outcome(&rejected.to_string(), "m")
+                .unwrap()
+                .is_pre_execution_failure()
+        );
+        rejected["cache"] = json!({"hit":true,"read_tokens":1,"creation_tokens":0});
+        assert!(parse_strict_cli_outcome(&rejected.to_string(), "m").is_err());
     }
 
     #[test]

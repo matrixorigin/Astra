@@ -101,8 +101,11 @@ primary and auxiliary evidence; missing token lanes remain unknown, not zero.
 The primary prompt-cache percentage uses the canonical Explain graph. Every
 physical attempt in a closed scope must report cache reads and an inclusive
 input total, either directly or through a complete three-lane partition.
-An inclusive total never implies zero cache writes. Output coverage is
-independent. Unknown input, conflicts or transport gaps prevent a percentage.
+An inclusive total never implies zero cache writes. A criterion with an
+explicit creation bound still needs the full input split. A null `cache.hit`
+with zero observed reads is a valid unknown, including after a recovered
+provider error. This does not satisfy a positive cache assertion. Output
+coverage is independent. Unknown input, conflicts or transport gaps prevent a percentage.
 The report can still show an observed read count when every attempt supplies it.
 In particular, terminal `cache-write=0` does not prove an explicitly reported
 provider zero: those scalar counters no longer retain field presence. Retry

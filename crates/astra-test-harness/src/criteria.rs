@@ -5351,7 +5351,13 @@ fn evaluate_one_with_primary_cache(
             let Some(usage) = primary_cache else {
                 return CriterionResult {
                     criterion: c.clone(), severity: criterion_severity(c), passed: false,
-                    detail: "primary prompt-cache evidence unavailable: missing, incomplete, conflicting, or overlapping execution capture".into(),
+                    detail: match primary_execution_cache_read(executions) {
+                        Some(measured) => format!(
+                            "primary cache read={}; cache creation bounds unavailable without a complete input split",
+                            measured.cache_read_tokens
+                        ),
+                        None => "primary prompt-cache evidence unavailable: missing, incomplete, conflicting, or overlapping execution capture".into(),
+                    },
                     full_detail: None, score: None,
                 };
             };
@@ -15324,16 +15330,21 @@ consumer_filters:
             assert!(result.detail.contains("evidence unavailable"));
         }
         let mut incomplete = step.clone();
-        incomplete
+        let usage = incomplete
             .explain_capture
             .as_mut()
             .unwrap()
             .events
             .iter_mut()
             .find_map(|fact| fact.usage.as_mut())
-            .unwrap()
-            .cache_creation_tokens = None;
-        assert!(!evaluate(&[&root, &incomplete]).passed);
+            .unwrap();
+        usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+        usage.cache_creation_tokens = None;
+        usage.measured_input_tokens = Some(122);
+        let partial = evaluate(&[&root, &incomplete]);
+        assert!(!partial.passed);
+        assert!(partial.detail.contains("cache read=30"), "{partial:?}");
+        assert!(partial.detail.contains("creation bounds unavailable"));
         let mut foreign = step.clone();
         foreign.run_id = Some("different".into());
         assert!(!evaluate(&[&root, &foreign]).passed);
