@@ -10165,13 +10165,20 @@ fn transcript_session_id(requested: Option<String>, current: Option<String>) -> 
     requested.or(current)
 }
 
-// Model setup can replace the current picker, or finish without opening
-// another view. In the latter case no modal-close event will flush feedback.
-fn flush_model_setup_feedback(pane: &BottomPane, pending: &mut bool, flush: impl FnOnce()) {
-    *pending = pane.has_active_view() || pane.pending_model_setup_read.is_some();
-    if !*pending {
-        flush();
+// Keep a bare slash command paired with its eventual answer. If this
+// step added feedback, show it now even when a retry form or another
+// picker remains open. Otherwise the user cannot see why setup stopped.
+fn finish_model_setup_step(
+    pane: &BottomPane,
+    widget: &mut chat_widget::ChatWidget,
+    history_before: usize,
+    flush: impl FnOnce(&mut chat_widget::ChatWidget),
+) -> bool {
+    let pending = pane.has_active_view() || pane.pending_model_setup_read.is_some();
+    if !pending || widget.history().len() > history_before {
+        flush(widget);
     }
+    pending
 }
 
 fn next_pending_deferred_slash_flush(result: &slash_dispatch::SlashResult) -> bool {
@@ -11031,6 +11038,7 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completed) = model_setup_tasks.join_next(), if !model_setup_tasks.is_empty() => {
+                let history_before = chat_widget.history().len();
                 if model_setup_view_open { bottom_pane.close_active_view(); model_setup_view_open = false; }
                 match completed {
                     Ok((owner, epoch, result)) if owner.is_current() && epoch == state.session_attachment_epoch => {
@@ -11176,10 +11184,12 @@ pub(crate) async fn run_tui_session(
                     Ok(_) => {},
                     Err(_) => chat_widget.commit_system(history_cell::system::SystemCell::error("Model setup task did not complete. Reopen /model.")),
                 }
-                flush_model_setup_feedback(&bottom_pane, &mut pending_deferred_slash_flush, || {
-                    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                    flush_chat_widget(&mut guard, &mut chat_widget, width);
-                });
+                pending_deferred_slash_flush = finish_model_setup_step(
+                    &bottom_pane, &mut chat_widget, history_before, |widget| {
+                        let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                        flush_chat_widget(&mut guard, widget, width);
+                    },
+                );
                 frame_requester.schedule_frame();
             }
             Some(progress) = login_progress_rx.recv() => {
@@ -15414,6 +15424,7 @@ pub(crate) async fn run_tui_session(
                                     }
 
                                     if let bottom_pane::view::ViewResult::ModelSetup(action) = &result {
+                                        let history_before = chat_widget.history().len();
                                         model_picker_scope = None;
                                         use super::model_setup::Action;
                                         match action.clone() {
@@ -15446,10 +15457,12 @@ pub(crate) async fn run_tui_session(
                                                 chat_widget.commit_system(history_cell::system::SystemCell::info("Configuring your personal model…"));
                                             }
                                         }
-                                        flush_model_setup_feedback(&bottom_pane, &mut pending_deferred_slash_flush, || {
-                                            let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                                            flush_chat_widget(&mut guard, &mut chat_widget, width);
-                                        });
+                                        pending_deferred_slash_flush = finish_model_setup_step(
+                                            &bottom_pane, &mut chat_widget, history_before, |widget| {
+                                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                                                flush_chat_widget(&mut guard, widget, width);
+                                            },
+                                        );
                                         bottom_pane.sync_popups();
                                         frame_requester.schedule_frame();
                                         continue;
@@ -34378,18 +34391,44 @@ mod tests {
     }
 
     #[test]
+    fn model_setup_explains_unavailable_source_while_picker_stays_open() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        let message = super::super::model_setup::unavailable_message(
+            &serde_json::json!({"reason": "workspace_required"}),
+        );
+        widget.commit_system(history_cell::system::SystemCell::info(message));
+        super::super::model_setup::show_sources(&mut pane, false);
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(pending);
+        assert!(pane.has_active_view());
+        assert!(
+            render_history_batch_lines(&cells, 120)
+                .iter()
+                .any(|line| line.to_string().contains("astra auth workspace"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
+    }
+
+    #[test]
     fn model_setup_feedback_flushes_denial_without_another_slash_command() {
         let mut pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("");
-        let mut pending = true;
+        let history_before = widget.history().len();
         super::super::model_setup::show_sources(&mut pane, true);
-        flush_model_setup_feedback(&pane, &mut pending, || panic!("picker still open"));
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |_| {
+            panic!("picker still open")
+        });
         assert!(pending);
 
         pane.close_active_view();
         widget.commit_system(history_cell::system::SystemCell::error("Source disabled"));
         let mut cells = Vec::new();
-        flush_model_setup_feedback(&pane, &mut pending, || {
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
             cells = widget.drain_new_committed();
         });
         assert!(should_flush_ambient_commits(pending));
