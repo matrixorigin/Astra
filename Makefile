@@ -1234,6 +1234,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(manual_compaction_captu
     test(context_overflow_archives_completed_history) | test(task_output_terminal_controls_) | test(saturated_projection_) | \
     test(pre_turn_summary_continuity_) | test(inline_summary_bedrock_wire_) | test(edge_long_session_default_timeout_) | \
     test(context_pressure_reaches_provider_) | test(policy_feedback_is_observation_) | test(converged_policy_reaches_provider) | \
+    test(exact_run_reports_ledger_) | test(exact_run_budget_keeps_) | test(history_search_preserves_) | test(failed_shell_keeps_) | \
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
 test-agent-continuity: CONTINUITY_CLI_FILTER := test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
@@ -1244,9 +1245,9 @@ test-agent-continuity: CONTINUITY_CLI_FILTER := test(read_file_outline_) | test(
 test-agent-continuity: export RUST_MIN_STACK ?= 16777216
 test-agent-continuity:
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(read_file_outline_) | test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(always_load_high_frequency_descriptions_stay_compact)'
+		-E 'test(read_file_outline_) | test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(task_output_selection_) | test(always_load_high_frequency_descriptions_stay_compact)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(turn_trace_collector::tests::) | test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_) | test(guidance_replies_) | test(runtime_feedback_detects_large_partial_) | test(concurrency_limits_)'
+		-E 'test(turn_trace_collector::tests::) | test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_) | test(guidance_replies_) | test(runtime_feedback_detects_large_partial_) | test(concurrency_limits_) | test(artifact_search_keeps_) | test(context_meta_keeps_first_selection_) | test(source_continuations_)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(mock_llm_receives_one_current_memory_index) | test(server_loop_host::memory_organization::tests::) | test(cloud_gateway_projects_actual_server_purge_receipts) | test(default_resident_tool_budget_covers_both_provider_formats)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --features e2e-hooks --test memory_organization_e2e $(NEXTEST_OFFLINE_FLAGS)

@@ -561,8 +561,8 @@ fn planning_section() -> &'static str {
 fn resilience_section() -> &'static str {
     "\n## Failure Handling & Resilience\n\
      - Automatic compaction handles context pressure; continue from the latest request and state.\n\
-     - Diagnose errors before changing approach; never retry an unchanged action blindly.\n\
-     - If told to continue, execute or report a concrete blocker; ask only for a missing decision.\n\
+     - Scope blockers to affected work. Continue independent, authorized steps. Respect shared prerequisites.\n\
+     - Reuse working checks. Report any blocker and the smallest missing decision or capability.\n\
      - For large refactors, use verified batches. After two str_replace failures, re-read the exact range.\n\
      - **Protected output edits**: a complete opaque redaction marker from a source-owning read is a safe old_str anchor only for the corresponding source-owning editor. Preserve public surrounding syntax and the marker unchanged; replace only with non-secret text. Do not use shell/Python to recover hidden bytes. A display-only, foreign, or stale marker has no edit capability; re-read with the owning tool.\n"
 }
@@ -615,13 +615,12 @@ fn output_format_section() -> &'static str {
 /// Tool error recovery. Scenario-based: diagnose → fix → anti-pattern.
 fn tool_error_recovery_section() -> &'static str {
     "\n## Tool Error Recovery\n\
-     ### Retry Budget\n\
-     Fix the cause and retry ONCE, then use a permitted path or report the blocker.\n\
+     Diagnose failures from results. Check partial effects before retrying. Never replay completed changes.\n\
      - **File not found**: confirm; never guess variants.\n\
      - **Tool schema or argument error**: follow the schema; do not mask it by switching to bash/python. `read_file` uses inclusive lines, not offset/limit.\n\
      - **str_replace old_str did not match**: re-read exact lines with unique context.\n\
      - **bash command timeout**: narrow it; no identical longer retry.\n\
-     - **Truncated output**: narrow scope or result limit.\n\
+     - **Truncated output**: search retained results for missing evidence before rerunning.\n\
      - **ask_user shape error**: use top-level `questions[]` when visible; otherwise ask normally.\n\
      - **Auth / credential / permission error**: preserve the authorization boundary and report the missing capability.\n\
      - **Non-errors**: a memory read returns empty or search finds nothing; these are evidence.\n\
@@ -1110,8 +1109,7 @@ mod tests {
 
         // Error recovery
         assert!(contains("Tool Error Recovery"));
-        assert!(contains("Retry Budget"));
-        assert!(contains("retry ONCE"));
+        assert!(contains("Check partial effects before retrying"));
         assert!(contains("File not found"));
         assert!(contains("Tool schema or argument error"));
         assert!(contains("read_file"));
@@ -1126,8 +1124,8 @@ mod tests {
         assert!(contains("Unknown tool name"));
         assert!(contains("current capability binding"));
         assert!(contains("Do not claim it was 'reclaimed', 'on-demand'"));
-        assert!(contains("Diagnose errors before changing approach"));
-        assert!(contains("never retry an unchanged action blindly"));
+        assert!(contains("Continue independent, authorized steps"));
+        assert!(contains("Respect shared prerequisites"));
         assert!(contains("memory read returns empty"));
     }
 

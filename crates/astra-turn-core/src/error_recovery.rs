@@ -219,7 +219,7 @@ pub(crate) fn build_recovery_message_for_surface(
                 }
                 if evidence.is_observed_command_exit() {
                     return format!(
-                        "⚠ {tool_name} returned a nonzero command status. Use the exit code and output to distinguish a negative result from a failed command. If a prerequisite prevented the intended check, try another available way to run it. Before repeating a state-changing command, check what it already changed."
+                        "⚠ {tool_name} exited nonzero. Distinguish a negative result from a failed step using the output. Check partial effects before retrying only unfinished work."
                     );
                 }
                 return format!(
@@ -1037,16 +1037,9 @@ mod tests {
             &[],
             Some(&evidence),
         );
-        assert!(message.contains("nonzero command status"), "{message}");
-        assert!(
-            message.contains("distinguish a negative result"),
-            "{message}"
-        );
-        assert!(message.contains("another available way"), "{message}");
-        assert!(
-            message.contains("check what it already changed"),
-            "{message}"
-        );
+        assert!(message.contains("exited nonzero"), "{message}");
+        assert!(message.contains("negative result"), "{message}");
+        assert!(message.contains("partial effects"), "{message}");
         assert!(!message.contains("invalid arguments"), "{message}");
         assert!(!message.contains("correct the command"), "{message}");
     }
@@ -1065,7 +1058,7 @@ mod tests {
                 Some(&evidence),
             );
             assert!(message.contains("does not confirm a command exit status"));
-            assert!(!message.contains("returned a nonzero"));
+            assert!(!message.contains("exited nonzero"));
         }
     }
 
@@ -1085,7 +1078,7 @@ mod tests {
                 build_recovery_message_with_evidence("bash", "partial", kind, &[], Some(&evidence));
             assert!(message.contains(expected), "{message}");
             assert!(message.contains("side effects may be partial"), "{message}");
-            assert!(!message.contains("nonzero command status"), "{message}");
+            assert!(!message.contains("exited nonzero"), "{message}");
         }
     }
 

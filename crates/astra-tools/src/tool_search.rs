@@ -1069,18 +1069,17 @@ mod tests {
             .as_str()
             .unwrap()
             .to_ascii_lowercase();
-        assert!(
-            pattern_guidance.contains("live search"),
-            "{pattern_guidance}"
-        );
-        assert!(
-            pattern_guidance.contains("bounded snapshot"),
-            "{pattern_guidance}"
-        );
-        assert!(
-            pattern_guidance.contains("cannot combine with block or offset"),
-            "{pattern_guidance}"
-        );
+        for term in [
+            "literal",
+            "live search",
+            "bounded snapshot",
+            "cannot combine with block or offset",
+        ] {
+            assert!(
+                pattern_guidance.contains(term),
+                "missing {term}: {pattern_guidance}"
+            );
+        }
     }
 
     #[test]

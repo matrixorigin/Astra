@@ -232,7 +232,8 @@ complete list would exceed its bounds. It requires no extra history reads.
 History reads return at most 16 KiB of transcript per page, even when callers
 request more. Follow the returned UTF-8 byte offset or use `find` to locate
 specific evidence without loading the entire transcript. A literal search
-returns up to 2 KiB by default, starting at the match.
+returns up to 2 KiB by default, including a short prefix before the match
+so that a status stays with its subject.
 For long transcripts, an initial sequential read that already contains tool
 results can stop before the next user request or an incomplete message.
 An initial page can stop at an earlier history link. The adjacent earliest
@@ -477,8 +478,11 @@ not a reconstruction of the rewrite. Session marker lists identify turns with
 recorded markers; they do not count all compactions or prove absence.
 
 For a known context-history or tool-result handle, `introspect(artifact=…, find=…)`
-starts a bounded page at the first case-sensitive literal match at or after the
-byte offset. The literal is limited to 256 UTF-8 bytes. Search uses the same
-authorized content as paging. Tool results are searched during digest verification.
+locates the first case-sensitive literal at or after the byte offset.
+The window can include up to 256 bytes before the match, capped at a quarter
+of the page. It starts no earlier than the requested offset and prioritizes
+fitting the literal. The literal is limited to 256 UTF-8 bytes. Search uses
+the same authorized content as paging. Tool results are searched during
+digest verification.
 A miss applies only to that artifact. Continue with the returned offset and omit
 `find`. Explain artifacts support paging only.

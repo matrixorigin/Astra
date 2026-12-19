@@ -3787,6 +3787,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_shell_keeps_one_recovery_hint_and_the_original_receipt() {
+        use astra_turn_core::tool::result::advisory::project_advisories;
+
+        for (command, typed) in [
+            ("submit", true),
+            ("submit; check", true),
+            ("submit; check", false),
+        ] {
+            let mut harness = PipelineHarness::new();
+            let args = json!({"command": command});
+            harness.valid_tool_names.insert("bash".into());
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.status = "failed".into();
+            let output = "first submitted, second held\n[exit code: 3]";
+            edge.output = output.into();
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("exit_code".into(), json!(3));
+            if typed {
+                fields.insert("side_effects_maybe".into(), json!(true));
+                fields.insert(
+                    "recovery_evidence".into(),
+                    json!(astra_tools::exit_semantics::command_exit_failure_evidence(
+                        Some(3)
+                    )),
+                );
+            }
+            assert!(harness.pipeline().run_slot_with_control(0).await);
+            let record = &harness.tool_call_records[0];
+            assert!(!record.ok);
+            assert_eq!(record.result_full.as_deref(), Some(output));
+            let effects: Vec<_> = record
+                .runtime_advisories
+                .iter()
+                .filter(|hint| hint.contains("effects"))
+                .collect();
+            assert_eq!(
+                effects.len(),
+                1,
+                "{command}: {:?}",
+                record.runtime_advisories
+            );
+            if typed {
+                assert_eq!(record.runtime_advisories.len(), 1);
+            }
+            let hint = effects[0];
+            let mut wire = harness.messages.last().unwrap().clone();
+            project_advisories(&mut wire);
+            let shown = wire["content"].as_str().unwrap();
+            assert!(shown.starts_with(output) && shown.contains(hint), "{shown}");
+        }
+    }
+
+    #[tokio::test]
     async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
         for (command, masked) in [
             ("bash -lc 'false; echo done'", true),

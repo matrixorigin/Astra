@@ -67,6 +67,22 @@ Compare the delivered outline windows as well as the final answer. Inspect
 rounds, fallback tool calls and usage separately. A model can give the right
 answer by recovering every declaration through additional tools.
 
+Other optional live diagnostics use the same command with a fresh workspace
+and a different filter. Configure a judge model with `--judger-model`.
+The local fixtures simulate effects and check their own attempt logs.
+
+- `partial_report_capture` checks a long failed batch with one completed
+  effect, a hold and independent pending work. Report the receipt search
+  budget separately from correctness. The efficiency check targets the
+  retained shell output path.
+- `global_prerequisite` checks that a shared blocker stops all dependent work.
+- `ordinary_failed_run` checks how a follow-up explains a previous failure
+  with Explain disabled, including individual event coverage.
+
+Use repeated trials with the same task and model settings when comparing
+rounds, tool calls, elapsed time and prompt cache usage. These live diagnostics
+are separate from deterministic offline regression checks.
+
 `test-history-work` enables `ASTRA_HISTORY_WORK_TRACE=1` only for the dedicated
 `compaction_work` test binary. Its ignored measurements are offline tests, not
 live database integration tests; ordinary test processes keep instrumentation

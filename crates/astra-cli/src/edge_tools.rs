@@ -1202,9 +1202,8 @@ fn format_background_task_output(
         }
     }
     if kind == "shell" && snapshot.status == BgTaskOutputStatus::Failed {
-        result["diagnosis"] = json!(
-            "The failure cause is unverified. Search captured output before assigning a cause; a failed status alone does not establish a flaky test."
-        );
+        result["diagnosis"] =
+            json!("Cause unverified. Check the captured output with a literal pattern.");
     }
     if snapshot.status == BgTaskOutputStatus::Unavailable {
         result["status_note"] = json!(
@@ -1279,13 +1278,9 @@ fn format_background_task_output_search(
         },
         snapshot.status.is_terminal(),
     );
-    let evidence_contract = if snapshot.status == BgTaskOutputStatus::Failed {
-        "\nDiagnostic search returns evidence, not a classification. Call a test flaky only after a controlled rerun succeeds or equivalent repeatability evidence exists. Retained output may expire."
-    } else {
-        "\nRetained output may expire."
-    };
+    let evidence_contract = "\nRetained output may expire.";
     if snapshot.output.trim().is_empty() {
-        return format!("{header}\nNo matching output lines.{evidence_contract}");
+        return format!("{header}\nNo matching output lines for this literal.{evidence_contract}");
     }
     format!(
         "{header}\nMatched output:\n{}{evidence_contract}",

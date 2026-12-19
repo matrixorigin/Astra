@@ -255,7 +255,15 @@ fn history_window(
     mut offset: usize,
     max_bytes: usize,
 ) -> Result<String, String> {
-    if let Some(needle) = astra_turn_core::tool_result_storage::artifact_find(args)? {
+    let find = astra_turn_core::tool_result_storage::artifact_find(args)?;
+    // A large replay can immediately exhaust the window that triggered
+    // compaction. Keep the transcript intact and bound just this page.
+    let max_bytes = if find.is_some() && args.get("max_bytes").is_none() {
+        2048
+    } else {
+        max_bytes.min(16 * 1024)
+    };
+    if let Some(needle) = find {
         let remaining = transcript
             .get(offset..)
             .ok_or("Invalid UTF-8 history offset")?;
@@ -264,20 +272,15 @@ fn history_window(
                 "No literal match in this history artifact from byte {offset}."
             ));
         };
-        offset += hit;
+        let before =
+            astra_turn_core::tool_result_storage::artifact_find_lookbehind(needle, max_bytes);
+        offset += remaining.ceil_char_boundary(hit.saturating_sub(before));
     }
-    // A large replay can immediately exhaust the window that triggered
-    // compaction. Keep the transcript intact and bound just this page.
-    let max_bytes = if args.get("find").is_some() && args.get("max_bytes").is_none() {
-        2048
-    } else {
-        max_bytes.min(16 * 1024)
-    };
     // A summary links backwards, whereas byte pagination moves forwards.
     // Keep the first page focused on that choice before replaying newer logs.
     let mut page_bytes = max_bytes;
     let mut hint = "";
-    if args.get("find").is_none() {
+    if find.is_none() {
         let remaining = transcript
             .get(offset..)
             .ok_or("Invalid UTF-8 history offset")?;
@@ -340,7 +343,7 @@ fn history_window(
     let continuation = if next == total {
         "End of transcript.".into()
     } else {
-        let search_hint = if args.get("question").is_some() && args.get("find").is_none() {
+        let search_hint = if args.get("question").is_some() && find.is_none() {
             "History pages ignore question. Use find with exact text to skip unrelated pages. "
         } else {
             ""
@@ -680,6 +683,23 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn history_search_preserves_subject_without_crossing_the_cursor() {
+        let text = "skip this. 东区 approved. 西区 pending review.";
+        let offset = text.find("西区").unwrap();
+        let page = history_window(
+            "history",
+            text,
+            &json!({"find":"pending","max_bytes":48}),
+            offset,
+            48,
+        )
+        .unwrap();
+        assert!(page.contains("西区 pending review."));
+        assert!(!page.contains("approved"));
+        assert!(page.contains(&format!("Bytes: [{offset}..")));
     }
 
     #[test]

@@ -3143,8 +3143,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 512,
-                            "description": "Single-line literal text to find in captured stdout/stderr. While a shell is running, search covers only its latest bounded snapshot; after it ends, search covers the captured output. Returns bounded matching lines with context. Cannot be combined with block or offset. A failed status alone is not evidence that a test is flaky.",
-                            "x-astra-discovery-summary": "Search shell output; live search covers only the latest bounded snapshot. Cannot combine with block or offset."
+                            "description": "Search captured stdout/stderr for one single-line literal (no regex). Returns matching lines with context. While running, only the latest bounded snapshot is searchable. Omit block and offset.",
+                            "x-astra-discovery-summary": "One literal (no regex) with context. Live search uses the latest bounded snapshot. Cannot combine with block or offset."
                         },
                         "context_lines": {
                             "type": "integer",
