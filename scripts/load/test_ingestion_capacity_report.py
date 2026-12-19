@@ -53,8 +53,22 @@ class CapacityGates(unittest.TestCase):
             modify(data["result"])
             self.assertFalse(evaluate(data)["eligible_single_process_ingestion_rate"])
 
+    def test_measured_owner_totals_allow_misses_in_either_phase(self):
+        for deficit, eligible in ((-1, False), (0, True), (1, True), (2, False)):
+            with self.subTest(deficit=deficit):
+                data = evidence()
+                result = data["result"]
+                result["generator_missed"] = 1
+                result["submitted"] -= 1
+                result["reconciled_durable"] -= 1
+                result["all"]["committed_inserted"] -= 1
+                result["measured_arrivals"]["owner_committed"][0] -= deficit
+                self.assertIs(evaluate(data)["eligible_single_process_ingestion_rate"], eligible)
+
     def test_cli_exit_status(self):
-        for data, expected in ((evidence(), 0), ({}, 1), ({"result": []}, 1)):
+        incomplete = evidence()
+        incomplete["result"]["measured_arrivals"]["owner_committed"] = [1] * 100
+        for data, expected in ((evidence(), 0), (incomplete, 1), ({}, 1), ({"result": []}, 1)):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "evidence.json"
                 path.write_text(json.dumps(data))

@@ -76,6 +76,12 @@ def evaluate(artifact: dict) -> dict:
         raise ValueError("owner counts must be nonnegative integers")
     if len(owners) != 100 or not all(value > 0 for value in owners):
         failures.append("at least one owner made no measured progress")
+    # The generator reports misses across warmup and measurement together.
+    # Only misses during measurement can reduce the measured owner total.
+    measured_scheduled = result["rate"] * result["measurement_seconds"]
+    minimum_commits = measured_scheduled - result["generator_missed"]
+    if not minimum_commits <= sum(owners) <= min(measured_scheduled, committed):
+        failures.append("measured owner commits disagree with scheduled arrivals and generator misses")
     baseline = result["foreground_baseline"]
     foreground = result["foreground_contended"]
     for workload in (baseline, foreground):
