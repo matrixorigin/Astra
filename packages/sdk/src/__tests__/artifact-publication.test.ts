@@ -9,4 +9,18 @@ describe("artifact publication", () => {
     expect(isArtifactPublicationV1({ ...identity, status: "published", handle: "/tmp/report.md" })).toBe(false);
     expect(isArtifactPublicationV1({ ...identity, status: "published" })).toBe(false);
   });
+  it.each([
+    ["run_id", 256, "界"],
+    ["turn_id", 256, "🙂"],
+    ["reason_code", 64, "é"],
+    ["message", 512, "界"],
+  ] as const)("validates %s by UTF-8 bytes", (field, limit, character) => {
+    const encoder = new TextEncoder();
+    const width = encoder.encode(character).length;
+    const atLimit = character.repeat(Math.floor(limit / width)) + "a".repeat(limit % width);
+    const notice = { ...identity, status: "unavailable", reason_code: "not_retained", message: "Not retained." };
+    expect(encoder.encode(atLimit)).toHaveLength(limit);
+    expect(isArtifactPublicationV1({ ...notice, [field]: atLimit })).toBe(true);
+    expect(isArtifactPublicationV1({ ...notice, [field]: atLimit + "a" })).toBe(false);
+  });
 });
