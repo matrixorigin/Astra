@@ -4957,9 +4957,11 @@ impl ToolExecutor {
                     Some("output_missing" | "output_unavailable")
                 )
             });
+            let include_preview = name != "task_output" || read_failed;
             if let Some(id) = task_id.as_deref()
-                && let Some((mut context, observation)) = self.background_tasks.control_context(id)
-                && (name != "task_output" || read_failed || {
+                && let Some((mut context, observation)) =
+                    self.background_tasks.control_context(id, include_preview)
+                && (include_preview || {
                     let observed = snapshot
                         .as_ref()
                         .and_then(|result| result.get("status"))

@@ -262,11 +262,11 @@ async fn delivered_terminal_task_output_omits_shell_title_and_clears_failure_att
 }
 
 #[tokio::test]
-async fn partial_output_reports_its_window_and_acknowledges_the_terminal_fact() {
+async fn task_output_reports_only_its_window_and_acknowledges_the_terminal_fact() {
     let (_root, executor) = fixture();
     let id = launch(
         &executor,
-        "printf '%01024d' 0; printf 'compiler error at end\\n' >&2; exit 1",
+        "printf 'first line%01024d' 0; printf 'compiler error at end\\n' >&2; exit 1",
         false,
         10.0,
     )
@@ -279,6 +279,15 @@ async fn partial_output_reports_its_window_and_acknowledges_the_terminal_fact() 
     )
     .await;
     assert!(first.output.contains("only part"), "{first:?}");
+    assert!(output_chunk(&first).contains("first line"));
+    assert!(!first.output.contains("compiler error at end"));
+    let fields = first.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["task"]["execution"]["exit_code"], 1);
+    assert!(
+        !serde_json::to_string(fields)
+            .unwrap()
+            .contains("compiler error at end")
+    );
     let mut timeout = first.tool_result_fields.clone().unwrap();
     timeout.insert("wait_result".into(), json!("timeout"));
     executor.acknowledge_delivered_task_result("task_output", Some(&timeout));
@@ -300,8 +309,17 @@ async fn partial_output_reports_its_window_and_acknowledges_the_terminal_fact() 
             .unwrap()
             .terminal_unobserved()
     );
-    let last = call(&executor, "task_output", json!({"task_id": id})).await;
-    assert!(last.output.contains("compiler error at end"), "{last:?}");
+    let last = call(
+        &executor,
+        "task_output",
+        json!({"task_id": id, "offset": 900}),
+    )
+    .await;
+    assert!(
+        output_chunk(&last).contains("compiler error at end"),
+        "{last:?}"
+    );
+    assert!(!last.output.contains("first line"));
     executor.acknowledge_delivered_task_result("task_output", last.tool_result_fields.as_ref());
     assert!(
         !executor
@@ -2881,6 +2899,11 @@ async fn task_execution_release_keeps_one_task_and_original_deadline() {
     let observation = call(&executor, "task_output", json!({"task_id":id})).await;
     let snapshot: Value = serde_json::from_str(&observation.output).unwrap();
     assert_eq!(snapshot["execution"]["error_kind"], "tool_timeout");
+    assert!(
+        snapshot["execution"]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("timed out"))
+    );
     assert!(
         snapshot["diagnosis"]
             .as_str()

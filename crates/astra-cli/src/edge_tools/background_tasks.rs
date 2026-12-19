@@ -215,7 +215,6 @@ struct TaskCompletion {
     status: BgTaskStatus,
     exit_code: Option<i32>,
     summary: String,
-    error: Option<String>,
 }
 
 impl TaskCompletion {
@@ -230,7 +229,7 @@ impl TaskCompletion {
             BgTaskStatus::Failed => Some(BgTaskEvent::Failed {
                 id: self.id.clone(),
                 title,
-                error: self.error.clone().unwrap_or_default(),
+                error: self.summary.clone(),
             }),
             BgTaskStatus::Killed => Some(BgTaskEvent::Killed {
                 id: self.id.clone(),
@@ -1080,7 +1079,6 @@ impl BackgroundTaskRegistry {
                 let completion = Arc::new(TaskCompletion {
                     finished_at_ms: unix_epoch_millis(),
                     id: task_id, status: task_status, exit_code,
-                    error: (!successful).then(|| summary.clone()),
                     summary,
                     outcome: Arc::new(outcome),
                 });
@@ -1182,12 +1180,16 @@ impl BackgroundTaskRegistry {
     /// Bounded model context projected from the same producer record used by
     /// the task view. Private invocation/artifact metadata is not replayed.
     pub fn model_context(&self, id: &str) -> Option<Value> {
-        self.control_context(id).map(|(context, _)| context)
+        self.control_context(id, true).map(|(context, _)| context)
     }
 
     /// Sample lifecycle and display facts together. A later status read could
     /// pair a live output window with a completion it never reported.
-    pub(crate) fn control_context(&self, id: &str) -> Option<(Value, Option<WorkUnitObservation>)> {
+    pub(crate) fn control_context(
+        &self,
+        id: &str,
+        include_preview: bool,
+    ) -> Option<(Value, Option<WorkUnitObservation>)> {
         self.with_state(|state| {
         state.drain_join_set();
         let handle = state.tasks.get_mut(id)?;
@@ -1223,7 +1225,13 @@ impl BackgroundTaskRegistry {
                     }
                 }
             }
-            facts.insert("error".into(), json!(terminal.error));
+            // A normal exit's notification preview samples stdout/stderr. Replaying it
+            // on a successful output read would mix unrelated bytes into every window.
+            if terminal.status != BgTaskStatus::Completed
+                && (include_preview || terminal.exit_code.is_none() || facts.contains_key("stage") || terminal.outcome_unknown())
+            {
+                facts.insert("error".into(), json!(terminal.summary));
+            }
             if terminal.cleanup_unconfirmed() {
                 facts.insert("cleanup_unconfirmed".into(), json!(true));
             } else if terminal.outcome.tool_result_fields.as_ref().and_then(|fields| fields.get("cleanup_authoritative")).and_then(Value::as_bool) != Some(false) {
@@ -2090,16 +2098,13 @@ impl TaskRegistryState {
             // Force one final asynchronous preview after process exit so fast
             // commands and trailing buffered output reach the detail view.
             handle.output_sampled_at = None;
-            handle.terminal_reason = completion
-                .error
-                .clone()
-                .or_else(|| match completion.status {
-                    BgTaskStatus::Completed => {
-                        completion.exit_code.map(|code| format!("exit code {code}"))
-                    }
-                    BgTaskStatus::Killed => Some("stopped by user".to_string()),
-                    _ => None,
-                });
+            handle.terminal_reason = match completion.status {
+                BgTaskStatus::Completed => {
+                    completion.exit_code.map(|code| format!("exit code {code}"))
+                }
+                BgTaskStatus::Failed | BgTaskStatus::Killed => Some(completion.summary.clone()),
+                _ => None,
+            };
             handle.work_revision = handle.work_revision.saturating_add(1);
         }
         if self
