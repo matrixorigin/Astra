@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use astra_services::session_journal::ToolCallRecord;
 use astra_thin_client::ThinClient;
+use futures_util::StreamExt;
 use serde_json::{Map, Value};
 
 use super::agentic::headless_round::HeadlessRoundTerminal;
@@ -25,6 +26,22 @@ pub(crate) mod record;
 
 pub(crate) use record::CANONICAL_WORK_TASK_BOARD_UPDATE_FIELD;
 use record::safe_args_preview;
+
+// Bound outstanding work *before* receipt lookup and shared admission. A
+// single wide batch must not put all its waiters ahead of other sessions.
+const MAX_IN_FLIGHT_PER_BATCH: usize = 4;
+
+async fn dispatch_batch<T: Default + Clone>(
+    tasks: impl ExactSizeIterator<Item = impl Future<Output = T>>,
+) -> Vec<T> {
+    let mut results = vec![T::default(); tasks.len()];
+    futures_util::stream::iter(tasks.zip(&mut results))
+        .for_each_concurrent(MAX_IN_FLIGHT_PER_BATCH, |(task, slot)| async move {
+            *slot = task.await;
+        })
+        .await;
+    results
+}
 
 /// Compute the set of tool names the validator should admit.
 ///
@@ -1068,7 +1085,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             None
         };
 
-        // Phase 2: execute all concurrently (no &mut self needed).
+        // Phase 2: dispatch with bounded fan-out, then settle in model order.
         let mut executions = permitted_batch;
 
         let server_executor = self.ctx.runtime_tool_executor;
@@ -1088,41 +1105,38 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             self.begin_execution_trace(&permitted.execution, permitted.idem_key.as_ref());
         }
 
-        let futs: Vec<_> = executions
-            .iter_mut()
-            .map(|permitted| async move {
-                let exec = &mut permitted.execution;
-                let runtime_control_kind = runtime_control_calls.get(&exec.id).copied();
-                let mut batch = ConcurrentToolDispatch::new(step_deadline);
-                let delegation_model_admission =
-                    delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
-                let control = execute_tool_pure(
-                    exec,
-                    server_executor,
-                    api,
-                    token,
-                    session_id,
-                    run_id,
-                    turn_chain_id,
-                    durable_dispatch_admission,
-                    delegation_model_admission,
-                    permitted.resolved_provider_policy.as_ref(),
-                    permitted.permission_grant.as_ref(),
-                    session_turn,
-                    edge_round_present,
-                    runtime_control_kind,
-                    Some(&mut batch),
-                )
-                .await;
-                let dispatched = exec
-                    .pending_runtime_completion
-                    .as_ref()
-                    .and_then(|pending| pending.dispatch())
-                    .is_some();
-                (control, dispatched)
-            })
-            .collect();
-        let dispatches = futures_util::future::join_all(futs).await;
+        let futs = executions.iter_mut().map(|permitted| async move {
+            let exec = &mut permitted.execution;
+            let runtime_control_kind = runtime_control_calls.get(&exec.id).copied();
+            let mut batch = ConcurrentToolDispatch::new(step_deadline);
+            let delegation_model_admission =
+                delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
+            let control = execute_tool_pure(
+                exec,
+                server_executor,
+                api,
+                token,
+                session_id,
+                run_id,
+                turn_chain_id,
+                durable_dispatch_admission,
+                delegation_model_admission,
+                permitted.resolved_provider_policy.as_ref(),
+                permitted.permission_grant.as_ref(),
+                session_turn,
+                edge_round_present,
+                runtime_control_kind,
+                Some(&mut batch),
+            )
+            .await;
+            let dispatched = exec
+                .pending_runtime_completion
+                .as_ref()
+                .and_then(|pending| pending.dispatch())
+                .is_some();
+            (control, dispatched)
+        });
+        let dispatches = dispatch_batch(futs).await;
 
         let parallel = dispatches
             .iter()
@@ -2225,6 +2239,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_batch_bounds_fanout_and_settles_in_input_order() {
+        use std::cell::Cell;
+        let active = &Cell::new(0usize);
+        let peak = &Cell::new(0usize);
+        let result = dispatch_batch((0..1000usize).map(|index| async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            if index.is_multiple_of(2) {
+                tokio::task::yield_now().await;
+            }
+            active.set(active.get() - 1);
+            index
+        }))
+        .await;
+        assert_eq!(peak.get(), MAX_IN_FLIGHT_PER_BATCH);
+        assert_eq!(result, (0..1000).collect::<Vec<_>>());
     }
 
     #[tokio::test]

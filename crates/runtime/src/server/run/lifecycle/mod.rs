@@ -3949,29 +3949,6 @@ fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Cap on concurrent live subagents per server-side run. Mirrors the
-/// CLI-side cap in `crate::cli::agent_runtime::resolved_spawn_concurrency_cap`
-/// so headless web sessions don't have a different ceiling than the
-/// terminal CLI. Override via `ASTRA_MAX_CONCURRENT_AGENTS=N`.
-fn resolved_server_spawn_concurrency_cap() -> usize {
-    const DEFAULT_CAP: usize = 10;
-    match std::env::var("ASTRA_MAX_CONCURRENT_AGENTS") {
-        Ok(raw) => match raw.trim().parse::<usize>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                tracing::warn!(
-                    target: "astra::spawner",
-                    raw = %raw,
-                    default = DEFAULT_CAP,
-                    "ASTRA_MAX_CONCURRENT_AGENTS unparseable; using default"
-                );
-                DEFAULT_CAP
-            }
-        },
-        Err(_) => DEFAULT_CAP,
-    }
-}
-
 async fn run_owned_operation<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
@@ -6147,11 +6124,10 @@ fn root_admission_work(
         .saturating_add(256 * 1024);
     astra_services::AdmissionWork {
         resident_bytes: projected_bytes.saturating_mul(2),
-        // History is counted after hydration, once its image parts have
-        // been distinguished from text. Reserve all storage costs up front.
+        // Charge scratch space to memory and CPU only. History is charged
+        // after hydration, when image bytes can be distinguished from text.
         context_tokens: current_bytes
             .saturating_sub(current_image_bytes)
-            .saturating_add(256 * 1024)
             .div_ceil(4),
         provider_slots: 1,
         cpu_units: projected_bytes,
@@ -7341,12 +7317,7 @@ impl AgenticRunLifecycleService {
         )
         .with_executor(executor_for_spawner)
         .with_active_work_registry(active_work_registry.clone())
-        .with_session(session_id.to_string())
-        // Same cap as the CLI side. Web/headless sessions are no less
-        // susceptible to the runaway-spawn-on-failure pattern; without
-        // a cap, a misbehaving agent can fan out unbounded sub-agents
-        // and burn the parent's quota.
-        .with_max_concurrent_agents(resolved_server_spawn_concurrency_cap());
+        .with_session(session_id.to_string());
         if let Some(pool) = self.shared_pool.clone() {
             spawner = spawner.with_trace_writer(Arc::new(
                 DatabaseTraceEventWriter::new(self.matrixone.clone()).with_pool(pool),

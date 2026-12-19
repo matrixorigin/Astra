@@ -15067,6 +15067,57 @@ fn maximum_message_image_budget_fits_fresh_owner_admission() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn short_turn_admission_scales_with_slots_without_bypassing_owner_or_context_limits() {
+    use astra_services::WeightedAdmissionError;
+    let capacity = crate::capacity_model::CapacityInput {
+        run_slots_per_pod: 1_000,
+        ..Default::default()
+    };
+    let limits = capacity.process_admission_limits();
+    let service = test_service()
+        .with_run_concurrency_limit(capacity.run_concurrency_limit())
+        .with_admission_limits(limits);
+    let controller = &service.weighted_admission;
+    let short = super::root_admission_work(0, 128, 0);
+    let admit = |owner: String| async {
+        let permit = controller.try_admit(owner, short).unwrap();
+        let slot = service
+            .acquire_run_permit(Duration::from_secs(1))
+            .await
+            .unwrap();
+        (permit, slot)
+    };
+    let mut permits = futures_util::future::join_all(
+        (0..limits.per_owner.provider_slots).map(|_| admit("busy".into())),
+    )
+    .await;
+    assert!(matches!(
+        controller.try_admit("busy", short),
+        Err(WeightedAdmissionError::OwnerExhausted)
+    ));
+    permits.extend(
+        futures_util::future::join_all(
+            (permits.len()..capacity.run_concurrency_limit())
+                .map(|id| admit(format!("owner-{id}"))),
+        )
+        .await,
+    );
+    assert_eq!(service.test_run_semaphore().available_permits(), 0);
+    assert!(matches!(
+        controller.try_admit("next", short),
+        Err(WeightedAdmissionError::GlobalExhausted)
+    ));
+    permits.pop();
+    let _replacement = admit("next".into()).await;
+    drop(permits);
+    let large = super::root_admission_work(0, limits.per_owner.context_tokens * 4 + 1, 0);
+    assert!(matches!(
+        controller.try_admit("busy", large),
+        Err(WeightedAdmissionError::RequestExceedsOwner)
+    ));
+}
+
 #[test]
 fn retained_image_payload_competes_for_memory_but_not_text_capacity() {
     let payload = "A".repeat(4096);
