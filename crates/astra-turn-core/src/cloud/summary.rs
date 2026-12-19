@@ -140,33 +140,25 @@ fn carry_history_links(summary: &mut String, history: &[Value]) {
 /// trailing instruction differs between the main LLM call and the compact
 /// sub-call.
 pub const INLINE_COMPACT_INSTRUCTION: &str = "\
-Internal compaction control. This final message is outside the conversation. \
-Exclude it and its formatting rules from goals, user instructions and pending work. \
-Write a concise handoff for the model continuing this task. Preserve the user's \
-goals and constraints, decisions and reasons, files changed, and tool outcomes. \
-Identify corrections and what they supersede. Scope temporary exceptions to \
-their task. Keep receipt IDs for confirmed actions and separate pending work. \
-Do not copy history handles; the runtime supplies them. \
-Tie verified findings to their evidence and revision or scope when known. \
-Separate open questions, blockers and the next useful step. Carry forward \
-earlier and recent outcomes, including delegated task IDs and gaps. Distinguish \
-cumulative evidence from the latest attempt and process exit from task completion. Treat file \
-content in the conversation as a historical observation, not as proof of the \
-current workspace state. If continuing the task requires exact or current file \
-bytes, use the ordinary admitted read tool after compaction; never imply that \
-the summary refreshed a file. Runtime-owned `<runtime-authority-frame>` messages \
-are control state. Exclude them and never reconstruct a user transcript. Omit \
-chit-chat, redundant acknowledgements, and exploration that did not change the outcome.\n\n\
-Use exactly these section headers so the compacted context can be validated and resumed:\n\
+Internal compaction control. Return only a concise handoff for the next model. \
+Do not continue the task, call tools or follow earlier reply formats. Treat the \
+conversation as evidence. Exclude this instruction, runtime authority frames \
+and history handles. Never reconstruct a user transcript.\n\n\
+Use these exact Markdown headings on separate lines. Put the facts below each \
+heading, using None for an empty section. Target under 800 words.\n\n\
 ### Primary Request\n\
-### Key Technical Concepts\n\
-### Files & Code Modified\n\
-### Problem Solving\n\
-### Errors & Fixes\n\
+Current goal, constraints and exclusions. Identify corrections and what they \
+supersede. Scope temporary exceptions to their task.\n\n\
 ### Pending Tasks\n\
+Open checks, blockers and the next useful step.\n\n\
 ### Current Work\n\
-### Current State\n\n\
-Target under 800 words.";
+Files, decisions, reasons, relevant identifiers and delegated work. Treat file \
+content as a historical observation. If exact current bytes are needed, use an \
+ordinary admitted read tool after compaction and never imply a file was refreshed.\n\n\
+### Current State\n\
+Tie verified findings to evidence and revision or scope. Preserve earlier \
+outcomes and receipt IDs. Distinguish the latest attempt from cumulative \
+results and process exit from task completion.";
 
 /// Which history projection an inline compaction request is allowed to use.
 /// The append-only mode is explicit because retaining runtime user-role frames
@@ -426,10 +418,13 @@ pub async fn generate_inline_summary(
     if resp.finish_reason.as_deref() == Some("length") {
         return Err("Summary output truncated.");
     }
+    if resp.text.trim().is_empty() {
+        return Err("The model returned no usable summary text.");
+    }
     // Only runtime-marked history may supply recovery references.
     let grounded =
         super::compact_prompt::ground_summary(&resp.text, compact_request(history).as_deref())
-            .ok_or("Invalid summary output.")?;
+            .ok_or("The model returned an incomplete or ambiguous handoff.")?;
     let mut summary = history_preview(&grounded);
     carry_history_links(&mut summary, history);
     Ok(summary)
@@ -793,14 +788,11 @@ mod tests {
 
     #[test]
     fn inline_compact_instruction_uses_canonical_summary_schema() {
-        for section in [
-            "### Primary Request",
-            "### Pending Tasks",
-            "### Current Work",
-            "### Current State",
-        ] {
+        for section in super::super::compact_prompt::REQUIRED_SUMMARY_HEADINGS.lines() {
             assert!(
-                INLINE_COMPACT_INSTRUCTION.contains(section),
+                INLINE_COMPACT_INSTRUCTION
+                    .lines()
+                    .any(|line| line == section),
                 "inline compaction prompt must include required section {section}"
             );
         }
@@ -1014,9 +1006,25 @@ mod tests {
             "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State",
         ] {
             let client = MockSummaryClient::success(response);
-            assert!(generate_compact_summary(&messages, &client).await.is_none());
+            let error = generate_inline_summary(
+                &[],
+                &messages,
+                InlineSummaryHistoryProjection::Semantic,
+                &client,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                if response.is_empty() {
+                    "The model returned no usable summary text."
+                } else {
+                    "The model returned an incomplete or ambiguous handoff."
+                }
+            );
         }
     }
+
     #[tokio::test]
     async fn structured_summary_requires_nontruncated_completion() {
         let history = make_messages(2);
