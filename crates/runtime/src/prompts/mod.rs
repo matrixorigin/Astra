@@ -20,6 +20,8 @@ pub(crate) use context::{
     estimate_single_message_tokens, estimate_wire_input_tokens,
     measured_prompt_tokens_from_manifest,
 };
+#[cfg(test)]
+pub(crate) use system::static_sections_for_test;
 pub use system::{
     CacheScope, DeferredToolsPromptBlock, PARALLEL_BATCHING_NUDGE_THRESHOLD, PromptOverrides,
     PromptSection, PromptTokenBucket, STALL_NUDGE, SYSTEM_PROMPT_BASE,

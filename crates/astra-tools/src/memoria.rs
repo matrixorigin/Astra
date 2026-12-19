@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 mod context_index;
-pub use context_index::{ContextNote, IndexError, OpeningIndex};
+pub use astra_memoria::ContextNote;
+pub use context_index::{IndexError, OpeningIndex, SessionIndex};
 
 /// HTTP method for Memoria API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,14 @@ pub fn contains_sensitive_memory_content(text: &str) -> bool {
         }
     }
     lower.contains("bearer ")
+}
+
+/// IDs cross into evidence markers and request diagnostics as plain text.
+pub fn safe_memory_context_id(id: &str) -> bool {
+    id.len() <= 128
+        && !id.contains(['[', ']'])
+        && astra_memoria::validate_memory_id(id).is_ok()
+        && !contains_sensitive_memory_content(id)
 }
 
 const PROFILE_INDEX_LIMIT: usize = 5;
@@ -416,10 +425,11 @@ impl Default for MemoryCircuitBreaker {
     }
 }
 
-/// Shared by openings on the same server. A successful lookup on one path
-/// cannot hide a different outage. Holds no account or memory data.
+/// Shared connection pools and independent failure circuits for one server.
+/// Account headers and memory content stay with the individual request.
 #[derive(Default)]
-pub struct OpeningMemoryHealth {
+pub struct MemoryIndexRuntime {
+    clients: context_index::IndexClients,
     grants: MemoryCircuitBreaker,
     profile: MemoryCircuitBreaker,
     project: MemoryCircuitBreaker,
@@ -703,20 +713,7 @@ pub fn memory_write_receipt(
             let Ok(outcome) = astra_memoria::exact_purge_outcome(&response, targets) else {
                 return invalid();
             };
-            receipt["status"] = json!(outcome.status);
-            for key in [
-                "purged",
-                "deleted_count",
-                "requested_count",
-                "unresolved_count",
-            ] {
-                if let Some(count) = response.get(key) {
-                    let Some(count) = count.as_u64() else {
-                        return invalid();
-                    };
-                    receipt[key] = json!(count);
-                }
-            }
+            receipt = json!(outcome);
         }
         if let Some(warning) = purge_warning(&response) {
             receipt["warning"] = json!(warning);
@@ -2565,6 +2562,8 @@ mod tests {
             write: bool,
         ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
             self.admission.lock().unwrap().push(write);
+            // Keep grant dispatch and completion independently observable.
+            tokio::task::yield_now().await;
             if write
                 && let Some((snapshotted, refreshed)) = &self.after_snapshot
                 && snapshotted.load(std::sync::atomic::Ordering::SeqCst)
@@ -2705,7 +2704,7 @@ mod tests {
                     "/v1/memories/purge",
                     json!({"memory_id":"mem-before","reason":"user request"}),
                     json!({"purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","content":"PRIVATE-EXISTING-FACT","warning":"PRIVATE-EXISTING-FACT"}),
-                    json!({"status":"completed","purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning. Check the result before retrying."}),
+                    json!({"status":"completed","deleted_count":1,"requested_count":1,"unresolved_count":0,"identity_resolution":"all_requested_confirmed","snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning. Check the result before retrying."}),
                 ),
                 (
                     "feedback",
@@ -3060,19 +3059,276 @@ mod tests {
         server: &MockServer,
         admission: &Arc<std::sync::Mutex<Vec<bool>>>,
     ) -> MemoriaToolGateway {
-        let port = Arc::new(ToolTransportPort {
-            transport: astra_memoria::MemoriaToolTransport {
+        index_gateway_for(
+            astra_memoria::MemoriaToolTransport {
                 base_url: server.uri(),
                 credential: "scoped-key".into(),
                 owner_user_id: "memoria-owner".into(),
                 owner_scoped_master: false,
             },
+            admission,
+        )
+    }
+
+    fn index_gateway_for(
+        transport: astra_memoria::MemoriaToolTransport,
+        admission: &Arc<std::sync::Mutex<Vec<bool>>>,
+    ) -> MemoriaToolGateway {
+        let port = Arc::new(ToolTransportPort {
+            transport,
             admission: Arc::clone(admission),
             denied: None,
             write_owner: None,
             after_snapshot: None,
         });
         MemoriaToolGateway::new(None, None).with_memoria_port(port)
+    }
+
+    #[tokio::test]
+    async fn one_index_connection_uses_each_grant_and_never_follows_redirects() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let server = MockServer::start().await;
+        // Accept exactly one connection so rebuilding a client per reader
+        // fails this test even when the request headers are otherwise right.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = *server.address();
+        let relay = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut backend = TcpStream::connect(upstream).await.unwrap();
+            tokio::io::copy_bidirectional(&mut client, &mut backend).await
+        });
+        let runtime = MemoryIndexRuntime::default();
+        let admission = Arc::default();
+        let gateway = |owner: &str, owner_scoped_master| {
+            index_gateway_for(
+                astra_memoria::MemoriaToolTransport {
+                    base_url: base_url.clone(),
+                    credential: format!("test-{owner}"),
+                    owner_user_id: owner.into(),
+                    owner_scoped_master,
+                },
+                &admission,
+            )
+        };
+        let session = "index-connection-rebinding";
+        let budget = Duration::from_secs(2);
+        for (owner, scheme) in [("alice", "Bearer"), ("bob", "Memoria-Owner")] {
+            let _allowed = Mock::given(method("GET"))
+                .and(path("/v1/memories"))
+                .and(header("x-user-id", owner))
+                .and(header("authorization", format!("{scheme} test-{owner}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":[], "next_cursor":null})),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let opened = gateway(owner, scheme == "Memoria-Owner")
+                .opening_index("astra-user", session, &runtime, budget)
+                .await
+                .unwrap();
+            assert!(!opened.reused && opened.notes.is_empty());
+        }
+        let _redirect = Mock::given(path("/v1/memories"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/unexpected"))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        assert!(matches!(
+            gateway("alice", false)
+                .opening_index("astra-user", session, &runtime, budget)
+                .await,
+            Err(IndexError::InvalidPage)
+        ));
+        assert_eq!(*admission.lock().unwrap(), [false; 3]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn verified_index_hits_skip_http_and_a_write_retires_all_sibling_hints() {
+        let server = MockServer::start().await;
+        let admission = Arc::default();
+        let gateway = index_gateway(&server, &admission);
+        let health = MemoryIndexRuntime::default();
+        let budget = Duration::from_secs(2);
+        let owner = "index-write-owner";
+        let session = "index-write-reader";
+        let open = || gateway.opening_index(owner, session, &health, budget);
+        let row = json!({"user_id":"memoria-owner", "memory_id":"pref",
+            "memory_type":"profile", "content":"Prefer short answers"});
+        let before = {
+            let _get = Mock::given(method("GET"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":[], "next_cursor":null})),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let first = open().await.unwrap();
+            assert!(!first.reused);
+            for _ in 0..100 {
+                let next = open().await.unwrap();
+                assert!(next.reused && next.notes.is_empty());
+            }
+            // Run scheduled timers past the reuse window without issuing
+            // another input. Neither grants nor list reads should recur.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            tokio::time::resume();
+            assert_eq!(*admission.lock().unwrap(), vec![false; 101]);
+            first.index
+        };
+        // The sibling can still be resolving its first grant when the
+        // write completes. Its late result must not initiate a list read.
+        let mut pending = std::pin::pin!(gateway.opening_index(
+            owner,
+            "index-write-authorizing",
+            &health,
+            budget
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+        Mock::given(method("POST"))
+            .and(path("/v1/memories"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&row))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let saved = gateway
+            .call(
+                "remember",
+                &json!({
+                    "user_id":owner, "session_id":"index-write-sibling",
+                    "content":row["content"], "memory_type":"profile"
+                }),
+            )
+            .await;
+        assert!(!memoria_output_is_error(&saved), "{saved}");
+        assert!(!before.is_current());
+        assert!(matches!(pending.await, Err(IndexError::Changed)));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[row], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fresh = open().await.unwrap();
+        assert!(!fresh.reused);
+        assert_eq!(fresh.notes[0].memory_id, "pref");
+        assert!(open().await.unwrap().reused);
+        assert_eq!(
+            &admission.lock().unwrap()[101..],
+            &[false, true, false, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_reads_only_the_missing_index_page() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let admission = Arc::default();
+        let subject = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let gateway = index_gateway(&server, &admission).with_git_project(Some(subject));
+        let health = MemoryIndexRuntime::default();
+        let open = || {
+            gateway.opening_index(
+                "partial-owner",
+                "partial-session",
+                &health,
+                Duration::from_secs(2),
+            )
+        };
+        let profile = json!({"user_id":"memoria-owner", "memory_id":"pref",
+            "memory_type":"profile", "content":"Use brief examples"});
+        Mock::given(method("GET"))
+            .and(query_param("memory_type", "profile"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[profile], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        {
+            let _failed = Mock::given(method("GET"))
+                .and(query_param("subject_id", subject))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let first = open().await.unwrap();
+            assert_eq!(first.partial, Some(("Project", IndexError::Unavailable)));
+            assert_eq!(first.notes[0].memory_id, "pref");
+        }
+        let decision = json!({"user_id":"memoria-owner", "memory_id":"decision",
+            "memory_type":"semantic", "subject_id":subject, "content":"Roll out in stages"});
+        Mock::given(method("GET"))
+            .and(query_param("subject_id", subject))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[decision], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (a, b) = tokio::join!(open(), open());
+        for recovered in [a.unwrap(), b.unwrap()] {
+            assert!(recovered.partial.is_none());
+            assert_eq!(
+                recovered
+                    .notes
+                    .iter()
+                    .map(|n| n.memory_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["pref", "decision"]
+            );
+        }
+        assert!(open().await.unwrap().reused);
+        assert_eq!(*admission.lock().unwrap(), [false; 4]);
+    }
+
+    #[tokio::test]
+    async fn denied_page_retires_even_a_previously_authorized_sibling() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let subject = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let gateway = index_gateway(&server, &Arc::default()).with_git_project(Some(subject));
+        let health = MemoryIndexRuntime::default();
+        let open =
+            || gateway.opening_index("owner", "index-revoked", &health, Duration::from_secs(2));
+        let note = json!({"user_id":"memoria-owner", "memory_id":"project-note",
+            "memory_type":"semantic", "subject_id":subject, "content":"Archived decision"});
+        Mock::given(method("GET"))
+            .and(query_param("subject_id", subject))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items":[note], "next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let profile = |code| {
+            Mock::given(method("GET"))
+                .and(query_param("memory_type", "profile"))
+                .respond_with(ResponseTemplate::new(code))
+                .expect(1)
+        };
+        let first = {
+            let _outage = profile(503).mount_as_scoped(&server).await;
+            open().await.unwrap()
+        };
+        assert_eq!(first.notes[0].memory_id, "project-note");
+        profile(403).mount(&server).await;
+        assert_eq!(open().await.unwrap_err(), IndexError::Access);
+        assert!(!first.index.is_current());
     }
 
     #[tokio::test]
@@ -3117,16 +3373,20 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let health = OpeningMemoryHealth::default();
+        let health = MemoryIndexRuntime::default();
         let budget = Duration::from_secs(2);
-        let notes = gateway.opening_index(&health, budget).await.unwrap().notes;
+        let notes = gateway
+            .opening_index("astra-owner", "index-subject", &health, budget)
+            .await
+            .unwrap()
+            .notes;
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].project.as_deref(), Some("Juniper"));
         // A plain label cannot trigger an automatic project read.
         assert!(
             index_gateway(&server, &admission)
                 .with_git_project(Some("Juniper"))
-                .opening_index(&health, budget)
+                .opening_index("astra-owner", "index-subject", &health, budget)
                 .await
                 .unwrap()
                 .notes
@@ -3153,8 +3413,8 @@ mod tests {
             .mount(&server)
             .await;
         let session = gateway.session_index("s", budget).await.unwrap();
-        assert_eq!(session.len(), 3);
-        for (i, note) in session.iter().enumerate() {
+        assert_eq!(session.notes.len(), 3);
+        for (i, note) in session.notes.iter().enumerate() {
             assert_eq!(note.project.as_deref(), Some("Juniper"));
             assert_eq!(note.different_project_scope, i != 0);
             assert!(!json!(note).to_string().contains("git:"));
@@ -3215,11 +3475,20 @@ mod tests {
                     ResponseTemplate::new(200).set_body_json(json!({"items":rows,"next_cursor":null}))
                 }).expect(2).mount_as_scoped(&server).await;
             let notes = gateway
-                .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
+                .opening_index(
+                    "astra-owner",
+                    if crowded {
+                        "index-crowded"
+                    } else {
+                        "index-filtered"
+                    },
+                    &MemoryIndexRuntime::default(),
+                    Duration::from_secs(2),
+                )
                 .await
                 .unwrap()
                 .notes;
-            assert_eq!(notes.len(), 8);
+            assert_eq!(notes.len(), if crowded { 8 } else { 14 });
             assert_eq!(
                 notes[0].content,
                 if crowded { "profile 5" } else { "profile 0" }
@@ -3236,7 +3505,11 @@ mod tests {
                 notes[7].content,
                 if crowded { "semantic 5" } else { "semantic 3" }
             );
-            assert_eq!(notes[4].profile_cursor, !crowded);
+            assert!(!notes.iter().any(|note| note.profile_cursor));
+            if !crowded {
+                assert_eq!(notes[8].content, "profile 6");
+                assert_eq!(notes[13].content, "semantic 5");
+            }
             assert!(!notes.iter().any(|note| note.memory_type == "working"));
         }
         assert_eq!(admission.lock().unwrap().len(), 2);
@@ -3269,7 +3542,12 @@ mod tests {
                 .await;
         }
         let notes = gateway
-            .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
+            .opening_index(
+                "astra-owner",
+                "index-distinct",
+                &MemoryIndexRuntime::default(),
+                Duration::from_secs(2),
+            )
             .await
             .unwrap()
             .notes;
@@ -3279,10 +3557,11 @@ mod tests {
                 .map(|note| note.content.as_str())
                 .collect::<Vec<_>>(),
             [
-                "Rule 0", "Rule 2", "Rule 3", "Rule 4", "Rule 5", "Rule 0", "Rule 2", "Rule 3"
+                "Rule 0", "Rule 2", "Rule 3", "Rule 4", "Rule 5", "Rule 0", "Rule 2", "Rule 3",
+                "Rule 6"
             ]
         );
-        assert!(notes[4].profile_cursor);
+        assert!(!notes.iter().any(|note| note.profile_cursor));
         assert_eq!(notes[4].memory_id, format!("{:032x}", 95));
         assert!(notes[0].project.is_none());
         assert_eq!(notes[5].project.as_deref(), Some("Juniper"));
@@ -3293,11 +3572,11 @@ mod tests {
         use wiremock::matchers::query_param;
         let server = MockServer::start().await;
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let health = OpeningMemoryHealth::default();
+        let health = MemoryIndexRuntime::default();
         let budget = Duration::from_secs(2);
         let open = || async {
             index_gateway(&server, &admission)
-                .opening_index(&health, budget)
+                .opening_index("astra-owner", "index-backoff", &health, budget)
                 .await
         };
         for (code, reason) in [
@@ -3330,7 +3609,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
             )
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
         assert!(open().await.unwrap().notes.is_empty());
@@ -3367,12 +3646,19 @@ mod tests {
             }
         }
 
-        let health = OpeningMemoryHealth::default();
+        let health = MemoryIndexRuntime::default();
         let resolver = Arc::new(Resolver(AtomicU32::new(0)));
         let slow = MemoriaToolGateway::new(None, None)
             .with_memoria_port(resolver.clone())
             .with_git_project(Some("git:0123456789abcdef0123456789abcdef:Juniper"));
-        let open = || slow.opening_index(&health, Duration::from_millis(10));
+        let open = || {
+            slow.opening_index(
+                "astra-owner",
+                "index-stalled",
+                &health,
+                Duration::from_millis(10),
+            )
+        };
         for expected in [
             IndexError::Access,
             IndexError::Access,
@@ -3395,8 +3681,15 @@ mod tests {
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
         let healthy = index_gateway(&server, &admission);
         let budget = Duration::from_secs(2);
-        let fresh = || healthy.opening_index(&health, budget);
-        assert!(healthy.session_index("s", budget).await.unwrap().is_empty());
+        let fresh = || healthy.opening_index("astra-owner", "index-stalled", &health, budget);
+        assert!(
+            healthy
+                .session_index("s", budget)
+                .await
+                .unwrap()
+                .notes
+                .is_empty()
+        );
         // The first probe is still resolving. A concurrent opening must not
         // perform a second grant lookup, even on another gateway.
         health
@@ -3428,9 +3721,21 @@ mod tests {
         let mut conflict = row.clone();
         conflict["content"] = json!("different");
         for (response, expected) in [
-            (page(json!([])), Ok(0)),
-            (page(json!([row])), Ok(1)),
-            (page(json!([row, row])), Ok(1)),
+            (page(json!([])), Ok((0, false))),
+            (page(json!([row])), Ok((1, false))),
+            (page(json!([row, row])), Ok((1, false))),
+            (
+                page(
+                    json!([{ "content": "x".repeat(300), "memory_id":"m","memory_type":"profile","session_id":"s","user_id":"memoria-owner" }]),
+                ),
+                Ok((1, true)),
+            ),
+            (
+                page(
+                    json!([{ "content": "password=hidden", "memory_id":"m","memory_type":"profile","session_id":"s","user_id":"memoria-owner" }]),
+                ),
+                Ok((0, true)),
+            ),
             (page(json!([row, conflict])), Err(IndexError::InvalidPage)),
             (
                 page(
@@ -3461,7 +3766,10 @@ mod tests {
                 .mount_as_scoped(&server)
                 .await;
             let actual = gateway.session_index("s", Duration::from_secs(2)).await;
-            assert_eq!(actual.map(|notes| notes.len()), expected);
+            assert_eq!(
+                actual.map(|page| (page.notes.len(), page.limited)),
+                expected
+            );
         }
         assert!(admission.lock().unwrap().iter().all(|write| !write));
     }
@@ -4187,11 +4495,43 @@ mod tests {
     async fn new_sessions_browse_expand_correct_and_forget_the_same_preference() {
         let server = MockServer::start().await;
         let note = std::sync::Mutex::new(None::<Value>);
+        let reads = Arc::default();
+        let reader = index_gateway_for(
+            astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "scoped".into(),
+                owner_user_id: "memoria-owner".into(),
+                owner_scoped_master: false,
+            },
+            &reads,
+        );
+        let runtime = MemoryIndexRuntime::default();
+        let open = async |session: &str| {
+            reader
+                .opening_index(
+                    "preference-lifecycle-owner",
+                    session,
+                    &runtime,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap()
+        };
         Mock::given(header("authorization", "Bearer scoped"))
             .respond_with(move |request: &wiremock::Request| {
                 let mut note = note.lock().unwrap();
                 let body = || request.body_json::<Value>().unwrap();
                 let response = match request.url.path() {
+                    "/v1/memories" => {
+                        // Put the target beyond the detailed preference window.
+                        let mut items = (0..5).map(|i| json!({"user_id":"memoria-owner",
+                            "memory_type":"profile","memory_id":format!("other-{i}"),"content":format!("Unrelated {i}")})).collect::<Vec<_>>();
+                        if let Some(mut row) = note.clone() {
+                            row["user_id"] = json!("memoria-owner");
+                            items.push(row);
+                        }
+                        json!({"items":items,"next_cursor":null})
+                    }
                     "/memory/store" => {
                         let row = json!({"memory_type":body()["memory_type"],"content":body()["content"],"memory_id":"first"});
                         assert!(note.replace(row).is_none());
@@ -4247,17 +4587,34 @@ mod tests {
         assert!(MemoriaToolGateway::latest_recall(sibling).is_none());
         assert_eq!(saved["status"], "completed");
         assert_eq!(saved, json!({"memory_id":"first","status":"completed"}));
+        let original = open("preference-lifecycle-reader").await;
+        let topic = original.notes.last().unwrap();
+        assert!(topic.is_topic && topic.truncated);
+        assert_eq!(topic.memory_id, saved["memory_id"]);
+        assert!(open("preference-lifecycle-reader").await.reused);
         let index = call("b", "profile", json!({})).await;
         let preview = &index["items"][0];
         assert_eq!(preview["memory_id"], saved["memory_id"]);
         assert_eq!(preview["truncated"], true);
         assert_ne!(preview["content"], fact);
-        let full = call("b", "expand", json!({"memory_id":preview["memory_id"]})).await;
+        let full = call("b", "expand", json!({"memory_id":topic.memory_id})).await;
         assert_eq!(full["content"], fact);
         call("b", "recall", json!({"query":"review"})).await;
         let selection = MemoriaToolGateway::latest_recall("b").unwrap();
         assert_eq!(selection.memory_ids, ["first", "other"]);
         let revised = call("b","update",json!({"memory_id":full["memory_id"], "content":"Astra review: include scope", "reason":"user correction"})).await;
+        assert!(!original.index.is_current());
+        let corrected = open("preference-lifecycle-reader").await;
+        assert!(!corrected.reused);
+        assert!(!corrected.notes.iter().any(|n| n.memory_id == "first"));
+        assert_eq!(
+            corrected.notes.last().unwrap().memory_id,
+            revised["memory_id"]
+        );
+        assert_eq!(
+            corrected.notes.last().unwrap().content,
+            "Astra review: include scope"
+        );
         assert!(MemoriaToolGateway::latest_selection_context("b").is_none());
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
         let stale = gateway.call("forget", &json!({"session_id":"b","user_id":"preference-lifecycle-owner","selection_id":selection.selection_id(),"reason":"selected"})).await;
@@ -4274,6 +4631,18 @@ mod tests {
         )
         .await;
         assert_eq!(removed["status"], "completed");
+        assert!(!corrected.index.is_current());
+        for session in ["preference-lifecycle-reader", "preference-lifecycle-new"] {
+            let fresh = open(session).await;
+            assert!(!fresh.reused);
+            assert_eq!(fresh.notes.len(), 5);
+            assert!(
+                fresh
+                    .notes
+                    .iter()
+                    .all(|n| n.memory_id.starts_with("other-"))
+            );
+        }
         assert_eq!(call("d", "profile", json!({})).await["items"], json!([]));
     }
 
@@ -5344,11 +5713,15 @@ mod memoria_http_client_tests {
     fn exact_forget_requires_consistent_terminal_evidence() {
         let ids = ["first".to_owned(), "second".to_owned()];
         let project = |body| memory_write_receipt("forget", &ids, reqwest::StatusCode::OK, body);
-        for (count, status) in [(0, "not_found"), (1, "partial"), (2, "completed")] {
-            assert_eq!(
-                project(json!({"purged":count})),
-                json!({"status":status,"purged":count})
-            );
+        for (count, status, resolution) in [
+            (0, "not_found", "none_requested_confirmed"),
+            (1, "partial", "aggregate_count_only"),
+            (2, "completed", "all_requested_confirmed"),
+        ] {
+            let expected = json!({"status":status,"requested_count":2,"deleted_count":count,
+                                  "unresolved_count":2-count,"identity_resolution":resolution});
+            assert_eq!(project(json!({"purged":count})), expected);
+            assert_eq!(project(expected.clone()), expected);
         }
         for body in [
             json!({}),

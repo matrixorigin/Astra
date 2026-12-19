@@ -2615,7 +2615,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "content": {"type": "string", "description": "Preserve other facts on update."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "description":"Include the Git root name in saved text."},
+                            "description":"Project name or Git root. Omit if global."},
                         "cursor": {"type":"string", "description":"Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Use latest ID."},
                         "memory_ids": {
@@ -2660,7 +2660,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "signal": {
                             "type": "string",
                             "enum": ["useful","irrelevant","outdated","wrong"],
-                            "description": "Outdated: once valid. Wrong: false."
+                            "description": "Explicit feedback on this ID only. Outdated was once valid."
                         },
                         "context": {"type": "string"},
                         "agent_type": {

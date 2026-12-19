@@ -15162,6 +15162,17 @@ pub(crate) async fn run_tui_session(
                                                 .and(state.total_session_cost),
                                         };
                                         finish_turn_projection(&mut chat_widget, ctx, &turn_result);
+                                        if turn_succeeded && same_turn_scope
+                                            && let Some(summary) = slash_dispatch::new_organization_summary(
+                                                &state,
+                                                bottom_pane.footer.recovered_request_context,
+                                                pre_cached_context_trace_turn_id.as_deref(),
+                                            )
+                                        {
+                                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                                format!("{summary} · /memory context"),
+                                            ));
+                                        }
                                     }
                                     // Flush everything new from the widget
                                     // (assistant cell + tool cells +

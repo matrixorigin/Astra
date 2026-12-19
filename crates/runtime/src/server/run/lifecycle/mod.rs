@@ -6469,7 +6469,7 @@ pub struct AgenticRunLifecycleService {
     /// Owner-neutral memory transport, bound to the authenticated Session on use.
     memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
     /// Only availability is shared across runs. Access is resolved on every read.
-    opening_memory_health: Arc<astra_tools::memoria::OpeningMemoryHealth>,
+    memory_index_runtime: Arc<astra_tools::memoria::MemoryIndexRuntime>,
     /// Shared ToolExecutionService so executors share the same disabled_tool_offers set.
     tool_execution_service: Option<ToolExecutionService>,
     /// Shared persisted-reflection service used by the visible `reflect` tool.
@@ -6602,7 +6602,7 @@ impl AgenticRunLifecycleService {
             #[cfg(feature = "harness")]
             harness_observation_enabled: false,
             memoria_client: None,
-            opening_memory_health: Arc::default(),
+            memory_index_runtime: Arc::default(),
             tool_execution_service: None,
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
         }
@@ -7721,47 +7721,27 @@ impl AgenticRunLifecycleService {
         }
     }
 
-    /// Optional hints are wire-only. A new model cannot rely on the previous
-    /// model's opening snapshot. Use already restored feedback for timing only;
-    /// an inferred turn, a stale checkpoint or recovery is not an opening.
-    fn admit_opening_profile(
+    /// Rebuild optional memory from the current grant, never from restored
+    /// prompt bytes, prior model feedback or an inferred turn number.
+    fn admits_memory_index(
         request: &ChatRequestData,
         constraints: &RequestConstraints,
         reserved_turn: Option<u32>,
-        has_prior_context: bool,
         work_bound: bool,
-        state: &AgenticLoopState,
-    ) -> Option<server_loop_host::OpeningProfile> {
-        use server_loop_host::OpeningProfile;
-        if work_bound
-            || constraints.memory_disabled
-            || !request.interactive_client
-            || !matches!(
+    ) -> bool {
+        reserved_turn.is_some_and(|turn| turn > 0)
+            && !work_bound
+            && !constraints.memory_disabled
+            && request.interactive_client
+            && matches!(
                 Self::effective_requested_interaction_mode(request),
                 RequestedTurnInteractionMode::Prompt | RequestedTurnInteractionMode::Auto
             )
-            || request.is_context_compaction()
-            || is_runtime_reconciliation_request(request)
-            || astra_turn_core::stop_hooks_yaml::is_plan_subtask_from_chat_context(&request.context)
-        {
-            return None;
-        }
-        match reserved_turn? {
-            1 if !has_prior_context => Some(OpeningProfile::Fresh),
-            turn if turn > 1 && has_prior_context => {
-                let last = state.pipeline_session.as_ref()?.latest_runtime_feedback()?;
-                (last.progress.session_turn == turn - 1
-                    && state.current_session_id.as_ref()? == &last.identity.session_id
-                    && state.current_run_id.as_ref()? != &last.identity.run_id
-                    && state.self_agent_id == last.identity.agent_id
-                    && !last.identity.model_id.trim().is_empty())
-                .then(|| OpeningProfile::AfterModel {
-                    name: last.identity.model_id.clone(),
-                    offering_id: last.identity.offering_id.clone(),
-                })
-            }
-            _ => None,
-        }
+            && !request.is_context_compaction()
+            && !is_runtime_reconciliation_request(request)
+            && !astra_turn_core::stop_hooks_yaml::is_plan_subtask_from_chat_context(
+                &request.context,
+            )
     }
 
     fn effective_requested_interaction_mode(
@@ -14927,6 +14907,7 @@ impl AgenticRunLifecycleService {
                     (*bg_llm_cancel_token).clone(),
                     permit,
                 ));
+                host.prefetch_admitted_memory(&state);
                 state.messaging.configure_root_mailbox(
                     Arc::clone(&bg_root_mailbox_router),
                     astra_messaging::AgentAddress::new(&bg_session_id, "root-agent"),
@@ -17203,17 +17184,13 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            if !prior_context.is_some_and(|prior| {
-                prior.omitted_inputs || !prior.uncommitted_inputs.is_empty()
-            }) && let Some(opening) = Self::admit_opening_profile(
+            if Self::admits_memory_index(
                 &request,
                 &request_constraints,
                 reserved_session_turn,
-                prior_context.is_some(),
                 work_runtime_binding.is_some(),
-                &state,
             ) {
-                host.opening_memory = Some((opening, self.opening_memory_health.clone()));
+                host.opening_memory = Some(self.memory_index_runtime.clone());
             }
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {

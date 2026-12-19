@@ -2,15 +2,18 @@
 //! one authorization decision and deadline, never a credential cache.
 use super::{
     MEMORY_COMPACT_VIEW_MAX_CHARS, MEMORY_OVERVIEW_VIEW_MAX_CHARS, MemoriaToolGateway,
-    MemoryCircuitBreaker, OpeningMemoryHealth, PROFILE_INDEX_LIMIT,
+    MemoryCircuitBreaker, MemoryIndexRuntime, PROFILE_INDEX_LIMIT,
     contains_sensitive_memory_content, list_page,
 };
-use astra_memoria::MemoriaToolTransport;
+use astra_memoria::{ContextIndex, ContextNote, MemoriaToolTransport, memoria_runtime_state};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 const PROJECT_INDEX_LIMIT: usize = 3;
+const TOPIC_CHARS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum IndexError {
@@ -24,28 +27,25 @@ pub enum IndexError {
     Timeout,
     #[error("The memory service did not return a valid page for this scope.")]
     InvalidPage,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct ContextNote {
-    pub memory_id: String,
-    pub memory_type: String,
-    pub content: String,
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    /// The displayed name would address a different subject on this request.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub different_project_scope: bool,
-    #[serde(skip)]
-    pub profile_cursor: bool,
+    #[error("This memory snapshot is no longer current.")]
+    Changed,
 }
 
 /// A failed optional page must not hide usable notes from the other page.
 #[derive(Debug)]
 pub struct OpeningIndex {
     pub notes: Vec<ContextNote>,
+    pub index: Arc<ContextIndex>,
+    pub reused: bool,
     pub partial: Option<(&'static str, IndexError)>,
+}
+
+/// A single, fresh session page. A filtered or truncated page is useful for
+/// comparison, but cannot establish that the whole session was reviewed.
+#[derive(Debug)]
+pub struct SessionIndex {
+    pub notes: Vec<ContextNote>,
+    pub limited: bool,
 }
 
 impl MemoryCircuitBreaker {
@@ -63,75 +63,105 @@ impl MemoriaToolGateway {
     /// skip even grant resolution if neither page can be read.
     pub async fn opening_index(
         &self,
-        health: &OpeningMemoryHealth,
+        user_id: &str,
+        session_id: &str,
+        runtime: &MemoryIndexRuntime,
         budget: Duration,
     ) -> Result<OpeningIndex, IndexError> {
         let project = self.git_project.as_deref();
         if self.circuit.is_degraded()
-            || (health.profile.cooling_down()
-                && (project.is_none() || health.project.cooling_down()))
-            || health.grants.is_open()
+            || (runtime.profile.cooling_down()
+                && (project.is_none() || runtime.project.cooling_down()))
+            || runtime.grants.is_open()
         {
             return Err(IndexError::Unavailable);
         }
         // The resolver returns account-specific denials and opaque errors.
         // Only a missed deadline establishes a shared availability signal.
-        let reader = self.index_reader(budget).await;
-        if matches!(reader, Err(IndexError::Timeout)) {
-            health
+        let deadline = Instant::now() + budget;
+        let state = memoria_runtime_state();
+        let lookup = state
+            .begin_context_lookup(user_id, session_id)
+            .ok_or(IndexError::Changed)?;
+        let transport = self.index_transport(deadline).await;
+        if matches!(transport, Err(IndexError::Timeout)) {
+            runtime
                 .grants
                 .record_index_failure("authorization", IndexError::Timeout);
         } else {
-            health.grants.record_service_success();
+            runtime.grants.record_service_success();
         }
-        let reader = reader?;
-        // Memoria cannot filter for an absent subject or exclude working
-        // notes. Allow one window of ineligible rows without a second read.
-        let profiles = reader.page(
-            &health.profile,
-            "profile",
-            json!({"memory_type":"profile","limit":2 * PROFILE_INDEX_LIMIT}),
-        );
-        let scoped = async {
-            let subject = project?;
-            Some(
-                reader
-                    .page(
-                        &health.project,
-                        "project",
-                        json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
-                    )
-                    .await,
-            )
-        };
-        let (profiles, scoped) = tokio::join!(profiles, scoped);
-        let partial = match (&profiles, &scoped) {
-            (Err(reason), Some(Ok(_))) => Some(("Preferences", *reason)),
-            (Err(reason), _) => return Err(*reason),
-            (_, Some(Err(reason))) => Some(("Project", *reason)),
-            _ => None,
-        };
-        let mut notes = Vec::new();
-        if let Ok((rows, next)) = profiles {
-            let mut profiles =
-                opening_previews(distinct_rows(&rows).filter(|row| row["subject_id"].is_null()));
-            notes.extend(profiles.by_ref().take(PROFILE_INDEX_LIMIT));
-            // Resume from the last displayed ID, never past an unseen note.
-            if let Some(last) = notes.last_mut() {
-                last.profile_cursor = (next.is_some() || profiles.next().is_some())
-                    && astra_memoria::valid_list_cursor(&last.memory_id);
+        let transport = match transport {
+            Ok(transport) => transport,
+            Err(error) => {
+                lookup.deny();
+                return Err(error);
             }
+        };
+        // Never cache authority. A different account, binding, credential or
+        // exact Git subject cannot revive an older session's excerpts.
+        let mut key = Sha256::new();
+        for field in [
+            transport.base_url.as_str(),
+            transport.owner_user_id.as_str(),
+            transport.credential.as_str(),
+            project.unwrap_or_default(),
+        ] {
+            key.update(field.len().to_be_bytes());
+            key.update(field);
         }
-        if let Some(Ok((rows, _))) = scoped {
-            notes.extend(
-                opening_previews(
-                    distinct_rows(&rows).filter(|row| row["memory_type"] != "working"),
+        key.update([u8::from(transport.owner_scoped_master)]);
+        let index = lookup
+            .bind(key.finalize().into())
+            .ok_or(IndexError::Changed)?;
+        let reused =
+            index.profiles.initialized() && (project.is_none() || index.projects.initialized());
+        let partial = if reused {
+            None
+        } else {
+            let reader = runtime.clients.reader(transport, deadline).await?;
+            // Coalesce by page. An unavailable project service must not
+            // force a healthy profile page to be read again, or vice versa.
+            let profiles = reader.fill(&index.profiles, reader.profiles(runtime));
+            let scoped = async {
+                let subject = project?;
+                Some(
+                    reader
+                        .fill(&index.projects, reader.project(runtime, subject))
+                        .await,
                 )
-                .take(PROJECT_INDEX_LIMIT),
-            );
+            };
+            match tokio::join!(profiles, scoped) {
+                (Err(IndexError::Access), _) | (_, Some(Err(IndexError::Access))) => {
+                    state.discard_context_index(session_id, &index);
+                    return Err(IndexError::Access);
+                }
+                (Err(reason), Some(Ok(_))) => Some(("Preferences", reason)),
+                (Err(reason), _) => return Err(reason),
+                (_, Some(Err(reason))) => Some(("Project", reason)),
+                _ => None,
+            }
+        };
+        if !index.is_current() {
+            return Err(IndexError::Changed);
         }
+        let mut notes = index
+            .profiles
+            .get()
+            .into_iter()
+            .chain(index.projects.get())
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        // Keep the detailed project notes ahead of the preference directory.
+        notes.sort_by_key(|note| note.is_topic);
         fit_opening_notes(&mut notes);
-        Ok(OpeningIndex { notes, partial })
+        Ok(OpeningIndex {
+            notes,
+            index,
+            reused,
+            partial,
+        })
     }
 
     /// Explicit organization uses the foreground circuit and always reports
@@ -140,17 +170,23 @@ impl MemoriaToolGateway {
         &self,
         id: &str,
         budget: Duration,
-    ) -> Result<Vec<ContextNote>, IndexError> {
+    ) -> Result<SessionIndex, IndexError> {
         if self.circuit.cooling_down() {
             return Err(IndexError::Unavailable);
         }
-        let reader = self.index_reader(budget).await?;
-        let (rows, _) = reader
+        let deadline = Instant::now() + budget;
+        let reader = IndexClients::default()
+            .reader(self.index_transport(deadline).await?, deadline)
+            .await?;
+        let (rows, next) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
-        Ok(distinct_rows(&rows)
+        let mut limited = next.is_some();
+        let notes = distinct_rows(&rows)
             .filter_map(|row| {
-                let mut note = preview(row)?;
+                let note = preview(row);
+                limited |= note.as_ref().is_none_or(|n| n.truncated);
+                let mut note = note?;
                 // A session can span checkouts. Compare before discarding the
                 // raw subject; only the scope distinction belongs in the prompt.
                 if let Some(name) = note.project.as_deref() {
@@ -159,24 +195,50 @@ impl MemoriaToolGateway {
                 }
                 Some(note)
             })
-            .collect())
+            .collect();
+        Ok(SessionIndex { notes, limited })
     }
 
-    async fn index_reader(&self, budget: Duration) -> Result<IndexReader, IndexError> {
-        let deadline = Instant::now() + budget;
+    async fn index_transport(&self, deadline: Instant) -> Result<MemoriaToolTransport, IndexError> {
         let port = self.memoria_port.as_ref().ok_or(IndexError::Unavailable)?;
-        let transport = timeout_at(deadline, port.resolve_tool_transport(false))
+        timeout_at(deadline, port.resolve_tool_transport(false))
             .await
             .map_err(|_| IndexError::Timeout)?
             .map_err(|_| IndexError::Access)?
-            .ok_or(IndexError::Unavailable)?;
+            .ok_or(IndexError::Unavailable)
+    }
+}
+
+/// Pool connections only within the same proxy policy. The HTTP client
+/// separates origins, and receives no default credentials or cookies.
+#[derive(Default)]
+pub(super) struct IndexClients {
+    loopback: tokio::sync::OnceCell<reqwest::Client>,
+    remote: tokio::sync::OnceCell<reqwest::Client>,
+}
+
+impl IndexClients {
+    async fn reader(
+        &self,
+        transport: MemoriaToolTransport,
+        deadline: Instant,
+    ) -> Result<IndexReader, IndexError> {
         let endpoint = format!("{}/v1/memories", transport.base_url.trim_end_matches('/'));
-        let client = astra_core::net::client_builder_for_target(&endpoint)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| IndexError::Unavailable)?;
+        let pool = if astra_core::net::url_is_loopback(&endpoint) {
+            &self.loopback
+        } else {
+            &self.remote
+        };
+        let client = pool
+            .get_or_try_init(|| async {
+                astra_core::net::client_builder_for_target(&endpoint)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|_| IndexError::Unavailable)
+            })
+            .await?;
         Ok(IndexReader {
-            client,
+            client: client.clone(),
             endpoint,
             transport,
             deadline,
@@ -192,6 +254,55 @@ struct IndexReader {
 }
 
 impl IndexReader {
+    // A concurrent initializer may have started with a later deadline.
+    // Waiting on its result must stay inside this caller's own budget.
+    async fn fill(
+        &self,
+        cell: &tokio::sync::OnceCell<Vec<ContextNote>>,
+        load: impl Future<Output = Result<Vec<ContextNote>, IndexError>>,
+    ) -> Result<(), IndexError> {
+        timeout_at(self.deadline, cell.get_or_try_init(|| load))
+            .await
+            .map_err(|_| IndexError::Timeout)??;
+        Ok(())
+    }
+
+    // Memoria cannot filter for an absent subject or exclude working notes.
+    // Allow one window of ineligible rows without a second request.
+    async fn profiles(&self, runtime: &MemoryIndexRuntime) -> Result<Vec<ContextNote>, IndexError> {
+        let (rows, next) = self
+            .page(
+                &runtime.profile,
+                "profile",
+                json!({"memory_type":"profile","limit":2 * PROFILE_INDEX_LIMIT}),
+            )
+            .await?;
+        Ok(opening_previews(
+            distinct_rows(&rows).filter(|row| row["subject_id"].is_null()),
+            PROFILE_INDEX_LIMIT,
+            next.is_some(),
+        ))
+    }
+
+    async fn project(
+        &self,
+        runtime: &MemoryIndexRuntime,
+        subject: &str,
+    ) -> Result<Vec<ContextNote>, IndexError> {
+        let (rows, _) = self
+            .page(
+                &runtime.project,
+                "project",
+                json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
+            )
+            .await?;
+        Ok(opening_previews(
+            distinct_rows(&rows).filter(|row| row["memory_type"] != "working"),
+            PROJECT_INDEX_LIMIT,
+            false,
+        ))
+    }
+
     async fn page(
         &self,
         circuit: &MemoryCircuitBreaker,
@@ -279,19 +390,27 @@ async fn read_page(
     Ok(page)
 }
 
-/// Reserve a hint for every topic, then finish as many whole notes as possible.
-/// Order only the allocation, never the notes: pagination follows backend order.
+/// Pay for directory entries from the original source window. Leave the
+/// ordinary excerpt width unchanged when there is room, then finish short notes.
 fn fit_opening_notes(notes: &mut [ContextNote]) {
-    const COMPACT: usize = MEMORY_COMPACT_VIEW_MAX_CHARS;
-    let mut spare = (PROFILE_INDEX_LIMIT + PROJECT_INDEX_LIMIT) * COMPACT;
+    let mut spare = (PROFILE_INDEX_LIMIT + PROJECT_INDEX_LIMIT) * MEMORY_COMPACT_VIEW_MAX_CHARS;
+    let mut primary = 0;
+    for note in notes.iter() {
+        if note.is_topic {
+            spare -= note.content.chars().count();
+        } else {
+            primary += 1;
+        }
+    }
+    let width = MEMORY_COMPACT_VIEW_MAX_CHARS.min(spare / primary.max(1));
     let mut tails = Vec::new();
-    for note in notes {
+    for note in notes.iter_mut().filter(|n| !n.is_topic) {
         let mut chars = note.content.char_indices();
-        let Some((cut, _)) = chars.nth(COMPACT) else {
+        let Some((cut, _)) = chars.nth(width) else {
             spare -= note.content.chars().count();
             continue;
         };
-        spare -= COMPACT;
+        spare -= width;
         tails.push((1 + chars.count(), cut, note));
     }
     // Stable ties favor earlier notes. Partial records cannot be completed.
@@ -320,14 +439,62 @@ fn distinct_rows(rows: &[Value]) -> impl Iterator<Item = &Value> {
 /// Explicit organization must still see every ID it can inspect or correct.
 fn opening_previews<'a>(
     rows: impl Iterator<Item = &'a Value>,
-) -> impl Iterator<Item = ContextNote> {
+    primary_limit: usize,
+    more_profiles: bool,
+) -> Vec<ContextNote> {
     let mut seen = std::collections::HashSet::new();
-    rows.filter_map(move |row| {
-        let note = preview(row)?;
-        super::complete_note_key(row)
-            .is_none_or(|key| seen.insert(key))
-            .then_some(note)
-    })
+    let mut candidates = rows
+        .filter_map(|row| {
+            let note = preview(row)?;
+            if super::complete_note_key(row).is_some_and(|key| !seen.insert(key)) {
+                return None;
+            }
+            let meta = &row["extra_metadata"];
+            let importance = meta["importance"]
+                .as_f64()
+                .filter(|v| (0.0..=1.0).contains(v))
+                .unwrap_or(0.5);
+            // Only an explicit topic groups records. Never infer scope from
+            // words in the body or send untrusted metadata to the model.
+            let topic = meta["tags"][0]
+                .as_str()
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty() && tag.len() <= 128);
+            Some((note, importance, topic))
+        })
+        .collect::<Vec<_>>();
+    // Bind the cursor before prioritizing, never to the last rendered ID.
+    if more_profiles && let Some((last, _, _)) = candidates.last_mut() {
+        last.profile_cursor = astra_memoria::valid_list_cursor(&last.memory_id);
+    }
+    if candidates.len() > primary_limit {
+        // The strongest record represents its topic, even if it was last
+        // on the page. Only repeated tags lose a tie with another topic.
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut topics = std::collections::HashSet::new();
+        for group in candidates.chunk_by_mut(|a, b| a.1 == b.1) {
+            for (_, _, tag) in group.iter_mut() {
+                *tag = tag.filter(|t| !topics.insert(*t));
+            }
+            group.sort_by_key(|(_, _, repeated)| repeated.is_some());
+        }
+    }
+    candidates
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mut note, _, _))| {
+            if i >= primary_limit {
+                note.is_topic = true;
+                if let Some((cut, _)) = note.content.char_indices().nth(TOPIC_CHARS) {
+                    note.content.truncate(cut);
+                    note.content.push('…');
+                    note.content.shrink_to_fit();
+                    note.truncated = true;
+                }
+            }
+            note
+        })
+        .collect()
 }
 
 fn preview(row: &Value) -> Option<ContextNote> {
@@ -338,10 +505,7 @@ fn preview(row: &Value) -> Option<ContextNote> {
         _ => Some(super::memory_project(row)?.to_owned()),
     };
     let text = row["content"].as_str()?;
-    if id.len() > 128
-        || id.contains(['[', ']'])
-        || id.chars().any(char::is_control)
-        || contains_sensitive_memory_content(id)
+    if !super::safe_memory_context_id(id)
         || !astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES.contains(&kind)
         || contains_sensitive_memory_content(text)
     {
@@ -355,6 +519,9 @@ fn preview(row: &Value) -> Option<ContextNote> {
     if let Some((end, _)) = end {
         content.truncate(end);
         content.push('…');
+        // A truncated String still owns the full upstream allocation. Keep
+        // the retained size bounded even for a page with a single huge row.
+        content.shrink_to_fit();
     }
     Some(ContextNote {
         memory_id: id.to_owned(),
@@ -363,6 +530,7 @@ fn preview(row: &Value) -> Option<ContextNote> {
         content,
         project,
         different_project_scope: false,
+        is_topic: false,
         profile_cursor: false,
     })
 }
@@ -370,6 +538,36 @@ fn preview(row: &Value) -> Option<ContextNote> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_deadline_does_not_cancel_the_shared_page() {
+        use futures::FutureExt;
+        let cell = tokio::sync::OnceCell::new();
+        let mut initializer = std::pin::pin!(cell.get_or_init(|| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Vec::new()
+        }));
+        assert!(initializer.as_mut().now_or_never().is_none());
+        let reader = IndexClients::default()
+            .reader(
+                MemoriaToolTransport {
+                    base_url: "http://localhost".into(),
+                    credential: "test".into(),
+                    owner_user_id: "user".into(),
+                    owner_scoped_master: false,
+                },
+                Instant::now() + Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.fill(&cell, async { panic!("duplicate read") }).await,
+            Err(IndexError::Timeout)
+        );
+        assert!(!cell.initialized());
+        assert!(initializer.await.is_empty());
+        assert!(cell.initialized());
+    }
 
     #[test]
     fn opening_previews_compare_full_notes_only_after_eligibility() {
@@ -384,7 +582,7 @@ mod tests {
             json!({"memory_id":"long-a", "memory_type":"profile", "content":format!("{prefix}A")}),
             json!({"memory_id":"long-b", "memory_type":"profile", "content":format!("{prefix}B")}),
         ];
-        let notes = opening_previews(rows.iter()).collect::<Vec<_>>();
+        let notes = opening_previews(rows.iter(), PROFILE_INDEX_LIMIT, false);
         assert_eq!(
             notes
                 .iter()
@@ -392,7 +590,46 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "case", "negated", "partial", "long-a", "long-b"]
         );
-        assert_eq!(notes[4].content, notes[5].content);
+        assert!(!notes[4].is_topic && notes[5].is_topic);
+        assert_eq!(notes[5].content, format!("{}…", "文".repeat(TOPIC_CHARS)));
+    }
+
+    #[test]
+    fn directory_prioritizes_distinct_topics_without_losing_the_backend_cursor() {
+        let mut rows = (0..10)
+            .map(|i| {
+                json!({
+                    "memory_id": format!("{:032x}", 100-i),
+                    "memory_type": "profile",
+                    "content": format!("Topic {i} {}", "中".repeat(170)),
+                    "extra_metadata":{"tags":["shared"]}
+                })
+            })
+            .collect::<Vec<_>>();
+        rows[2]["extra_metadata"] = json!({"tags":[42], "importance":2});
+        rows[4]["extra_metadata"]["importance"] = json!(0.8);
+        rows[6]["extra_metadata"] = json!({"tags":["another"], "importance":0.7});
+        rows[8]["extra_metadata"]["tags"] = json!(["distinct"]);
+        rows[9]["extra_metadata"]["importance"] = json!(1.0);
+        let mut notes = opening_previews(rows.iter(), PROFILE_INDEX_LIMIT, true);
+        fit_opening_notes(&mut notes);
+        assert_eq!(notes.len(), 10);
+        assert_eq!(notes.iter().filter(|n| n.profile_cursor).count(), 1);
+        assert!(notes[0].profile_cursor);
+        assert_eq!(notes[0].memory_id, rows[9]["memory_id"]);
+        assert_eq!(notes[1].memory_id, rows[4]["memory_id"]);
+        assert_eq!(notes[2].memory_id, rows[6]["memory_id"]);
+        assert_eq!(notes[3].memory_id, rows[2]["memory_id"]);
+        assert_eq!(notes[4].memory_id, rows[8]["memory_id"]);
+        assert_eq!(notes[5].memory_id, rows[0]["memory_id"]);
+        assert!(notes.iter().skip(5).all(|n| n.is_topic && n.truncated));
+        assert!(
+            notes
+                .iter()
+                .map(|n| n.content.chars().count())
+                .sum::<usize>()
+                <= 768
+        );
     }
 
     #[test]

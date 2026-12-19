@@ -121,22 +121,10 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
             None,
         );
         state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
-        // Both cases enter on strong. A second economy turn must not re-open
-        // memory, even though its baseline and wire alias both differ from it.
-        let previous = if auxiliary_policy == Some("boundary_only") {
-            "economy"
-        } else {
-            "strong"
-        };
+        // Every new user input checks the current grant, independently of
+        // the route's baseline, selected offering or wire alias.
         state.policy_model_name = Some("strong".into());
-        host.opening_memory = Some((
-            OpeningProfile::AfterModel {
-                // Exercise an alias collision and a rename in the same wire test.
-                name: "economy".into(),
-                offering_id: Some(previous.into()),
-            },
-            Arc::default(),
-        ));
+        host.opening_memory = Some(Arc::default());
         host.configure_model_routing(policy(), catalog, engine.clone(), true);
         crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
             .await
@@ -193,13 +181,8 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
         let recorded = requests.lock().await.clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].body["model"], expected_model);
-        let selected = if economy { "economy" } else { "strong" };
-        assert_eq!(
-            grants.0.load(Ordering::Relaxed),
-            usize::from(previous != selected),
-            "opening profile: {previous} -> {selected}"
-        );
-        assert!(host.opening_memory.is_none());
+        host.memory_read.clone().expect("memory preflight").await;
+        assert_eq!(grants.0.load(Ordering::Relaxed), 1);
         assert_eq!(
             judgment_requests.lock().unwrap().len(),
             expected_judgments,

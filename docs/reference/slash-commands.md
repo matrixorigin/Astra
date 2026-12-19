@@ -266,33 +266,42 @@ token usage, and failure reasons appear as gaps in the record.
 
 To turn conversational memory off or back on, open `/config`, filter for
 `memory.enabled`, toggle **Use memory in conversations**, and save to **User**.
-The change applies from the next turn. When enabled, a new interactive chat
-can use up to five saved preference excerpts and three matching project
-excerpts in its first model request. For a repository decision, give Astra
-the exact Git root name. Linked worktrees share project hints. Separate
-clones in different directories have different hints, even with the same name.
+The change applies from the next turn. When enabled, Astra can reuse up to
+five saved preference excerpts and three matching project excerpts across
+requests. Short topic hints from the same pages help Astra find other
+notes without loading their full text. Chat continues if the check is still running. For a repository
+decision, give Astra the exact Git root name. Linked worktrees share project
+hints. Separate clones in different directories have different hints, even
+with the same name.
 After moving a checkout, use `/memory` to find an older note.
 Turning memory off keeps existing records and chat history. You can still
 manage entries explicitly with `/memory`.
 
 Use `/memory context` or choose **Last prompt** from the **Tab** menu to
-see which saved excerpts Astra added to the last request of the completed turn,
-including the session notes supplied to `/memory organize`.
-If the opening memory check failed, its reason stays visible for that turn
-even after subsequent tool calls.
-This local view makes no service or model request. Select an excerpt and
-press **Enter** to prepare `/memory show`. Submit it to check the current
-record with your current permissions. It may have changed or been deleted.
-“No memory excerpts added” means Astra supplied no fresh excerpts for this
-request. Earlier notes may still appear in chat history or tool results.
-“Memory details unavailable” means the record cannot confirm what was included, for example with an older server.
+see which saved excerpts reached the last request of the completed turn,
+including session notes supplied to `/memory organize`. Rows marked **Topic**
+show the start of a note. Select one to prepare a full read. The view distinguishes
+reused notes, a checked window with no eligible notes, a check that was
+skipped or still running, and a failed or partial check. Session notes checked
+after compaction have their own status. Earlier memory tool results are
+listed separately when they remain in the request. They may
+refer to notes that have since changed or been deleted.
+
+This local view makes no service or model request. Select a note and press
+**Enter** to prepare `/memory show`. Submit it to check the current record
+with your current permissions. “Memory details unavailable” means the trace
+cannot confirm what was included. An empty preview cannot establish that
+storage is empty.
 Use `/memory search <topic>` to look further.
 
 Use `/memory organize` after settling a lasting preference or project decision.
 The current model compares recent conversation excerpts with saved notes
 from this session. It can look up related notes, save a new decision, correct
 an existing one or explain why nothing changed. It does not scan every past
-chat or remove records. Looking up details and writing can take several
+chat or remove records. After a successful review the CLI shows how many
+user messages and saved previews reached the model and flags a partial view.
+Open `/memory context` to inspect those previews.
+Looking up details and writing can take several
 model requests. A busy chat queues the command behind the current task.
 
 The command takes no arguments. Enable memory in `/config` and leave Plan

@@ -33,7 +33,18 @@ prompt assembly with a loopback provider, continuation retries and interrupted
 tool batches across compaction, journal-backed fanout pagination, and shell
 observation cancellation under blocking-pool contention. It checks large
 active results at the provider request boundary, including missing or
-conflicting recovery artifacts. A dedicated Unix test process enables
+conflicting recovery artifacts. A separate provider test selection checks
+memory reuse, permission loss, stalled reads and compaction against the
+messages sent to the model. The gateway exercise follows a directory ID
+through expansion, correction and deletion in separate sessions. The
+organization lane checks the actual request scope, pending writes and
+return to the original prompt. An empty provider selection fails the gate.
+The diagnostic probe regression advances a paused clock through an idle
+day, issues a burst of health requests while Memoria is slow, and checks
+that readiness stays independent and the burst shares one storage probe.
+A single-connection test checks that index requests for different owners
+reuse transport, send their own credentials and reject redirects.
+A dedicated Unix test process enables
 `ASTRA_HISTORY_WORK_TRACE=1` and checks journal bytes read: concurrent
 first pages share a scan, warm pages read no records and a local append
 costs only its delta. Rotation and interrupted tails are tested separately.
@@ -642,6 +653,15 @@ connection variables, then run `make test-memoria-auth-online-contract`.
 Missing configuration fails the explicitly selected contract; it is not reported
 as a passing test. No production credentials are needed in fork CI.
 
+For the gateway's real storage contract, use an isolated Memoria deployment
+with `MEMORIA_BASE_URL` and `MEMORIA_MASTER_KEY` set in the environment.
+The tests use synthetic owners, check typed retrieval, cross-session reuse,
+correction and deletion, and remove the active test notes. They need no LLM.
+
+```bash
+ASTRA_MEMORIA_ONLINE=1 cargo test -p astra-tools --test memoria_online_contract -- --ignored
+```
+
 The key-free BYOK network smoke is also explicit:
 
 ```bash
@@ -984,7 +1004,10 @@ with the project name before reporting an absent preference),
 `memory_one_turn_exception` (use local context without calling the memory
 tool), `memory_full_lifecycle` (one exact ID across store, recall and deletion),
 and `memory_organize` (two successive organization requests without rewriting
-the saved note, followed by an exact-ID read checking both saved identifiers).
+the saved note, followed by an exact-ID read checking both fixed identifiers
+and the project name against the stored subject).
+Optional grading looks for a clear reason for the unchanged second review and
+checks that the saved text excludes the temporary exception.
 The workflow uses `--fresh-owner` to register one isolated
 account on its disposable Server before running the suite. Follow-up steps
 reuse the original session.

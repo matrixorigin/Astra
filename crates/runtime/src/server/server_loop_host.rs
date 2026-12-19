@@ -28,6 +28,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod memory_context;
 mod memory_organization;
 mod model_routing;
 mod tool_result_projection;
@@ -3580,30 +3581,6 @@ impl ExplainAnalyzeNode {
     }
 }
 
-/// Admission establishes the prior identity, not the model Auto will select.
-pub(super) enum OpeningProfile {
-    Fresh,
-    AfterModel {
-        name: String,
-        offering_id: Option<String>,
-    },
-}
-
-impl OpeningProfile {
-    pub(super) fn applies_to(&self, selected: &str, offering: Option<&str>) -> bool {
-        match self {
-            Self::Fresh => true,
-            Self::AfterModel { name, offering_id } => {
-                !selected.trim().is_empty()
-                    && match (offering_id.as_deref(), offering) {
-                        (Some(prior), Some(current)) => prior != current,
-                        _ => selected != name,
-                    }
-            }
-        }
-    }
-}
-
 pub struct ServerAgenticLoopHost {
     preserve_thinking: bool,
     initial_output_limit: Option<u32>,
@@ -3849,13 +3826,8 @@ pub struct ServerAgenticLoopHost {
     /// Runtime-owned memory provider used consistently for prompt recall,
     /// current-session snapshots, compaction, and server-only/subrun paths.
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
-    /// Consumed before the first provider attempt, including on failure.
-    pub(super) opening_memory: Option<(
-        OpeningProfile,
-        Arc<astra_tools::memoria::OpeningMemoryHealth>,
-    )>,
-    // The host spans one user turn. Keep only the diagnostic across provider requests.
-    opening_memory_issue: Option<String>,
+    pub(super) opening_memory: Option<Arc<astra_tools::memoria::MemoryIndexRuntime>>,
+    memory_read: Option<memory_context::Read>,
     /// Immutable, request-local evidence shared by this command's tool rounds.
     organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
@@ -5821,10 +5793,13 @@ fn fit_physical_retry_wire_budget(
         .rfind(|message| message["role"] == "assistant")
         .cloned();
     let mut candidate = messages.clone();
+    // The request no longer fits. As on first dispatch, shed optional
+    // memory before considering shorter history or a smaller answer.
+    memory_context::remove_projection(&mut candidate);
     let mut best = None;
     let mut boundary = None;
     for pass in 0..3 {
-        let status = if pass == 0 {
+        let status = if pass == 0 && candidate.len() == messages.len() {
             initial
         } else {
             measure(&candidate)?
@@ -6827,7 +6802,7 @@ impl ServerAgenticLoopHostBuilder {
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
             opening_memory: None,
-            opening_memory_issue: None,
+            memory_read: None,
             organization_input: None,
             memoria_client: self
                 .memoria_client
@@ -18185,7 +18160,7 @@ impl ServerAgenticLoopHost {
             None,
             None,
             None,
-            &[],
+            memory_context::Input::Bound(&[]),
             user_content,
         )
     }
@@ -18200,7 +18175,7 @@ impl ServerAgenticLoopHost {
         model_context_window: Option<u32>,
         model_max_completion_tokens: Option<u32>,
         cache_capability: Option<astra_turn_core::cache_placement::CacheCapability>,
-        memory_entries: &[astra_turn_core::context_sources::MemoryEntry],
+        memory: memory_context::Input<'_>,
         user_content: &str,
     ) -> Result<PipelineTurnOutcome, astra_core::ClassifiedError> {
         let plan_hint = self.read_plan_resume_hint();
@@ -18263,6 +18238,15 @@ impl ServerAgenticLoopHost {
             model_context_window,
         );
         let cache_cfg = PromptCacheConfig::from_cache_capability(cache_capability, provider);
+        // Resolve the normal tool contract first. This overlaps the memory
+        // check without a second planning pass on latency-sensitive turns.
+        let memory_entries = match memory {
+            memory_context::Input::Current(snapshot) => {
+                *snapshot = self.memory_for_request(state, true);
+                snapshot.entries.as_ref()
+            }
+            memory_context::Input::Bound(entries) => entries,
+        };
         let command_history = self
             .organization_input
             .as_ref()
@@ -18391,7 +18375,13 @@ impl ServerAgenticLoopHost {
             model_name: &llm_cfg.model_name,
             context_window: llm_cfg.context_window,
             max_completion_tokens: llm_cfg.max_completion_tokens,
-            memoria_client: self.memoria_client.as_deref(),
+            // Request-only reductions can recur on the same canonical history
+            // across tool rounds. Consult working notes on the first actual
+            // reduction in this run, never on each replay of that reduction.
+            memoria_client: self.memoria_client.as_deref().filter(|_| {
+                state.compact_tier_applied == CompactionTier::Normal
+                    && self.allows_memory_context(state, llm_cfg.cache_capability)
+            }),
             summary_client,
             tier,
         };
@@ -18522,8 +18512,14 @@ impl ServerAgenticLoopHost {
         )> = None;
         let artifact_recovery_route = self.artifact_recovery_route(final_tools, state, llm_cfg);
         let mut projected_results = false;
-        // Initial wire, at most two mechanical passes, then one exact-result projection.
-        for pass in 0..4 {
+        // Optional hints yield before history, output capacity or actual
+        // tool evidence. Only the selected candidate commits its authority.
+        let optional_memory = volatile_preamble
+            .iter()
+            .position(|m| crate::turn::wire_assembly::memory_context_text(m).is_some());
+        let history_passes_end = 2 + usize::from(optional_memory.is_some());
+        // Initial wire, optional omission, two history passes, one result projection.
+        for pass in 0..history_passes_end + 2 {
             let candidate = crate::turn::llm::context::assemble_wire_messages_with_drained(
                 &mut crate::turn::llm::context::LlmWireAssemblyInput {
                     artifact_recovery_route,
@@ -18574,7 +18570,13 @@ impl ServerAgenticLoopHost {
                 selected_output_tokens = requested_output_tokens.min(available_output_tokens);
                 break;
             }
-            let boundary = if pass < 2 && !projected_results {
+            if pass == 0
+                && let Some(slot) = optional_memory
+            {
+                volatile_preamble.remove(slot);
+                continue;
+            }
+            let boundary = if pass < history_passes_end && !projected_results {
                 crate::turn::wire_assembly::compact_history_for_wire_budget(
                     &mut history,
                     candidate_status,
@@ -19448,6 +19450,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             self.prepare_auto_model_selection(state).await?;
         }
         self.sync_revalidated_window(state);
+        self.start_memory_read(state);
         Ok(())
     }
     fn parent_model_reasoning_snapshot(
@@ -20698,6 +20701,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
     }
 
     fn apply_user_intent_context(&mut self, event: &crate::turn::run_control::QueuedUserIntent) {
+        // Steering is a new human input even when it stays in the same Run.
+        self.memory_read = None;
         if let Some(raw_skills) = event.input.get("active_skills") {
             let active_skills: Vec<Value> = raw_skills
                 .as_array()
@@ -21011,26 +21016,20 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let opening_profile = if let Some((opening, health)) = self.opening_memory.take()
-            && opening.applies_to(
-                &llm_cfg.model_name,
-                self.admitted_model_execution.as_ref().map(|execution| execution.offering_id.as_str()),
-            )
+        let memory_allowed = self.opening_memory.is_some()
             && self.organization_input.is_none()
-            && self.memoria_client.is_some()
-            && cache_cap.should_inject_volatile_on_round(state.current_round_index)
+            && self.allows_memory_context(state, Some(cache_cap))
             && !effective_restricted.contains("memory")
-            && let Some(executor) = state.runtime_tool_executor.as_deref()
-            && executor.tool_runtime_ready("memory")
+            && state.runtime_tool_executor.as_deref().is_some_and(|executor| executor.tool_runtime_ready("memory"))
             && (visible_tools.iter().any(|s| tool_schema_name(s) == Some("memory"))
                 || self.current_deferred_tool_contract_schemas(state).iter()
-                    .any(|s| tool_schema_name(s) == Some("memory")))
-        {
-            let (profile, issue) = executor.opening_memory(&health).await;
-            self.opening_memory_issue = issue;
-            profile
+                    .any(|s| tool_schema_name(s) == Some("memory")));
+        let mut memory = memory_context::Snapshot::default();
+        let memory_input = if memory_allowed {
+            self.start_memory_read(state);
+            memory_context::Input::Current(&mut memory)
         } else {
-            Vec::new()
+            memory_context::Input::Bound(&[])
         };
         let turn_pipeline = match self.run_turn_pipeline_with_model_limits_and_memory(
             state,
@@ -21040,7 +21039,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             llm_cfg.context_window,
             llm_cfg.max_completion_tokens,
             llm_cfg.cache_capability,
-            &opening_profile,
+            memory_input,
             &user_content,
         ) {
             Ok(outcome) => outcome,
@@ -21143,13 +21142,21 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             state,
             &context_compactions,
         );
-        let rerun = match if compact_result.retrieved_memory_entries.is_empty() {
+        // Only a compaction boundary can pick up a late result here.
+        // A normal late check is available on the next tool round.
+        let retired = !memory.is_current();
+        let mut rebind = retired;
+        if retired || (memory_allowed && compact_result.boundary.is_some() && self.memory_read.as_ref().is_some_and(|read| read.peek().is_none())) {
+            memory = self.memory_for_request(state, memory_allowed);
+            rebind |= !memory.entries.is_empty();
+        }
+        let rerun = match if compact_result.retrieved_memory_entries.is_empty() && !rebind {
             Ok(None)
         } else {
             // Rebind both sources under one budget. Working memory augments
             // this request's authorized hints; it must not silently replace them.
             let mut entries = compact_result.retrieved_memory_entries;
-            entries.extend(opening_profile);
+            entries.extend(memory.entries.iter().cloned());
             self.run_turn_pipeline_with_model_limits_and_memory(
                 state,
                 context_tool_surface,
@@ -21158,7 +21165,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 llm_cfg.context_window,
                 llm_cfg.max_completion_tokens,
                 llm_cfg.cache_capability,
-                &entries,
+                memory_context::Input::Bound(&entries),
                 &user_content,
             )
             .map(Some)
@@ -21197,7 +21204,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             final_pipeline_tool_schemas = rerun.tool_schemas;
             final_manifest_trace = rerun.manifest_trace;
         }
-        final_system_prompt_breakdown.memory_opening_issue.clone_from(&self.opening_memory_issue);
+        final_system_prompt_breakdown.memory_opening_issue = memory.issue.take();
+        final_system_prompt_breakdown.memory_index = memory.trace;
+        final_system_prompt_breakdown.compaction_memory = compact_result.memory_lookup;
         // The active Work contract must be selected against the same
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
@@ -21276,10 +21285,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &cache_cfg,
             &self.always_load_tool_names,
         );
+        let expected_memory = final_volatile_preamble.iter()
+            .find_map(crate::turn::wire_assembly::memory_context_text).map(str::to_owned);
         // Canonical messages appended by the wire assembler are staged from
         // this exact prefix. A matching WAL transition is bound to provider
         // attempt admission before HTTP is authorized.
-        let (llm_messages, max_output_tokens, final_wire_compaction_boundary, mut first_responses_messages) = match self
+        let (llm_messages, max_output_tokens, final_wire_compaction_boundary, mut attempt_provider_view) = match self
             .assemble_llm_messages_with_final_budget(
                 final_system_messages,
                 final_volatile_preamble,
@@ -21310,16 +21321,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
-        if let Some(input) = &self.organization_input {
-            input.record_excerpts(&llm_messages, &mut final_system_prompt_breakdown);
-            if let Some(context) = final_manifest_trace.runtime_manifest.as_mut()
-                .and_then(|manifest| manifest.get_mut("memory_context"))
-            {
-                let count = final_system_prompt_breakdown.admitted_memories().map(|entries| entries.len());
-                context["prompt_entry_count"] = json!(count);
-                context["delivery"] = json!("organization_snapshot");
-            }
-        }
+        memory_context::record_visible_memory(
+            attempt_provider_view.as_deref().unwrap_or(&llm_messages),
+            expected_memory.as_deref(),
+            self.organization_input.as_ref(),
+            &mut final_system_prompt_breakdown,
+            final_manifest_trace.runtime_manifest.as_mut(),
+        );
         // ── 3. Call LLM ─────────────────────────────────────────────────
         // A text-only settlement keeps the provider-visible schema prefix.
         // Marker/uncached protocols also receive their native no-tool choice;
@@ -21347,7 +21355,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         let (canonical_llm_messages, provider_budget_messages) =
             split_canonical_and_provider_budget_messages(
                 llm_messages,
-                first_responses_messages.as_deref(),
+                attempt_provider_view.as_deref(),
                 &llm_cfg.provider,
                 llm_cfg.cache_capability,
                 llm_cfg.inference_protocol,
@@ -21578,6 +21586,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let attempt_wire_budget_status = if attempt_in_round == 0 {
                 final_wire_budget_status.with_requested_output_tokens(effective_max_output)
             } else {
+                memory.check_retry(&mut llm_messages, &mut final_system_prompt_breakdown);
                 let budget = fit_physical_retry_wire_budget(
                     &mut llm_messages, &final_tools, &llm_cfg, effective_max_output, state,
                     |view| self.provider_budget_view(view, &llm_cfg, state),
@@ -21602,8 +21611,18 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     status.model_limit.saturating_sub(status.estimated_input_tokens)
                         .saturating_sub(status.reserved_protocol_tokens),
                 );
+                attempt_provider_view = self.provider_budget_view(&llm_messages, &llm_cfg, state)?;
+                let selected = attempt_provider_view.as_deref().unwrap_or(&llm_messages);
+                memory_context::record_visible_memory(
+                    selected,
+                    expected_memory.as_deref(),
+                    self.organization_input.as_ref(),
+                    &mut final_system_prompt_breakdown,
+                    state.last_llm_context_manifest_trace.as_mut()
+                        .and_then(|trace| trace.get_mut("runtime_manifest")),
+                );
                 let projected = crate::turn::llm::client::consolidate_system_messages_for_protocol(
-                    &llm_messages, &llm_cfg.provider, llm_cfg.cache_capability,
+                    selected, &llm_cfg.provider, llm_cfg.cache_capability,
                     llm_cfg.inference_protocol.unwrap_or_else(|| {
                         astra_core::model_wire::llm_provider_protocol(&llm_cfg.provider)
                     }),
@@ -21739,12 +21758,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // providers, durably staged the execution deadline.  Keep this
             // exact vector immutable through provider dispatch; only the
             // timeout is sampled at the dispatch boundary.
-            let attempt_llm_messages_owned = if attempt_in_round == 0 {
-                first_responses_messages.take().unwrap_or_else(|| llm_messages.clone())
-            } else {
-                self.provider_budget_view(&llm_messages, &llm_cfg, state)?
-                    .unwrap_or_else(|| llm_messages.clone())
-            };
+            let attempt_llm_messages_owned = attempt_provider_view.take()
+                .unwrap_or_else(|| llm_messages.clone());
             let attempt_llm_messages = attempt_llm_messages_owned.as_slice();
             let execution_route = llm_cfg.execution_route();
             let replay_route = self.model_replay_route();
@@ -23439,7 +23454,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             config.context_window,
             config.max_completion_tokens,
             Some(cache_capability),
-            &[],
+            memory_context::Input::Bound(&[]),
             &user_content,
         ) {
             Ok(outcome) => outcome,
@@ -24579,18 +24594,18 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn mock_llm_receives_scoped_opening_memory_once() {
-        check_scoped_opening_memory(false).await;
+    async fn mock_llm_receives_one_current_memory_index() {
+        check_scoped_session_memory(false).await;
     }
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn mock_llm_receives_scoped_opening_memory_once_under_pressure() {
-        check_scoped_opening_memory(true).await;
+    async fn mock_llm_receives_one_current_memory_index_under_pressure() {
+        check_scoped_session_memory(true).await;
     }
 
     #[cfg(feature = "e2e-hooks")]
-    async fn check_scoped_opening_memory(under_pressure: bool) {
+    async fn check_scoped_session_memory(under_pressure: bool) {
         use crate::server::provider_test_support::{
             ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
             loop_state, server_host_builder,
@@ -24601,6 +24616,7 @@ mod tests {
             keep background short, and finish with a link to the migration guide.";
         struct ProfilePort {
             url: String,
+            session_id: &'static str,
             grants: AtomicUsize,
             working_reads: AtomicUsize,
         }
@@ -24612,8 +24628,8 @@ mod tests {
             ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
                 assert!(!write);
                 match self.grants.fetch_add(1, Ordering::Relaxed) {
-                    1 => Err("read denied".into()),
-                    2 => std::future::pending().await,
+                    2 => Err("read denied".into()),
+                    3 => std::future::pending().await,
                     _ => Ok(Some(astra_memoria::MemoriaToolTransport {
                         base_url: self.url.clone(),
                         owner_user_id: "provider-fixture-user".into(),
@@ -24633,7 +24649,7 @@ mod tests {
             {
                 self.working_reads.fetch_add(1, Ordering::Relaxed);
                 assert!(scoped);
-                assert_eq!(session, Some("ordinary-session"));
+                assert_eq!(session, Some(self.session_id));
                 Ok(vec![astra_memoria::MemoriaMemory {
                     memory_id: "current-work".into(),
                     memory_type: "working".into(),
@@ -24644,8 +24660,14 @@ mod tests {
                 }])
             }
         }
+        let session_id = if under_pressure {
+            "memory-pressure"
+        } else {
+            "memory-ordinary"
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = Arc::new(ProfilePort {
+            session_id,
             url: format!("http://{}", listener.local_addr().unwrap()),
             grants: AtomicUsize::new(0),
             working_reads: AtomicUsize::new(0),
@@ -24659,6 +24681,9 @@ mod tests {
                     assert_eq!(query["limit"], "6");
                     return Ok(axum::Json(json!({"items":[
                         {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
+                        {"user_id":"provider-fixture-user","memory_id":"rollback","subject_id":subject,"memory_type":"semantic","content":"Rollback uses the previous build."},
+                        {"user_id":"provider-fixture-user","memory_id":"review","subject_id":subject,"memory_type":"semantic","content":"Review every migration plan."},
+                        {"user_id":"provider-fixture-user","memory_id":"old-decision","subject_id":subject,"memory_type":"semantic","content":"备份保留期由归档等级决定。需要查询归档记录才能确定每一类备份的具体期限。仅展开后可见的细节。"},
                         {"user_id":"provider-fixture-user","memory_id":"working-note","subject_id":subject,"memory_type":"working","content":"Other session progress"}
                     ],"next_cursor":null})));
                 }
@@ -24674,25 +24699,46 @@ mod tests {
                     {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
                     {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
                     {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
-                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE},
-                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE}
+                    {"user_id":"provider-fixture-user","memory_id":"pref-4","memory_type":"profile","content":"Short titles."},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-5","memory_type":"profile","content":"Use UTC."},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-6","memory_type":"profile","content":"Summarize outcomes."},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-7","memory_type":"profile","content":"Cite the original report."},
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE,"extra_metadata":{"importance":1.0}},
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE,"extra_metadata":{"importance":1.0}}
                 ],"next_cursor":PREFERENCE_ID})))
             }
         )).with_state(profiles.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let grants_per_request = [1, 1, 2, 2, 3, 4, 5, 6, 7, 7];
+        let reply = |content: &str, reason: &str| {
+            ProviderResponse::OpenAi(json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": reason}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            }))
+        };
+        let received = AtomicUsize::new(0);
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
-            |request| request.body["model"] == "ordinary-model",
-            (0..9).map(|_| ProviderResponse::OpenAi(json!({
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
-            }))).collect(),
-        )]).await;
+            move |request| {
+                if received.fetch_add(1, Ordering::Relaxed) == grants_per_request.len() {
+                    // The session is reset after the provider received
+                    // the request, before its length continuation.
+                    astra_memoria::memoria_runtime_state().reset_session(session_id);
+                }
+                request.body["model"] == "ordinary-model"
+            },
+            grants_per_request
+                .iter()
+                .map(|_| reply("Done.", "stop"))
+                .chain([reply("First part.", "length"), reply("Done.", "stop")])
+                .collect(),
+        )])
+        .await;
         let observations = ProviderObservationsFixture::default();
         let mut host = server_host_builder(
             &gateway,
             &observations,
-            "ordinary-session",
+            session_id,
             "openai",
             "ordinary-model",
             None,
@@ -24704,49 +24750,76 @@ mod tests {
         .with_static_tool_catalog_admissible(true)
         .with_memoria_client(Some(port.clone()))
         .build();
-        // Cross the working-memory retrieval threshold independently of prompt size.
+        // Repeated tool evidence exceeds the smaller model's history budget.
+        // One copy fits, so a mechanical reduction is enough to load working notes.
         let history = if under_pressure {
-            vec![
-                json!({"role":"user","content":"Earlier task"}),
-                json!({"role":"assistant","content":"Earlier evidence. ".repeat(2000)}),
-            ]
+            crate::turn::cloud::memoria_compact::duplicate_tool_history(4000)
         } else {
             Vec::new()
         };
-        let mut state = loop_state("ordinary-session", history, "A simple conversation.");
+        let mut state = loop_state(session_id, history, "A simple conversation.");
         let root = tempfile::tempdir().unwrap();
         let executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
             root.path().to_owned(),
             "provider-fixture-user".into(),
-            "ordinary-session".into(),
+            session_id.into(),
             None,
             None,
         );
         state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
-        let health = Arc::default();
-        host.prepare_model_selection(&mut state).await.unwrap();
-        // Initial request, retry, restriction, denial, stalled grant, then
-        // a 503, timeout and cooldown on just the profile endpoint.
-        // The last request continues the turn without another read or excerpt.
-        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6, 6].into_iter().enumerate() {
-            if index != 1 {
-                let opening = match index {
-                    0 if under_pressure => OpeningProfile::AfterModel {
-                        name: "previous-model".into(),
-                        offering_id: None,
-                    },
-                    8 => OpeningProfile::AfterModel {
-                        name: "ordinary-model".into(),
-                        offering_id: None,
-                    },
-                    _ => OpeningProfile::Fresh,
-                };
-                host.opening_memory = Some((opening, Arc::clone(&health)));
+        host.opening_memory = Some(Arc::default());
+        // Same-turn continuation, new user input (grant only), opt-out,
+        // revocation, stalled grant, 503, timeout, per-page backoff, reuse.
+        for (index, grants) in grants_per_request.into_iter().enumerate() {
+            if under_pressure {
+                host.admitted_model_execution
+                    .as_mut()
+                    .unwrap()
+                    .context_window = Some(if index == 0 { 32_000 } else { 128_000 });
             }
-            if index == 2 {
+            if !matches!(index, 0 | 1 | 9) {
+                host.apply_user_intent_context(&crate::turn::run_control::QueuedUserIntent {
+                    intent_id: format!("input-{index}"),
+                    delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                    status: astra_turn_types::UserIntentStatus::AcceptedRemote,
+                    event_index: index,
+                    input: json!({"content":"Follow up."}),
+                });
+            }
+            if index == 1 {
+                // A restricted tool round cannot see the notes or trigger
+                // another grant lookup when the tool surface reopens.
+                assert!(host.memory_for_request(&state, false).entries.is_empty());
+            }
+            if index == 3 {
                 state.restricted_tools.insert("memory".into());
             } else {
                 state.restricted_tools.remove("memory");
+            }
+            host.prepare_model_selection(&mut state).await.unwrap();
+            if index == 3 {
+                assert!(host.memory_read.is_none());
+            } else if index == 5 {
+                // The provider must run even if the grant never resolves.
+                tokio::task::yield_now().await;
+            } else if !matches!(index, 1 | 9) {
+                use futures_util::FutureExt;
+                use std::task::Poll;
+                let snapshot = host.memory_read.take().expect("authorized preflight").await;
+                // Reproduce a cold read finishing during normal assembly
+                // without relying on a race against the local HTTP server.
+                let mut pending = index == 0 && under_pressure;
+                host.memory_read = Some(
+                    std::future::poll_fn(move |cx| {
+                        if std::mem::take(&mut pending) {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(snapshot.clone())
+                    })
+                    .boxed()
+                    .shared(),
+                );
             }
             // A model opening can coincide with compaction on a long chat.
             // Force a rebind, then prove ordinary requests do not reread either page.
@@ -24764,13 +24837,32 @@ mod tests {
             assert_eq!(port.grants.load(Ordering::Relaxed), grants);
             let breakdown = result.accum.system_prompt_breakdown.as_ref().unwrap();
             assert_eq!(breakdown["memory_admission_recorded"], true);
+            assert_eq!(
+                breakdown["memory_index"]["reused"],
+                matches!(index, 1 | 2 | 9)
+            );
+            assert_eq!(
+                breakdown["compaction_memory"]["outcome"],
+                if under_pressure && index == 0 {
+                    "complete"
+                } else {
+                    "not_attempted"
+                }
+            );
             let excerpts = breakdown["repository_memories"].as_array().unwrap();
             assert_eq!(
                 port.working_reads.load(Ordering::Relaxed),
-                usize::from(under_pressure)
+                usize::from(under_pressure),
+                "working notes re-read at request {index}"
             );
             if index == 0 {
-                assert_eq!(excerpts.len(), 3 + usize::from(under_pressure));
+                assert_eq!(excerpts.len(), 10 + usize::from(under_pressure));
+                let topics: Vec<_> = excerpts
+                    .iter()
+                    .filter(|note| note["is_topic"] == true)
+                    .map(|note| note["memory_id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(topics, ["pref-7", "old-decision"]);
                 assert_eq!(
                     excerpts
                         .iter()
@@ -24793,10 +24885,27 @@ mod tests {
                 excerpts
                     .iter()
                     .any(|note| note["content_preview"] == "Audit migrations in pairs."),
-                matches!(index, 0 | 5..=7)
+                matches!(index, 0..=2 | 6..=9)
             );
-            assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 3);
-            if index >= 5 {
+            assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 4);
+            assert_eq!(
+                breakdown["memory_index"]["outcome"],
+                match index {
+                    0..=2 => "complete",
+                    3 => "not_attempted",
+                    4 | 5 => "unavailable",
+                    _ => "partial",
+                }
+            );
+            if index == 5 {
+                assert!(
+                    breakdown["memory_opening_issue"]
+                        .as_str()
+                        .unwrap()
+                        .contains("in progress")
+                );
+            }
+            if index >= 6 {
                 assert!(
                     breakdown["memory_opening_issue"]
                         .as_str()
@@ -24812,22 +24921,31 @@ mod tests {
             );
             assert_eq!(
                 messages.contains("Saved preference excerpt: Use a saffron heading."),
-                index == 0
+                index <= 2
             );
             assert_eq!(
                 messages.matches(PREFERENCE_ID).count(),
-                usize::from(index == 0)
+                usize::from(index <= 2)
             );
-            assert_eq!(messages.contains("More preferences available"), index == 0);
+            assert_eq!(messages.contains("More preferences available"), index <= 2);
+            assert_eq!(
+                messages.contains("Preference topic: Cite the original report."),
+                index <= 2
+            );
+            assert_eq!(
+                messages.contains("Project topic: 备份保留期"),
+                matches!(index, 0..=2 | 6..=9)
+            );
+            assert!(!messages.contains("仅展开后可见的细节"));
             assert_eq!(
                 messages.contains("Saved project (Juniper): Audit migrations in pairs."),
-                matches!(index, 0 | 5..=7)
+                matches!(index, 0..=2 | 6..=9)
             );
             assert!(!messages.contains("Foreign preference"));
             assert!(!messages.contains("Other session progress"));
             assert_eq!(
                 messages.contains("Persistent memory is disabled"),
-                index == 2
+                index == 3
             );
             let cue = astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION;
             let tools = &requests[index].body["tools"];
@@ -24837,7 +24955,7 @@ mod tests {
                 .iter()
                 .find(|tool| tool["function"]["name"] == "memory");
             assert!(!messages.contains(astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION));
-            assert_eq!(memory.is_some(), index != 2, "request {index}");
+            assert_eq!(memory.is_some(), index != 3, "request {index}");
             if let Some(memory) = memory {
                 assert_eq!(memory["function"]["description"], cue);
                 assert_eq!(
@@ -24852,7 +24970,7 @@ mod tests {
             }
             assert_eq!(
                 messages.contains(&format!("Saved preference: {PREFERENCE}")),
-                index == 0
+                index <= 2
             );
             assert!(!messages.contains("private-fixture"));
             assert!(
@@ -24863,6 +24981,19 @@ mod tests {
             );
             state.commit_volatile_attempt_lease();
         }
+        let result = host.execute_turn(&mut state).await.unwrap();
+        let requests = gateway.requests.lock().await;
+        let attempts = &requests[grants_per_request.len()..];
+        assert_eq!(attempts.len(), 2);
+        let project = "Audit migrations in pairs.";
+        assert!(attempts[0].body["messages"].to_string().contains(project));
+        assert!(!attempts[1].body["messages"].to_string().contains(project));
+        assert_eq!(attempts[1].body["tools"], attempts[0].body["tools"]);
+        let last = result.accum.system_prompt_breakdown.as_ref().unwrap();
+        assert_eq!(last["repository_memories"], json!([]));
+        assert_eq!(last["memory_index"]["outcome"], "unavailable");
+        assert_eq!(port.grants.load(Ordering::Relaxed), 7);
+        drop(requests);
         assert_eq!(
             profiles.load(Ordering::Relaxed),
             3,
@@ -26915,6 +27046,83 @@ mod tests {
             1
         );
         astra_turn_types::validate_canonical_tool_pairing(&wire).unwrap();
+    }
+
+    #[test]
+    fn final_wire_drops_optional_memory_before_history_or_output_capacity() {
+        use crate::turn::wire_assembly::{memory_context_message, memory_context_text};
+        let mut append_only = append_only_test_cache_capability();
+        append_only.volatile_delivery =
+            astra_turn_core::cache_placement::VolatileDeliveryPolicy::All;
+        for capability in [None, Some(append_only)] {
+            let assemble = |window, note| {
+                let mut host = test_host_builder("owner", "budget").build();
+                let mut state = create_test_state();
+                state.messages = vec![
+                    json!({"role":"user","content":"Read the report."}),
+                    json!({"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+                    json!({"role":"tool","tool_call_id":"c","content":"evidence ".repeat(600)}),
+                    json!({"role":"assistant","content":"The report is available."}),
+                    json!({"role":"user","content":"Summarize the findings."}),
+                ];
+                let mut cfg = summary_test_config(String::new());
+                cfg.cache_capability = capability;
+                cfg.context_window = Some(window);
+                cfg.max_completion_tokens = Some(256);
+                let (wire, output, boundary, _) = host
+                    .assemble_llm_messages_with_final_budget(
+                        vec![json!({"role":"system","content":"stable"})],
+                        memory_context_message(note).into_iter().collect(),
+                        state.messages.clone(),
+                        &mut state,
+                        &cfg,
+                        &PromptCacheConfig::default(),
+                        &[],
+                        256,
+                    )
+                    .unwrap();
+                assert_eq!(output, 256);
+                assert!(boundary.is_none());
+                wire
+            };
+            let baseline = assemble(32_000, "");
+            let note = "optional ".repeat(250);
+            let mut retry = assemble(32_000, &note);
+            assert!(retry.iter().any(|m| memory_context_text(m).is_some()));
+            let sent = crate::turn::llm::client::consolidate_system_messages_for_provider(
+                &baseline, "openai", capability,
+            );
+            let budget = crate::turn::wire_assembly::wire_budget_status_with_metadata(
+                &sent,
+                &[],
+                "gpt-4o-mini",
+                Some(32_000),
+                Some(256),
+                256,
+                None,
+            );
+            let tight = budget.estimated_input_tokens + budget.reserved_protocol_tokens + 256 + 16;
+            assert_eq!(assemble(tight as u32, &note), baseline);
+
+            // A physical retry reuses the assembled messages. It must give
+            // up the same optional projection before shrinking evidence.
+            let mut cfg = summary_test_config(String::new());
+            cfg.cache_capability = capability;
+            cfg.context_window = Some(tight as u32);
+            cfg.max_completion_tokens = Some(256);
+            let (_, output, boundary) = fit_physical_retry_wire_budget(
+                &mut retry,
+                &[],
+                &cfg,
+                256,
+                &create_test_state(),
+                |_| Ok(None),
+            )
+            .unwrap();
+            assert_eq!(output, 256);
+            assert!(boundary.is_none());
+            assert_eq!(retry, baseline);
+        }
     }
 
     #[test]
@@ -41110,6 +41318,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compaction_respects_optional_memory_policy_before_checking_grants() {
+        use astra_turn_core::cache_placement::VolatileDeliveryPolicy;
+        let memory = Arc::new(CompactionMemoryFixture::default());
+        let host = test_host_builder("owner", "session")
+            .with_memoria_client(Some(memory.clone()))
+            .build();
+        let history = crate::turn::cloud::memoria_compact::duplicate_tool_history(4000);
+        for (disabled, required_only, expected) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut state = create_test_state();
+            state.skills.request_constraints.memory_disabled = disabled;
+            let mut config = compaction_reuse_config(false);
+            if required_only {
+                config.cache_capability.as_mut().unwrap().volatile_delivery =
+                    VolatileDeliveryPolicy::RequiredOnly;
+            }
+            let (result, _) = host
+                .compact_messages_via_memoria(
+                    &mut state,
+                    &history,
+                    &[],
+                    5000,
+                    CompactionTier::TrimSchemas,
+                    &config,
+                )
+                .await;
+            assert!(result.boundary.is_some());
+            assert_eq!(result.memory_lookup.outcome.was_attempted(), expected);
+            assert_eq!(memory.sessions.lock().unwrap().len(), usize::from(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn request_compaction_reuses_accepted_history_across_rounds_and_resume() {
         use astra_turn_core::cloud::history_summary::history_summary_text;
         for append_only in [false, true] {
@@ -41160,7 +41404,7 @@ mod tests {
                             config.context_window,
                             config.max_completion_tokens,
                             config.cache_capability,
-                            &[],
+                            memory_context::Input::Bound(&[]),
                             "continue",
                         )
                         .unwrap();
@@ -41408,7 +41652,7 @@ mod tests {
                         config.context_window,
                         config.max_completion_tokens,
                         config.cache_capability,
-                        &[],
+                        memory_context::Input::Bound(&[]),
                         "continue",
                     )
                     .unwrap();
@@ -43156,7 +43400,7 @@ mod tests {
                     None,
                     None,
                     Some(capability),
-                    &[],
+                    memory_context::Input::Bound(&[]),
                     "hi",
                 )
                 .expect("pipeline should succeed");
@@ -43216,7 +43460,7 @@ mod tests {
                     None,
                     None,
                     Some(capability),
-                    &[],
+                    memory_context::Input::Bound(&[]),
                     "hi",
                 )
                 .expect("pipeline should succeed");

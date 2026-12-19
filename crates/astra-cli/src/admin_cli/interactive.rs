@@ -185,7 +185,6 @@ pub(crate) async fn run_interactive(api: &ThinClient, profile: Option<&str>) -> 
             Ok(())
         } else if line.eq("health") {
             let body = api.get_health_text().await.map_err(map_thin_err)?;
-            eprintln!("{}", "✓ API server is healthy".green());
             print_json_or_raw(&body);
             Ok(())
         } else if line.eq("init") {

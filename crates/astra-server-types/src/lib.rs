@@ -1423,6 +1423,8 @@ pub struct HealthResponse {
     pub status: String,
     pub database: String,
     pub memoria: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memoria_probe_age_secs: Option<u64>,
     pub interaction_api_major: String,
     pub build_git_sha: String,
     pub build_git_dirty: bool,

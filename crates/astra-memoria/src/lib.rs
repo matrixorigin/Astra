@@ -8,6 +8,7 @@
 //! deduplication; this state never suppresses an explicit memory read.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -615,8 +616,12 @@ pub fn confirmed_memory_id(response: &serde_json::Value) -> Result<String, Strin
         .ok_or_else(|| "memory backend did not return a valid memory_id receipt".to_string())
 }
 
+/// Validated counts shared by the model receipt and the management API.
+#[derive(Serialize)]
 pub struct ExactPurgeOutcome {
+    pub requested_count: u64,
     pub deleted_count: u64,
+    pub unresolved_count: u64,
     pub status: &'static str,
     pub identity_resolution: &'static str,
 }
@@ -685,7 +690,9 @@ pub fn exact_purge_outcome(
         return Err("memory backend returned an inconsistent exact purge receipt");
     }
     Ok(ExactPurgeOutcome {
+        requested_count: requested,
         deleted_count: deleted,
+        unresolved_count: unresolved,
         status,
         identity_resolution,
     })
@@ -908,8 +915,110 @@ impl RecallSnapshot {
 
 pub const MAX_EXACT_PURGE_IDS: usize = 64;
 pub const MAX_RUNTIME_SESSIONS: usize = 1024;
+// Keep a working set of ten thousand active chats without round-robin
+// eviction. Only bounded excerpts are retained, never the page responses.
+const MAX_CONTEXT_INDEXES: usize = 16_384;
 
 const RUNTIME_SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Only sanitized, bounded excerpts cross into the session index. Explicit
+/// recall and organization still read the source under their own grants.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextNote {
+    pub memory_id: String,
+    pub memory_type: String,
+    pub content: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The displayed name would address a different subject on this request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub different_project_scope: bool,
+    /// Short discovery hint from the same page, not a replacement for an exact read.
+    #[serde(skip)]
+    pub is_topic: bool,
+    #[serde(skip)]
+    pub profile_cursor: bool,
+}
+
+/// A scoped read of the profile and project pages. The session registry
+/// owns validity. A late page completion can only fill its original slot.
+pub struct ContextIndex {
+    retired: AtomicBool,
+    user_id: String,
+    binding: OnceLock<[u8; 32]>,
+    started_at: Instant,
+    // A failed page leaves its cell empty. Concurrent readers join the
+    // same bounded fetch and a cancelled initializer releases its slot.
+    pub profiles: tokio::sync::OnceCell<Vec<ContextNote>>,
+    pub projects: tokio::sync::OnceCell<Vec<ContextNote>>,
+}
+
+impl std::fmt::Debug for ContextIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextIndex").finish_non_exhaustive()
+    }
+}
+
+/// Only the registry owns the slot. Eviction, replacement, reset and writes
+/// all drop it, even when a pending reader still holds the old pages.
+#[derive(Debug)]
+struct IndexSlot(Arc<ContextIndex>);
+
+impl Drop for IndexSlot {
+    fn drop(&mut self) {
+        self.0.retired.store(true, Ordering::Release);
+    }
+}
+
+impl ContextIndex {
+    /// No registry lock on the model dispatch path.
+    pub fn is_current(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+    }
+
+    // Check age only on a fresh user grant. A tool loop has no refresh
+    // timer. A local write retires the snapshot immediately, even mid-turn.
+    const TTL: Duration = Duration::from_secs(5 * 60);
+
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= Self::TTL
+    }
+}
+
+/// Reserve the session before checking its grant. A local mutation can
+/// retire this lookup while authorization is pending. No pages are exposed
+/// until the caller supplies the freshly resolved binding.
+pub struct ContextLookup<'a> {
+    state: &'a MemoriaRuntimeState,
+    session_id: &'a str,
+    index: Arc<ContextIndex>,
+}
+
+impl ContextLookup<'_> {
+    pub fn bind(self, binding: [u8; 32]) -> Option<Arc<ContextIndex>> {
+        let index = self.index;
+        if !index.is_current() {
+            return None;
+        }
+        if *index.binding.get_or_init(|| binding) == binding {
+            return Some(index);
+        }
+
+        // Rebinding is rare. Replace only the slot seen before the grant,
+        // never one installed by a newer lookup or a concurrent mutation.
+        let mut inner = self.state.inner.write().ok()?;
+        if !index.is_current() {
+            return None;
+        }
+        Some(inner.replace_index(&index.user_id, self.session_id, binding.into()))
+    }
+
+    pub fn deny(self) {
+        self.state
+            .discard_context_index(self.session_id, &self.index);
+    }
+}
 
 #[derive(Debug)]
 struct SessionRuntimeState {
@@ -947,11 +1056,44 @@ pub struct MemoriaRuntimeState {
     inner: RwLock<RecallState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RecallState {
+    // Optional hints must never evict an explicit recall/deletion selection.
+    indexes: lru::LruCache<String, IndexSlot>,
     sessions: HashMap<String, SessionRuntimeState>,
     // Only live writes have entries. Overlapping requests can finish in any order.
     writers: HashMap<Option<String>, usize>,
+}
+
+impl Default for RecallState {
+    fn default() -> Self {
+        Self {
+            indexes: lru::LruCache::new(std::num::NonZeroUsize::new(MAX_CONTEXT_INDEXES).unwrap()),
+            sessions: HashMap::new(),
+            writers: HashMap::new(),
+        }
+    }
+}
+
+impl RecallState {
+    fn replace_index(
+        &mut self,
+        user_id: &str,
+        session_id: &str,
+        binding: OnceLock<[u8; 32]>,
+    ) -> Arc<ContextIndex> {
+        let index = Arc::new(ContextIndex {
+            retired: AtomicBool::new(false),
+            user_id: user_id.into(),
+            binding,
+            started_at: Instant::now(),
+            profiles: Default::default(),
+            projects: Default::default(),
+        });
+        self.indexes
+            .put(session_id.into(), IndexSlot(index.clone()));
+        index
+    }
 }
 
 impl MemoriaRuntimeState {
@@ -1002,6 +1144,46 @@ impl MemoriaRuntimeState {
             .or_insert_with(|| SessionRuntimeState::new(now));
         state.last_touched = now;
         state
+    }
+
+    pub fn begin_context_lookup<'a>(
+        &'a self,
+        user_id: &str,
+        session_id: &'a str,
+    ) -> Option<ContextLookup<'a>> {
+        let session_id = Self::session_key(session_id)?;
+        let mut inner = self.inner.write().ok()?;
+        if user_id.trim().is_empty()
+            || (!inner.writers.is_empty() && inner.writers.contains_key(&Some(user_id.to_owned())))
+        {
+            return None;
+        }
+        let index = match inner.indexes.get(session_id) {
+            Some(IndexSlot(index))
+                if index.user_id == user_id && !index.expired(Instant::now()) =>
+            {
+                index.clone()
+            }
+            _ => inner.replace_index(user_id, session_id, OnceLock::new()),
+        };
+        Some(ContextLookup {
+            state: self,
+            session_id,
+            index,
+        })
+    }
+
+    /// A late denial cannot retire a newly authorized replacement.
+    pub fn discard_context_index(&self, session_id: &str, expected: &Arc<ContextIndex>) {
+        let session_id = session_id.trim();
+        if let Ok(mut inner) = self.inner.write()
+            && inner
+                .indexes
+                .peek(session_id)
+                .is_some_and(|IndexSlot(index)| Arc::ptr_eq(index, expected))
+        {
+            inner.indexes.pop(session_id);
+        }
     }
 
     /// Open one recall invocation and invalidate the previous referential
@@ -1205,6 +1387,18 @@ impl MemoriaRuntimeState {
                 "The memory selection is no longer available. Recall again before deleting.",
             );
         }
+        // Any write can change page membership, even when it produces a new ID.
+        // Retire the slots under the lock, but keep their pages alive until
+        // after unlocking. Releasing a large account must not block other users.
+        let retired: Vec<_> = inner
+            .indexes
+            .iter()
+            .filter(|(_, IndexSlot(index))| Some(index.user_id.as_str()) == owner)
+            .map(|(session, IndexSlot(index))| (session.clone(), index.clone()))
+            .collect();
+        for (session, _) in &retired {
+            inner.indexes.pop(session);
+        }
         for state in inner.sessions.values_mut() {
             if state
                 .active_recall
@@ -1226,8 +1420,9 @@ impl MemoriaRuntimeState {
         }
         let owner = owner.map(str::to_owned);
         *inner.writers.entry(owner.clone()).or_default() += 1;
-        let mutation = Mutation { state: self, owner };
-        Ok(mutation)
+        drop(inner);
+        drop(retired);
+        Ok(Mutation { state: self, owner })
     }
 
     pub fn in_flight_recall_count(&self, session_id: &str) -> usize {
@@ -1251,6 +1446,7 @@ impl MemoriaRuntimeState {
             return;
         };
         if let Ok(mut inner) = self.inner.write() {
+            inner.indexes.pop(session_id);
             inner.sessions.remove(session_id);
         }
     }
@@ -1265,6 +1461,132 @@ pub fn memoria_runtime_state() -> &'static MemoriaRuntimeState {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_index_invalidation_fences_sibling_sessions_and_late_reads() {
+        let state = MemoriaRuntimeState::default();
+        let open = |user, session| {
+            state
+                .begin_context_lookup(user, session)
+                .and_then(|lookup| lookup.bind([1; 32]))
+        };
+        let first = open("alice", "one").unwrap();
+        let pending = open("alice", "two").unwrap();
+        let authorizing = state.begin_context_lookup("alice", "cold").unwrap();
+        let reauthorizing = state.begin_context_lookup("alice", "one").unwrap();
+        let other = open("bob", "three").unwrap();
+        first.profiles.set(Vec::new()).unwrap();
+        assert!(
+            open("alice", "one")
+                .unwrap()
+                .profiles
+                .get()
+                .unwrap()
+                .is_empty()
+        );
+        let write = state.begin_mutation(Some("alice"), &[], None).unwrap();
+        assert!(open("alice", "one").is_none());
+        assert!(!first.is_current());
+        assert!(!pending.is_current());
+        assert!(other.is_current());
+        drop(write);
+        assert!(authorizing.bind([1; 32]).is_none());
+        assert!(reauthorizing.bind([2; 32]).is_none());
+        let current = open("alice", "two").unwrap();
+        pending.profiles.set(Vec::new()).unwrap();
+        assert!(current.profiles.get().is_none());
+        let delayed_denial = state.begin_context_lookup("alice", "two").unwrap();
+        let rebound = state
+            .begin_context_lookup("alice", "two")
+            .unwrap()
+            .bind([2; 32])
+            .unwrap();
+        assert!(!current.is_current());
+        delayed_denial.deny();
+        assert!(rebound.is_current());
+        state.reset_session("two");
+        assert!(!rebound.is_current());
+        open("alice", "three").unwrap();
+        assert!(!other.is_current());
+    }
+
+    #[test]
+    fn index_age_does_not_slide_or_interrupt_an_active_tool_loop() {
+        let state = MemoriaRuntimeState::default();
+        let open = || {
+            state
+                .begin_context_lookup("alice", "s")
+                .unwrap()
+                .bind([0; 32])
+                .unwrap()
+        };
+        let index = open();
+        index.profiles.set(Vec::new()).unwrap();
+        let started = index.started_at;
+        assert_eq!(open().started_at, started);
+        drop(index);
+        let active = {
+            let mut inner = state.inner.write().unwrap();
+            let IndexSlot(index) = inner.indexes.get_mut("s").unwrap();
+            Arc::get_mut(index).unwrap().started_at -= ContextIndex::TTL;
+            index.clone()
+        };
+        assert!(active.is_current());
+        let refreshed = open();
+        assert!(refreshed.profiles.get().is_none());
+        assert!(!active.is_current());
+        drop(state);
+        assert!(!refreshed.is_current());
+    }
+
+    #[test]
+    fn active_sessions_reuse_their_index_and_overflow_preserves_explicit_recall() {
+        let state = MemoriaRuntimeState::default();
+        state.record_recall_for_producer("s", Some("alice"), "tool", 1, vec!["id".into()]);
+        let oldest = state
+            .begin_context_lookup("alice", "s")
+            .unwrap()
+            .bind([0; 32])
+            .unwrap();
+        for i in 0..10_000 {
+            let id = i.to_string();
+            state
+                .begin_context_lookup(&id, &id)
+                .unwrap()
+                .bind([0; 32])
+                .unwrap()
+                .profiles
+                .set(Vec::new())
+                .unwrap();
+        }
+        for i in 0..10_000 {
+            let id = i.to_string();
+            assert!(
+                state
+                    .begin_context_lookup(&id, &id)
+                    .unwrap()
+                    .bind([0; 32])
+                    .unwrap()
+                    .profiles
+                    .get()
+                    .is_some()
+            );
+        }
+        for i in 10_000..=MAX_CONTEXT_INDEXES {
+            let id = i.to_string();
+            state
+                .begin_context_lookup(&id, &id)
+                .unwrap()
+                .bind([0; 32])
+                .unwrap();
+        }
+        assert_eq!(
+            state.inner.read().unwrap().indexes.len(),
+            MAX_CONTEXT_INDEXES
+        );
+        assert!(!oldest.is_current());
+        assert_eq!(state.latest_recall("s").unwrap().memory_ids, ["id"]);
+    }
 
     #[test]
     fn snapshot_names_must_survive_memoria_creation_unchanged() {

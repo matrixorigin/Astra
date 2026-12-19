@@ -1283,6 +1283,8 @@ pub struct CompactResult {
     pub boundary: Option<CompactBoundary>,
     /// The tier that was applied.
     pub tier: CompactionTier,
+    /// Fresh working-note lookup, independent of which notes survive binding.
+    pub memory_lookup: astra_turn_core::context_assembly_trace::PromptMemoryLookup,
     /// Additional current-session working memories retrieved during
     /// compaction. These stay structured so callers can re-run the shared
     /// Memory binder and preserve identity, ranking, budgeting, and
@@ -1427,6 +1429,7 @@ pub(crate) fn compact_tiered_impl(
         messages: compacted,
         boundary,
         tier,
+        memory_lookup: Default::default(),
         retrieved_memory_entries: Vec::new(),
         history_summary: None,
     }
@@ -1625,6 +1628,7 @@ mod tests {
             )),
             messages: candidate.messages,
             tier: CompactionTier::AggressivePrune,
+            memory_lookup: Default::default(),
             retrieved_memory_entries: Vec::new(),
             history_summary: None,
         };

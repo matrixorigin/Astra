@@ -373,9 +373,10 @@ async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
         ),
         (
             200,
-            json!({"status": "degraded", "database": "connected", "memoria": "unavailable"}),
+            json!({"status": "degraded", "database": "connected", "memoria": "unavailable",
+                "memoria_probe_age_secs": 302}),
             503,
-            "Degraded (database: connected, Memoria: unavailable)",
+            "Degraded (database: connected, Memoria: unavailable when checked 5m 2s ago)",
             "Could not verify sign-in (HTTP 503)",
         ),
         (

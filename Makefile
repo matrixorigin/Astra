@@ -1222,12 +1222,15 @@ test-workspace: sweep test-mcp-fixture
 .PHONY: test-agent-continuity
 test-agent-continuity: export RUST_MIN_STACK ?= 16777216
 test-agent-continuity:
-	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(opening_) & test(memoria::)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(always_load_high_frequency_descriptions_stay_compact)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(cloud::summary::tests::)'
+		-E 'test(cloud::summary::tests::) | test(session_index_caps_)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(recovered_slots_) | test(fanout_slot_read_claims_delivery) | test(agent_fanout_get_results_returns_bounded_slot_windows) | test(explicit_fanout_slot_pages_progress) | test(opening_profile) | test(final_wire_large_active_result) | test(cross_turn_result_rejects_reused_group_id) | test(next_turn_reads_session_fanout) | test(pipeline_session_receives_feedback_on_successful_turn) | test(explicit_model_change_) | test(compaction_notice_survives_a_tighter_prompt_budget) | test(auto_entrypoint_reuses_builtin_judge) | test(mock_llm_receives_scoped_opening_memory_once) | test(volatile_output_cap_retry_) | test(context_overflow_archives_completed_history) | test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)'
+		-E 'test(mock_llm_receives_one_current_memory_index) | test(server_loop_host::memory_organization::tests::) | test(cloud_gateway_projects_actual_server_purge_receipts) | test(default_resident_tool_budget_covers_both_provider_formats)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --features e2e-hooks --test memory_organization_e2e $(NEXTEST_OFFLINE_FLAGS)
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(recovered_slots_) | test(fanout_slot_read_claims_delivery) | test(agent_fanout_get_results_returns_bounded_slot_windows) | test(explicit_fanout_slot_pages_progress) | test(memory_index_requires_) | test(memory_context::tests::) | test(memoria_health_probes_require_) | test(optional_memory) | test(append_only_memory_) | test(working_notes_never_) | test(final_wire_large_active_result) | test(cross_turn_result_rejects_reused_group_id) | test(next_turn_reads_session_fanout) | test(pipeline_session_receives_feedback_on_successful_turn) | test(explicit_model_change_) | test(compaction_notice_survives_a_tighter_prompt_budget) | test(auto_entrypoint_reuses_builtin_judge) | test(volatile_output_cap_retry_) | test(context_overflow_archives_completed_history) | test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(task_output_) | test(journal_fanout_) | test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | test(shell_admission_reclaims_delivered_output)'
 	@ASTRA_HISTORY_WORK_TRACE=1 $(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \

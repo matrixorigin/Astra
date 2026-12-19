@@ -207,19 +207,51 @@ async fn memory_e2e_first_call_reaches_memoria_without_discovery_or_hidden_model
             answer("Seven."),
         ],
     ).await;
+    let mut reports = Vec::new();
     for question in [
         "How do I like to end release notes?",
         "Remember that I prefer short headings.",
         "Look up my saved sign-off.",
         "What is three plus four?",
     ] {
-        chat.send(question).await.unwrap();
+        reports.extend(
+            chat.send(question)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| {
+                    event["type"] == "context_meta"
+                        && event
+                            .pointer("/context_manifest_trace/request_identity/request_id")
+                            .is_some()
+                }),
+        );
     }
     chat.assert_complete();
     assert_eq!(reads.load(Ordering::Relaxed), 2);
     assert_eq!(writes.load(Ordering::Relaxed), 1);
     let requests = chat.gateway.requests.lock().await;
     assert_eq!(requests.len(), 2 + 2 + 2 + 1);
+    assert_eq!(reports.len(), requests.len());
+    // Match every receipt to actual retained tool output, including a later
+    // unrelated question. A save receipt and an outage cannot add note IDs.
+    for (request, event) in requests.iter().zip(&reports) {
+        let messages = request.body["messages"].as_array().unwrap();
+        let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        let expected = if results.iter().any(|m| m["tool_call_id"] == "recall") {
+            json!(["saved-format"])
+        } else {
+            json!([])
+        };
+        let prompt = &event["system_prompt_breakdown"];
+        assert_eq!(prompt["memory_history"]["results"], results.len());
+        assert_eq!(prompt["memory_history"]["ids"], expected);
+        assert_eq!(prompt["repository_memories"], json!([]));
+        assert_eq!(
+            event["context_manifest_trace"]["runtime_manifest"]["memory_context"]["history"],
+            prompt["memory_history"]
+        );
+    }
     let tools = &requests[0].body["tools"];
     assert!(
         tools
@@ -372,7 +404,7 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
             "Earlier rationale for phased migration.".into(),
         ),
         json!({"role":"user","content":"Consider these alternatives."}),
-        json!({"role":"assistant","content":format!("{} ordinary-only-tail", "o".repeat(24_000))}),
+        json!({"role":"assistant","content":format!("{} ordinary-only-middle {} final-answer", "o".repeat(12_000), "o".repeat(12_000))}),
     ];
     chat.send("Juniper 的长期决定是分阶段迁移。").await.unwrap();
     let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
@@ -401,7 +433,7 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
             .position(|message| message.to_string().contains(marker))
             .unwrap()
     };
-    let chat_end = through(first, "ordinary-only-tail");
+    let chat_end = through(first, "ordinary-only-middle");
     assert!(
         last["messages"]
             .as_array()
@@ -409,7 +441,11 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
             .starts_with(&first["messages"].as_array().unwrap()[..=chat_end]),
         "normal chat must reuse its stable prefix and original history"
     );
-    assert!(last["messages"].to_string().contains("ordinary-only-tail"));
+    assert!(
+        last["messages"]
+            .to_string()
+            .contains("ordinary-only-middle")
+    );
     assert!(
         !last["messages"]
             .to_string()
@@ -455,6 +491,12 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
     for (request, event) in requests[1..4].iter().zip(reports) {
         let prompt = &event["system_prompt_breakdown"];
         assert_eq!(prompt["memory_admission_recorded"], true);
+        let coverage = json!({"user_messages":2,"history_limited":true,"notes_limited":false});
+        assert_eq!(prompt["memory_organization"], coverage);
+        assert_eq!(
+            event["context_manifest_trace"]["runtime_manifest"]["memory_context"]["organization"],
+            coverage
+        );
         let notes = prompt["repository_memories"].as_array().unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(
@@ -489,7 +531,9 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
             1
         );
         assert!(prompt.contains("Only in the session index"));
-        assert!(!prompt.contains("ordinary-only-tail"));
+        assert!(!prompt.contains("ordinary-only-middle"));
+        assert!(prompt.contains("final-answer"));
+        assert!(prompt.contains("2 recent user messages (partial history)"));
     }
     let lookup = requests[2].body["messages"]
         .as_array()

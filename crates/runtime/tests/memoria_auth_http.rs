@@ -41,6 +41,13 @@ impl ReadFixture {
         ));
         let mode = self.mode.lock().unwrap().clone();
         match mode.as_str() {
+            "index" => (
+                StatusCode::OK,
+                Json(json!({"items":[{
+                    "user_id":headers["x-user-id"].to_str().unwrap(),
+                    "memory_id":"pref", "memory_type":"profile", "content":"Use short answers"
+                }],"next_cursor":null})),
+            ),
             "unauthorized" => (StatusCode::UNAUTHORIZED, Json(json!({}))),
             "forbidden" => (StatusCode::FORBIDDEN, Json(json!({}))),
             "failed" => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))),
@@ -64,7 +71,7 @@ impl astra_turn_core::cloud_summary::SummaryLlmClient for NoSummary {
         _: astra_turn_types::InferencePurpose,
         _: &[Value],
     ) -> Result<astra_turn_core::cloud_summary::SummaryResponse, astra_core::ClassifiedError> {
-        panic!("authority denial must precede summary generation")
+        panic!("mechanical compaction already recovered enough space")
     }
 }
 
@@ -73,8 +80,17 @@ async fn assert_no_summary(port: &dyn MemoriaPort) {
     use astra_runtime::turn::cloud::memoria_compact::{
         MemoriaCompactConfig, MemoriaCompactParams, compact_with_memoria,
     };
-    compact_with_memoria(
-        &[json!({"role":"user", "content":"summarize this session"})],
+    // Exercise a real reduction so the read reaches the current grant check.
+    let mut history = vec![json!({"role":"user","content":"compare the reports"})];
+    for id in ["first", "second"] {
+        history.push(json!({"role":"assistant","tool_calls":[{
+            "id":id,"type":"function","function":{"name":"read_file","arguments":"{}"}
+        }]}));
+        history
+            .push(json!({"role":"tool","tool_call_id":id,"content":"same evidence ".repeat(500)}));
+    }
+    let result = compact_with_memoria(
+        &history,
         Some("session"),
         &MemoriaCompactConfig {
             min_tokens_for_retrieval: 1,
@@ -95,6 +111,8 @@ async fn assert_no_summary(port: &dyn MemoriaPort) {
         Some(&NoSummary),
     )
     .await;
+    assert!(result.boundary.is_some());
+    assert!(result.history_summary.is_none());
 }
 #[async_trait]
 impl HealthChecker for Healthy {
@@ -355,6 +373,12 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
             .is_some_and(|id| !id.is_empty())
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let cache = astra_memoria::memoria_runtime_state();
+    let previous = cache
+        .begin_context_lookup(login["user_id"].as_str().unwrap(), "previous")
+        .unwrap()
+        .bind([1; 32])
+        .unwrap();
     let (status, relink) = request(
         app.clone(),
         "POST",
@@ -365,6 +389,7 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(relink["user_id"], login["user_id"]);
+    assert!(!previous.is_current(), "relink replaced the credential");
     let retained_scoped_port =
         astra_runtime::turn::cloud::memoria_compact::UserScopedMemoriaPort::new(
             auth.memoria_credentials().unwrap(),
@@ -506,12 +531,26 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(denied["error_code"], "memory_consent_denied");
+    *reads.mode.lock().unwrap() = "index".into();
+    let index_runtime = astra_tools::memoria::MemoryIndexRuntime::default();
+    let opening = retained_tool
+        .opening_index(
+            user_id,
+            "active",
+            &index_runtime,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opening.notes.len(), 1);
+    let pending = cache.begin_context_lookup(user_id, "starting").unwrap();
     assert_eq!(
         request(app.clone(), "DELETE", "/auth/memoria", None, json!({}))
             .await
             .0,
         StatusCode::UNAUTHORIZED
     );
+    assert!(opening.index.is_current());
     assert_eq!(
         request(
             app.clone(),
@@ -523,6 +562,14 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         .await
         .0,
         StatusCode::NO_CONTENT
+    );
+    assert!(
+        !opening.index.is_current(),
+        "retire the current tool loop's automatic hints"
+    );
+    assert!(
+        pending.bind([0; 32]).is_none(),
+        "a late grant cannot restore a disconnected scope"
     );
     assert_eq!(
         request(

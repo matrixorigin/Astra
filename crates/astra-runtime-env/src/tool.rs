@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -373,17 +373,24 @@ impl ToolSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolRegistry {
-    tools: HashMap<String, ToolSpec>,
+    tools: Arc<HashMap<String, ToolSpec>>,
 }
 
 impl ToolRegistry {
     pub fn new(tools: Vec<ToolSpec>) -> Self {
         let tools = tools.into_iter().map(|t| (t.name.clone(), t)).collect();
-        Self { tools }
+        Self {
+            tools: Arc::new(tools),
+        }
     }
 
     pub fn builtins() -> Self {
-        Self::new(builtin_tool_specs())
+        // Readiness and visibility consult these immutable specifications
+        // for each tool. Provider bindings and grants remain request-local.
+        static BUILTINS: OnceLock<ToolRegistry> = OnceLock::new();
+        BUILTINS
+            .get_or_init(|| Self::new(builtin_tool_specs()))
+            .clone()
     }
 
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
@@ -448,9 +455,7 @@ impl ToolRegistry {
 /// Fast contract lookup for the hot permission path. The registry is built
 /// once per process; callers do not allocate a fresh HashMap per tool call.
 pub fn builtin_tool_is_read_only_execution_capability(name: &str) -> bool {
-    static BUILTINS: OnceLock<ToolRegistry> = OnceLock::new();
-    BUILTINS
-        .get_or_init(ToolRegistry::builtins)
+    ToolRegistry::builtins()
         .get(name)
         .is_some_and(ToolSpec::is_read_only_execution_capability)
 }
@@ -1643,6 +1648,22 @@ mod tests {
             crate::server_service_provider("server", registry),
             crate::control_plane_provider("control", registry),
         ]
+    }
+
+    #[test]
+    fn builtin_lookups_share_only_immutable_specs() {
+        let builtin = ToolRegistry::builtins();
+        let another = ToolRegistry::builtins();
+        assert!(Arc::ptr_eq(&builtin.tools, &another.tools));
+
+        let spec = builtin.get("memory").unwrap().clone();
+        let limited = ToolRegistry::new(vec![spec.clone()]);
+        let wire = serde_json::to_value(&limited).unwrap();
+        assert_eq!(wire, serde_json::json!({"tools":{"memory":spec}}));
+        let restored: ToolRegistry = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, limited);
+        assert!(restored.get("bash").is_none());
+        assert!(another.get("bash").is_some());
     }
 
     #[test]

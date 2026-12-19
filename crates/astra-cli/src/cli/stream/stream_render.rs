@@ -7763,6 +7763,7 @@ pub(crate) fn memory_completion(args: &Value, status: &str, output: &str) -> Str
     }
     let action = args["action"].as_str().unwrap_or_default();
     let outcome = receipt["status"].as_str();
+    let deleted = receipt["deleted_count"].as_u64().unwrap_or_default();
     match (action, outcome) {
         ("remember" | "update" | "forget", Some("pending" | "accepted" | "queued")) => {
             "Memory change pending · /memory".into()
@@ -7778,16 +7779,19 @@ pub(crate) fn memory_completion(args: &Value, status: &str, output: &str) -> Str
         }
         ("forget", Some("completed"))
             if receipt["warning"].is_null()
-                && receipt
-                    .get("purged")
-                    .or_else(|| receipt.get("deleted_count"))
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| n > 0) =>
+                && receipt["identity_resolution"] == "all_requested_confirmed"
+                && receipt["unresolved_count"] == 0
+                && deleted > 0
+                && receipt["requested_count"] == deleted =>
         {
-            "Removed memory · /memory".into()
+            if deleted == 1 {
+                "Removed 1 memory · /memory".into()
+            } else {
+                format!("Removed {deleted} memories · /memory")
+            }
         }
         ("forget", Some("not_found")) => "Memory not found".into(),
-        ("forget", Some("partial")) => "Some memories remain · /memory".into(),
+        ("forget", Some("partial")) => "Deletion partially confirmed · /memory".into(),
         ("recall" | "profile", None) => {
             if astra_memoria::working_recall_incomplete(&receipt) {
                 return "Memory search incomplete".into();
@@ -21338,8 +21342,20 @@ mod tests {
             (
                 "forget",
                 "completed",
-                r#"{"status":"partial","purged":1}"#,
-                "Some memories remain · /memory",
+                r#"{"status":"partial","deleted_count":1,"requested_count":2,"unresolved_count":1,"identity_resolution":"aggregate_count_only"}"#,
+                "Deletion partially confirmed · /memory",
+            ),
+            (
+                "forget",
+                "completed",
+                r#"{"status":"completed","deleted_count":1,"requested_count":2,"unresolved_count":1,"identity_resolution":"aggregate_count_only"}"#,
+                "Memory change unconfirmed · /memory",
+            ),
+            (
+                "forget",
+                "completed",
+                r#"{"status":"completed","deleted_count":2,"requested_count":2,"unresolved_count":0,"identity_resolution":"all_requested_confirmed"}"#,
+                "Removed 2 memories · /memory",
             ),
             (
                 "recall",

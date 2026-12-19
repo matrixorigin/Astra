@@ -156,6 +156,9 @@ pub struct MemoryEntry {
 }
 
 impl MemoryEntry {
+    pub const PROFILE: &str = "memoria.profile";
+    pub const PROJECT: &str = "memoria.project";
+    pub const TOPIC: &str = "memoria.topic";
     pub const COMPACTION_WORKING: &str = "memoria.compaction_working";
     const INVENTORY_NOTICE: &str = "memoria.compaction_inventory_notice";
 
@@ -167,6 +170,15 @@ impl MemoryEntry {
             "use the memory tool to recall them if relevant."
         ))
         .with_source(Self::INVENTORY_NOTICE)
+    }
+
+    pub(crate) fn index_layer(&self) -> Option<u8> {
+        match self.source.as_deref() {
+            Some(Self::PROFILE) => Some(1),
+            Some(Self::PROJECT) => Some(2),
+            Some(Self::TOPIC) => Some(3),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_inventory_notice(&self) -> bool {

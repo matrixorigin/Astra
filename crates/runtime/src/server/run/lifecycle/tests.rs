@@ -10581,38 +10581,29 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
 }
 
 #[test]
-fn opening_profile_requires_interactive_admission_and_user_consent() {
-    let state = crate::turn::agentic_loop::host::make_test_loop_state();
-    let eligible = |request: &ChatRequestData, turn, prior, work| {
+fn memory_index_requires_interactive_admission_and_user_consent() {
+    let eligible = |request: &ChatRequestData, turn, work| {
         let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
-        AgenticRunLifecycleService::admit_opening_profile(
-            request,
-            &constraints,
-            turn,
-            prior,
-            work,
-            &state,
-        )
-        .is_some()
+        AgenticRunLifecycleService::admits_memory_index(request, &constraints, turn, work)
     };
     let mut request = test_request("Hello");
     request.interactive_client = true;
     request.interaction_mode = None;
-    assert!(eligible(&request, Some(1), false, false));
-    assert!(!eligible(&request, None, false, false));
-    assert!(!eligible(&request, Some(2), false, false));
-    assert!(!eligible(&request, Some(1), true, false));
-    assert!(!eligible(&request, Some(1), false, true));
+    assert!(eligible(&request, Some(1), false));
+    assert!(!eligible(&request, None, false));
+    assert!(eligible(&request, Some(2), false));
+    assert!(!eligible(&request, Some(0), false));
+    assert!(!eligible(&request, Some(1), true));
     for mode in [
         RequestedTurnInteractionMode::Headless,
         RequestedTurnInteractionMode::NonInteractive,
         RequestedTurnInteractionMode::Deny,
     ] {
         request.interaction_mode = Some(mode);
-        assert!(!eligible(&request, Some(1), false, false));
+        assert!(!eligible(&request, Some(1), false));
     }
     request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
-    assert!(eligible(&request, Some(1), false, false));
+    assert!(eligible(&request, Some(1), false));
     request.run_start_idempotency = Some(
         RunStartIdempotency::new(
             RunStartIdempotencyKind::ContextCompaction,
@@ -10621,13 +10612,13 @@ fn opening_profile_requires_interactive_admission_and_user_consent() {
         )
         .unwrap(),
     );
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
     request.run_start_idempotency = None;
     request.context = Some(serde_json::Map::from_iter([(
         "is_plan_subtask".into(),
         json!(true),
     )]));
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
 
     use astra_turn_core::chat_turn_edge_profile::{
         EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN, RUNTIME_RECONCILIATION_USER_ENVELOPE,
@@ -10637,63 +10628,13 @@ fn opening_profile_requires_interactive_admission_and_user_consent() {
         "edge_profile".into(),
         json!({(EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN):true}),
     )]));
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
     request.message = "Hello".into();
     request.context = Some(serde_json::Map::from_iter([(
         "edge_profile".into(),
         serde_json::json!({"restricted_tool_names": ["memory"]}),
     )]));
-    assert!(!eligible(&request, Some(1), false, false));
-}
-
-#[test]
-fn opening_profile_on_model_switch_needs_adjacent_scoped_feedback() {
-    let mut request = test_request("Continue");
-    request.interactive_client = true;
-    request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
-    let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-    let mut previous = prior_turn_feedback();
-    previous.identity.offering_id = Some("deployment".into());
-    state.current_session_id = Some(previous.identity.session_id.clone());
-    state.current_run_id = Some("run-2".into());
-    state.self_agent_id = previous.identity.agent_id.clone();
-    // The baseline can match the previous turn even when routing later changes it.
-    state.policy_model_name = Some(previous.identity.model_id.clone());
-    let admitted = |request: &ChatRequestData, state: &AgenticLoopState, turn, work| {
-        let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
-        AgenticRunLifecycleService::admit_opening_profile(
-            request,
-            &constraints,
-            Some(turn),
-            true,
-            work,
-            state,
-        )
-    };
-    assert!(admitted(&request, &state, 2, false).is_none());
-    let pipeline = state.pipeline_session.as_mut().unwrap();
-    assert!(pipeline.accept_authoritative_runtime_feedback(&previous));
-    let checkpoint = serde_json::to_value(pipeline.snapshot_full_state()).unwrap();
-    state.pipeline_session = Some(astra_turn_core::pipeline_session_serde::restore_or_new(
-        Default::default(),
-        Some(&checkpoint),
-    ));
-    let opening = admitted(&request, &state, 2, false).unwrap();
-    assert!(opening.applies_to("another-model", None));
-    assert!(!opening.applies_to(&previous.identity.model_id, None));
-    assert!(!opening.applies_to(" ", None));
-    assert!(opening.applies_to(&previous.identity.model_id, Some("personal")));
-    assert!(!opening.applies_to("renamed", Some("deployment")));
-    assert!(admitted(&request, &state, 3, false).is_none());
-    assert!(admitted(&request, &state, 2, true).is_none());
-    state.current_session_id = Some("other".into());
-    assert!(admitted(&request, &state, 2, false).is_none());
-    state.current_session_id = Some(previous.identity.session_id);
-    request.context = Some(serde_json::Map::from_iter([(
-        "edge_profile".into(),
-        json!({"restricted_tool_names": ["memory"]}),
-    )]));
-    assert!(admitted(&request, &state, 2, false).is_none());
+    assert!(!eligible(&request, Some(1), false));
 }
 
 #[test]

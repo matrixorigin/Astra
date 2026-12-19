@@ -3,9 +3,11 @@
 //! This is intentionally ignored by the offline suite. Run with:
 //! `ASTRA_MEMORIA_ONLINE=1 cargo test -p astra-tools --test memoria_online_contract -- --ignored`
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use astra_tools::memoria::MemoriaToolGateway;
+use astra_memoria::{MemoriaPort, MemoriaToolTransport};
+use astra_tools::memoria::{MemoriaToolGateway, MemoryIndexRuntime};
 use serde_json::{Value, json};
 
 fn parse_response(operation: &str, raw: &str) -> Result<Value, String> {
@@ -15,6 +17,114 @@ fn parse_response(operation: &str, raw: &str) -> Result<Value, String> {
         return Err(format!("{operation} failed: {value}"));
     }
     Ok(value)
+}
+
+/// Use the owner-only service contract used by the self-hosted server.
+/// The upstream never receives a real user's identity from this test.
+struct TestOwner(MemoriaToolTransport);
+
+#[async_trait::async_trait]
+impl MemoriaPort for TestOwner {
+    async fn resolve_tool_transport(
+        &self,
+        _write: bool,
+    ) -> Result<Option<MemoriaToolTransport>, String> {
+        Ok(Some(self.0.clone()))
+    }
+
+    async fn retrieve_ext(
+        &self,
+        _query: &str,
+        _session_id: Option<&str>,
+        _top_k: usize,
+        _filter_session: bool,
+    ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError> {
+        unreachable!("the opening and organization views use typed list pages")
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ASTRA_MEMORIA_ONLINE=1 and a real MEMORIA_BASE_URL/MASTER_KEY"]
+async fn a_preference_reaches_another_chat_and_expires_on_correction_and_deletion()
+-> Result<(), String> {
+    assert_eq!(std::env::var("ASTRA_MEMORIA_ONLINE").as_deref(), Ok("1"));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let owner = format!("astra-profile-{nonce}");
+    let source = format!("source-{nonce}");
+    let other = format!("reader-{nonce}");
+    let port = TestOwner(MemoriaToolTransport {
+        base_url: std::env::var("MEMORIA_BASE_URL").unwrap(),
+        credential: std::env::var("MEMORIA_MASTER_KEY").unwrap(),
+        owner_user_id: owner.clone(),
+        owner_scoped_master: true,
+    });
+    let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(Arc::new(port));
+    let runtime = MemoryIndexRuntime::default();
+    let budget = Duration::from_secs(5);
+    let open = || async {
+        gateway
+            .opening_index(&owner, &other, &runtime, budget)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let empty = open().await?;
+    assert!(empty.notes.is_empty());
+    let initial = "Start status reports with a summary.";
+    let corrected = "Start status reports with the impact.";
+    let result = gateway
+        .call(
+            "remember",
+            &json!({
+                "user_id":owner, "session_id":source, "memory_type":"profile", "content":initial
+            }),
+        )
+        .await;
+    let mut id = astra_memoria::confirmed_memory_id(&parse_response("remember", &result)?)?;
+    // Keep cleanup outside the assertions so a failed read cannot strand a note.
+    let outcome: Result<(), String> = async {
+        let current = open().await?;
+        let page = gateway
+            .session_index(&source, budget)
+            .await
+            .map_err(|e| e.to_string())?;
+        for notes in [&current.notes, &page.notes] {
+            if notes.len() != 1 || notes[0].memory_id != id || notes[0].content != initial {
+                return Err("stored profile missing from an opening or organization page".into());
+            }
+        }
+        if empty.index.is_current() || !open().await?.reused {
+            return Err("the new preference did not replace the empty snapshot".into());
+        }
+        let result = gateway
+            .call(
+                "update",
+                &json!({
+                    "user_id":owner, "session_id":source, "memory_id":id,
+                    "content":corrected, "reason":"test a user correction"
+                }),
+            )
+            .await;
+        id = astra_memoria::confirmed_memory_id(&parse_response("correct", &result)?)?;
+        let fresh = open().await?;
+        if current.index.is_current()
+            || fresh.notes.len() != 1
+            || fresh.notes[0].memory_id != id
+            || fresh.notes[0].content != corrected
+        {
+            return Err("correction did not replace the previous preference".into());
+        }
+        Ok(())
+    }
+    .await;
+    let cleanup = gateway.call("forget", &json!({
+        "user_id":owner,"session_id":source,"memory_id":id,"reason":"online contract cleanup"
+    })).await;
+    assert_eq!(parse_response("forget", &cleanup)?["status"], "completed");
+    assert!(open().await?.notes.is_empty());
+    outcome
 }
 
 #[tokio::test]

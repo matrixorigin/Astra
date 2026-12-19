@@ -2034,13 +2034,14 @@ mod tests {
         let source = mcp_result_for_model(&result.output, Some(&fields));
         let source =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&source).content;
-        assert!(source.starts_with("[tool output safety]"));
-        let projected = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
-        let (note, body) = projected.split_once('\n').unwrap();
+        let document: Value = serde_json::from_str(&source).unwrap();
+        let note = document["_tool_output_safety"].as_str().unwrap();
         assert!(note.starts_with("[tool output safety]"));
+        let projected = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
         assert!(!projected.contains("fake-structured-secret"));
         assert!(!projected.contains("473829"));
-        let value: Value = serde_json::from_str(body).unwrap();
+        let value: Value = serde_json::from_str(&projected).unwrap();
+        assert_eq!(value["_tool_output_safety"], note);
         assert_eq!(value["content"], "invalid request");
         assert_eq!(value["structuredContent"]["field"], "operation");
         assert_eq!(value["structuredContent"]["allowed"][0], "list_issues");

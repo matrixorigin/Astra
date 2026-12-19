@@ -4971,6 +4971,20 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
+fn send_prompt_record(
+    mock: &astra_cli::cli::mock_llm::MockLlmServer,
+    run: &str,
+    prompt: astra_turn_core::context_assembly_trace::SystemPromptBreakdown,
+) {
+    mock.send_held_stream_event(serde_json::json!({
+        "type":"context_meta","run_id":run,
+        "context_manifest_trace":{"request_identity":{
+            "request_id":run,"request_hash":"mock","round":1,"attempt":0
+        }},
+        "system_prompt_breakdown":prompt
+    }));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
@@ -5001,6 +5015,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
         memory_admission_recorded: true,
         repository_memories: vec![MemoryInjection {
+            is_topic: true,
             memory_id: "release-note".into(),
             memory_type: "semantic".into(),
             content_preview: "Ship in pairs".into(),
@@ -5009,13 +5024,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         }],
         ..Default::default()
     };
-    mock.send_held_stream_event(json!({
-        "type":"context_meta","run_id":"mock-run-agent-root",
-        "context_manifest_trace":{"request_identity":{
-            "request_id":"mock-run-agent-root","request_hash":"mock","round":1,"attempt":0
-        }},
-        "system_prompt_breakdown":prompt
-    }));
+    send_prompt_record(&mock, "mock-run-agent-root", prompt);
     // Observe a subsequent event before releasing the terminal response.
     mock.send_held_stream_event(json!({"type":"text_delta","content":" Review received."}));
     astra.wait_for("Review received", UI_TRANSITION_TIMEOUT);
@@ -5024,6 +5033,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
     astra.paste_and_submit("/memory context");
     astra.wait_for("Ship in pairs", UI_TRANSITION_TIMEOUT);
     assert!(astra.current_screen().contains("timed out"));
+    assert!(astra.current_screen().contains("Topic preview"));
     astra.write(b"\r");
     astra.wait_for("/memory show -- release-note", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
@@ -5035,6 +5045,9 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
+    use astra_turn_core::context_assembly_trace::{
+        MemoryOrganizationCoverage, SystemPromptBreakdown,
+    };
     let _journey = pty_journey_lock().lock().await;
     let mock =
         astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(axum::Router::new())
@@ -5084,10 +5097,26 @@ async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
             .get("memory_organization")
             .is_none()
     );
+    send_prompt_record(
+        &mock,
+        "mock-run-2",
+        SystemPromptBreakdown {
+            memory_admission_recorded: true,
+            memory_organization: Some(MemoryOrganizationCoverage {
+                user_messages: 1,
+                history_limited: false,
+                notes_limited: true,
+            }),
+            ..Default::default()
+        },
+    );
     mock.release_held_response();
-    astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.matches("total ·").count() >= 2
-    });
+    astra.wait_for(
+        "1 user message · 0 saved previews (partial view)",
+        UI_TRANSITION_TIMEOUT,
+    );
+    assert!(astra.current_screen().contains("/memory context"));
+    assert_eq!(mock.received_requests().len(), 2);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }

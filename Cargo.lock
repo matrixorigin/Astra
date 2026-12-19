@@ -429,8 +429,10 @@ dependencies = [
  "astra-turn-types",
  "async-trait",
  "chrono",
+ "lru",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

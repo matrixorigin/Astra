@@ -1333,58 +1333,23 @@ impl RuntimeToolExecutor {
         self
     }
 
-    /// Fresh chat or model handoff only. A miss is not evidence of absence.
     pub(super) async fn opening_memory(
         &self,
-        health: &astra_tools::memoria::OpeningMemoryHealth,
-    ) -> (
-        Vec<astra_turn_core::context_sources::MemoryEntry>,
-        Option<String>,
-    ) {
-        use astra_turn_core::context_sources::MemoryEntry;
-        let index = match self
-            .memoria_client
-            .opening_index(health, std::time::Duration::from_millis(250))
+        runtime: &astra_tools::memoria::MemoryIndexRuntime,
+    ) -> Result<astra_tools::memoria::OpeningIndex, astra_tools::memoria::IndexError> {
+        self.memoria_client
+            .opening_index(
+                &self.user_id,
+                &self.session_id,
+                runtime,
+                crate::turn::cloud::memoria_compact::OPTIONAL_MEMORY_TIMEOUT,
+            )
             .await
-        {
-            Ok(index) => index,
-            Err(reason) => {
-                tracing::debug!(target:"astra::memory", ?reason, "optional memory index unavailable");
-                return (Vec::new(), Some(reason.to_string()));
-            }
-        };
-        let issue = index
-            .partial
-            .map(|(page, reason)| format!("{page} · {reason}"));
-        let entries = index
-            .notes
-            .into_iter()
-            .map(|note| {
-                let excerpt = if note.truncated { " excerpt" } else { "" };
-                let (text, source) = match note.project {
-                    Some(name) => (
-                        format!("Saved project{excerpt} ({name}): {}", note.content),
-                        "memoria.project",
-                    ),
-                    None => (
-                        format!("Saved preference{excerpt}: {}", note.content),
-                        "memoria.profile",
-                    ),
-                };
-                let mut entry = MemoryEntry::new(text)
-                    .with_memory_identity(note.memory_id, note.memory_type)
-                    .with_source(source);
-                entry.preview_range.start = entry.content.len() - note.content.len();
-                entry.profile_cursor = note.profile_cursor;
-                entry
-            })
-            .collect();
-        (entries, issue)
     }
 
     pub(super) async fn session_memory_index(
         &self,
-    ) -> Result<Vec<astra_tools::memoria::ContextNote>, astra_tools::memoria::IndexError> {
+    ) -> Result<astra_tools::memoria::SessionIndex, astra_tools::memoria::IndexError> {
         self.memoria_client
             .session_index(&self.session_id, std::time::Duration::from_secs(3))
             .await

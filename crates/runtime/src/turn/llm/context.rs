@@ -1139,11 +1139,16 @@ pub(crate) fn assemble_context_pipeline(
     };
     let mut system_messages = vec![json!({"role": "system", "content": stable_content})];
     let mut volatile_text = String::new();
+    let mut memory_context = None;
     if inject_volatile {
         for block in blocks
             .iter()
             .filter(|block| block.scope == CacheScope::None && !block.text.is_empty())
         {
+            if block.kind == astra_turn_core::section_types::SectionKind::Memory {
+                memory_context = crate::turn::wire_assembly::memory_context_message(&block.text);
+                continue;
+            }
             if !volatile_text.is_empty()
                 && !volatile_text.ends_with('\n')
                 && !block.text.starts_with('\n')
@@ -1173,6 +1178,7 @@ pub(crate) fn assemble_context_pipeline(
             &mut system_messages,
         );
     }
+    volatile_preamble.extend(memory_context);
     volatile_preamble.splice(0..0, rehomed_append_only_authority);
     volatile_preamble.extend(
         crate::turn::wire_assembly::required_runtime_preamble_message(
@@ -3320,29 +3326,8 @@ mod context_cache_contract_tests {
 
     #[test]
     fn shared_assembly_prompt_override_is_cached_until_new_session() {
-        let _lock = astra_core::sync_poison::recover_mutex_lock(
-            &crate::turn::prompt_cache::CACHE_ENV_MUTEX,
-        );
-        struct RestoreOverride(Option<std::ffi::OsString>);
-        impl Drop for RestoreOverride {
-            fn drop(&mut self) {
-                // SAFETY: this test holds the shared prompt environment mutex.
-                unsafe {
-                    if let Some(value) = self.0.take() {
-                        std::env::set_var("ASTRA_PROMPT_OVERRIDES_DIR", value);
-                    } else {
-                        std::env::remove_var("ASTRA_PROMPT_OVERRIDES_DIR");
-                    }
-                }
-            }
-        }
-        let _restore = RestoreOverride(std::env::var_os("ASTRA_PROMPT_OVERRIDES_DIR"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core_rules.txt");
-        // SAFETY: this test holds the shared prompt environment mutex.
-        unsafe {
-            std::env::set_var("ASTRA_PROMPT_OVERRIDES_DIR", dir.path());
-        }
         let tools = vec![tool("bash")];
         let restricted = HashSet::new();
         let edge = Map::new();
@@ -3351,6 +3336,15 @@ mod context_cache_contract_tests {
             is_anthropic: false,
         };
         let assemble = |state: &mut AgenticLoopState| {
+            // Use the session's normal one-time initializer with a private
+            // directory. A process-wide override leaks into concurrent turns.
+            state
+                .pipeline_session
+                .as_mut()
+                .unwrap()
+                .static_sections_or_init(|| {
+                    crate::prompts::static_sections_for_test(Some(dir.path()))
+                });
             let output = assemble_context_pipeline(context_contract_input(
                 state,
                 ToolSurfacePlan::from_visible_tools(&tools, &restricted),

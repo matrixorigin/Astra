@@ -113,7 +113,7 @@ OpenAI model catalog and source SHA without logging tokens or callback URLs.
 | `web_agent_e2e.rs` | Real `/chat/stream` journeys for CLI+Server, Server-only, and Edge+Server, including multi-round, cancellation, callback isolation, and errors | Supersedes the deleted client-owned bridge binaries | **Keep**; one production loop with deterministic provider fixtures. |
 | Chat turn **pure helpers** (stall, state, persist, routing, cloud/history, …) | `#[cfg(test)]` next to each module under `crates/runtime/src/turn/` | Removed ~33 `chat_turn_*_contract.rs` + matching `fixtures/contracts/chat_turn_*.json` (duplicated JSON snapshots) |
 | Run/chat lifecycle (stub `RunLifecycleService` + `/chat/stream` SSE) | — (Matrix journeys exercise `/runs` list and `journey_tasks_runs` for pause/resume) | `chat_lifecycle_contract` |
-| Model-directed memory + mock Memoria HTTP | explicit tool and compaction tests | Historical automatic-prefetch coverage was removed with the prefetch path. |
+| Conversational memory + mock Memoria HTTP | `mock_llm_receives_one_current_memory_index`, `memory_organization_e2e`, Memoria gateway and cache tests | Check topic IDs in the model request, reuse, cross-session correction and deletion, organization coverage, revocation, overload, unavailable pages and compaction. No live provider is required. |
 | Token / context budget / retrieval JSON tables | `crates/runtime/src/prompts/mod.rs`, `context.rs` `#[cfg(test)]` | `token_retrieval_contract` + `token_retrieval_contract.json` |
 
 ## Developer-loop coverage

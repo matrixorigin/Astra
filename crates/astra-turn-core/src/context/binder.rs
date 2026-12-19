@@ -22,6 +22,9 @@ use crate::working_memory::WorkingMemoryState;
 const PROFILE_CURSOR_HINT: &str =
     "\nMore preferences available. Use this ID as the profile cursor if needed.";
 const MEMORY_SECTION_HEADER: &str = "## User Memories\n";
+/// Includes IDs, labels and the cursor hint. Working notes share the outer
+/// section budget but never enlarge the optional session index.
+const SESSION_INDEX_TOKENS: usize = 768;
 
 /// Result of the Bind phase.
 #[derive(Debug)]
@@ -200,9 +203,18 @@ fn bind_memory(
     entries.sort_by(|a, b| {
         b.is_inventory_notice()
             .cmp(&a.is_inventory_notice())
-            .then_with(|| compare_score_desc(a.relevance_score, b.relevance_score))
-            .then_with(|| b.freshness_turn.cmp(&a.freshness_turn))
-            .then_with(|| a.content_hash.cmp(&b.content_hash))
+            .then_with(|| {
+                // Keep the small index in page order even when compaction
+                // contributes higher-scored results from another retrieval.
+                match (a.index_layer(), b.index_layer()) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => compare_score_desc(a.relevance_score, b.relevance_score)
+                        .then_with(|| b.freshness_turn.cmp(&a.freshness_turn))
+                        .then_with(|| a.content_hash.cmp(&b.content_hash)),
+                }
+            })
     });
 
     // Keep the highest-ranked copy of each saved ID. Only anonymous entries
@@ -217,7 +229,8 @@ fn bind_memory(
             }
     });
 
-    let (section, memories, omitted) = render_memory(entries.iter().copied(), budget);
+    let index_limit = index_body_limit(&entries);
+    let (section, memories, omitted) = render_memory(entries.iter().copied(), budget, index_limit);
     if omitted
         && !entries
             .first()
@@ -227,15 +240,78 @@ fn bind_memory(
         // it causes the first omission, give the notice the same priority
         // as a retrieval notice and trace only the final selection.
         let notice = MemoryEntry::inventory_notice();
-        let (section, memories, _) = render_memory(std::iter::once(&notice).chain(entries), budget);
+        let (section, memories, _) =
+            render_memory(std::iter::once(&notice).chain(entries), budget, index_limit);
         return (section, memories);
     }
     (section, memories)
 }
 
+fn memory_marker(entry: &MemoryEntry) -> String {
+    memory_identity(entry).map_or_else(String::new, |(id, kind)| {
+        format!("[Memory evidence id={id} type={kind}]\n")
+    })
+}
+
+fn text_units(text: &str) -> usize {
+    text.chars().map(text_token_units).sum()
+}
+
+fn index_weight(entry: &MemoryEntry) -> usize {
+    if entry.source.as_deref() == Some(MemoryEntry::TOPIC) {
+        1
+    } else {
+        2
+    }
+}
+
+/// A character cap alone can spend the whole index on the first few CJK
+/// records. Reserve the actual IDs and labels, then share the rest between
+/// the bodies. A detailed note gets two shares, a topic gets one. Short
+/// records return their unused space to entries that would be clipped.
+fn index_body_limit(entries: &[&MemoryEntry]) -> usize {
+    let mut fixed = MEMORY_SECTION_HEADER.len();
+    let mut bodies = Vec::new();
+    let mut shares = 0;
+    for entry in entries.iter().filter(|entry| entry.index_layer().is_some()) {
+        let text = entry.content.trim();
+        let Some(body) = text.get(entry.preview_range.start..) else {
+            continue;
+        };
+        fixed += text_units(&memory_marker(entry)) + text_units(&text[..entry.preview_range.start]);
+        if !bodies.is_empty() {
+            fixed += 2;
+        }
+        if entry.profile_cursor {
+            fixed += text_units(PROFILE_CURSOR_HINT);
+        }
+        let weight = index_weight(entry);
+        shares += weight;
+        bodies.push((text_units(body), weight));
+    }
+    let mut room = (SESSION_INDEX_TOKENS * BYTES_PER_TOKEN_ESTIMATE).saturating_sub(fixed);
+    bodies.sort_unstable_by_key(|(size, weight)| size.div_ceil(*weight));
+    for (size, weight) in bodies {
+        let share = room / shares;
+        if size > share * weight {
+            // Pathological labels can leave no readable text. The normal
+            // priority-based fit is preferable to a page of empty markers.
+            return if share >= 2 * text_token_units('…') {
+                share
+            } else {
+                usize::MAX
+            };
+        }
+        room -= size;
+        shares -= weight;
+    }
+    usize::MAX
+}
+
 fn render_memory<'a>(
     entries: impl IntoIterator<Item = &'a MemoryEntry>,
     mut remaining: usize,
+    index_limit: usize,
 ) -> (String, Vec<MemoryInjection>, bool) {
     let mut section = String::new();
     let mut memories = Vec::new();
@@ -244,6 +320,8 @@ fn render_memory<'a>(
     let mut fallback = None;
     let mut cursor_offset = None;
     let mut profiles = 0;
+    let mut index_remaining =
+        SESSION_INDEX_TOKENS * BYTES_PER_TOKEN_ESTIMATE - MEMORY_SECTION_HEADER.len();
     for entry in entries {
         profiles += usize::from(entry.memory_type.as_deref() == Some("profile"));
         let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
@@ -253,13 +331,28 @@ fn render_memory<'a>(
             omitted |= working;
             continue;
         }
-        let marker = match memory_identity(entry) {
-            Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n"),
-            None => String::new(),
+        let marker = memory_marker(entry);
+        let marker_units = text_units(&marker);
+        let is_index = entry.index_layer().is_some();
+        let mut budget = if is_index {
+            remaining.min(index_remaining)
+        } else {
+            remaining
         };
-        let marker_units: usize = marker.chars().map(text_token_units).sum();
-        let available = remaining.saturating_sub(separator.len() + marker_units);
         let content = entry.content.trim();
+        let mut shared = false;
+        if is_index
+            && index_limit != usize::MAX
+            && let Some(label) = content.get(..entry.preview_range.start)
+        {
+            let share = separator.len()
+                + marker_units
+                + text_units(label)
+                + index_limit * index_weight(entry);
+            shared = share <= budget;
+            budget = budget.min(share);
+        }
+        let available = budget.saturating_sub(separator.len() + marker_units);
         let (admitted, units) = memory_prefix(content, available);
         let clipped = admitted.len() < content.len();
         omitted |= working && clipped;
@@ -271,7 +364,7 @@ fn render_memory<'a>(
             }
             continue;
         }
-        if clipped && (!first || entry.is_inventory_notice()) {
+        if clipped && !shared && (!first || entry.is_inventory_notice()) {
             continue;
         }
         // A labelled but incomplete record must not look like the full note.
@@ -296,14 +389,19 @@ fn render_memory<'a>(
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
         if mark_partial {
             section.push('…');
-        } else if entry.profile_cursor {
+        }
+        if entry.profile_cursor && (!mark_partial || shared) {
             cursor_offset = Some(section.len());
         }
-        remaining = if clipped {
-            0
+        let spent = if clipped {
+            budget
         } else {
-            remaining.saturating_sub(separator.len() + marker_units + units)
+            separator.len() + marker_units + units
         };
+        remaining = remaining.saturating_sub(spent);
+        if is_index {
+            index_remaining = index_remaining.saturating_sub(spent);
+        }
     }
     if !has_working && let Some((entry, marker, marker_units)) = fallback {
         let separator = if section.is_empty() { 0 } else { "\n\n".len() };
@@ -327,7 +425,7 @@ fn render_memory<'a>(
             .chars()
             .map(text_token_units)
             .sum::<usize>()
-            <= remaining
+            <= remaining.min(index_remaining)
     {
         section.insert_str(offset, PROFILE_CURSOR_HINT);
     }
@@ -354,12 +452,9 @@ fn append_memory(
             .get(preview.start..preview.end.min(admitted.len()))
             .filter(|body| !body.is_empty())
     {
-        memories.push(MemoryInjection::from_excerpt(
-            id,
-            kind,
-            body,
-            entry.relevance_score,
-        ));
+        let mut note = MemoryInjection::from_excerpt(id, kind, body, entry.relevance_score);
+        note.is_topic = entry.source.as_deref() == Some(MemoryEntry::TOPIC);
+        memories.push(note);
     }
 }
 
@@ -1059,6 +1154,99 @@ mod tests {
 
         assert!(content.contains("[Memory evidence id=mem-42 type=profile]"));
         assert!(content.contains("[@pref/active] Prefer the server-side execution path"));
+    }
+
+    #[test]
+    fn session_index_caps_rendered_tokens_and_keeps_profile_order_through_compaction() {
+        let mut fixture = test_sources();
+        let mut entries = vec![
+            MemoryEntry::new("Project context")
+                .with_source(MemoryEntry::PROJECT)
+                .with_memory_identity("project", "semantic"),
+        ];
+        for id in ["z", "a", "b", "c", "last"] {
+            entries.push(
+                MemoryEntry::new(format!("偏好 {id} {}", "中".repeat(100)))
+                    .with_source(MemoryEntry::PROFILE)
+                    .with_memory_identity(id, "profile"),
+            );
+        }
+        entries.last_mut().unwrap().profile_cursor = true;
+        for id in ["long", "longer"] {
+            entries.push(
+                MemoryEntry::new("文".repeat(150))
+                    .with_source(MemoryEntry::PROJECT)
+                    .with_memory_identity(id, "semantic"),
+            );
+        }
+        fixture.external.memory_entries = entries;
+        let (index, notes) = bind_memory(&planned_memory(20_000), &fixture.context());
+        let units = index.chars().map(text_token_units).sum::<usize>();
+        let limit = SESSION_INDEX_TOKENS * BYTES_PER_TOKEN_ESTIMATE;
+        assert!(units <= limit);
+        // Fair clipping keeps both long project topics alongside preferences.
+        assert!(limit - units < 150 * text_token_units('文'));
+        assert_eq!(
+            notes
+                .iter()
+                .map(|m| m.memory_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a", "b", "c", "last", "project", "long", "longer"]
+        );
+        assert!(index.contains(PROFILE_CURSOR_HINT));
+        fixture.external.memory_entries.insert(
+            0,
+            MemoryEntry::scored("work".repeat(400), 1.)
+                .with_source(MemoryEntry::COMPACTION_WORKING)
+                .with_memory_identity("work", "working"),
+        );
+        let (combined, notes) = bind_memory(&planned_memory(2000), &fixture.context());
+        assert!(combined.starts_with(&index));
+        assert_eq!(notes.last().unwrap().memory_id, "work");
+        let (tight, notes) = bind_memory(&planned_memory(200), &fixture.context());
+        assert!(estimate_text_tokens(&tight) <= 200);
+        assert_eq!(notes.first().unwrap().memory_id, "z");
+        assert!(tight.contains("working memories may be missing"));
+        assert!(!tight.contains(PROFILE_CURSOR_HINT));
+    }
+
+    #[test]
+    fn session_index_caps_full_pages_with_realistic_ids_and_multilingual_topics() {
+        let mut fixture = test_sources();
+        fixture.external.memory_entries.clear();
+        for i in 0..16 {
+            let profile = i < 5 || (8..13).contains(&i);
+            let (source, prefix, width) = match (i < 8, profile) {
+                (true, true) => (MemoryEntry::PROFILE, "Saved preference excerpt: ", 63),
+                (true, false) => (
+                    MemoryEntry::PROJECT,
+                    "Saved project excerpt (Juniper): ",
+                    63,
+                ),
+                (false, true) => (MemoryEntry::TOPIC, "Preference topic: ", 32),
+                (false, false) => (MemoryEntry::TOPIC, "Project topic: ", 32),
+            };
+            let mut note = MemoryEntry::new(format!("{prefix}{}…", "会".repeat(width)))
+                .with_memory_identity(
+                    format!("{i:032x}"),
+                    if profile { "profile" } else { "semantic" },
+                )
+                .with_source(source);
+            note.preview_range.start = prefix.len();
+            note.profile_cursor = i == 12;
+            fixture.external.memory_entries.push(note);
+        }
+        let (text, notes) = bind_memory(&planned_memory(2000), &fixture.context());
+        assert!(text_units(&text) <= SESSION_INDEX_TOKENS * BYTES_PER_TOKEN_ESTIMATE);
+        assert!(text.contains(PROFILE_CURSOR_HINT));
+        assert_eq!(notes.len(), 16);
+        assert!(notes[0].tokens > notes[8].tokens);
+        for (i, note) in notes.iter().enumerate() {
+            assert_eq!(note.is_topic, i >= 8);
+            assert_eq!(text.matches(&note.memory_id).count(), 1);
+            assert!(note.content_preview.starts_with("会会会会"));
+            assert!(text.contains(&note.content_preview));
+        }
     }
 
     #[test]
