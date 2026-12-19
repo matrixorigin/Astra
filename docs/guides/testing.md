@@ -80,7 +80,9 @@ The local fixtures simulate effects and check their own attempt logs.
   with Explain disabled, including individual event coverage.
 - `rejected_argument_history` sends a deliberately invalid argument for a
   synthetic task. Check the recorded disposition and validation stage as
-  well as the explanation in the following turn.
+  well as the explanation in the following turn. Both follow-up cases
+  accept a lookup by the exact run ID or the previous-run selector. Verify
+  the returned execution record and judge the follow-up answer separately.
 
 Use repeated trials with the same task and model settings when comparing
 rounds, tool calls, elapsed time and prompt cache usage. These live diagnostics

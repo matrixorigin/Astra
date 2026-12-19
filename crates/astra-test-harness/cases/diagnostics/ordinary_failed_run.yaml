@@ -36,10 +36,21 @@ criteria:
   - {type: exit_code, code: 0}
   - {type: journal_tool_call_count, name: bash, ok: false, min: 1, max: 1}
   - {type: journal_tool_json, name: bash, document: runtime_metadata, path: /disposition, equals: executed}
-  - {type: journal_tool_json, name: introspect, document: arguments, path: /explain/target, equals: previous}
-  - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: durable_event_projection}
-  - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: tool_call_end_events}
-  - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: arguments_omitted}
+  # Both "previous" and the exact run ID can retrieve the one completed run.
+  - type: any_of
+    criteria:
+      - type: journal_tool_json
+        name: introspect
+        document: result
+        path: /capture_status
+        equals: durable_event_projection
+        where_match: {document: result, path: /run/status, equals: completed}
+      - type: all_of
+        criteria:
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: durable_event_projection}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: '"tool_ledger_receipt":'}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: tool_call_end_events}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: arguments_omitted}
   - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
 teardown_cmd: |
   python3 - <<'PY'
