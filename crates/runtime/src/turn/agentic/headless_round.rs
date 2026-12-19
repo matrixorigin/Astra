@@ -314,12 +314,15 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
 pub async fn run_agentic_headless_tool_round<E: EdgeToolRoundRow>(
     ctx: HeadlessToolRoundCtx<'_, E>,
 ) -> HeadlessRoundOutcome {
-    run_agentic_headless_tool_round_with_action_fence(ctx, None).await
+    run_agentic_headless_tool_round_with_action_fence(ctx, None, None).await
 }
 
-pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundRow>(
+pub(crate) async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundRow>(
     ctx: HeadlessToolRoundCtx<'_, E>,
     action_fence: Option<&dyn HeadlessActionFence>,
+    edge_dispatches: Option<
+        &std::collections::HashMap<String, crate::turn::agentic_loop::host::EdgeDispatch>,
+    >,
 ) -> HeadlessRoundOutcome {
     let HeadlessToolRoundCtx {
         turn_index,
@@ -488,6 +491,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             current_turn_chain_id,
             durable_dispatch_admission,
             delegation_model_admissions,
+            edge_dispatches,
             tool_calls: logical_tool_calls,
             deferred_activations_by_call_id,
             runtime_control_calls_by_id,

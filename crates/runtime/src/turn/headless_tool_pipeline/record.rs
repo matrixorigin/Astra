@@ -1046,7 +1046,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .pending_runtime_completion
             .as_ref()
             .and_then(|pending| pending.dispatch())
-            .map(|timing| timing.started_at_ms);
+            .map(|timing| timing.started_at_ms)
+            .or_else(|| self.edge_dispatch_start(&executed.execution));
         // Preserve the accepted transport fact before presentation/governance
         // can rewrite or fail this tool's displayed result.
         self.observe_execution_terminal_owner(&mut executed.execution);

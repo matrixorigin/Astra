@@ -14648,7 +14648,7 @@ impl ServerAgenticLoopHost {
         AdmittedToolCallOutcome {
             results,
             control: delivered.control,
-            concurrent_edge_batches: delivered.concurrent_edge_batches,
+            edge_dispatches: delivered.edge_dispatches,
             ..AdmittedToolCallOutcome::default()
         }
     }
@@ -15790,7 +15790,7 @@ impl ServerAgenticLoopHost {
                     reason.to_string(),
                 )
             });
-        let mut concurrent_edge_batches = HashMap::new();
+        let mut edge_dispatches = HashMap::new();
 
         // Registration is a durable truth phase, not an execution phase.
         // Persist and expose every approval item from the canonical provider
@@ -16601,11 +16601,12 @@ impl ServerAgenticLoopHost {
                     }
                 }
                 if let Some(event) = committed_event {
+                    let started_at_ms = astra_pipeline::step_protocol::epoch_ms();
                     match disconnected
                         .run_until_cancelled(self.project_committed_tool_request(event))
                         .await
                     {
-                        Some(Ok(())) => projected.push(request_id),
+                        Some(Ok(())) => projected.push((request_id, started_at_ms)),
                         Some(Err(error)) => tracing::warn!(
                             target: "astra_runtime::server_loop_host",
                             run_id,
@@ -16617,9 +16618,16 @@ impl ServerAgenticLoopHost {
                     }
                 }
             }
-            if projected.len() > 1 {
-                concurrent_edge_batches.extend(projected.into_iter().map(|id| (id, batch_number)));
-            }
+            let parallel_batch = (projected.len() > 1).then_some(batch_number);
+            edge_dispatches.extend(projected.into_iter().map(|(id, started_at_ms)| {
+                (
+                    id,
+                    crate::turn::agentic_loop::host::EdgeDispatch {
+                        started_at_ms,
+                        parallel_batch,
+                    },
+                )
+            }));
         }
         let receipt_deadline =
             tokio::time::Instant::now() + astra_turn_core::edge_ledger::TOOL_RESULT_DELIVERY_GRACE;
@@ -16741,7 +16749,7 @@ impl ServerAgenticLoopHost {
         AdmittedToolCallOutcome {
             results,
             control,
-            concurrent_edge_batches,
+            edge_dispatches,
             ..AdmittedToolCallOutcome::default()
         }
     }
@@ -22119,14 +22127,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // projection may also include earlier logical continuations.
             let r = r.map_err(|error| attach_qualified_error_usage(error, qualified_invocation_usage));
             match &r {
-                Ok(response) => {
-                    let usage = crate::turn::token_usage::TokenUsage::from_partial_json_map(&response.usage);
-                    state.step_recorder.end_llm_round(
-                        &llm_cfg.model_name, state.inference_purpose,
-                        usage.input_tokens, usage.output_tokens, usage.cached_input_tokens,
-                        usage.cache_creation_tokens, llm_round_latency_ms,
-                    );
-                }
+                Ok(_) => state.step_recorder.end_llm_round(
+                    &llm_cfg.model_name, state.inference_purpose, qualified_invocation_usage,
+                    llm_round_latency_ms,
+                ),
                 Err(error) => state.step_recorder.fail_llm_round(
                     &llm_cfg.model_name, state.inference_purpose, error,
                     llm_round_latency_ms,
@@ -51678,10 +51682,15 @@ mod tests {
             .filter_map(|event| event.get("request_id").and_then(Value::as_str))
             .collect();
         assert_eq!(request_ids, vec!["r1", "r1-peer", "w1", "r2", "w2"]);
-        assert_eq!(
-            results.concurrent_edge_batches,
-            HashMap::from([("r1".to_string(), 0), ("r1-peer".to_string(), 0)])
-        );
+        assert_eq!(results.edge_dispatches.len(), request_ids.len());
+        for &id in &request_ids {
+            let dispatch = results.edge_dispatches[id];
+            assert!(dispatch.started_at_ms > 0);
+            assert_eq!(
+                dispatch.parallel_batch,
+                matches!(id, "r1" | "r1-peer").then_some(0)
+            );
+        }
 
         let w1_end = host
             .emitted_events

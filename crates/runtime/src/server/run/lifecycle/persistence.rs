@@ -4332,9 +4332,7 @@ mod tests {
             state
                 .step_recorder
                 .begin_llm_round("model", purpose, "request", attempt);
-            state
-                .step_recorder
-                .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+            state.step_recorder.end_llm_round("model", purpose, None, 1);
         }
         state.step_recorder.end_turn(true);
         state.final_text = if case == TerminalCase::OversizedReplay {

@@ -655,8 +655,15 @@ mod tests {
         use astra_services::session_journal::{LlmRoundRecord, TurnEventBuffer};
         let mut buffer = TurnEventBuffer::begin_producer_turn(Some("sess-1"), 7);
         buffer.record_llm_round(LlmRoundRecord {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
+            usage: Some(
+                astra_turn_types::CanonicalTokenUsage::new(
+                    Some(prompt),
+                    Some(0),
+                    Some(0),
+                    Some(completion),
+                )
+                .unwrap(),
+            ),
             run_id: Some(run_id.into()),
             parent_run_id: Some("root-run".into()),
             agent_id: Some(agent_id.into()),

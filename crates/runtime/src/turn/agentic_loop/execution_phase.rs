@@ -3511,23 +3511,21 @@ fn runtime_feedback_run_usage(
     state: &AgenticLoopState,
     accum: &astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum,
 ) -> Option<astra_turn_core::token_accounting::TokenAccounting> {
-    accum.has_usage.then(|| {
-        if accum.usage_is_run_total {
-            astra_turn_core::token_accounting::TokenAccounting::from_fields(
-                accum.prompt_tokens,
-                accum.cache_read_tokens,
-                accum.cache_creation_tokens,
-                accum.completion_tokens,
-            )
-        } else {
-            astra_turn_core::token_accounting::TokenAccounting::from_fields(
-                state.total_prompt,
-                state.total_cache_read,
-                state.total_cache_creation,
-                state.total_completion,
-            )
-        }
-    })
+    // Feedback totals require all four disjoint lanes. Partial measurements
+    // remain available on the round itself, without a fictitious hit rate.
+    let usage = if accum.usage_is_run_total {
+        accum.accounted_usage()?
+    } else {
+        state.qualified_usage?
+    };
+    Some(
+        astra_turn_core::token_accounting::TokenAccounting::from_fields(
+            usage.input_tokens()?,
+            usage.cached_input_tokens()?,
+            usage.cache_creation_tokens()?,
+            usage.output_tokens()?,
+        ),
+    )
 }
 
 /// Record an `llm_round` event for an early-exit path (no tool calls).
@@ -3622,10 +3620,7 @@ fn record_observed_llm_round(
             purpose: state.inference_purpose,
             ttft_ms: turn_result.ttft_ms,
             duration_ms,
-            prompt_tokens: turn_result.accum.prompt_tokens,
-            completion_tokens: turn_result.accum.completion_tokens,
-            cache_read_tokens: turn_result.accum.cache_read_tokens,
-            cache_creation_tokens: turn_result.accum.cache_creation_tokens,
+            usage: turn_result.accum.qualified_usage,
             tool_calls_returned: tool_call_names.len() as u32,
             tool_call_names,
             finish_reason: finish_reason.map(Into::into),
@@ -10689,34 +10684,23 @@ mod tests {
     #[test]
     fn local_runtime_feedback_uses_monotonic_ingested_run_usage() {
         let mut state = make_state();
-        state.total_prompt = 100;
-        state.total_cache_read = 300;
-        state.total_cache_creation = 4;
-        state.total_completion = 20;
-        let first_turn = ChatTurnSseAccum {
+        use astra_turn_types::CanonicalTokenUsage;
+        let round = ChatTurnSseAccum {
             has_usage: true,
-            prompt_tokens: 100,
-            cache_read_tokens: 300,
-            cache_creation_tokens: 4,
-            completion_tokens: 20,
             ..Default::default()
         };
-        let first = runtime_feedback_run_usage(&state, &first_turn).expect("first run usage");
-
-        state.total_prompt += 25;
-        state.total_cache_read += 75;
-        state.total_cache_creation += 1;
-        state.total_completion += 5;
-        let second_turn_with_admission_sidecar = ChatTurnSseAccum {
-            has_usage: true,
-            prompt_tokens: 25,
-            cache_read_tokens: 75,
-            cache_creation_tokens: 1,
-            completion_tokens: 5,
-            ..Default::default()
-        };
-        let second = runtime_feedback_run_usage(&state, &second_turn_with_admission_sidecar)
-            .expect("second run usage");
+        state.add_qualified_usage(Some(
+            CanonicalTokenUsage::new(Some(100), Some(300), Some(4), Some(20)).unwrap(),
+        ));
+        let first = runtime_feedback_run_usage(&state, &round).unwrap();
+        state.add_qualified_usage(Some(
+            CanonicalTokenUsage::new(Some(25), Some(75), Some(1), Some(5)).unwrap(),
+        ));
+        let second = runtime_feedback_run_usage(&state, &round).unwrap();
+        state.add_qualified_usage(Some(
+            CanonicalTokenUsage::new(None, Some(512), None, Some(10)).unwrap(),
+        ));
+        assert!(runtime_feedback_run_usage(&state, &round).is_none());
 
         assert_eq!(first.prompt, 100);
         assert_eq!(first.cache_read, 300);
@@ -11131,7 +11115,7 @@ mod tests {
             None
         );
         recorder.begin_llm_round("model", InferencePurpose::PrimaryAgent, "attempt-1", 0);
-        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, 0, 0, 0, 0, 12);
+        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, None, 12);
         assert_eq!(
             observed_provider_duration_ms(&recorder.events()[start..]),
             Some(12)
@@ -11141,7 +11125,7 @@ mod tests {
             observed_provider_duration_ms(&recorder.events()[start..]),
             None
         );
-        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, 0, 0, 0, 0, 0);
+        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, None, 0);
         assert_eq!(
             observed_provider_duration_ms(&recorder.events()[start..]),
             Some(12)

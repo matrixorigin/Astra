@@ -364,6 +364,7 @@ pub(crate) struct HeadlessToolExecutionCtx<'a, E: EdgeToolRoundRow> {
     pub delegation_model_admissions: Option<
         &'a HashMap<String, crate::turn::agentic_loop::host::PreparedDelegationModelAdmission>,
     >,
+    pub edge_dispatches: Option<&'a HashMap<String, crate::turn::agentic_loop::host::EdgeDispatch>>,
     pub tool_calls: &'a [Value],
     /// Schema-addressed deferred selection proof for a specific provider call.
     /// It bypasses only wire-schema visibility; every execution policy below
@@ -908,6 +909,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
     }
 
+    fn edge_dispatch_start(&self, execution: &HeadlessResolvedExecution) -> Option<u64> {
+        if !execution.edge_terminal_authority {
+            return None;
+        }
+        Some(self.ctx.edge_dispatches?.get(&execution.id)?.started_at_ms)
+    }
+
     fn begin_execution_trace(
         &mut self,
         execution: &HeadlessResolvedExecution,
@@ -918,11 +926,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .filter(|_| READ_ONLY_TOOLS.contains(&execution.name.as_str()))
             .map(IdempotencyKey::cache_key);
         let args_preview = safe_args_preview(&execution.name, &execution.args);
-        self.ctx.step_recorder.begin_tool_with_key_and_args_preview(
+        self.ctx.step_recorder.begin_tool_with_dispatch(
             &execution.name,
             &execution.id,
             tool_idem_key.as_deref(),
             args_preview.as_deref(),
+            self.edge_dispatch_start(execution),
         );
 
         if let Some(emitter) = self.ctx.progress_emitter {
@@ -1469,6 +1478,7 @@ mod tests {
                         .then_some(self.turn_chain_id.as_str()),
                     durable_dispatch_admission: None,
                     delegation_model_admissions: None,
+                    edge_dispatches: None,
                     tool_calls: &self.tool_calls,
                     deferred_activations_by_call_id: &self.deferred_activations_by_call_id,
                     runtime_control_calls_by_id: &self.runtime_control_calls_by_id,

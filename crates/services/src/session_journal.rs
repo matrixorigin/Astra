@@ -3002,11 +3002,8 @@ pub struct LlmRoundRecord {
     pub purpose: InferencePurpose,
     pub ttft_ms: Option<u64>,
     pub duration_ms: Option<u64>,
-    /// Fresh input tokens for this provider call. Cache buckets are disjoint.
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_creation_tokens: u64,
+    /// Disjoint provider counts. Unknown lanes must not become measured zeroes.
+    pub usage: Option<astra_turn_types::CanonicalTokenUsage>,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
     pub finish_reason: Option<String>,
@@ -3031,10 +3028,7 @@ impl LlmRoundRecord {
             purpose,
             ttft_ms: None,
             duration_ms: None,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: None,
             tool_calls_returned: 0,
             tool_call_names: Vec::new(),
             finish_reason: None,
@@ -3309,14 +3303,6 @@ impl TurnEventBuffer {
         evt.round = Some(self.round);
         evt.ttft_ms = r.ttft_ms;
         evt.duration_ms = r.duration_ms;
-        evt.tokens_in = Some(r.prompt_tokens);
-        evt.tokens_out = Some(r.completion_tokens);
-        if r.cache_read_tokens > 0 {
-            evt.cache_read_tokens = Some(r.cache_read_tokens);
-        }
-        if r.cache_creation_tokens > 0 {
-            evt.cache_creation_tokens = Some(r.cache_creation_tokens);
-        }
         evt.tool_calls_returned = Some(r.tool_calls_returned);
         if let Some(tool_calls) = r.tool_calls {
             evt = evt.with_tool_calls(tool_calls);
@@ -3334,26 +3320,17 @@ impl TurnEventBuffer {
         if let Some(ttft_ms) = r.ttft_ms {
             meta.insert("ttft_ms".into(), serde_json::json!(ttft_ms));
         }
-        if r.prompt_tokens > 0 {
-            meta.insert("prompt_tokens".into(), serde_json::json!(r.prompt_tokens));
-        }
-        if r.completion_tokens > 0 {
-            meta.insert(
-                "completion_tokens".into(),
-                serde_json::json!(r.completion_tokens),
-            );
-        }
-        if r.cache_read_tokens > 0 {
-            meta.insert(
-                "cache_read_tokens".into(),
-                serde_json::json!(r.cache_read_tokens),
-            );
-        }
-        if r.cache_creation_tokens > 0 {
-            meta.insert(
-                "cache_creation_tokens".into(),
-                serde_json::json!(r.cache_creation_tokens),
-            );
+        if let Some(usage) = r.usage {
+            for (key, count) in [
+                ("prompt_tokens", usage.input_tokens()),
+                ("completion_tokens", usage.output_tokens()),
+                ("cache_read_tokens", usage.cached_input_tokens()),
+                ("cache_creation_tokens", usage.cache_creation_tokens()),
+            ] {
+                if let Some(count) = count {
+                    meta.insert(key.into(), count.into());
+                }
+            }
         }
         if !r.tool_call_names.is_empty() {
             meta.insert(
@@ -3374,7 +3351,7 @@ impl TurnEventBuffer {
             meta.insert("source".into(), serde_json::json!(source));
         }
         evt.metadata = Some(serde_json::Value::Object(meta));
-        self.push_event(evt);
+        self.push_event(evt.with_qualified_usage(r.usage));
         self.round += 1;
     }
 
@@ -11825,13 +11802,48 @@ mod turn_event_buffer_tests {
         assert_eq!(buf.len(), 0);
     }
 
+    fn round_usage(
+        input: u64,
+        output: u64,
+        read: u64,
+        creation: u64,
+    ) -> Option<astra_turn_types::CanonicalTokenUsage> {
+        Some(
+            astra_turn_types::CanonicalTokenUsage::new(
+                Some(input),
+                Some(read),
+                Some(creation),
+                Some(output),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn round_retains_partial_usage_and_measured_zeroes() {
+        let mut buf = TurnEventBuffer::begin_turn(Some("session"), 1);
+        buf.record_llm_round(LlmRoundRecord {
+            usage: Some(
+                astra_turn_types::CanonicalTokenUsage::new(None, Some(512), None, Some(0)).unwrap(),
+            ),
+            ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
+        });
+        let event = buf.drain().pop().unwrap();
+        assert_eq!(event.tokens_in, None);
+        assert_eq!(event.cache_read_tokens, Some(512));
+        assert_eq!(event.cache_creation_tokens, None);
+        assert_eq!(event.tokens_out, Some(0));
+        let metadata = event.metadata.unwrap();
+        assert!(metadata.get("prompt_tokens").is_none());
+        assert_eq!(metadata["completion_tokens"], 0);
+    }
+
     #[test]
     fn late_session_binding_retrofits_first_round_events() {
         let mut buf = TurnEventBuffer::begin_turn(None, 1);
         buf.record_llm_round(LlmRoundRecord {
             duration_ms: Some(20),
-            prompt_tokens: 100,
-            completion_tokens: 10,
+            usage: round_usage(100, 10, 0, 0),
             ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
         });
         buf.record(JournalEvent::base_public(JournalEventType::TraceSpan, None));
@@ -11866,10 +11878,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
             duration_ms: Some(500),
-            prompt_tokens: 1000,
-            completion_tokens: 200,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(1000, 200, 0, 0),
             tool_calls_returned: 2,
             tool_call_names: vec!["read_file".into(), "grep".into()],
             finish_reason: Some("tool_calls".into()),
@@ -11885,10 +11894,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(300),
-            prompt_tokens: 2000,
-            completion_tokens: 100,
-            cache_read_tokens: 500,
-            cache_creation_tokens: 0,
+            usage: round_usage(2000, 100, 500, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["write_file".into()],
             finish_reason: None,
@@ -11934,10 +11940,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(42),
             duration_ms: Some(800),
-            prompt_tokens: 3000,
-            completion_tokens: 400,
-            cache_read_tokens: 1000,
-            cache_creation_tokens: 0,
+            usage: round_usage(3000, 400, 1000, 0),
             tool_calls_returned: 3,
             tool_call_names: vec!["a".into(), "b".into(), "c".into()],
             finish_reason: Some("tool_calls".into()),
@@ -11999,10 +12002,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(10),
             duration_ms: Some(200),
-            prompt_tokens: 100,
-            completion_tokens: 20,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(100, 20, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["git".into()],
             finish_reason: Some("tool_calls".into()),
@@ -12132,10 +12132,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
             duration_ms: Some(500),
-            prompt_tokens: 5000,
-            completion_tokens: 200,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(5000, 200, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: None,
@@ -12162,10 +12159,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(48521),
             duration_ms: Some(120000),
-            prompt_tokens: 24829,
-            completion_tokens: 1281,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(24829, 1281, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: None,
@@ -12196,10 +12190,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
             duration_ms: Some(500),
-            prompt_tokens: 10000,
-            completion_tokens: 200,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(10000, 200, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".into()],
             finish_reason: None,
@@ -12213,10 +12204,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(0),
-            prompt_tokens: 54000,
-            completion_tokens: 500,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(54000, 500, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("sub_call".into()),
@@ -12247,8 +12235,7 @@ mod turn_event_buffer_tests {
     fn producer_turn_keeps_child_counter_out_of_root_turn_namespace() {
         let mut buf = TurnEventBuffer::begin_producer_turn(Some("sess-child"), 7);
         buf.record_llm_round(LlmRoundRecord {
-            prompt_tokens: 100,
-            completion_tokens: 20,
+            usage: round_usage(100, 20, 0, 0),
             source: Some("child_agent".into()),
             run_id: Some("child-run".into()),
             parent_run_id: Some("root-run".into()),
@@ -12277,10 +12264,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
             duration_ms: Some(200),
-            prompt_tokens: 8000,
-            completion_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(8000, 0, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("rate_limited".into()),
@@ -12304,10 +12288,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(100),
-            prompt_tokens: 128000,
-            completion_tokens: 50,
-            cache_read_tokens: 64000,
-            cache_creation_tokens: 0,
+            usage: round_usage(128000, 50, 64000, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("token_budget_exceeded".into()),
@@ -12335,10 +12316,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(100),
-            prompt_tokens: 500,
-            completion_tokens: 50,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(500, 50, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["bash".into()],
             finish_reason: None,
@@ -12379,10 +12357,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
             duration_ms: Some(200),
-            prompt_tokens: 1000,
-            completion_tokens: 100,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(1000, 100, 0, 0),
             tool_calls_returned: 2,
             tool_call_names: vec!["read_file".into(), "grep".into()],
             finish_reason: None,
@@ -13812,10 +13787,7 @@ mod turn_event_buffer_tests {
         buf1.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(988),
             duration_ms: Some(1831),
-            prompt_tokens: 9375,
-            completion_tokens: 11,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(9375, 11, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("stop".into()),
@@ -13845,10 +13817,7 @@ mod turn_event_buffer_tests {
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(2388),
             duration_ms: Some(3500),
-            prompt_tokens: 10070,
-            completion_tokens: 30,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(10070, 30, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".into()],
             finish_reason: None,
@@ -13861,10 +13830,7 @@ mod turn_event_buffer_tests {
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(1200),
             duration_ms: Some(7121),
-            prompt_tokens: 19744,
-            completion_tokens: 539,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(19744, 539, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("stop".into()),
@@ -13894,10 +13860,7 @@ mod turn_event_buffer_tests {
         buf3.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(21633),
             duration_ms: Some(85243),
-            prompt_tokens: 21454,
-            completion_tokens: 1347,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(21454, 1347, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("stop".into()),

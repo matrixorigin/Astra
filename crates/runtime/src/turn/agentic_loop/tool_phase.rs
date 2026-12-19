@@ -1383,10 +1383,7 @@ fn record_text_only_provider_round(
             purpose: state.inference_purpose,
             ttft_ms: turn_result.ttft_ms,
             duration_ms,
-            prompt_tokens: turn_result.accum.prompt_tokens,
-            completion_tokens: turn_result.accum.completion_tokens,
-            cache_read_tokens: turn_result.accum.cache_read_tokens,
-            cache_creation_tokens: turn_result.accum.cache_creation_tokens,
+            usage: turn_result.accum.qualified_usage,
             tool_calls_returned,
             tool_call_names,
             finish_reason: Some(
@@ -1645,7 +1642,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             skill_only_dispatch(host, state.current_round_index, &admitted_tool_calls);
         let mut admitted_tool_call_control = super::host::AdmittedToolCallControl::Continue;
         let mut delegation_model_admissions = std::collections::HashMap::new();
-        let mut concurrent_edge_batches = std::collections::HashMap::new();
+        let mut edge_dispatches = std::collections::HashMap::new();
         if !admitted_tool_calls.is_empty() {
             let delivered = host
                 .handle_admitted_tool_invocations(
@@ -1655,7 +1652,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 .await;
             admitted_tool_call_control = delivered.control;
             delegation_model_admissions = delivered.delegation_model_admissions;
-            concurrent_edge_batches = delivered.concurrent_edge_batches;
+            edge_dispatches = delivered.edge_dispatches;
             if !delivered.pre_execution_rejections.is_empty() {
                 let rejected_ids = delivered
                     .pre_execution_rejections
@@ -1937,7 +1934,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             turn_start: Some(tool_record_turn_start),
             llm_round: obs_llm_round,
             plan_mode_active,
-        }, action_fence.as_ref().map(|fence| fence as &dyn super::super::agentic::headless_round::HeadlessActionFence))
+        }, action_fence.as_ref().map(|fence| fence as &dyn super::super::agentic::headless_round::HeadlessActionFence), Some(&edge_dispatches))
         .await;
             for receipt in headless_outcome.agent_receipts {
                 term_adapter.0.on_agent_result_delivery(receipt);
@@ -2005,7 +2002,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if let Some(batch) = rec
                     .tool_call_id
                     .as_ref()
-                    .and_then(|id| concurrent_edge_batches.get(id))
+                    .and_then(|id| edge_dispatches.get(id)?.parallel_batch)
                 {
                     rec.batch_id = Some(format!("edge-b-{obs_llm_round}-{batch}"));
                     rec.parallel = Some(true);
@@ -2092,10 +2089,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 purpose: state.inference_purpose,
                 ttft_ms: turn_result.ttft_ms,
                 duration_ms: provider_round_duration_ms,
-                prompt_tokens: turn_result.accum.prompt_tokens,
-                completion_tokens: turn_result.accum.completion_tokens,
-                cache_read_tokens: turn_result.accum.cache_read_tokens,
-                cache_creation_tokens: turn_result.accum.cache_creation_tokens,
+                usage: turn_result.accum.qualified_usage,
                 tool_calls_returned: provider_tool_calls_returned,
                 tool_call_names: tool_names,
                 // Synthesise per OpenAI protocol when upstream leaves the field
@@ -4089,6 +4083,11 @@ mod tests {
                     "function":{"name":"bash","arguments":"{\"command\":\"true\"}"}
                 })],
                 has_tool_calls: true,
+                has_usage: true,
+                qualified_usage: Some(
+                    astra_turn_types::CanonicalTokenUsage::new(Some(100), None, None, Some(10))
+                        .unwrap(),
+                ),
                 prompt_tokens: 100,
                 completion_tokens: 10,
                 ..Default::default()
@@ -4112,6 +4111,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].tool_calls_returned, Some(1));
         assert_eq!(events[0].tokens_in, Some(100));
+        assert_eq!(events[0].cache_read_tokens, None);
+        assert_eq!(events[0].cache_creation_tokens, None);
         assert_eq!(events[0].tokens_out, Some(10));
         assert_eq!(events[0].tool_calls.as_ref().map(Vec::len), Some(1));
     }

@@ -376,11 +376,18 @@ pub enum AdmittedToolCallControl {
     FailedClosed,
 }
 
+/// Server-observed handoff to the Edge transport, never supplied by a callback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EdgeDispatch {
+    pub started_at_ms: u64,
+    pub parallel_batch: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdmittedToolCallOutcome {
     pub results: Vec<EdgeToolExecResult>,
-    /// Batch number assigned by the delivery owner at dispatch, keyed by call ID.
-    pub(crate) concurrent_edge_batches: std::collections::HashMap<String, usize>,
+    /// Only fresh handoffs in this round, keyed by exact call ID.
+    pub(crate) edge_dispatches: std::collections::HashMap<String, EdgeDispatch>,
     /// Server-owned preflight failures rejoin canonical admission rejections.
     pub pre_execution_rejections: Vec<RejectedToolCall>,
     pub control: AdmittedToolCallControl,
@@ -6618,7 +6625,7 @@ pub(crate) mod tests {
         direct_context_errors: bool,
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
-        concurrent_edge_batches: HashMap<String, usize>,
+        edge_dispatches: HashMap<String, EdgeDispatch>,
         pre_execution_rejection: Option<String>,
         current_turn: usize,
         pub(crate) provider_call_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -6694,7 +6701,7 @@ pub(crate) mod tests {
                 provider_error_before_turn: None,
                 direct_context_errors: false,
                 admitted_results_by_turn,
-                concurrent_edge_batches: HashMap::new(),
+                edge_dispatches: HashMap::new(),
                 pre_execution_rejection: None,
                 current_turn: 0,
                 valid_tools: HashSet::new(),
@@ -7062,7 +7069,7 @@ pub(crate) mod tests {
             if !scripted.is_empty() {
                 return AdmittedToolCallOutcome {
                     results: scripted,
-                    concurrent_edge_batches: std::mem::take(&mut self.concurrent_edge_batches),
+                    edge_dispatches: std::mem::take(&mut self.edge_dispatches),
                     ..Default::default()
                 };
             }
@@ -9141,8 +9148,18 @@ pub(crate) mod tests {
             text_result("done", 15, 5, Some(30)),
         ])
         .with_valid_tools(&["read_file", "list_dir"]);
-        host.concurrent_edge_batches =
-            HashMap::from([("req-read_file".into(), 0), ("req-list_dir".into(), 0)]);
+        host.edge_dispatches = ["req-read_file", "req-list_dir"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    EdgeDispatch {
+                        started_at_ms: 1234,
+                        parallel_batch: Some(0),
+                    },
+                )
+            })
+            .collect();
         let mut state = make_state();
 
         let _ = run_agentic_loop_with_host(&mut host, &mut state).await;
@@ -9155,6 +9172,17 @@ pub(crate) mod tests {
         assert!(read.batch_id.is_some());
         assert_eq!(missing.batch_id, read.batch_id);
         assert_eq!(missing.parallel, Some(true));
+        let events = state
+            .step_recorder
+            .events()
+            .iter()
+            .filter_map(|event| event.payload.as_ref())
+            .filter(|payload| payload["call_id"] == "req-read_file")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event["dispatch_started_at_ms"], 1234);
+        }
     }
 
     #[tokio::test]
@@ -14965,10 +14993,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         state.step_recorder.end_llm_round(
             "model",
             astra_turn_types::InferencePurpose::PrimaryAgent,
-            1,
-            1,
-            0,
-            0,
+            None,
             3,
         );
         let snapshot = build_introspect_snapshot(&state, String::new(), None);
