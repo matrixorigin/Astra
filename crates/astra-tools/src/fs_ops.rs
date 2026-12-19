@@ -335,6 +335,12 @@ pub enum FileDiscovery<'a> {
 }
 
 impl FileDiscovery<'_> {
+    async fn yield_for_entry(self, index: usize) {
+        if index.is_multiple_of(32) && matches!(self, Self::Cooperative(_)) {
+            tokio::task::yield_now().await;
+        }
+    }
+
     pub fn check_cancelled(self, tool: &str) -> Result<(), ToolResult> {
         if let Self::Cooperative(Some(token)) = self
             && token.is_cancelled()
@@ -369,7 +375,14 @@ async fn read_candidates(
     resolved: &Path,
     discovery: FileDiscovery<'_>,
 ) -> Vec<String> {
-    match nearby_paths(workspace_root, resolved, std::fs::FileType::is_file) {
+    match nearby_paths(
+        workspace_root,
+        resolved,
+        discovery,
+        std::fs::FileType::is_file,
+    )
+    .await
+    {
         Ok(paths) => paths,
         // A renamed directory can move a file. In an existing directory, a
         // same-name file elsewhere is not evidence about the requested file.
@@ -392,9 +405,10 @@ async fn read_candidates(
 }
 
 /// Inspect only siblings of an already authorized workspace path.
-pub(crate) fn nearby_paths(
+pub(crate) async fn nearby_paths(
     workspace_root: &Path,
     resolved: &Path,
+    discovery: FileDiscovery<'_>,
     include: impl Fn(&std::fs::FileType) -> bool,
 ) -> std::io::Result<Vec<String>> {
     let Some(relative) = relative_to_workspace_root(workspace_root, resolved) else {
@@ -406,7 +420,12 @@ pub(crate) fn nearby_paths(
     let entries = std::fs::read_dir(parent)?;
     let target = name.to_string_lossy().to_lowercase();
     let mut candidates = Vec::new();
-    for entry in entries.take(READ_HINT_ENTRY_LIMIT).flatten() {
+    for (index, entry) in entries.take(READ_HINT_ENTRY_LIMIT).enumerate() {
+        discovery.yield_for_entry(index).await;
+        if matches!(discovery, FileDiscovery::Cooperative(Some(token)) if token.is_cancelled()) {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let candidate = name.to_string_lossy().to_lowercase();
         let prefix = target
@@ -516,9 +535,7 @@ async fn workspace_file_identity_candidates(
             continue;
         };
         for entry in entries {
-            if visited.is_multiple_of(32) && matches!(discovery, FileDiscovery::Cooperative(_)) {
-                tokio::task::yield_now().await;
-            }
+            discovery.yield_for_entry(visited).await;
             check_path_candidate_budget(tool_name, deadline, discovery)?;
             if visited >= entry_limit {
                 return Err(path_candidate_budget_exhausted(tool_name));

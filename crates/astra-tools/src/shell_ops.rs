@@ -1967,7 +1967,7 @@ async fn grep_at_authorized_path_with_rg(
         Some(p) => p,
         None => return ToolResult::error("Error: Missing 'pattern' parameter".into()),
     };
-    if let Err(error) = check_search_path(workspace_root, resolved) {
+    if let Err(error) = check_search_path(ctx, resolved, "grep").await {
         return error;
     }
     let target = relative_search_target(workspace_root, resolved);
@@ -2593,7 +2593,7 @@ async fn glob_with_rg(
         Ok(path) => path,
         Err(e) => return ToolResult::error(e),
     };
-    if let Err(error) = check_search_path(workspace_root, &resolved) {
+    if let Err(error) = check_search_path(ctx, &resolved, "glob").await {
         return error;
     }
     let target = relative_search_target(workspace_root, &resolved);
@@ -2858,7 +2858,11 @@ fn run_ripgrep_probe(program: &str, cwd: &Path, args: &[&str], expected: &str) -
         .unwrap_or(false)
 }
 
-fn check_search_path(workspace_root: &Path, resolved: &Path) -> Result<(), ToolResult> {
+async fn check_search_path(
+    ctx: &crate::ToolContext,
+    resolved: &Path,
+    tool: &str,
+) -> Result<(), ToolResult> {
     match resolved.try_exists() {
         Ok(true) => return Ok(()),
         Err(error) => {
@@ -2869,11 +2873,16 @@ fn check_search_path(workspace_root: &Path, resolved: &Path) -> Result<(), ToolR
         }
         Ok(false) => {}
     }
-    let target = relative_search_target(workspace_root, resolved);
+    let target = relative_search_target(&ctx.workspace_root, resolved);
     let mut message = format!("Error: path '{target}' does not exist.");
-    if let Ok(paths) = crate::fs_ops::nearby_paths(workspace_root, resolved, |kind| {
+    let discovery = crate::fs_ops::FileDiscovery::Cooperative(ctx.cancel_token.as_deref());
+    let hints = crate::fs_ops::nearby_paths(&ctx.workspace_root, resolved, discovery, |kind| {
         kind.is_dir() || kind.is_file()
-    }) && !paths.is_empty()
+    })
+    .await;
+    discovery.check_cancelled(tool)?;
+    if let Ok(paths) = hints
+        && !paths.is_empty()
     {
         message.push_str(&format!("\nDid you mean: {}?", paths.join(", ")));
     }

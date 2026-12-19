@@ -1246,7 +1246,7 @@ test-agent-continuity: CONTINUITY_CLI_FILTER := test(read_file_outline_) | test(
 test-agent-continuity: export RUST_MIN_STACK ?= 16777216
 test-agent-continuity:
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(read_file_outline_) | test(read_file_missing_in_existing_) | test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(task_output_selection_) | test(always_load_high_frequency_descriptions_stay_compact)'
+		-E 'test(read_file_outline_) | test(read_file_missing_in_existing_) | test(transport_stop_interrupts_candidate_discovery_) | test(missing_search_path_) | test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(task_output_selection_) | test(always_load_high_frequency_descriptions_stay_compact)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(turn_trace_collector::tests::) | test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_) | test(guidance_replies_) | test(runtime_feedback_detects_large_partial_) | test(concurrency_limits_) | test(artifact_search_keeps_) | test(context_meta_keeps_first_selection_) | test(source_continuations_)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
