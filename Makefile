@@ -1222,7 +1222,7 @@ test-workspace: sweep test-mcp-fixture
 .PHONY: test-agent-continuity
 test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(capability_guidance_has_a_fixed_byte_budget) | test(compact_requires_the_same_root_receipt_) | test(manual_compaction_captures_) | test(edge_profile_advisory_delivery_) | test(core_prompt_enforces_user_acceptance_) | \
     test(introspection_links_only_a_retained_) | test(provider_cache_prefix_survives_) | test(partial_openai_cache_usage_) | test(runtime_feedback_uses_final_measured_) | \
-    test(finalize_run_events_debugger_pause_) | test(append_only_feedback_changes_) | \
+    test(child_mailbox_examples_) | test(only_work_item_children_receive_) | test(finalize_run_events_debugger_pause_) | test(append_only_feedback_changes_) | \
     test(concurrent_batch_bounds_) | test(short_turn_admission_) | test(oversized_replay_) | \
     test(hundreds_of_descendants_) | test(durable_cancellation_scheduler_gives_) | \
     test(fresh_spawners_) | test(concurrent_named_spawns_) | test(dependent_rounds_) | test(parallel_batching_force_fires_) | \

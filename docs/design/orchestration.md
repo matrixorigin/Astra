@@ -235,6 +235,12 @@ restart, be adopted once, and be visible in the next model request before the
 dependency is considered resolved. These are target invariants, not guarantees
 established by an in-process mailbox test alone.
 
+The server assembles the child persona, completion rules and parent messaging
+guidance in one stable prompt. A delegated child with access to the agent tool
+can ask its parent for a decision using a typed question addressed to
+`parent`. A final text reply ends the child run and opens no reply channel.
+Run IDs and mailbox addresses remain runtime data.
+
 `agent.send_message` returns `queued` with a message ID after the routing/transport
 path accepts the envelope. The sender continues without waiting for the receiver
 or an application receipt. Parent, child, and peer messages use the same mailbox

@@ -21739,14 +21739,32 @@ fn spawn_system_prompt(config: &SpawnRunConfig) -> String {
             "",
         )
     };
-    if config.system_prompt_addendum.trim().is_empty() {
-        format!("You are a specialized sub-agent. {completion_contract}{work_settlement}",)
-    } else {
-        format!(
-            "You are a specialized sub-agent.\n\n{}\n\n{completion_contract}{work_settlement}",
-            config.system_prompt_addendum,
-        )
+    // The stable role describes the channel, never a particular run or mailbox ID.
+    let mut prompt = String::from("You are a sub-agent. Your parent agent sent the task brief.");
+    let persona = config.system_prompt_addendum.trim();
+    if !persona.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(persona);
     }
+    prompt.push_str("\n\n");
+    prompt.push_str(completion_contract);
+    prompt.push_str(" Follow the brief's output format over persona defaults. Return only the requested result and relevant evidence. Leave large logs in artifacts.");
+    prompt.push_str(work_settlement);
+    if config.parent_address.is_some()
+        && config
+            .inherited_permissions
+            .is_tool_allowed_by_allowlist("agent")
+    {
+        prompt.push_str(
+            r#"
+
+## Parent messages
+A final text reply ends your run, even if it is a question. To ask the parent for input, call the `agent` tool with
+`{"action":"send_message","to":"parent","message_type":"question","message":"Your question"}`
+Only this call opens a reply channel. `ask_user` contacts the human. After `queued`, continue independent work or call `agent` with `{"action":"wait"}` if blocked. Use the answer from the parent for that request ID. Report any missing answer as a blocker."#,
+        );
+    }
+    prompt
 }
 
 fn emit_server_subrun_agent_terminated(

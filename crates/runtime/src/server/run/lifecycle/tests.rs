@@ -5856,6 +5856,48 @@ fn test_spawn_run_config(allowed_tools: Vec<&str>, read_only: bool) -> SpawnRunC
 }
 
 #[test]
+fn child_mailbox_examples_are_callable_and_stable_across_siblings() {
+    let mut child = test_spawn_run_config(vec!["agent"], true);
+    child.system_prompt_addendum = "Review the available evidence.".to_owned();
+    let no_parent = spawn_system_prompt(&child);
+    assert!(!no_parent.contains("send_message"));
+    child.parent_address = Some(astra_messaging::AgentAddress::new(
+        "first-run",
+        "first-parent",
+    ));
+    let instructions = spawn_system_prompt(&child);
+    child.run_id = "another-run".to_owned();
+    child.agent_id = "another-child".to_owned();
+    child.parent_address = Some(astra_messaging::AgentAddress::new(
+        "another-run-id",
+        "another-parent",
+    ));
+    assert_eq!(spawn_system_prompt(&child), instructions);
+    assert!(instructions.starts_with(&no_parent));
+    assert!(instructions.contains(&child.system_prompt_addendum));
+    let actions: Vec<Value> = instructions
+        .split('`')
+        .filter(|s| s.starts_with('{'))
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(actions.len(), 2);
+    let schema = astra_tools::schemas::builtin_tool_schema("agent").unwrap();
+    for args in &actions {
+        astra_tools::schemas::validate_tool_arguments_against_schema("agent", args, schema)
+            .unwrap();
+    }
+    assert_eq!(actions[0]["action"], "send_message");
+    assert_eq!(actions[0]["to"], "parent");
+    assert_eq!(actions[0]["message_type"], "question");
+    assert_eq!(actions[1]["action"], "wait");
+
+    child.inherited_permissions = child
+        .inherited_permissions
+        .constrain_allowed_tools(["read_file".to_owned()]);
+    assert_eq!(spawn_system_prompt(&child), no_parent);
+}
+
+#[test]
 fn only_work_item_children_receive_the_typed_settlement_contract() {
     let ordinary = test_spawn_run_config(vec!["*"], false);
     let ordinary_prompt = spawn_system_prompt(&ordinary);

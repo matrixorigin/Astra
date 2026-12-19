@@ -255,23 +255,6 @@ fn effective_spawn_allowed_tools(
     Ok(tools)
 }
 
-/// Add the static coordination contract to a child persona prompt.
-///
-/// Run/agent IDs are runtime metadata, not instructions.  Keeping them out of
-/// the system prompt lets sibling children with the same persona share the
-/// provider's stable prefix cache; mailbox routing still resolves the typed
-/// `to="parent"` target from the child context.
-fn parent_coordination_addendum(agent_prompt: &str) -> String {
-    format!(
-        "{}\n\n## Parent coordination\n\
-         The runtime owns your run identity and parent routing; use `to=\"parent\"` for the typed parent target. \
-         Stay within the delegated task boundary. Parent communication is a typed protocol: whenever the brief requires a parent answer, your next action MUST be `agent(action=\"send_message\", to=\"parent\", message_type=\"question\", message=...)`; `ask_user` addresses the human, not your parent. Never put a question to the parent in ordinary text or in the terminal result: plain text cannot create a request ID and cannot be answered. Use parent messages only when you are blocked, need a decision, discover information that materially changes the parent plan, or have a concise milestone worth acting on. \
-         A question is asynchronous coordination, never proof of completion. After `queued`, continue independent work or use `agent(action=\"wait\")` for bounded observation if the answer is needed. Use the exact request ID and actual sender identity; report unanswered questions and incomplete delegated work truthfully. \
-         Routine tool-by-tool progress does not need reporting. Complete the entire delegated brief before returning: every explicit operation, condition, and requested output is required. Do not return an intermediate calculation, partial checklist, plan, or first step as the terminal result. Before finishing, verify that the result answers the full brief; if something remains incomplete, state exactly what remains and why. Return only the answer, evidence, or decision the parent needs. Honor the brief's requested output format exactly; persona and summary defaults must not add explanation or formatting. Otherwise keep a one-shot result to one line when sufficient. Do not paste file contents, diffs, or large logs into the result—store detailed artifacts where the task requires them and summarize the relevant evidence. Your terminal result is delivered to the parent automatically.",
-        agent_prompt,
-    )
-}
-
 /// Stable cause and proven origin shared by descendant cancellation and
 /// durable run cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8230,12 +8213,6 @@ impl DynamicAgentSpawner {
             super::permission_sync::PermissionSyncContext::shared(inherited_permissions.clone());
 
         // 8. Build run config
-        // Keep the child system prompt reusable across runs.  Run/agent
-        // identities are already carried by the runtime context and the
-        // mailbox resolver understands the typed `to="parent"` target; putting
-        // random IDs in this system text would make every fanout child a new
-        // provider-cache prefix without adding execution authority.
-        let coordination_addendum = parent_coordination_addendum(&agent_def.system_prompt_addendum);
         let run_config = SpawnRunConfig {
             max_output_tokens: input.max_output_tokens,
             run_id: run_id.clone(),
@@ -8246,7 +8223,7 @@ impl DynamicAgentSpawner {
             agent_type: input.agent_type.clone(),
             description: input.description.clone(),
             task: input.prompt.clone(),
-            system_prompt_addendum: coordination_addendum,
+            system_prompt_addendum: agent_def.system_prompt_addendum,
             resolved_model_selection,
             requested_model_policy: input.requested_model_policy.clone(),
             delegated_model_requirements,
@@ -12258,34 +12235,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert!(!send_started.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn parent_coordination_prompt_is_stable_across_child_identities() {
-        let persona = "\nYou are an exploration agent.";
-        let first = parent_coordination_addendum(persona);
-        let second = parent_coordination_addendum(persona);
-        assert_eq!(first, second);
-        assert!(first.contains("runtime owns your run identity"));
-        assert!(first.contains("to=\"parent\""));
-        assert!(first.contains("message_type=\"question\""));
-        assert!(first.contains("next action MUST be"));
-        assert!(first.contains("Never put a question to the parent in ordinary text"));
-        assert!(first.contains("A question is asynchronous coordination"));
-        assert!(first.contains("After `queued`, continue independent work"));
-        assert!(first.contains("`agent(action=\"wait\")` for bounded observation"));
-        assert!(first.contains("exact request ID and actual sender identity"));
-        assert!(first.contains("`ask_user` addresses the human"));
-        assert!(first.contains("Return only the answer, evidence, or decision"));
-        assert!(first.contains("Honor the brief's requested output format exactly"));
-        assert!(
-            first.contains("persona and summary defaults must not add explanation or formatting")
-        );
-        assert!(first.contains("Complete the entire delegated brief"));
-        assert!(first.contains("Do not return an intermediate calculation"));
-        assert!(first.contains("Do not paste file contents, diffs, or large logs"));
-        assert!(!first.contains("run_id"));
-        assert!(!first.contains("agent_id"));
     }
 
     struct PendingTerminalTransport {
