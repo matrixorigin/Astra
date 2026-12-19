@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 import sys
@@ -12,12 +11,13 @@ import unittest
 from pathlib import Path
 
 
+if __package__:
+    from . import db_capacity_report as reporter
+else:
+    import db_capacity_report as reporter
+
+
 SCRIPT = Path(__file__).with_name("db_capacity_report.py")
-SPEC = importlib.util.spec_from_file_location("db_capacity_report", SCRIPT)
-assert SPEC is not None and SPEC.loader is not None
-reporter = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = reporter
-SPEC.loader.exec_module(reporter)
 
 
 def probe_summary(
@@ -64,6 +64,58 @@ def slow_summary(
 
 
 class DbCapacityReportTests(unittest.TestCase):
+    def check_sql_window(
+        self, summaries: list[str], top: int | None, expected_verdict: str, shapes: dict[str, int]
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "api.log"
+            probe = root / "summary.json"
+            probe.write_text(json.dumps(probe_summary()), encoding="utf-8")
+            with log.open("w", encoding="utf-8") as handle:
+                for summary in summaries:
+                    record = {
+                        "timestamp": "2026-07-03T05:54:00Z",
+                        "fields": {
+                            "message": "slow statement: execution time exceeded alert threshold",
+                            "summary": summary,
+                            "elapsed_secs": 12.5,
+                        },
+                    }
+                    print(json.dumps(record), file=handle)
+
+            args = [sys.executable, str(SCRIPT.with_name("extract_slow_sql.py")),
+                    "--log", str(log), "--output-dir", tmp]
+            if top is not None:
+                args.extend(["--top", str(top)])
+            subprocess.run(args, check=True, capture_output=True, text=True)
+            slow = root / "slow-sql-summary.json"
+            extracted = json.loads(slow.read_text(encoding="utf-8"))
+            limit = 30 if top is None else top
+            self.assertEqual(len(extracted["slow_sql_by_summary"]), min(limit, len(set(summaries))))
+            self.assertEqual(len(extracted["top_slow_sql"]), min(limit, len(summaries)))
+
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--probe-summary", str(probe),
+                 "--slow-sql-summary", str(slow), "--require-release-safe"],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["verdict"], expected_verdict)
+            self.assertFalse(report["release_safe"])
+            evidence = report["evidence"]
+            self.assertEqual(evidence["top_elapsed_secs"], 12.5)
+            self.assertEqual(evidence["sql_shape_counts"], shapes)
+            self.assertEqual(evidence["distinct_slow_sql_summaries"], len(set(summaries)))
+
+    def test_zero_display_rows_preserve_slow_statement_warning(self) -> None:
+        self.check_sql_window(["SELECT 1"], 0, "db_pressure_watch", {"SELECT": 1})
+
+    def test_default_top_does_not_hide_an_infrequent_sql_shape(self) -> None:
+        summaries = [f"SELECT id FROM t{i}" for i in range(30)] * 4 + ["COMMIT"]
+        self.check_sql_window(summaries, None, "db_saturation_boundary", {"SELECT": 120, "COMMIT": 1})
+
     def test_clean_sample_is_release_safe(self) -> None:
         report = reporter.build_report(
             probe_summary(total=300, completed=300),
