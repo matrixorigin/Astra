@@ -4874,7 +4874,7 @@ async fn execute_edge_attempt(
     executor: Arc<crate::edge_tools::ToolExecutor>,
     tool: String,
     args: Value,
-    invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
+    mut invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
     cancel: Option<tokio_util::sync::CancellationToken>,
     deadline: tokio::time::Instant,
     stop: EdgeStop,
@@ -4892,6 +4892,14 @@ async fn execute_edge_attempt(
             0,
         )
     };
+    if tool == "task_output" {
+        invocation.observation_deadline = Some(
+            deadline
+                .into_std()
+                .checked_sub(astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE)
+                .unwrap_or_else(std::time::Instant::now),
+        );
+    }
     let permit = if is_tool_concurrency_safe(&tool, Some(&args)) {
         tokio::select! {
             biased;
@@ -6309,11 +6317,6 @@ impl CliSseEdgeHost<'_> {
                     tool_call_id: Some(request_id),
                     command_timeout_cap_ms: request.command_timeout_cap_ms,
                     executor_permission_mode: Some(executor_permission_mode),
-                    observation_deadline: (tool == "task_output").then(|| {
-                        deadline.into_std()
-                            .checked_sub(astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE)
-                            .unwrap_or_else(std::time::Instant::now)
-                    }),
                     foreground_wait_epoch,
                     admission_source: Some(admission_source),
                     ..Default::default()
@@ -6835,6 +6838,10 @@ impl CliSseEdgeHost<'_> {
         let parallel_count = requests.len();
         let use_grouped_tool_ui = self.render().tool_ui_on_stderr() && parallel_count > 1;
 
+        let wait_epoch = self
+            .executor
+            .foreground_wait_control
+            .invocation_epoch(self.batch_epoch);
         let mut ui_indices: Vec<Option<usize>> = Vec::with_capacity(requests.len());
         for (i, req) in requests.iter().enumerate() {
             // Forward tool-started event.
@@ -6960,6 +6967,7 @@ impl CliSseEdgeHost<'_> {
                         run_id: Some(&run_id),
                         turn_chain_id: Some(&turn_chain_id),
                         tool_call_id: Some(&request_id),
+                        foreground_wait_epoch: (tool == "task_output").then_some(wait_epoch),
                         command_timeout_cap_ms,
                         executor_permission_mode: Some(executor_permission_mode),
                         admission_source: Some(
@@ -14897,6 +14905,76 @@ mod tests {
             Ok(chat_stream::ApprovalResponse::AllowOnce)
         );
         assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn independent_task_waits_deliver_the_ready_receipt_first() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            workspace.path().join("captures"),
+        );
+        let release = tokio_util::sync::CancellationToken::new();
+        let mut requests = Vec::new();
+        for id in ["slow", "ready"] {
+            let stdout = workspace.path().join(id);
+            let stderr = stdout.with_extension("err");
+            std::fs::write(&stdout, id).unwrap();
+            std::fs::write(&stderr, "").unwrap();
+            let gate = release.clone();
+            let task = registry
+                .start_shell(
+                    id,
+                    (stdout, stderr, None),
+                    true,
+                    false,
+                    None,
+                    move |_, _| async move {
+                        if id == "slow" {
+                            gate.cancelled().await;
+                        }
+                        astra_tools::execution_outcome::ToolExecutionOutcome::ok(id.into())
+                    },
+                )
+                .unwrap();
+            requests.push(parallel_batch_request(
+                "wait",
+                id,
+                "task_output",
+                serde_json::json!({"task_id":task.id, "block":true, "timeout_ms":30000}),
+            ));
+        }
+        let mut host = fixture.host(workspace.path(), None);
+        host.executor = std::sync::Arc::new(
+            crate::edge_tools::ToolExecutor::new(workspace.path()).with_background_tasks(registry),
+        );
+        for request in &requests {
+            host.on_server_tool_surface_admission(request).unwrap();
+        }
+        // The first task cannot finish until the second callback has arrived.
+        let observe = async {
+            loop {
+                if let Some(request) = fixture.callbacks.received_requests().await.unwrap().first()
+                {
+                    let body: astra_thin_client::ToolResultRequest =
+                        serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body.request_id, "ready");
+                    release.cancel();
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (results, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(host.execute_tools_batch(requests.clone()), observe)
+        })
+        .await
+        .expect("an independent observation was serialized");
+        fixture.assert_settlements(&requests, &results).await;
+        for result in results {
+            let output: Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(output["wait_result"], "terminal", "{output}");
+        }
     }
 
     #[tokio::test]

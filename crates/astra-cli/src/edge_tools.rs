@@ -1307,7 +1307,7 @@ fn format_unsampled_task_wait(
     let notice = if reason == "released" {
         "Observation released without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
     } else {
-        "Observation deadline reached without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
+        "Observation deadline reached without a snapshot. The task was not stopped. Use block=true to continue waiting if needed."
     };
     if let Some(status) = shell.map(|task| task.work_unit_status())
         && matches!(status, WorkUnitStatus::Running | WorkUnitStatus::Stopping)
@@ -3842,7 +3842,23 @@ impl ToolExecutor {
                     std::future::pending::<()>().await
                 } => "output",
                 _ = interrupted.released() => "released",
-                _ = tokio::time::sleep_until(deadline) => "timeout",
+                _ = async {
+                    // Sample only near a normal wait's deadline. Fast completions
+                    // avoid an extra read. A busy capture cannot extend the wait
+                    // or delay a terminal signal or user interruption.
+                    if !wake_on_output && requested_offset.is_none() {
+                        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let reserve = (remaining / 10).min(Duration::from_millis(50));
+                        tokio::time::sleep_until(deadline - reserve).await;
+                        if let Ok(Ok(sample)) = tokio::time::timeout_at(deadline,
+                            background_task_output_view(self, &task_id, None, max_bytes)).await
+                            && (!sample.1.output.is_empty() || sample.1.status.is_terminal())
+                        {
+                            initial_snapshot = Some(sample);
+                        }
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                } => "timeout",
             }
         } else if let Some(handle) = self.background_tasks.get(&task_id) {
             if handle.status().is_terminal() {

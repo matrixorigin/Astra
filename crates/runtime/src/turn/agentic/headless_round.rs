@@ -1934,6 +1934,27 @@ mod tests {
     }
 
     #[test]
+    fn independent_observations_share_a_batch_but_task_control_is_ordered() {
+        let calls = [
+            ("task_output", "a"),
+            ("task_output", "b"),
+            ("task_stop", "a"),
+            ("task_output", "a"),
+            ("task_input", "b"),
+        ]
+        .map(|(name, task_id)| {
+            json!({
+                "function": {"name": name, "arguments": json!({"task_id":task_id}).to_string()}
+            })
+        });
+        let batches = partition_tool_batches(&[0, 1, 2, 3, 4], &calls);
+        assert!(
+            matches!(&batches[..], [ToolBatch::Concurrent(first), ToolBatch::Serial(2),
+            ToolBatch::Concurrent(last), ToolBatch::Serial(4)] if first == &[0, 1] && last == &[3])
+        );
+    }
+
+    #[test]
     fn partition_batches_agent_spawn_calls_concurrently() {
         let calls = vec![
             json!({

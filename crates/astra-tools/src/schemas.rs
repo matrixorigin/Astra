@@ -3112,7 +3112,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Use block=true to wait instead of polling. Add wake_on_output=true for shell activity. Live output is a bounded snapshot; timeout leaves the task running.",
+                    "x-astra-discovery-summary": "Wait together with block=true (timeout_ms up to 300000). Use wake_on_output=true for activity. Live output is a bounded snapshot. Timeout leaves tasks running.",
                     "properties": {
                         "task_id": {
                             "type": "string",

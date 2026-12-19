@@ -1488,6 +1488,18 @@ async fn interactive_wait_can_follow_new_activity_without_replaying_old_prompt()
             .contains(&format!("after_output_revision={revision}"))
     );
 
+    let wait = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id, "block":true, "timeout_ms":500}),
+    )
+    .await;
+    let waiting: Value = serde_json::from_str(&wait.output).unwrap();
+    assert_eq!(waiting["wait_result"], "timeout", "{waiting}");
+    assert_eq!(waiting["terminal"], false);
+    assert!(waiting["output"].as_str().unwrap().contains("FIRST> "));
+    assert!(waiting["output_revision"].as_u64().unwrap() >= revision);
+
     // The snapshot can include bytes that raced with its sampled revision.
     // Wait until that activity has settled before asserting an idle wait.
     let no_change = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3295,6 +3307,7 @@ fn task_output_blocked_capture_keeps_wait_controls_and_terminal_result() {
         for (wake, expected) in [
             (true, "cancelled"),
             (true, "timeout"),
+            (false, "timeout"),
             (true, "released"),
             (false, "released"),
         ] {
@@ -3420,7 +3433,14 @@ async fn task_observation_keeps_admitted_cap_and_absolute_cutoff() {
             assert_eq!(fields["side_effects_maybe"], false);
         } else {
             assert_eq!(fields["wait_result"], "timeout");
-            assert!(outcome.output.contains("Observation deadline reached"));
+            let body: Value = serde_json::from_str(&outcome.output).unwrap();
+            assert_eq!(body["wait_result"], "timeout");
+            assert_eq!(body["terminal"], false);
+            assert!(
+                body["notice"]
+                    .as_str()
+                    .is_some_and(|notice| !notice.is_empty())
+            );
             assert!(!outcome.output.contains("300000"));
         }
     }
