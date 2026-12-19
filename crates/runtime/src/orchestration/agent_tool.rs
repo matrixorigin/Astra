@@ -1966,6 +1966,14 @@ impl Default for FanoutResultReadOptions {
     }
 }
 
+fn fanout_body(child: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match child.get("result")? {
+        Value::Null => None,
+        Value::String(text) => Some(std::borrow::Cow::Borrowed(text)),
+        other => Some(std::borrow::Cow::Owned(other.to_string())),
+    }
+}
+
 impl FanoutResultReadOptions {
     /// Window the same governed child projection for live reads and the
     /// immutable journal cache. The budget covers the entire escaped envelope.
@@ -2012,11 +2020,7 @@ impl FanoutResultReadOptions {
             let mut row = metadata(slot, "result")?;
             if let Some(child) = slot.get("result") {
                 row["result"] = metadata(child, "result")?;
-                if let Some(body) = child.get("result").filter(|v| !v.is_null()) {
-                    let text = match body {
-                        Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
-                        other => std::borrow::Cow::Owned(other.to_string()),
-                    };
+                if let Some(text) = fanout_body(child) {
                     row["result"]["normal_result_available"] =
                         json!(agent_tool_normal_result_available(child));
                     bodies.push((rows.len(), index, text));
@@ -2266,7 +2270,13 @@ async fn render_agent_fanout_results(
     }
     let mut collections = Vec::new();
     for (item, pending) in join_all(futs).await {
-        if let Some(pending) = pending {
+        // A nonzero cursor can round up to EOF inside the final UTF-8 scalar.
+        // Such a page observes the slot but delivers no bytes or collection receipt.
+        if let Some(pending) = pending
+            && (read_options.offset == 0
+                || fanout_body(&item["result"])
+                    .is_some_and(|text| text.ceil_char_boundary(read_options.offset) < text.len()))
+        {
             collections.push(pending);
         }
         results.push(item);
@@ -8110,9 +8120,18 @@ pub(crate) mod tests {
             Some(&ctx),
         )
         .await;
-        let aggregate = collect_fanout_start(&start, &ctx).await;
-        assert_eq!(aggregate["status"], "completed");
-        for (offset, expected) in [(0, "    "), (100, "")] {
+        assert_eq!(
+            serde_json::from_str::<Value>(&start).unwrap()["status"],
+            "started"
+        );
+        ctx.fanout_admission.wait_for_direct_children().await;
+        let group = || {
+            ctx.spawner
+                .fanout_group_for_parent_run_and_id(&ctx.run_id, "blank-pages")
+        };
+        let before = group().await.unwrap();
+        assert_eq!(before.summary().uncollected, 1);
+        for (offset, expected) in [(100, ""), (12, ""), (0, "    ")] {
             let raw = handle_agent_fanout_tool(
                 &json!({"action":"get_results", "group_id":"blank-pages", "slot_index":0,
                     "offset":offset, "max_bytes":4}),
@@ -8120,6 +8139,13 @@ pub(crate) mod tests {
             )
             .await;
             let page: Value = serde_json::from_str(&raw).unwrap();
+            let after = group().await.unwrap();
+            if expected.is_empty() {
+                assert_eq!(after.revision, before.revision);
+                assert_eq!(after.summary().uncollected, 1);
+            } else {
+                assert_eq!(after.summary().collected, 1);
+            }
             assert_eq!(page["results"][0]["result"]["result"], expected);
             assert_eq!(
                 page["results"][0]["result"]["normal_result_available"],

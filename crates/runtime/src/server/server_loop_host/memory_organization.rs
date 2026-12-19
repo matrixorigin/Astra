@@ -442,7 +442,6 @@ impl Input {
                         project: note.project.clone(),
                     }),
                     content: (!note.truncated).then(|| note.content.clone()),
-                    current: !note.truncated,
                     inspected: !note.truncated,
                 },
             );
@@ -484,7 +483,6 @@ impl Input {
                         NoteState {
                             scope,
                             content: args["content"].as_str().map(str::to_owned),
-                            current: true,
                             inspected: false,
                         },
                     );
@@ -496,9 +494,7 @@ impl Input {
             if note.inspected {
                 view.inspected.insert(id);
             }
-            if note.current
-                && let (Some(scope), Some(content)) = (note.scope, note.content)
-            {
+            if let (Some(scope), Some(content)) = (note.scope, note.content) {
                 view.saved.insert((scope, content));
             }
         }
@@ -529,7 +525,6 @@ struct NoteState {
     // Only the session index and confirmed writes establish scoped facts.
     scope: Option<Scope>,
     content: Option<String>,
-    current: bool,
     inspected: bool,
 }
 
@@ -539,10 +534,12 @@ impl NoteState {
             return;
         };
         let note = notes.entry(id.to_owned()).or_default();
-        note.inspected = row.get("truncated").is_none_or(|flag| flag == false)
-            && row["content"].is_string()
-            && astra_memoria::usable_read(row);
-        note.current = note.inspected && note.content.as_deref() == row["content"].as_str();
+        let content = row["content"].as_str().filter(|_| {
+            row.get("truncated").is_none_or(|flag| flag == false) && astra_memoria::usable_read(row)
+        });
+        note.inspected = content.is_some();
+        // A complete read replaces the preview, but never grants a storage scope.
+        note.content = content.filter(|_| note.scope.is_some()).map(str::to_owned);
     }
 }
 
@@ -793,12 +790,18 @@ mod tests {
         let other = input.batch_view(&[]);
         assert!(!other.already_saved(&args));
         assert!(!other.inspected(&json!("old")));
-        let expanded = input.batch_view(&[current]);
+        let expanded = input.batch_view(std::slice::from_ref(&current));
         assert!(expanded.inspected(&json!("old")));
         assert!(!expanded.already_saved(&args));
         input.notes[0].different_project_scope = false;
         input.notes[0].truncated = true;
         assert!(!input.batch_view(&[]).already_saved(&args));
+        let full = input.batch_view(&[current]);
+        assert!(full.inspected(&json!("old")));
+        assert!(full.already_saved(&args));
+        let corrected = input.batch_view(&[row(json!({"memory_id":"old","content":"corrected"}))]);
+        assert!(corrected.already_saved(&json!({"memory_type":"profile","content":"corrected"})));
+        assert!(!corrected.already_saved(&args));
         let written = ToolCallRecord {
             runtime_args_full: Some(labeled.to_string()),
             ..row(json!({"status":"completed","memory_id":"saved"}))

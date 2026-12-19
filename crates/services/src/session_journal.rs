@@ -481,6 +481,16 @@ fn read_last_event_type_with_bytes(path: &Path) -> std::io::Result<LastEventScan
     })
 }
 
+#[derive(serde::Deserialize)]
+struct EventHeader {
+    // Wire format uses `type` (matches `JournalEvent#[serde(rename =
+    // "type")] pub event_type`).  Past mistakes proved this is the
+    // sort of mismatch that fails silently — the field name is part
+    // of the journal's public contract.
+    #[serde(rename = "type")]
+    event_type: JournalEventType,
+}
+
 /// Cheap event-type peek: extracts the `event_type` field without
 /// deserializing the entire JournalEvent.  Avoids the overhead of
 /// constructing all the optional fields/metadata during the hot path.
@@ -489,16 +499,7 @@ fn read_last_event_type_with_bytes(path: &Path) -> std::io::Result<LastEventScan
 /// (forward compatibility — a future variant we don't recognize must not
 /// crash the writer).
 fn peek_event_type(line: &str) -> Option<JournalEventType> {
-    #[derive(serde::Deserialize)]
-    struct Peek {
-        // Wire format uses `type` (matches `JournalEvent#[serde(rename =
-        // "type")] pub event_type`).  Past mistakes proved this is the
-        // sort of mismatch that fails silently — the field name is part
-        // of the journal's public contract.
-        #[serde(rename = "type")]
-        event_type: JournalEventType,
-    }
-    serde_json::from_str::<Peek>(line)
+    serde_json::from_str::<EventHeader>(line)
         .ok()
         .map(|p| p.event_type)
 }

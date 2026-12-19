@@ -166,6 +166,20 @@ impl LocalJournalSource {
     }
 }
 
+// Revisit only committed oversized lines. Serde skips unrequested values
+// without materializing the payload and rejects duplicate type fields.
+struct CancellableRead<'a, R>(&'a mut R, &'a CancellationToken);
+
+impl<R: Read> Read for CancellableRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1.is_cancelled() {
+            // Read::bytes retries Interrupted, so map cancellation outside serde.
+            return Err(io::ErrorKind::Other.into());
+        }
+        self.0.read(buf)
+    }
+}
+
 fn scan_records(
     file: &mut File,
     start: u64,
@@ -178,7 +192,7 @@ fn scan_records(
         return Ok(start);
     }
     file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file.take(end - start));
+    let mut reader = BufReader::new(file).take(end - start);
     let mut offset = start;
     let mut count = 0;
     let mut line = Vec::new();
@@ -207,13 +221,28 @@ fn scan_records(
             continue;
         }
         if len > MAX_RECORD_BYTES as u64 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
-        if peek_event_type(text).is_some_and(interested) {
-            let event = serde_json::from_str(text).map_err(io::Error::other)?;
-            visit(RecordPosition { start: offset, len }, event);
-            count += 1;
+            let input = reader.get_mut();
+            input.seek(SeekFrom::Start(offset))?;
+            let record = BufReader::new(CancellableRead(input, cancel).take(len));
+            let header = serde_json::from_reader::<_, super::EventHeader>(record);
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if !header.is_ok_and(|h| !interested(h.event_type)) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            record_journal_read(
+                astra_core::history_work::HistoryWorkSite::SessionJournalAppendDeltaRead,
+                len as usize,
+                0,
+            );
+        } else {
+            let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
+            if peek_event_type(text).is_some_and(interested) {
+                let event = serde_json::from_str(text).map_err(io::Error::other)?;
+                visit(RecordPosition { start: offset, len }, event);
+                count += 1;
+            }
         }
         offset += len;
         line.clear();
@@ -270,6 +299,72 @@ impl ProjectionCursor {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn journal_fanout_skips_only_unrelated_large_events_on_append_and_replay() {
+        use super::super::{JournalWriter, OwnerScope};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded.jsonl");
+        let writer =
+            JournalWriter::from_path(OwnerScope::local_user(), "bounded", path.clone()).unwrap();
+        let source = LocalJournalSource(path);
+        let mut cursor = ProjectionCursor::default();
+        let cancel = CancellationToken::new();
+        let interested = |ty| {
+            matches!(
+                ty,
+                JournalEventType::AgentSpawned | JournalEventType::AgentTerminated
+            )
+        };
+        let mut seen = Vec::new();
+        let mut refresh = |cursor: &mut ProjectionCursor| {
+            source.refresh(cursor, &mut seen, &cancel, interested, |v, _, e| {
+                v.push(e.event_type)
+            })
+        };
+        writer
+            .append(&JournalEvent::base(
+                JournalEventType::AgentSpawned,
+                Some("bounded"),
+            ))
+            .unwrap();
+        refresh(&mut cursor).unwrap();
+        let mut large = JournalEvent::llm_request_full(
+            Some("bounded"),
+            1,
+            1,
+            serde_json::json!({"messages":["x".repeat(MAX_RECORD_BYTES)]}),
+        );
+        writer.append(&large).unwrap();
+        writer
+            .append(&JournalEvent::base(
+                JournalEventType::AgentTerminated,
+                Some("bounded"),
+            ))
+            .unwrap();
+        refresh(&mut cursor).unwrap();
+        assert_eq!(
+            seen,
+            [
+                JournalEventType::AgentSpawned,
+                JournalEventType::AgentTerminated
+            ]
+        );
+        let mut replay = Vec::new();
+        cursor
+            .replay(&cancel, interested, |_, e| replay.push(e.event_type))
+            .unwrap();
+        assert_eq!(replay, seen);
+        large.event_type = JournalEventType::AgentSpawned;
+        writer.append(&large).unwrap();
+        assert_eq!(
+            source
+                .refresh(&mut cursor, &mut (), &cancel, interested, |_, _, _| {})
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn journal_fanout_oversized_tail_only_fails_once_committed() {
