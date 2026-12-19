@@ -2,7 +2,9 @@
 //! redacted group for paging. No task authority is reconstructed here.
 use super::{BgTaskOutputSnapshot, FanoutTaskOutputProjection, ToolExecutor, WorkUnitStatus};
 use astra_core::ErrorKind;
-use astra_runtime::orchestration::agent_tool::FanoutResultReadOptions;
+use astra_runtime::orchestration::agent_tool::{
+    FanoutResultReadOptions, cache_fanout_result_versions,
+};
 use astra_services::session_journal::{
     JournalEvent, JournalEventType, is_journal_content_marker,
     projection::{LocalJournalSource, ProjectionCursor, RecordPosition},
@@ -473,6 +475,12 @@ impl Index {
         // Govern the complete historical group before any result or task-output
         // window. Both routes share the same safety owner as live fanout.
         let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut output);
+        cache_fanout_result_versions(&mut output);
+        // Missing history is not evidence that the entire group has stopped.
+        if observed == target_count {
+            output["active"] = json!(0);
+            output["terminal"] = json!(observed);
+        }
         // Count governed bodies before paging. A terminal event can outlive
         // its text (for example when journal privacy is enabled).
         let delivered = output["results"]

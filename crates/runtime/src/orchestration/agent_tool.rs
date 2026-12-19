@@ -1997,6 +1997,33 @@ fn fanout_body(child: &Value) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
+// Delivery counters and the backing store may change between reads. Only
+// bind a cursor to the child execution and its complete governed result.
+fn fanout_result_version(row: &Value, text: &str) -> Value {
+    let mut digest = Sha256::new();
+    for field in [&row["agent_id"], &row["run_id"], &row["result"]["status"]] {
+        let bytes = field.as_str().unwrap_or_default().as_bytes();
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    digest.update(text.as_bytes());
+    json!(format!("{:x}", digest.finalize()))
+}
+
+/// Compute once when constructing an immutable, governed historical group.
+/// Live pages compute the same identity lazily only for windowed results.
+pub fn cache_fanout_result_versions(group: &mut Value) {
+    if let Some(rows) = group["results"].as_array_mut() {
+        for row in rows {
+            if let Some(text) = fanout_body(&row["result"])
+                && text.len() > FANOUT_RESULT_MIN_BYTES
+            {
+                row["result_version"] = fanout_result_version(row, &text);
+            }
+        }
+    }
+}
+
 impl FanoutResultReadOptions {
     /// Window the same governed child projection for live reads and the
     /// immutable journal cache. The budget covers the entire escaped envelope.
@@ -2027,6 +2054,9 @@ impl FanoutResultReadOptions {
             Ok(copy)
         };
         let mut response = metadata(group, "results")?;
+        response["result_read"] = json!({
+            "slot_index": self.slot_index, "offset": self.offset, "max_bytes": self.max_bytes,
+        });
         let mut rows = Vec::new();
         let mut bodies = Vec::new();
         for slot in slots {
@@ -2067,6 +2097,11 @@ impl FanoutResultReadOptions {
                 let window = fanout_text_window(text, group_id, *index, self.offset, limit);
                 largest = largest.max(window.end - window.start);
                 let row = &mut rows[*position];
+                if !window.truncated {
+                    row.as_object_mut().unwrap().remove("result_version");
+                } else if row.get("result_version").is_none() {
+                    row["result_version"] = fanout_result_version(row, text);
+                }
                 row["result"]["result"] = json!(&text[window.start..window.end]);
                 window.insert_into(row);
             }
@@ -2512,11 +2547,6 @@ async fn render_agent_fanout_results(
             "get_results_call": format!("agent_fanout(action='get_results', group_id={})", json!(group_id)),
             "active_task_list_empty_does_not_mean_results_missing": true,
             "do_not_rerun_when_user_asks_for_results": true,
-        },
-        "result_read": {
-            "slot_index": read_options.slot_index,
-            "offset": read_options.offset,
-            "max_bytes": read_options.max_bytes,
         },
         // `results` is the canonical per-slot projection for this response.
         // The fanout object is deliberately aggregate-only; exposing the

@@ -8550,26 +8550,27 @@ impl ServerAgenticLoopHost {
             for call in admission.admitted.drain(..) {
                 let name =
                     astra_turn_core::tool::args::shape::tool_call_name(&call).unwrap_or("unknown");
+                if name != "agent_fanout" {
+                    retained.push(call);
+                    continue;
+                }
                 let args = astra_turn_core::tool::args::shape::tool_call_arguments_value(&call);
-                let is_exact_read = name == "agent_fanout"
-                    && args.get("action").and_then(Value::as_str) == Some("get_results")
-                    && args
-                        .get("group_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|group| !group.is_empty())
-                        == Some(pagination.group_id.as_str())
-                    && args
-                        .get("slot_index")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|slot| {
-                            let offset = args
-                                .get("offset")
-                                .and_then(Value::as_u64)
-                                .unwrap_or_default();
-                            pagination.pending_slots.get(&slot).copied() == Some(offset)
-                        });
-                if is_exact_read {
+                // Keep the pending group until its pages arrive. Other reads
+                // and lifecycle operations cannot replace its continuation.
+                let blocked = match args["action"].as_str() {
+                    Some("start") => true,
+                    Some("get_results")
+                        if args["group_id"].as_str().map(str::trim)
+                            == Some(pagination.group_id.as_str()) =>
+                    {
+                        let offset = args["offset"].as_u64().unwrap_or_default();
+                        !args["slot_index"].as_u64().is_some_and(|slot| {
+                            pagination.pending_slots.get(&slot) == Some(&offset)
+                        })
+                    }
+                    _ => false,
+                };
+                if !blocked {
                     retained.push(call);
                     continue;
                 }
@@ -8583,7 +8584,7 @@ impl ServerAgenticLoopHost {
                             "group_id": pagination.group_id,
                             "pending_slots": pagination.pending_slots,
                             "allowed_action": "agent_fanout.get_results",
-                            "error": "The foreground fanout is terminal, but its bounded result evidence is incomplete. Read only the next page for this exact group before parent synthesis; unrelated tools or groups cannot replace that evidence carrier."
+                            "error": "Read the listed slot offsets with get_results before starting another fanout or finishing. Independent work can continue."
                         })
                         .to_string(),
                     },
@@ -52945,6 +52946,7 @@ mod tests {
                 group_id: "group-current".into(),
                 target_count: 2,
                 pending_slots: std::collections::BTreeMap::from([(0, 4096), (1, 2048)]),
+                result_versions: Default::default(),
                 had_recoverable_issues: false,
             },
         );
@@ -52965,13 +52967,22 @@ mod tests {
                 "id":"wrong-offset","type":"function",
                 "function":{"name":"agent_fanout","arguments":"{\"action\":\"get_results\",\"group_id\":\"group-current\",\"slot_index\":1,\"offset\":4096}"}
             }),
+            json!({
+                "id":"replace-group","type":"function",
+                "function":{"name":"agent_fanout","arguments":r#"{"action":"start","target_count":1,"slots":[{"description":"Check evidence","prompt":"Verify the result."}]}"#}
+            }),
         ];
 
         let admitted = host.admit_terminal_tool_calls(&state, &calls, Some("tool_calls"));
-        assert_eq!(admitted.len(), 1);
-        assert_eq!(admitted[0]["id"], "current-page");
+        assert_eq!(
+            admitted
+                .iter()
+                .map(|call| call["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["read-stale", "other-group", "current-page"]
+        );
         let admission = AgenticLoopHost::admit_tool_calls(&mut host, &calls, Some("tool_calls"));
-        assert_eq!(admission.rejected.len(), 3);
+        assert_eq!(admission.rejected.len(), 2);
         assert!(admission.rejected.iter().all(|rejection| {
             serde_json::from_str::<Value>(&rejection.result)
                 .is_ok_and(|value| value["error_kind"] == "fanout_result_pagination_pending")
@@ -52982,11 +52993,10 @@ mod tests {
             .hooks
             .completion_settlement
             .foreground_fanout_pagination = None;
-        let admitted = host.admit_terminal_tool_calls(&state, &calls[..1], Some("tool_calls"));
-        assert_eq!(admitted.len(), 1);
-        assert_eq!(admitted[0]["id"], "read-stale");
+        let admitted = host.admit_terminal_tool_calls(&state, &calls[3..], Some("tool_calls"));
+        assert_eq!(admitted.len(), 2);
         let admission =
-            AgenticLoopHost::admit_tool_calls(&mut host, &calls[..1], Some("tool_calls"));
+            AgenticLoopHost::admit_tool_calls(&mut host, &calls[3..], Some("tool_calls"));
         assert!(admission.rejected.is_empty());
     }
 

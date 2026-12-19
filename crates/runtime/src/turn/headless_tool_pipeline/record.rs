@@ -86,7 +86,7 @@ struct FanoutPageFacts<'a> {
 #[derive(PartialEq)]
 struct FanoutPageRowFacts<'a> {
     slot_index: u64,
-    identity: [Option<&'a Value>; 5],
+    identity: [Option<&'a Value>; 6],
     body: Option<&'a str>,
     cursor: [Option<&'a Value>; 5],
 }
@@ -143,6 +143,7 @@ fn fanout_page_facts(value: &Value) -> Result<Option<FanoutPageFacts<'_>>, ()> {
                 row.get("id"),
                 row.get("agent_id"),
                 row.get("run_id"),
+                row.get("result_version"),
                 result.and_then(|result| result.get("agent_id")),
                 result.and_then(|result| result.get("run_id")),
             ],

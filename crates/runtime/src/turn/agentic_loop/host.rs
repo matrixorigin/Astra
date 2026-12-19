@@ -10618,6 +10618,7 @@ pub(crate) mod tests {
         let mut output: Value = serde_json::from_str(&fanout.output).unwrap();
         for slot in [0, 1] {
             output["results"][slot]["result_truncated"] = json!(true);
+            output["results"][slot]["result_version"] = json!("v1");
             output["results"][slot]["result_start_offset"] = json!(0);
             output["results"][slot]["result_end_offset"] = json!(page_bytes);
             output["results"][slot]["result_bytes"] = json!(child_text.len());
@@ -10679,7 +10680,7 @@ pub(crate) mod tests {
                 "status":"completed","group_id":"review-group","target_count":3,
                 "active":0,"terminal":3,"completed":3,
                 "result_read":{"slot_index":slot,"offset":page_bytes,"max_bytes":page_bytes},
-                "results":[{"slot_index":slot,"result_start_offset":page_bytes,
+                "results":[{"slot_index":slot,"result_version":"v1","result_start_offset":page_bytes,
                     "result_end_offset":child_text.len(),"result_bytes":child_text.len(),"result_truncated":true,
                     "result":{"result_family":"child_result","agent_id":format!("child-{slot}"),
                         "status":"completed","result":&child_text[page_bytes..]}}]

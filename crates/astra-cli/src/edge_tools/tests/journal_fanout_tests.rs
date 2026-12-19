@@ -195,6 +195,9 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
         assert!(preview.len() < 65_536 && !preview.contains(secret));
         let preview: Value = serde_json::from_str(&preview).unwrap();
         let rows = preview["results"].as_array().unwrap();
+        assert_eq!(preview["active"], 0);
+        assert_eq!(preview["terminal"], 2);
+        let version = rows[0]["result_version"].as_str().unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["result"]["result"], "transcript evidence");
         assert_eq!(rows[0]["result_bytes"], safe.len());
@@ -228,6 +231,11 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
             let page: Value = serde_json::from_str(&page).unwrap();
             let rows = page["results"].as_array().unwrap();
             assert_eq!(rows.len(), 1);
+            assert_eq!(
+                page["result_read"],
+                json!({"slot_index":0,"offset":start,"max_bytes":16385})
+            );
+            assert_eq!(rows[0]["result_version"], version);
             assert_eq!(rows[0]["result_start_offset"], start);
             assembled.push_str(rows[0]["result"]["result"].as_str().unwrap());
             assert!(assembled.len() > start);
@@ -300,6 +308,7 @@ async fn journal_fanout_keeps_confirmed_slots_after_an_interrupted_write() {
     let group: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(group["status"], "unavailable");
     assert_eq!(group["observed_terminal_slots"], 1);
+    assert!(group.get("active").is_none() && group.get("terminal").is_none());
     assert_eq!(
         group["results"][0]["result"]["result"],
         "confirmed evidence"

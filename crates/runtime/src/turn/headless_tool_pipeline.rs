@@ -4561,7 +4561,7 @@ mod tests {
         let end = start + body.len();
         let mut row = json!({
             "slot_index":0, "id":"slot", "agent_id":"agent", "run_id":"run",
-            "result_bytes":total, "result_start_offset":start, "result_end_offset":end,
+            "result_version":"v1", "result_bytes":total, "result_start_offset":start, "result_end_offset":end,
             "result_truncated":start > 0 || end < total,
             "result":{"agent_id":"agent", "run_id":"run", "status":"completed", "result":body},
         });
@@ -4674,6 +4674,7 @@ mod tests {
             "/run_id",
             "/result/agent_id",
             "/result/run_id",
+            "/result_version",
             "/next_call",
         ] {
             let mut harness = PipelineHarness::new();

@@ -384,99 +384,72 @@ fn work_unit_observation(
     astra_core::work_unit::WorkUnitObservation::from_fields(result.tool_result_fields.as_ref()?)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FanoutResultObservation {
-    None,
-    PaginationPending(BTreeMap<u64, u64>),
-    Terminal,
+fn terminal_fanout_page(page: &Value, target_count: u64) -> bool {
+    let count = |key: &str| page[key].as_u64().or_else(|| page["fanout"][key].as_u64());
+    page["target_count"] == target_count
+        && count("active") == Some(0)
+        && count("terminal") == Some(target_count)
+        && page["results"].is_array()
 }
 
-fn all_fanout_slots_from_zero(target_count: u64) -> BTreeMap<u64, u64> {
-    (0..target_count).map(|slot| (slot, 0)).collect()
-}
-
-fn fanout_pending_pages(output: &Value, target_count: u64) -> BTreeMap<u64, u64> {
-    let Some(results) = output.get("results").and_then(Value::as_array) else {
-        return all_fanout_slots_from_zero(target_count);
-    };
-    let mut pending = BTreeMap::new();
-    let mut seen_slots = BTreeSet::new();
-    for item in results {
-        let Some(slot_index) = item.get("slot_index").and_then(Value::as_u64) else {
-            return all_fanout_slots_from_zero(target_count);
-        };
-        if slot_index >= target_count || !seen_slots.insert(slot_index) {
-            return all_fanout_slots_from_zero(target_count);
-        }
-        let has_next = item
-            .get("next_call")
-            .and_then(Value::as_str)
-            .is_some_and(|call| !call.trim().is_empty());
-        let start = item.get("result_start_offset").and_then(Value::as_u64);
-        let end = item.get("result_end_offset").and_then(Value::as_u64);
-        let total = item.get("result_bytes").and_then(Value::as_u64);
-        if start.is_none() && end.is_none() && total.is_none() && !has_next {
-            continue;
-        }
-        match (start, end, total) {
-            (Some(0), Some(end), Some(total)) if end <= total => {
-                if end < total || has_next {
-                    pending.insert(slot_index, end);
+// Start with every slot unread. Missing slots and malformed windows stay at
+// zero. An ambiguous slot table cannot establish coverage for any sibling.
+fn observe_fanout_start_page(start: &mut ForegroundFanoutPagination, page: &Value) {
+    if page["group_id"].as_str().map(str::trim) != Some(start.group_id.as_str())
+        || !terminal_fanout_page(page, start.target_count)
+    {
+        return;
+    }
+    let rows = page["results"].as_array().expect("validated result rows");
+    let mut seen = BTreeSet::new();
+    if !rows.iter().all(|row| {
+        row["slot_index"]
+            .as_u64()
+            .is_some_and(|slot| slot < start.target_count && seen.insert(slot))
+    }) {
+        return;
+    }
+    for row in rows {
+        let slot = row["slot_index"].as_u64().expect("validated slot");
+        let end = row["result_end_offset"].as_u64();
+        let total = row["result_bytes"].as_u64();
+        match (row["result_start_offset"].as_u64(), end, total) {
+            (Some(0), Some(end), Some(total)) if end > 0 && end < total => {
+                if let Some(version) = fanout_page_version(row) {
+                    start.pending_slots.insert(slot, end);
+                    start.result_versions.insert(slot, version.to_owned());
                 }
             }
-            _ => {
-                // Corrupt or legacy pagination metadata can safely restart a
-                // bounded slot read at zero. Re-reading evidence is preferable
-                // to silently declaring it complete.
-                pending.insert(slot_index, 0);
+            (Some(0), Some(end), Some(total)) if end == total && row.get("next_call").is_none() => {
+                start.pending_slots.remove(&slot);
             }
+            (None, None, None) if fanout_result_page_next_offset(row, 0) == Some(None) => {
+                start.pending_slots.remove(&slot);
+            }
+            _ => {}
         }
     }
-    for slot in 0..target_count {
-        if !seen_slots.contains(&slot) {
-            pending.insert(slot, 0);
-        }
-    }
-    pending
 }
 
-fn fanout_result_page_next_offset(args: &Value, output: &Value) -> Option<Option<u64>> {
-    let requested_group = args
-        .get("group_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|group| !group.is_empty());
-    let echoed_group = output
-        .get("group_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|group| !group.is_empty());
-    let requested_slot = args.get("slot_index").and_then(Value::as_u64)?;
-    let requested_offset = args
-        .get("offset")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let echoed_slot = output
-        .pointer("/result_read/slot_index")
-        .and_then(Value::as_u64);
-    let echoed_offset = output
-        .pointer("/result_read/offset")
-        .and_then(Value::as_u64);
-    let matching_results = output
-        .get("results")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter(|item| item.get("slot_index").and_then(Value::as_u64) == Some(requested_slot))
-        .collect::<Vec<_>>();
-    if requested_group.is_none()
-        || echoed_group != requested_group
-        || echoed_slot != Some(requested_slot)
-        || echoed_offset != Some(requested_offset)
-        || matching_results.len() != 1
-    {
+fn fanout_page_version(item: &Value) -> Option<&str> {
+    item["result_version"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+}
+
+fn fanout_page_row(output: &Value, slot: u64, offset: u64) -> Option<&Value> {
+    if output["result_read"]["slot_index"] != slot || output["result_read"]["offset"] != offset {
         return None;
     }
-    let item = matching_results[0];
+    let mut rows = output["results"]
+        .as_array()?
+        .iter()
+        .filter(|row| row["slot_index"] == slot);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+
+fn fanout_result_page_next_offset(item: &Value, requested_offset: u64) -> Option<Option<u64>> {
     // A rejected spawn or archived terminal projection has no byte window.
     if requested_offset == 0
         && item.pointer("/result/result").is_none()
@@ -498,6 +471,7 @@ fn fanout_result_page_next_offset(args: &Value, output: &Value) -> Option<Option
                     | "completed"
                     | "failed"
                     | "interrupted"
+                    | "cancelled"
                     | "cancelled_by_user"
                     | "cancelled_by_runtime"
                     | "timed_out"
@@ -522,90 +496,34 @@ fn fanout_result_page_next_offset(args: &Value, output: &Value) -> Option<Option
     (!has_next).then_some(None)
 }
 
-fn fanout_result_observation(args: &Value, output: &str) -> FanoutResultObservation {
-    let action = args.get("action").and_then(Value::as_str);
-    if !matches!(action, Some("start" | "get_results")) {
-        return FanoutResultObservation::None;
-    }
-    let Ok(output) = serde_json::from_str::<Value>(output) else {
-        return FanoutResultObservation::None;
-    };
-    let output_target_count = output
-        .get("target_count")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let active = output
-        .get("active")
-        .and_then(Value::as_u64)
-        .or_else(|| output.pointer("/fanout/active").and_then(Value::as_u64));
-    let terminal = output
-        .get("terminal")
-        .and_then(Value::as_u64)
-        .or_else(|| output.pointer("/fanout/terminal").and_then(Value::as_u64));
-    // `result_truncated` describes the bounded projection of the complete
-    // slot result and remains true on later windows. Only an explicit
-    // `next_call` grants another read; otherwise the current window is the
-    // terminal page, without deciding whether the parent is done.
-    let terminal_group = output_target_count > 0
-        && output_target_count <= MAX_FANOUT_TARGET_COUNT as u64
-        && active == Some(0)
-        && terminal.is_some_and(|count| count >= output_target_count);
-    if !terminal_group {
-        return FanoutResultObservation::None;
-    }
-    if action == Some("get_results") {
-        // The existing carrier owns full-group coverage. A slot-specific page
-        // must never allocate or re-derive that map from untrusted output.
-        return FanoutResultObservation::Terminal;
-    }
-    let requested_group = args
-        .get("group_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|group| !group.is_empty());
-    let output_group = output
-        .get("group_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|group| !group.is_empty());
-    if output_group.is_none()
-        || requested_group.is_some_and(|requested| output_group != Some(requested))
-    {
-        return FanoutResultObservation::None;
-    }
-    let requested_target_count = args
-        .get("target_count")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    if requested_target_count == 0
-        || requested_target_count > MAX_FANOUT_TARGET_COUNT as u64
-        || requested_target_count != output_target_count
-    {
-        return FanoutResultObservation::None;
-    }
-    let pending_pages = fanout_pending_pages(&output, requested_target_count);
-    if !pending_pages.is_empty() {
-        FanoutResultObservation::PaginationPending(pending_pages)
-    } else {
-        FanoutResultObservation::Terminal
-    }
-}
-
 pub(in crate::turn) fn unread_fanout_start(
     args: &Value,
     output: &str,
 ) -> Option<ForegroundFanoutPagination> {
-    if args["action"] != "start"
-        || fanout_result_observation(args, output) == FanoutResultObservation::None
-    {
+    if args["action"] != "start" {
         return None;
     }
     let page: Value = serde_json::from_str(output).ok()?;
     let target_count = args["target_count"].as_u64()?;
+    let group = page["group_id"].as_str()?.trim();
+    // Even if the last child has already stopped, a concurrent launch
+    // receipt is not a foreground result page.
+    if page["status"] == "started"
+        || !(1..=MAX_FANOUT_TARGET_COUNT as u64).contains(&target_count)
+        || !terminal_fanout_page(&page, target_count)
+        || group.is_empty()
+        || args["group_id"]
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|requested| !requested.is_empty() && requested != group)
+    {
+        return None;
+    }
     Some(ForegroundFanoutPagination {
-        group_id: page["group_id"].as_str()?.trim().to_owned(),
+        group_id: group.to_owned(),
         target_count,
-        pending_slots: all_fanout_slots_from_zero(target_count),
+        pending_slots: (0..target_count).map(|slot| (slot, 0)).collect(),
+        result_versions: BTreeMap::new(),
         had_recoverable_issues: agent_fanout_result_has_recoverable_issue(&page),
     })
 }
@@ -656,14 +574,10 @@ pub(in crate::turn) fn observe_foreground_fanout_pagination(
             // A replaced or mismatched page delivers zero bytes.
             if let Some(content) = delivered
                 && let Ok(page) = serde_json::from_str::<Value>(content)
-                && page["group_id"].as_str().map(str::trim) == Some(start.group_id.as_str())
             {
-                match fanout_result_observation(&args, content) {
-                    FanoutResultObservation::PaginationPending(slots) => {
-                        start.pending_slots = slots
-                    }
-                    FanoutResultObservation::Terminal => continue,
-                    FanoutResultObservation::None => {}
+                observe_fanout_start_page(&mut start, &page);
+                if start.pending_slots.is_empty() {
+                    continue;
                 }
             }
             state
@@ -672,53 +586,70 @@ pub(in crate::turn) fn observe_foreground_fanout_pagination(
                 .foreground_fanout_pagination = Some(start);
             continue;
         }
-        let Some(content) = delivered else {
-            continue;
-        };
-        if args["action"] != "get_results"
-            || fanout_result_observation(&args, content) != FanoutResultObservation::Terminal
-        {
-            continue;
-        }
-        let Ok(parsed_output) = serde_json::from_str::<Value>(content) else {
-            continue;
-        };
-        let Some(next_offset) = fanout_result_page_next_offset(&args, &parsed_output) else {
-            continue;
-        };
-        let requested_slot = args.get("slot_index").and_then(Value::as_u64);
-        let requested_offset = args
-            .get("offset")
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
-        let carrier = state
+        let Some(carrier) = state
             .hooks
             .completion_settlement
             .foreground_fanout_pagination
-            .as_mut();
-        let Some(carrier) = carrier.filter(|carrier| {
-            args["group_id"].as_str().map(str::trim) == Some(carrier.group_id.as_str())
-                && parsed_output.get("target_count").and_then(Value::as_u64)
-                    == Some(carrier.target_count)
-                && requested_slot.is_some_and(|slot| {
-                    carrier.pending_slots.get(&slot).copied() == Some(requested_offset)
-                })
-        }) else {
+            .as_mut()
+        else {
             continue;
         };
-        let slot = requested_slot.expect("validated paginated slot");
-
-        carrier.had_recoverable_issues |= agent_fanout_result_has_recoverable_issue(&parsed_output);
-        match next_offset {
-            Some(next_offset) => {
-                // A repeated/non-advancing window retains the old
-                // continuation instead of falsely completing it.
-                if next_offset > requested_offset {
-                    carrier.pending_slots.insert(slot, next_offset);
-                }
+        let Some(slot) = args["slot_index"].as_u64() else {
+            continue;
+        };
+        let offset = args["offset"].as_u64().unwrap_or_default();
+        if args["action"] != "get_results"
+            || args["group_id"].as_str().map(str::trim) != Some(&carrier.group_id)
+            || carrier.pending_slots.get(&slot) != Some(&offset)
+        {
+            continue;
+        }
+        let Some(page) = delivered.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+            continue;
+        };
+        if page["group_id"].as_str().map(str::trim) != Some(&carrier.group_id)
+            || !terminal_fanout_page(&page, carrier.target_count)
+        {
+            continue;
+        }
+        let Some(row) = fanout_page_row(&page, slot, offset) else {
+            continue;
+        };
+        let version = fanout_page_version(row);
+        // Check identity before offsets. A shorter replacement can clamp the
+        // requested offset to its new EOF, and an equal-sized one can silently
+        // splice an old prefix to a new suffix.
+        if offset > 0
+            && (version.is_none()
+                || version != carrier.result_versions.get(&slot).map(String::as_str))
+        {
+            carrier.pending_slots.insert(slot, 0);
+            carrier.result_versions.remove(&slot);
+            let group = serde_json::json!(carrier.group_id);
+            state.push_volatile(
+                super::host::VolatileKind::BehaviorAdvisory,
+                format!("Fanout {group}, slot {slot} no longer matches its previous pages. \
+                    Discard them and call agent_fanout(action='get_results', group_id={group}, slot_index={slot}, offset=0)."),
+            );
+            continue;
+        }
+        let Some(next) = fanout_result_page_next_offset(row, offset) else {
+            continue;
+        };
+        carrier.had_recoverable_issues |= agent_fanout_result_has_recoverable_issue(&page);
+        match next {
+            Some(end) if end > offset => {
+                let Some(version) = version else { continue };
+                carrier.pending_slots.insert(slot, end);
+                carrier
+                    .result_versions
+                    .entry(slot)
+                    .or_insert_with(|| version.to_owned());
             }
+            Some(_) => continue,
             None => {
                 carrier.pending_slots.remove(&slot);
+                carrier.result_versions.remove(&slot);
             }
         }
         if carrier.pending_slots.is_empty() {
@@ -4416,88 +4347,47 @@ mod tests {
 
     #[test]
     fn terminal_foreground_fanout_receipt_tracks_unread_pages() {
-        let result = EdgeToolExecResult {
-work_attribution: None,
-            execution_completion: None,
-            request_id: "fanout-call".into(),
-            tool: "agent_fanout".into(),
-            args: json!({"action":"start","target_count":2,"slots":[]}),
-            output: json!({
-                "status":"completed",
-                "group_id":"group-1",
-                "target_count":2,
-                "active":0,
-                "terminal":2,
-                "completed":2,
-                "results":[
-                    {"slot_index":0,"result":{"result_family":"child_result","agent_id":"child-0","status":"completed","result":"a"}},
-                    {"slot_index":1,"result":{"result_family":"child_result","agent_id":"child-1","status":"completed","result":"b"}}
-                ]
-            })
-            .to_string(),
-            tool_result_fields: None,
-            status: "completed".into(),
-            duration_ms: 1,
-        };
-
-        assert_eq!(
-            fanout_result_observation(&result.args, &result.output),
-            FanoutResultObservation::Terminal
-        );
-
-        let mut paginated = result;
-        paginated.output = json!({
-            "status":"completed",
-            "group_id":"group-1",
-            "target_count":2,
-            "active":0,
-            "terminal":2,
-            "results":[{
-                "slot_index":0,
-                "result_truncated":true,
-                "result_start_offset":0,
-                "result_end_offset":4096,
-                "result_bytes":9000,
-                "next_call":"agent_fanout(action='get_results', group_id='group-1', slot_index=0, offset=4096)"
-            }]
-        })
-        .to_string();
-
-        let mut missing_end = paginated.clone();
-        missing_end.args = json!({"action":"start","target_count":1,"slots":[]});
-        missing_end.output = json!({
-            "status":"completed","group_id":"group-1","target_count":1,
-            "active":0,"terminal":1,
-            "results":[{
-                "slot_index":0,"result_bytes":9000,"result_start_offset":0,
-                "result":"preview","next_call":"legacy-display-only"
-            }]
-        })
-        .to_string();
-        assert_eq!(
-            fanout_result_observation(&missing_end.args, &missing_end.output),
-            FanoutResultObservation::PaginationPending(BTreeMap::from([(0, 0)])),
-            "a malformed start receipt must conservatively restart the bounded slot read"
-        );
-
-        let mut missing_next = paginated.clone();
-        missing_next.args = json!({"action":"start","target_count":1,"slots":[]});
-        missing_next.output = json!({
-            "status":"completed","group_id":"group-1","target_count":1,
-            "active":0,"terminal":1,
-            "results":[{
-                "slot_index":0,"result_bytes":9000,"result_start_offset":0,
-                "result_end_offset":4096,"result":"preview"
-            }]
-        })
-        .to_string();
-        assert_eq!(
-            fanout_result_observation(&missing_next.args, &missing_next.output),
-            FanoutResultObservation::PaginationPending(BTreeMap::from([(0, 4096)])),
-            "typed byte bounds retain recovery authority even when display guidance is lost"
-        );
-
         for (label, results, expected) in [
+            (
+                "complete",
+                json!([
+                    {"slot_index":0,"result_start_offset":0,"result_end_offset":4,"result_bytes":4},
+                    {"slot_index":1,"result":{"status":"completed"}}
+                ]),
+                BTreeMap::new(),
+            ),
+            (
+                "unconfirmed slot",
+                json!([
+                    {"slot_index":0,"result":{"status":"waiting"}},
+                    {"slot_index":1,"result":{"status":"cancelled"}}
+                ]),
+                BTreeMap::from([(0, 0)]),
+            ),
+            (
+                "missing end",
+                json!([
+                    {"slot_index":0,"result_bytes":9000,"result_start_offset":0,"next_call":"next"},
+                    {"slot_index":1,"result":{"status":"completed"}}
+                ]),
+                BTreeMap::from([(0, 0)]),
+            ),
+            (
+                "missing identity",
+                json!([
+                    {"slot_index":0,"result_bytes":9000,"result_start_offset":0,"result_end_offset":4096},
+                    {"slot_index":1,"result":{"status":"completed"}}
+                ]),
+                BTreeMap::from([(0, 0)]),
+            ),
+            (
+                "missing display hint",
+                json!([
+                    {"slot_index":0,"result_version":"v1","result_bytes":9000,"result_start_offset":0,"result_end_offset":4096},
+                    {"slot_index":1,"result":{"status":"completed"}}
+                ]),
+                BTreeMap::from([(0, 4096)]),
+            ),
             (
                 "nonzero initial offset",
                 json!([
@@ -4523,30 +4413,24 @@ work_attribution: None,
             let output = json!({
                 "status":"completed","group_id":"group-coverage","target_count":2,
                 "active":0,"terminal":2,"results":results
-            })
-            .to_string();
-            assert_eq!(
-                fanout_result_observation(&json!({"action":"start","target_count":2}), &output,),
-                FanoutResultObservation::PaginationPending(expected),
-                "{label} must recover from byte zero instead of granting synthesis"
-            );
+            });
+            let mut start = unread_fanout_start(
+                &json!({"action":"start","target_count":2}),
+                &output.to_string(),
+            )
+            .unwrap();
+            observe_fanout_start_page(&mut start, &output);
+            assert_eq!(start.pending_slots, expected, "{label}");
         }
 
-        let adversarial_target = json!({
-            "status":"completed","group_id":"group-huge","target_count":u64::MAX,
-            "active":0,"terminal":u64::MAX,"results":[]
-        })
-        .to_string();
-        assert_eq!(
-            fanout_result_observation(
-                &json!({"action":"start","target_count":2,"slots":[]}),
-                &adversarial_target,
-            ),
-            FanoutResultObservation::None,
-            "untrusted output cannot amplify a bounded admitted fanout"
-        );
-
         for (label, output) in [
+            (
+                "oversized group",
+                json!({
+                    "group_id":"group-a","target_count":u64::MAX,
+                    "active":0,"terminal":u64::MAX,"results":[]
+                }),
+            ),
             (
                 "conflicting explicit group",
                 json!({
@@ -4563,12 +4447,12 @@ work_attribution: None,
                 }),
             ),
         ] {
-            assert_eq!(
-                fanout_result_observation(
+            assert!(
+                unread_fanout_start(
                     &json!({"action":"start","group_id":"group-a","target_count":1}),
                     &output.to_string(),
-                ),
-                FanoutResultObservation::None,
+                )
+                .is_none(),
                 "{label} cannot establish completion authority"
             );
         }
@@ -4595,7 +4479,11 @@ work_attribution: None,
         let launch =
             json!({"status":"started","group_id":"real","target_count":1,"active":1,"terminal":0});
         assert!(unread_fanout_start(&args, &launch.to_string()).is_none());
-        let rewritten = json!({"group_id":"other","target_count":1,"active":0,"terminal":1});
+        let fast_launch = json!({"status":"started","delivery":"parent_owned_concurrent",
+            "group_id":"real","target_count":1,"fanout":{"active":0,"terminal":1},"agents":[{}]});
+        assert!(unread_fanout_start(&args, &fast_launch.to_string()).is_none());
+        let rewritten =
+            json!({"group_id":"other","target_count":1,"active":0,"terminal":1,"results":[]});
         observe_foreground_fanout_pagination(
             &mut state,
             &[call],
@@ -4617,7 +4505,8 @@ work_attribution: None,
         let mut state = make_state();
         let start = unread_fanout_start(
             &json!({"action":"start","target_count":2}),
-            &json!({"group_id":"g","target_count":2,"active":0,"terminal":2}).to_string(),
+            &json!({"group_id":"g","target_count":2,"active":0,"terminal":2,"results":[]})
+                .to_string(),
         )
         .unwrap();
         state
@@ -4655,6 +4544,101 @@ work_attribution: None,
         }
     }
 
+    #[tokio::test]
+    async fn fanout_recovery_restarts_only_a_corrected_result_before_accepting_its_tail() {
+        use crate::orchestration::agent_tool::{
+            FanoutResultReadOptions, cache_fanout_result_versions, prepare_agent_fanout,
+        };
+
+        let original = "a".repeat(9000);
+        let rewritten = "b".repeat(original.len());
+        for (run, replacement, restart) in [
+            ("r", original.as_str(), false),
+            ("r", rewritten.as_str(), true),
+            ("r", "short", true),
+            ("new-run", original.as_str(), true),
+        ] {
+            let mut state = make_state();
+            let mut group = json!({"group_id":"g","target_count":2,"active":0,"terminal":2,
+            "results":[
+                {"slot_index":0,"run_id":"r","result":{"status":"completed","result":original}},
+                {"slot_index":1,"run_id":"s","result":{"status":"completed","result":original}}
+            ]});
+            let start = FanoutResultReadOptions::default()
+                .render_page(&group)
+                .unwrap();
+            let observe = |state: &mut AgenticLoopState, args: Value, output: String| {
+                observe_page(
+                    state,
+                    EdgeToolExecResult {
+                        request_id: "page".into(),
+                        tool: "agent_fanout".into(),
+                        args,
+                        output,
+                        status: "completed".into(),
+                        duration_ms: 1,
+                        work_attribution: None,
+                        execution_completion: None,
+                        tool_result_fields: None,
+                    },
+                );
+            };
+            observe(
+                &mut state,
+                json!({"action":"start","target_count":2}),
+                start,
+            );
+            let pending = &mut state
+                .hooks
+                .completion_settlement
+                .foreground_fanout_pagination;
+            *pending = serde_json::from_value(serde_json::to_value(&*pending).unwrap()).unwrap();
+            let offset = pending.as_ref().unwrap().pending_slots[&0];
+            assert!(offset > 0);
+            group["results"][0]["run_id"] = json!(run);
+            group["results"][0]["result"]["result"] = json!(replacement);
+            cache_fanout_result_versions(&mut group);
+            for from in [offset, 0] {
+                let args = json!({"action":"get_results","group_id":"g","slot_index":0,
+                    "offset":from,"max_bytes":16384});
+                let page = prepare_agent_fanout(
+                    &args,
+                    None,
+                    Some(&|_, options| {
+                        Box::pin(std::future::ready(Some(
+                            options.render_page(&group).unwrap(),
+                        )))
+                    }),
+                    &mut None,
+                )
+                .await;
+                observe(&mut state, args, page);
+                let pending = state
+                    .hooks
+                    .completion_settlement
+                    .foreground_fanout_pagination
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(pending.pending_slots[&1], offset);
+                assert!(!pending.result_versions.contains_key(&0));
+                if !restart || from == 0 {
+                    assert!(!pending.pending_slots.contains_key(&0));
+                    assert!(state.take_volatile_pending().is_empty());
+                    break;
+                }
+                assert_eq!(pending.pending_slots[&0], 0);
+                let feedback = state.take_volatile_pending();
+                assert_eq!(feedback.len(), 1);
+                assert!(
+                    feedback[0].payload["evidence"]
+                        .as_str()
+                        .unwrap()
+                        .contains("slot_index=0, offset=0")
+                );
+            }
+        }
+    }
+
     #[test]
     fn recovered_paginated_fanout_clears_only_after_same_group_final_page() {
         let mut state = make_state();
@@ -4670,8 +4654,8 @@ work_attribution: None,
             "status":"completed","group_id":"group-paged","target_count":2,
             "active":0,"terminal":2,
             "results":[
-                {"slot_index":0,"result_truncated":true,"result_start_offset":0,"result_end_offset":4096,"result_bytes":9000,"next_call":"next-0"},
-                {"slot_index":1,"result_truncated":true,"result_start_offset":0,"result_end_offset":2048,"result_bytes":7000,"next_call":"next-1"}
+                {"slot_index":0,"result_truncated":true,"result_version":"v1","result_start_offset":0,"result_end_offset":4096,"result_bytes":9000,"next_call":"next-0"},
+                {"slot_index":1,"result_truncated":true,"result_version":"v1","result_start_offset":0,"result_end_offset":2048,"result_bytes":7000,"next_call":"next-1"}
             ]
         })
         .to_string();
@@ -4745,7 +4729,7 @@ work_attribution: None,
                 json!({
                     "group_id":"group-paged","target_count":2,"active":0,"terminal":2,
                     "result_read":{"slot_index":0,"offset":4096,"max_bytes":8192},
-                    "results":[{"slot_index":0,"result_start_offset":4096,"result_end_offset":5000,"result_bytes":9000,"result":"partial without continuation"}]
+                    "results":[{"slot_index":0,"result_version":"v1","result_start_offset":4096,"result_end_offset":5000,"result_bytes":9000,"result":"partial without continuation"}]
                 }),
             ),
         ] {
@@ -4782,7 +4766,7 @@ work_attribution: None,
             output: json!({
                 "group_id":"group-paged","target_count":2,"active":0,"terminal":2,
                 "result_read":{"slot_index":0,"offset":4096,"max_bytes":8192},
-                "results":[{"slot_index":0,"result_start_offset":4096,"result_end_offset":5000,"result_bytes":5000,"result":{"result_family":"child_result","agent_id":"child-0","status":"completed","result":"tail"},"result_truncated":true}]
+                "results":[{"slot_index":0,"result_version":"v1","result_start_offset":4096,"result_end_offset":5000,"result_bytes":5000,"result":{"result_family":"child_result","agent_id":"child-0","status":"completed","result":"tail"},"result_truncated":true}]
             })
             .to_string(),
             tool_result_fields: None,
@@ -4810,7 +4794,7 @@ work_attribution: None,
             output: json!({
                 "group_id":"group-paged","target_count":2,"active":0,"terminal":2,
                 "result_read":{"slot_index":1,"offset":2048,"max_bytes":8192},
-                "results":[{"slot_index":1,"result_start_offset":2048,"result_end_offset":3000,"result_bytes":3000,"result":{"result_family":"child_result","agent_id":"child-1","status":"completed","result":"tail-1"},"result_truncated":true}]
+                "results":[{"slot_index":1,"result_version":"v1","result_start_offset":2048,"result_end_offset":3000,"result_bytes":3000,"result":{"result_family":"child_result","agent_id":"child-1","status":"completed","result":"tail-1"},"result_truncated":true}]
             })
             .to_string(),
             tool_result_fields: None,
@@ -4840,7 +4824,7 @@ work_attribution: None,
                 "status":"completed_with_issues","group_id":"group-issues",
                 "target_count":1,"active":0,"terminal":1,"failed":1,
                 "results":[{"slot_index":0,"status":"failed","result_truncated":true,
-                    "result_start_offset":0,"result_end_offset":4096,"result_bytes":8192,
+                    "result_version":"v1","result_start_offset":0,"result_end_offset":4096,"result_bytes":8192,
                     "next_call":"read the next result page"}]
             })
             .to_string(),
@@ -4868,7 +4852,7 @@ work_attribution: None,
                 "status":"completed","group_id":"group-issues",
                 "target_count":1,"active":0,"terminal":1,"completed":1,
                 "result_read":{"slot_index":0,"offset":4096,"max_bytes":8192},
-                "results":[{"slot_index":0,"status":"completed","result_start_offset":4096,
+                "results":[{"slot_index":0,"status":"completed","result_version":"v1","result_start_offset":4096,
                     "result_end_offset":8192,"result_bytes":8192,"result":"partial evidence"}]
             })
             .to_string(),

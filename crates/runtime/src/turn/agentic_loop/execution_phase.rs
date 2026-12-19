@@ -12558,6 +12558,7 @@ mod tests {
             group_id: "fanout-1".into(),
             target_count: 2,
             pending_slots: std::collections::BTreeMap::from([(1, 1024)]),
+            result_versions: Default::default(),
             had_recoverable_issues: false,
         });
         assert_eq!(
@@ -17117,6 +17118,7 @@ mod tests {
                 group_id: "old-group".into(),
                 target_count: 1,
                 pending_slots: std::collections::BTreeMap::from([(0, 1024)]),
+                result_versions: Default::default(),
                 had_recoverable_issues: false,
             },
         );
