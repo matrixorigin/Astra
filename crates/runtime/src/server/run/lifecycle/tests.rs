@@ -10581,6 +10581,26 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
 }
 
 #[test]
+fn manual_compaction_captures_existing_binding_without_granting_execution() {
+    let mut request = test_request("");
+    assert_eq!(expected_context_binding(&request), Some(0));
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(
+            RunStartIdempotencyKind::ContextCompaction,
+            "compact",
+            "a".repeat(64),
+        )
+        .unwrap(),
+    );
+    assert_eq!(expected_context_binding(&request), None);
+    request.execution_binding_generation = Some(9);
+    assert_eq!(expected_context_binding(&request), Some(9));
+    request.execution_binding_generation = None;
+    request.provider_runtime_authorized = true;
+    assert_eq!(expected_context_binding(&request), Some(0));
+}
+
+#[test]
 fn memory_index_requires_interactive_admission_and_user_consent() {
     let eligible = |request: &ChatRequestData, turn, work| {
         let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
