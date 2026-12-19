@@ -490,7 +490,7 @@ impl ToolExecutor {
                     .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
                 let lines_in_cap = content.lines().count();
                 let safe_outline_text =
-                    astra_tools::fs_ops::render_outline(&path, &content, lines_in_cap)
+                    astra_tools::fs_ops::render_outline(&path, &content, lines_in_cap, None)
                         .unwrap_or_else(|| {
                             format!("(no definitions found in {lines_in_cap}-line sample)")
                         });
@@ -555,44 +555,25 @@ impl ToolExecutor {
                 }
             }
         };
-        // Outline isolation: return only definition signatures with line numbers
+        let total_lines = raw_content.lines().count();
+        let normalized_range = normalize_read_file_line_range(
+            start_raw.map(|n| n as usize),
+            end_raw.map(|n| n as usize),
+            total_lines,
+        )?;
         if has_outline {
-            let total_lines = raw_content.lines().count();
+            let rendered = astra_tools::fs_ops::render_outline(
+                &path,
+                &raw_content,
+                total_lines,
+                normalized_range.as_ref(),
+            )
+            .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
             // An outline does not authorize a full overwrite, even when cached.
-            self.record_read_cached(&path, true, raw_content.clone());
-            return Ok(bound_read_auxiliary(
-                astra_tools::fs_ops::render_outline(&path, &raw_content, total_lines)
-                    .unwrap_or_else(|| {
-                        format!("(no definitions found in {total_lines}-line file)")
-                    }),
-                safe_chars.min(
-                    astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
-                        .saturating_sub(astra_core::runtime_limits::READ_FILE_SAFETY_RESERVE),
-                ),
-                safe_bytes,
-            ));
+            self.record_read_cached(&path, true, raw_content);
+            return Ok(bound_read_auxiliary(rendered, safe_chars, safe_bytes));
         }
 
-        let total_lines = raw_content.lines().count();
-        let normalized_range = if has_range {
-            let range = normalize_read_file_line_range(
-                start_raw.map(|n| n as usize),
-                end_raw.map(|n| n as usize),
-                total_lines,
-            );
-            // A full-file optimization must not turn a past-EOF request
-            // (including a ranged read of an empty file) into success.
-            if range.start_line > total_lines {
-                return Err(format!(
-                    "Error: start_line {} exceeds file length {}",
-                    range.start_line, total_lines
-                )
-                .into());
-            }
-            Some(range)
-        } else {
-            None
-        };
         // Auto-expand: promote ranged reads to full-file reads when the file
         // is small enough. This eliminates fragmented multi-range reads that
         // waste tool calls (e.g., 6 read_file calls for different hunks of
@@ -649,9 +630,8 @@ impl ToolExecutor {
             expanded_view = Some(expanded_content);
         }
 
-        let (start, end) = normalized_range.map_or((1, total_lines), |range| {
-            (range.start_line, range.end_line.min(total_lines))
-        });
+        let (start, end) =
+            normalized_range.map_or((1, total_lines), |range| (range.start_line, range.end_line));
         if has_range && start > end {
             return Ok(format!(
                 "(empty range: start_line {start} >= end_line {end} or file has only {total_lines} lines)"
@@ -3313,23 +3293,22 @@ mod tests {
     }
 
     #[test]
-    fn read_file_consecutive_identical_outline_replays_content() {
+    fn read_file_outline_replays_only_the_requested_declarations() {
         let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("o.rs");
-        std::fs::write(&file_path, "fn alpha() {}\nfn beta() {}\n").unwrap();
-
+        std::fs::write(dir.path().join("o.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
         let executor = test_executor_in(dir.path());
-        let args = serde_json::json!({ "path": "o.rs", "outline": true });
-        let first = executor.read_file(&args);
+        let page = |start| {
+            executor.read_file(&json!({
+                "path": "o.rs", "outline": true, "start_line": start,
+            }))
+        };
+        let second = page(2);
         assert!(
-            first.contains("Outline") || first.contains("fn "),
-            "first outline read: {first}"
+            second.contains("L2:") && second.contains("beta") && !second.contains("alpha"),
+            "{second}"
         );
-        let second = executor.read_file(&args);
-        assert!(
-            second.contains("Outline") || second.contains("fn "),
-            "second outline should replay content: {second}"
-        );
+        assert_eq!(second, page(2));
+        assert!(page(3).contains("exceeds file length"));
     }
 
     #[test]

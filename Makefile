@@ -1236,7 +1236,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(manual_compaction_captu
     test(context_pressure_reaches_provider_) | test(policy_feedback_is_observation_) | test(converged_policy_reaches_provider) | \
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
-test-agent-continuity: CONTINUITY_CLI_FILTER := test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
+test-agent-continuity: CONTINUITY_CLI_FILTER := test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
     test(task_output_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
     test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
     test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | \
@@ -1244,7 +1244,7 @@ test-agent-continuity: CONTINUITY_CLI_FILTER := test(one_shot_settlement_persist
 test-agent-continuity: export RUST_MIN_STACK ?= 16777216
 test-agent-continuity:
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \
-		-E 'test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(always_load_high_frequency_descriptions_stay_compact)'
+		-E 'test(read_file_outline_) | test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(always_load_high_frequency_descriptions_stay_compact)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core --lib $(NEXTEST_OFFLINE_FLAGS) \
 		-E 'test(turn_trace_collector::tests::) | test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_) | test(guidance_replies_) | test(runtime_feedback_detects_large_partial_) | test(concurrency_limits_)'
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \

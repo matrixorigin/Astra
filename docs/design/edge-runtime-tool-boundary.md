@@ -85,6 +85,10 @@ positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and
 deduplication use the same ordered range while the original arguments remain
 available for audit.
+With `outline=true`, the same range selects declarations by their starting
+line. Parse the complete source to retain nesting and absolute line numbers.
+An empty selection reports no matches in that range. An outline never grants
+full-read or overwrite authority.
 
 Ordinary text reads have an 8,000-character presentation budget; an explicit
 line range may use up to 24,000 characters. Source size, byte limits and
