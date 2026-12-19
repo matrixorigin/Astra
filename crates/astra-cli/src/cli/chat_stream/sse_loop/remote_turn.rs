@@ -672,6 +672,7 @@ async fn consume_remote_turn_inner(
             message_start: Some(state.messages.len()),
             transcript_start: state.run_transcript_capture.len(),
             projected_count: guidance.len(),
+            replies: std::mem::take(&mut turn.core.guidance_replies),
         });
         state.messages.extend(guidance.iter().cloned());
         state.run_transcript_capture.extend(guidance);

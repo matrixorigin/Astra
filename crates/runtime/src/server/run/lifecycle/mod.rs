@@ -15977,23 +15977,34 @@ impl AgenticRunLifecycleService {
                         let tool_ledger_receipt = state
                             .tool_ledger_receipt
                             .receipt(&bg_run_id, execution_owner_generation);
-                        let _ = event_tx
-                            .send(build_run_turn_complete_event_with_interruption(
-                                state.total_tool_calls,
-                                state.total_observation_tool_calls,
-                                &tools_used,
-                                state.step_recorder.provider_requests(),
-                                &tool_ledger_receipt,
-                                state.token_usage_coverage(),
-                                &state.final_text,
-                                state.interruption.as_ref(),
-                                &completion_facts,
-                                state
-                                    .pipeline_session
-                                    .as_ref()
-                                    .and_then(|session| session.latest_runtime_feedback()),
-                            ))
-                            .await;
+                        let mut terminal = build_run_turn_complete_event_with_interruption(
+                            state.total_tool_calls,
+                            state.total_observation_tool_calls,
+                            &tools_used,
+                            state.step_recorder.provider_requests(),
+                            &tool_ledger_receipt,
+                            state.token_usage_coverage(),
+                            &state.final_text,
+                            state.interruption.as_ref(),
+                            &completion_facts,
+                            state
+                                .pipeline_session
+                                .as_ref()
+                                .and_then(|session| session.latest_runtime_feedback()),
+                        );
+                        if state.interruption.is_none()
+                            && !state.user_intents.applied_user_intents().is_empty()
+                        {
+                            let replies = astra_turn_core::complete::guidance_replies(
+                                &state.messages,
+                                &bg_run_id,
+                                state.final_text_model_item_id.as_deref(),
+                            );
+                            if !replies.is_empty() {
+                                terminal["guidance_replies"] = json!(replies);
+                            }
+                        }
+                        let _ = event_tx.send(terminal).await;
                     }
                 }
 
@@ -19103,10 +19114,13 @@ impl RunLifecycleService for AgenticRunLifecycleService {
             if let Some(live_tx) = live_tx {
                 for event in live_events {
                     if live_tx.send(event).is_err() {
-                        tracing::warn!(
+                        // Broadcast has no listeners. Durable admission and
+                        // the execution owner's independent wake already succeeded.
+                        tracing::debug!(
                             target: "astra_runtime::lifecycle",
                             run_id = %run_id,
-                            "live event channel closed; event fanout may be incomplete"
+                            event_index,
+                            "guidance persisted without live subscribers"
                         );
                         break;
                     }
