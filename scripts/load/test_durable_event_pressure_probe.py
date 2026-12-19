@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("durable_event_pressure_probe.py")
@@ -58,6 +62,7 @@ class DurableEventPressureProbeTests(unittest.TestCase):
         args = argparse.Namespace(
             profile="smoke",
             database="astra_runtime_test_durable_event_pressure",
+            runs=None,
         )
         self.assertTrue(
             probe.build_summary(
@@ -78,6 +83,33 @@ class DurableEventPressureProbeTests(unittest.TestCase):
             )["ok"]
         )
 
+    def test_cli_verifies_reported_runs_against_requested_workload(self) -> None:
+        cases = [
+            ([], {"runs": 3}, 0),
+            ([], {"runs": 1}, 1),
+            (["--runs", "7"], {"runs": 7}, 0),
+            (["--runs", "7"], {"runs": 3}, 1),
+            (["--runs", "1"], {"runs": True}, 1),
+            (["--runs", "3"], {"runs": 3.0}, 1),
+            ([], {}, 1),
+        ]
+        for options, result, expected_status in cases:
+            with self.subTest(options=options, result=result):
+                with tempfile.TemporaryDirectory() as directory:
+                    completed = subprocess.CompletedProcess(
+                        args=["cargo"], returncode=0,
+                        stdout="DURABLE_EVENT_PRESSURE_RESULT " + json.dumps(result) + "\n",
+                        stderr="",
+                    )
+                    with patch.object(probe.subprocess, "run", return_value=completed) as run:
+                        status = probe.main(["--output-dir", directory, *options])
+                    summary = json.loads((Path(directory) / "summary.json").read_text())
+                    requested = int(options[1]) if options else 3
+                    self.assertEqual(run.call_args.kwargs["env"]["ASTRA_DURABLE_EVENT_PRESSURE_RUNS"], str(requested))
+                    self.assertEqual(status, expected_status)
+                    self.assertEqual(summary["ok"], expected_status == 0)
+                    self.assertEqual(summary["expected_runs"], requested)
+                    self.assertEqual(summary["command"]["results"], [result])
 
 if __name__ == "__main__":
     unittest.main()
