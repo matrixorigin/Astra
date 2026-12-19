@@ -25,21 +25,36 @@ pub(crate) struct RemoteGuidanceProjection {
     pub(crate) message_start: Option<usize>,
     pub(crate) transcript_start: usize,
     pub(crate) projected_count: usize,
+    pub(crate) replies: Vec<astra_turn_core::complete::GuidanceReply>,
 }
 
 pub(crate) fn remote_guidance_messages(
     run_id: &str,
     intents: &[AppliedStreamUserIntent],
 ) -> Vec<serde_json::Value> {
-    ordered_applied_user_intents(intents)
-        .into_iter()
-        .map(|intent| {
-            let mut message = serde_json::json!({"role": "user", "content": intent.content});
-            astra_turn_types::mark_run_user_input(&mut message, run_id, false);
+    guidance_with_replies(run_id, intents, &[])
+}
+
+fn guidance_with_replies(
+    run_id: &str,
+    intents: &[AppliedStreamUserIntent],
+    replies: &[astra_turn_core::complete::GuidanceReply],
+) -> Vec<serde_json::Value> {
+    let mut messages = Vec::new();
+    for intent in ordered_applied_user_intents(intents) {
+        let mut message = serde_json::json!({"role": "user", "content": intent.content});
+        astra_turn_types::mark_run_user_input(&mut message, run_id, false);
+        astra_turn_types::mark_turn_message(&mut message, &intent.intent_id);
+        messages.push(message);
+        for reply in replies.iter().filter(|r| r.intent_id == intent.intent_id) {
+            let mut message = serde_json::json!({
+                "role":"assistant", "content":reply.text, "model_item_id":reply.model_item_id,
+            });
             astra_turn_types::mark_turn_message(&mut message, &intent.intent_id);
-            message
-        })
-        .collect()
+            messages.push(message);
+        }
+    }
+    messages
 }
 
 impl RemoteGuidanceProjection {
@@ -69,7 +84,7 @@ impl RemoteGuidanceProjection {
         {
             return false;
         }
-        let replacement = remote_guidance_messages(&self.run_id, intents);
+        let replacement = guidance_with_replies(&self.run_id, intents, &self.replies);
         messages.splice(
             start..start + self.projected_count,
             replacement.iter().cloned(),
@@ -91,7 +106,7 @@ impl RemoteGuidanceProjection {
         }
         transcript.splice(
             self.transcript_start..self.transcript_start + self.projected_count,
-            remote_guidance_messages(&self.run_id, intents),
+            guidance_with_replies(&self.run_id, intents, &self.replies),
         );
         true
     }
@@ -1030,6 +1045,13 @@ mod user_input_tests {
             message_start: Some(2),
             transcript_start: 2,
             projected_count: 1,
+            replies: ["first", "returned"]
+                .map(|id| astra_turn_core::complete::GuidanceReply {
+                    intent_id: id.into(),
+                    model_item_id: format!("reply-{id}"),
+                    text: "intermediate".into(),
+                })
+                .into(),
         };
         let intents = vec![
             live[0].clone(),
@@ -1040,9 +1062,12 @@ mod user_input_tests {
         assert!(projection.reconcile(&mut messages, &mut transcript, &intents));
         assert_eq!(messages, transcript);
         assert_eq!(messages[0], older_group);
-        assert_eq!(messages.len(), 5);
+        assert_eq!(messages.len(), 6);
         assert_eq!(messages[2]["content"], "same text");
-        assert_eq!(messages[3]["content"], "same text");
+        assert_eq!(messages[3]["role"], "assistant");
+        assert_eq!(messages[3]["model_item_id"], "reply-first");
+        assert_eq!(messages[3]["content"], "intermediate");
+        assert_eq!(messages[4]["content"], "same text");
         assert_eq!(
             astra_turn_types::turn_message_provenance(&messages[2])
                 .unwrap()
@@ -1050,7 +1075,7 @@ mod user_input_tests {
                 .turn_chain_id,
             "first"
         );
-        assert_eq!(messages[4]["content"], "answer");
+        assert_eq!(messages[5]["content"], "answer");
 
         let before = messages.clone();
         let wrong_root = super::RemoteGuidanceProjection {
