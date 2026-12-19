@@ -24,8 +24,9 @@ import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const refreshGeneration = useRef(0);
   const [detail, setDetail] = useState(initial);
-  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const [instructionsAtOpen, setInstructionsAtOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
     useState<WorkspaceSelection | null>(null);
@@ -53,7 +54,11 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   }, []);
 
   const refresh = useCallback(async () => {
-    setDetail(await getProject(detail.project.id));
+    const generation = ++refreshGeneration.current;
+    const next = await getProject(detail.project.id);
+    if (generation === refreshGeneration.current) {
+      setDetail(next);
+    }
   }, [detail.project.id]);
 
   useEffect(() => {
@@ -157,7 +162,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
               <IconButton
                 icon={detail.project.instructions ? Edit3 : Plus}
                 label={detail.project.instructions ? 'Edit instructions' : 'Add instructions'}
-                onClick={() => setInstructionsOpen(true)}
+                onClick={() => setInstructionsAtOpen(detail.project.instructions ?? '')}
               />
             }
           >
@@ -196,11 +201,15 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
       </aside>
 
       <InstructionsModal
-        open={instructionsOpen}
-        initialValue={detail.project.instructions ?? ''}
-        onOpenChange={setInstructionsOpen}
+        open={instructionsAtOpen !== null}
+        initialValue={instructionsAtOpen ?? ''}
+        onOpenChange={(open) => {
+          if (!open) setInstructionsAtOpen(null);
+        }}
         onSave={async (instructions) => {
           const next = await updateProject(detail.project.id, { instructions });
+          // Reads started before this write completed may contain stale instructions.
+          refreshGeneration.current++;
           setDetail(next);
         }}
       />
