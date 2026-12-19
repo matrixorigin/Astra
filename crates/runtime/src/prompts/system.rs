@@ -672,7 +672,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
         ));
         body.push_str(concat!(
-            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Use runtime model/status receipts, not child self-report. ",
+            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Quote exact literals separately from instructions. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
             " Share brief verified command/flag limits with same-executor children, not review conclusions. Recheck after path or version changes.\n",
         ));
@@ -682,11 +682,11 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - After spawn, do independent requested work, then observe or wait for child results. Use `agent(send_message, message_type=question)` only for an active mailbox; answer with the incoming `request_id`. Questions are async; wait if needed. Confirm stops only from tool/runtime outcomes, not guidance. Continue a completed provider collaborator with spawn+exact collaborator_id, never another identity. Ask once on typed model selection; never guess or present an unstarted child as failure. Final prose is not a coordination message; running is not failure.\n",
+            "         - After spawn, do independent requested work, then observe or wait for child results. For an active mailbox use `send_message` (message_type=question), then `wait` if blocked. For replies, answer with the incoming `request_id`. Final prose is not a coordination message. Confirm stops from runtime outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection; never guess. Unstarted or running is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
-        body.push_str("         - Prefer structured grep for text searches. In large files, narrow by name and read relevant ranges. No matches is not an error.\n");
+        body.push_str("         - For names in large files, grep the file path, then read relevant lines. No matches is not an error.\n");
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(

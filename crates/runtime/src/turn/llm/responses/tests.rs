@@ -3532,6 +3532,7 @@ fn provider_cache_prefix_survives_tool_failure_and_user_correction_on_both_wires
             json!({"role":"tool","tool_call_id":"call-1","content":"file unavailable"}),
         ]);
         let after_tool = prepare(&messages);
+        let tool_prefix_len = messages.len();
         messages.extend([
             json!({"role":"assistant","content":"The file is unavailable."}),
             json!({"role":"user","content":"Use the second file instead"}),
@@ -3545,6 +3546,34 @@ fn provider_cache_prefix_survives_tool_failure_and_user_correction_on_both_wires
                 extended.len() > prefix.len() && extended.starts_with(&prefix[..prefix.len() - 1]),
                 "the provider-visible {key} prefix changed"
             );
+        }
+        if !responses {
+            use crate::turn::wire_assembly::{
+                insert_runtime_system_context, runtime_system_context_message,
+            };
+            // A tool round ends with optional context. At the next human
+            // turn that context moves past the answer and before the user.
+            // The whole call/result pair must still be a byte-stable prefix.
+            let with_suffix = |history: &[Value], hint: &str| {
+                let mut request = history.to_vec();
+                insert_runtime_system_context(
+                    &mut request,
+                    vec![runtime_system_context_message(hint, false).unwrap()],
+                    VolatilePlacement::TailSuffix,
+                );
+                prepare(&request)
+            };
+            let first = with_suffix(&messages[..tool_prefix_len], "first snapshot");
+            let next = with_suffix(&messages, "updated snapshot");
+            let prefix = |body: &Value| {
+                let ms = body[key].as_array().unwrap();
+                assert_eq!(ms[tool_prefix_len - 1]["role"], "tool");
+                serde_json::to_vec(&ms[..tool_prefix_len]).unwrap()
+            };
+            assert_eq!(prefix(&first), prefix(&next));
+            assert!(first[key].to_string().contains("first snapshot"));
+            assert!(next[key].to_string().contains("updated snapshot"));
+            assert!(!next[key].to_string().contains("first snapshot"));
         }
         assert!(corrected[key].to_string().contains("file unavailable"));
         assert!(

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::{SANDBOX_DENIED_PREFIX, ToolExecutor, code_intel, tool_output_limit, truncate_output};
 use astra_runtime::tool_sandbox::validate_path;
 use astra_tools::fs_ops::{
-    PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
+    LARGE_FILE_GUIDANCE, PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
     normalize_read_file_line_range, read_to_string_lossy, unified_diff_raw,
     validate_read_file_args,
 };
@@ -502,7 +502,7 @@ impl ToolExecutor {
                 return Ok(bound_read_auxiliary(
                     format!(
                         "File is large ({size} bytes, {coverage}). \
-                     Use start_line/end_line for source, or outline=true with a line range for signatures.\n\n{safe_outline_text}"
+                     {LARGE_FILE_GUIDANCE}\n\n{safe_outline_text}"
                     ),
                     safe_chars,
                     safe_bytes,

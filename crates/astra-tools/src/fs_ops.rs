@@ -626,6 +626,8 @@ fn should_skip_path_identity_dir(path: &Path) -> bool {
     )
 }
 
+pub const LARGE_FILE_GUIDANCE: &str = "For specific names, search this file. Read ranges with start_line/end_line. Use outline=true for signatures.";
+
 pub fn read_file(workspace_root: &Path, args: &Value) -> ToolResult {
     inline_lookup(read_file_with_discovery(
         workspace_root,
@@ -858,9 +860,8 @@ async fn read_file_inner(
             preview.push_str(&outline_str);
         }
 
-        let tip = "\n**Tip**: Use `start_line`/`end_line` to read specific sections, or `outline=true` for definitions only.";
         return ToolResult::text(bound_read_auxiliary(
-            format!("{tip}\n{preview}"),
+            format!("{LARGE_FILE_GUIDANCE}\n{preview}"),
             astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
             per_tool_output_limit("read_file"),
         ));

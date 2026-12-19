@@ -460,7 +460,10 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             ][..],
             astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION,
         ),
-        "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
+        "read_file" => (
+            &["path", "start_line", "end_line", "outline"][..],
+            "Read inclusive lines or declaration signatures (outline=true).",
+        ),
         "list_dir" => (&["path", "depth"][..], "List."),
         "grep" => (
             &[
@@ -472,7 +475,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "max_matches",
                 "output_mode",
             ][..],
-            "Search.",
+            "Search one file or directory by regex.",
         ),
         "glob" => (
             &["pattern", "path", "sort_by", "offset", "head_limit"][..],
