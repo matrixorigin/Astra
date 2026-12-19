@@ -273,7 +273,7 @@ fn history_window(
             ));
         };
         let before =
-            astra_turn_core::tool_result_storage::artifact_find_lookbehind(needle, max_bytes);
+            astra_turn_core::tool_result_storage::literal_search_lookbehind(needle, max_bytes);
         offset += remaining.ceil_char_boundary(hit.saturating_sub(before));
     }
     // A summary links backwards, whereas byte pagination moves forwards.

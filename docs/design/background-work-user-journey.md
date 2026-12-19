@@ -103,6 +103,10 @@ succeed even when the task fails. For a normal command exit, successful reads
 return the requested bytes and exit facts without replaying the notification
 preview in each window. A failed read can still report the owner's failure
 summary. A truncated preview is distinct from an incomplete capture.
+Literal searches preserve leading and trailing spaces in a nonblank,
+single-line pattern. They search the redacted output, reserve space for
+the match before optional context and count matching lines across both
+streams even when the returned page is truncated.
 Shell output windows and literal searches omit the task title, which can
 contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a

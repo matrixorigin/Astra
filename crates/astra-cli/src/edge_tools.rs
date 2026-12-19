@@ -1258,12 +1258,17 @@ fn format_background_task_output_search(
         snapshot.status.is_terminal(),
     );
     let evidence_contract = "\nRetained output may expire.";
-    if snapshot.output.trim().is_empty() {
-        return format!("{header}\nNo matching output lines for this literal.{evidence_contract}");
+    if snapshot.output.is_empty() {
+        let detail = if snapshot.matching_lines == 0 {
+            "No matching output lines for this literal."
+        } else {
+            "The match did not fit. Increase max_bytes to read it."
+        };
+        return format!("{header}\n{detail}{evidence_contract}");
     }
     format!(
         "{header}\nMatched output:\n{}{evidence_contract}",
-        snapshot.output.trim_end()
+        snapshot.output.trim_end_matches('\n')
     )
 }
 
@@ -3583,8 +3588,7 @@ impl ToolExecutor {
         let pattern = match args.get("pattern") {
             None => None,
             Some(Value::String(pattern)) => {
-                let pattern = pattern.trim();
-                if pattern.is_empty() {
+                if pattern.trim().is_empty() {
                     return format_background_task_argument_error("pattern must not be empty");
                 }
                 if pattern.chars().count() > 512 {
@@ -3595,7 +3599,7 @@ impl ToolExecutor {
                 if pattern.contains(['\r', '\n']) {
                     return format_background_task_argument_error("pattern must be a single line");
                 }
-                Some(pattern.to_string())
+                Some(pattern.as_str())
             }
             Some(_) => {
                 return format_background_task_argument_error("pattern must be a string");
@@ -3705,7 +3709,7 @@ impl ToolExecutor {
             );
         }
 
-        if let Some(pattern) = pattern.as_deref() {
+        if let Some(pattern) = pattern {
             return match request_background_task_output_search(
                 bg_commands,
                 &task_id,
@@ -9509,15 +9513,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn task_output_pattern_rejects_multiline_literal() {
         let executor = test_executor();
-        let output = executor
-            .task_output(&serde_json::json!({
-                "task_id": "bg-shell-1",
-                "pattern": "failure\npanic"
-            }))
-            .await;
-        let result = parse_control_result(&output);
-        assert_eq!(result["status"], "invalid_argument", "{output}");
-        assert_eq!(result["error"], "pattern must be a single line", "{output}");
+        for pattern in ["failure\npanic", "failure\n", "\rpanic"] {
+            let output = executor
+                .task_output(&serde_json::json!({
+                    "task_id": "bg-shell-1",
+                    "pattern": pattern,
+                }))
+                .await;
+            let result = parse_control_result(&output);
+            assert_eq!(result["status"], "invalid_argument", "{output}");
+            assert_eq!(result["error"], "pattern must be a single line", "{output}");
+        }
     }
 
     #[tokio::test]

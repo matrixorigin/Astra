@@ -969,7 +969,7 @@ fn decode_result_window(
 
 /// Reserve a small part of a search page for the subject preceding a hit.
 /// The literal itself takes priority, even in very short pages.
-pub fn artifact_find_lookbehind(needle: &str, max_bytes: usize) -> usize {
+pub fn literal_search_lookbehind(needle: &str, max_bytes: usize) -> usize {
     (max_bytes / 4)
         .min(256)
         .min(max_bytes.saturating_sub(needle.len()))
@@ -1017,7 +1017,7 @@ fn read_verified_persisted_result_window(
     // Search during the integrity pass. Carry enough for a split match and
     // its subject, never returning a hit or miss before verification.
     let finder = find.map(memchr::memmem::Finder::new);
-    let lookbehind = find.map_or(0, |needle| artifact_find_lookbehind(needle, max_bytes));
+    let lookbehind = find.map_or(0, |needle| literal_search_lookbehind(needle, max_bytes));
     // Keep a three-byte lookbehind for arbitrary UTF-8 offsets. The bytes
     // returned below come from the hash pass, never from a second file read.
     let mut start = find.is_none().then_some(offset.saturating_sub(3));

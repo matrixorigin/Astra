@@ -204,6 +204,46 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
 }
 
 #[tokio::test]
+async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipts() {
+    let (_root, executor) = fixture();
+    let id = launch(
+        &executor,
+        "printf 'one tag only\\ntwotag only\\nthree tags\\n'",
+        false,
+        10.0,
+    )
+    .await;
+    terminal(&executor, &id).await;
+    let result = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"pattern":" tag ","context_lines":0}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let observation = &result.tool_result_fields.as_ref().unwrap()["background_task_observation"];
+    assert_eq!(observation["pattern"], " tag ");
+    assert_eq!(observation["matching_lines"], 1);
+    assert!(
+        result.output.lines().any(|line| line == "1: one tag only"),
+        "{}",
+        result.output
+    );
+    assert!(!result.output.contains("twotag") && !result.output.contains("three tags"));
+    let tiny = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"pattern":" tag ","max_bytes":1}),
+    )
+    .await;
+    assert!(
+        tiny.output.contains("1 matching line") && tiny.output.contains("max_bytes"),
+        "{tiny:?}"
+    );
+    assert!(!tiny.output.contains("No matching"));
+}
+
+#[tokio::test]
 async fn delivered_terminal_task_output_omits_shell_title_and_clears_failure_attention() {
     let (_root, executor) = fixture();
     let id = launch(
