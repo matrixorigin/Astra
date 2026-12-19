@@ -1010,11 +1010,11 @@ pub fn bounded_numbered_source(
         let overhead = prefix.len() + usize::from(idx > 0);
         let next_chars = chars + overhead + line.chars().count();
         if next_chars > safe_chars || output.len() + overhead + line.len() > safe_bytes {
-            // Only trim complete lines if the actual continuation needs space.
+            // Keep optional search guidance out of the space reserved for source lines.
             for complete_lines in (1..=idx).rev() {
                 let last = start_line + complete_lines - 1;
                 let suffix = format!(
-                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. If allowed, use grep with context_lines on this file for targeted reads. Continue with start_line={} for sequential reading.]",
+                    "\n[truncated — delivered through line {last}. Requested through {end_line} of {total_lines}. Continue with start_line={}.]",
                     last + 1
                 );
                 if output.len() + suffix.len() <= safe_bytes
@@ -4046,11 +4046,14 @@ mod tests {
 
     #[test]
     fn first_line_must_leave_room_for_the_next_line_hint() {
-        let source = format!("{}\n{}", "a".repeat(7300), "b".repeat(512));
-        let page = bounded_numbered_source(&source, 1, 2, 2, 8000, 32000);
-        assert_eq!(page.complete_lines, 1);
-        assert!(page.output.contains("start_line=2"));
-        assert!(!page.output.contains("middle omitted"));
+        for (first, max_bytes) in [("a".repeat(7300), 32000), ("界".repeat(2434), 8000)] {
+            let source = format!("{first}\n{}", "b".repeat(512));
+            let page = bounded_numbered_source(&source, 1, 2, 2, 8000, max_bytes);
+            assert_eq!(page.complete_lines, 1);
+            assert!(page.output.starts_with(&format!("1\t{first}\n")));
+            assert!(page.output.contains("start_line=2"));
+            assert!(!page.output.contains("middle omitted"));
+        }
         for size in [7486, 27000] {
             let source = format!("HEAD{}TAIL\nnext", "x".repeat(size - 8));
             let page = bounded_numbered_source(&source, 1, 2, 2, 8000, 32000);
