@@ -847,7 +847,13 @@ async fn read_file_inner(
         // Since outline uses tree-sitter, we need to read the full file anyway
         // But only do this for reasonably sized code files (< 1MB)
         if file_size < 1_000_000
-            && let Some(outline_str) = render_outline(&path, &raw_content, total_lines, None)
+            && let Some(outline_str) = render_outline(
+                &path,
+                &raw_content,
+                total_lines,
+                None,
+                code_intel::OutlineDetail::Names,
+            )
         {
             preview.push_str(&outline_str);
         }
@@ -870,8 +876,14 @@ async fn read_file_inner(
         astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
     };
     if outline {
-        let rendered = render_outline(&path, &raw_content, total_lines, range.as_ref())
-            .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
+        let rendered = render_outline(
+            &path,
+            &raw_content,
+            total_lines,
+            range.as_ref(),
+            code_intel::OutlineDetail::Signatures,
+        )
+        .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
         return ToolResult::text(bound_read_auxiliary(
             rendered,
             max_chars,
@@ -1071,17 +1083,18 @@ pub fn bounded_numbered_source(
     }
 }
 
-/// Render AST signatures for display. Unsupported languages and files without
+/// Render AST symbols for display. Unsupported languages and files without
 /// symbols have no outline; this does not authorize edits or imply full delivery.
 pub fn render_outline(
     path: &Path,
     content: &str,
     total_lines: usize,
     range: Option<&ReadLineRange>,
+    detail: code_intel::OutlineDetail,
 ) -> Option<String> {
     let language = code_intel::detect_language(path)?;
     let lines = range.map_or(1..=total_lines, |r| r.start_line..=r.end_line);
-    let outline = code_intel::generate_outline(content, language, lines);
+    let outline = code_intel::generate_outline(content, language, lines, detail);
     if outline.is_empty() {
         return range.map(|r| {
             format!(

@@ -470,12 +470,8 @@ impl ToolExecutor {
             .get("outline")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // Pre-read size gate: large files without a line range auto-degrade
-        // to outline mode + guidance. Old behavior was a hard refusal ("Error:
-        // file is too large") which gave the LLM no useful content — it then
-        // had to guess start_line/end_line blind. New behavior: read the file
-        // anyway (for outline only), return the outline + explicit instructions
-        // on how to drill into specific ranges.
+        // A bounded symbol index lets a reader choose ranges without loading
+        // the whole source. Only an explicit outline requests full signatures.
         if !has_range
             && !has_outline
             && let Ok(meta) = fs::metadata(&path)
@@ -489,11 +485,14 @@ impl ToolExecutor {
                 let content = read_capped_to_string_lossy(&path, cap)
                     .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
                 let lines_in_cap = content.lines().count();
-                let safe_outline_text =
-                    astra_tools::fs_ops::render_outline(&path, &content, lines_in_cap, None)
-                        .unwrap_or_else(|| {
-                            format!("(no definitions found in {lines_in_cap}-line sample)")
-                        });
+                let safe_outline_text = astra_tools::fs_ops::render_outline(
+                    &path,
+                    &content,
+                    lines_in_cap,
+                    None,
+                    code_intel::OutlineDetail::Names,
+                )
+                .unwrap_or_else(|| format!("(no definitions found in {lines_in_cap}-line sample)"));
                 let coverage = if cap < size {
                     format!("partial content: sampled first {cap} bytes")
                 } else {
@@ -503,8 +502,7 @@ impl ToolExecutor {
                 return Ok(bound_read_auxiliary(
                     format!(
                         "File is large ({size} bytes, {coverage}). \
-                     Use start_line/end_line to read specific sections.\n\n\
-                     Outline of the captured content below.\n\n{safe_outline_text}"
+                     Use start_line/end_line for source, or outline=true with a line range for signatures.\n\n{safe_outline_text}"
                     ),
                     safe_chars,
                     safe_bytes,
@@ -563,6 +561,7 @@ impl ToolExecutor {
                 &raw_content,
                 total_lines,
                 normalized_range.as_ref(),
+                code_intel::OutlineDetail::Signatures,
             )
             .unwrap_or_else(|| format!("(no definitions found in {total_lines}-line file)"));
             // An outline does not authorize a full overwrite, even when cached.
@@ -2488,6 +2487,31 @@ mod tests {
     }
 
     // ── Bug fix: pre-read size gate allows ranged reads ──────────────────────
+
+    #[test]
+    fn large_preview_keeps_distant_symbols_without_spending_the_budget_on_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        let args = (0..50)
+            .map(|i| format!("parameter_{i}: u64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = (1..=150)
+            .map(|i| format!("pub fn entry_{i}({args}) {{}}\n"))
+            .collect::<String>();
+        assert!(source.len() > executor.scaled_output_limit());
+        std::fs::write(dir.path().join("api.rs"), source).unwrap();
+        let preview = executor.read_file(&serde_json::json!({"path":"api.rs"}));
+        assert!(preview.contains("L150: fn entry_150"), "{preview}");
+        assert!(!preview.contains("parameter_"));
+        let signature = executor.read_file(&serde_json::json!({
+            "path":"api.rs","outline":true,"start_line":150,"end_line":150
+        }));
+        assert!(
+            signature.contains("L150: pub fn entry_150(parameter_0: u64"),
+            "{signature}"
+        );
+    }
 
     #[test]
     fn read_file_size_gate_allows_ranged_read_of_large_file() {

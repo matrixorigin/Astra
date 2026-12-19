@@ -3319,6 +3319,7 @@ fn search_projections(
         // Borrow only from the owner's redacted projection. A secret may span lines.
         let mut prior = VecDeque::with_capacity(context_lines);
         let mut following = 0;
+        let stream_start = output.len();
         for (index, line) in projection.text().lines().enumerate() {
             check()?;
             let hit = line.find(pattern);
@@ -3345,9 +3346,13 @@ fn search_projections(
 
             let prefix_len = number.ilog10() as usize + 1 + ": ".len();
             let mut budget = max_bytes.saturating_sub(output.len() + prefix_len);
-            if following == 0 {
+            if following == 0 && (context_lines > 0 || output.len() == stream_start) {
                 let separator = if output.is_empty() { "" } else { "\n" };
-                let header = format!("{separator}[{label} context near line {number}]\n");
+                let header = if context_lines == 0 {
+                    format!("{separator}[{label} matches only]\n")
+                } else {
+                    format!("{separator}[{label} context near line {number}]\n")
+                };
                 if header.len() + pattern.len() > budget {
                     full = true;
                     continue;
@@ -3356,6 +3361,12 @@ fn search_projections(
                 budget -= header.len();
             }
 
+            // A match can share the header of an earlier match. Do not
+            // spend the remaining bytes on a line number without its literal.
+            if budget < pattern.len() {
+                full = true;
+                continue;
+            }
             // Only admit whole preceding lines that leave room for this hit.
             let prior_limit = max_bytes.saturating_sub(prefix_len + line.len() + 1);
             for (number, previous) in prior.drain(..) {
@@ -5626,6 +5637,15 @@ mod tests {
         assert!(output.contains("1: before one"), "{output}");
         assert!(output.contains("5: failing_test_name again"), "{output}");
         assert!(output.contains("[stderr context near line 1]"), "{output}");
+
+        let (matches, count, truncated) =
+            search_combined_output(&stdout, &stderr, "failing_test_name", 0, 4096, true).unwrap();
+        assert_eq!(count, 3);
+        assert!(!truncated);
+        assert_eq!(
+            matches,
+            "[stdout matches only]\n2: failing_test_name\n5: failing_test_name again\n\n[stderr matches only]\n1: panic detail for failing_test_name\n"
+        );
     }
 
     #[test]

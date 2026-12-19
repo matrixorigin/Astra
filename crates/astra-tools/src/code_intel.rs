@@ -158,31 +158,40 @@ pub fn extract_symbols(source: &str, lang: Language) -> Vec<Symbol> {
     symbols
 }
 
-/// Generate a module outline (signatures only, no bodies).
+/// Large-file previews prioritize navigation; an explicit outline requests signatures.
+#[derive(Clone, Copy)]
+pub enum OutlineDetail {
+    Names,
+    Signatures,
+}
+
 pub fn generate_outline(
     source: &str,
     lang: Language,
     source_lines: std::ops::RangeInclusive<usize>,
+    detail: OutlineDetail,
 ) -> String {
-    let symbols = extract_symbols(source, lang);
-    let mut lines = Vec::new();
+    use std::fmt::Write;
 
-    // Parse in full so nested declarations retain their scope and source coordinates.
-    for sym in symbols
+    let mut output = String::new();
+    // Parse once in original coordinates, including scopes outside the window.
+    for sym in extract_symbols(source, lang)
         .into_iter()
         .filter(|sym| source_lines.contains(&sym.start_line))
     {
+        if !output.is_empty() {
+            output.push('\n');
+        }
         let indent = if sym.parent.is_some() { "  " } else { "" };
-        lines.push(format!(
-            "{}L{}: {} {}",
-            indent,
-            sym.start_line,
-            sym.kind.as_str(),
-            sym.signature
-        ));
+        let _ = write!(output, "{indent}L{}: ", sym.start_line);
+        match detail {
+            OutlineDetail::Names => {
+                let _ = write!(output, "{} {}", sym.kind.as_str(), sym.name);
+            }
+            OutlineDetail::Signatures => output.push_str(&sym.signature),
+        }
     }
-
-    lines.join("\n")
+    output
 }
 
 /// Find symbols matching a name pattern.
@@ -2386,7 +2395,12 @@ pub struct Config {
     name: String,
 }
 "#;
-        let outline = generate_outline(source, Language::Rust, 1..=source.lines().count());
+        let outline = generate_outline(
+            source,
+            Language::Rust,
+            1..=source.lines().count(),
+            OutlineDetail::Signatures,
+        );
         assert!(outline.contains("fn parse_config"));
         assert!(outline.contains("struct Config"));
     }
@@ -2394,7 +2408,12 @@ pub struct Config {
     #[test]
     fn outline_uses_each_declaration_span_on_shared_lines() {
         let source = "// λ\r\nexport function first() {} export function second() {}";
-        let outline = generate_outline(source, Language::TypeScript, 2..=2);
+        let outline = generate_outline(
+            source,
+            Language::TypeScript,
+            2..=2,
+            OutlineDetail::Signatures,
+        );
         assert!(outline.contains("export function first()"), "{outline}");
         assert!(outline.contains("export function second()"), "{outline}");
     }

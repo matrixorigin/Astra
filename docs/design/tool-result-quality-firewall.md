@@ -56,6 +56,16 @@ a claim or describe the gap.
 Ordinary escaped JSON keys and complete redaction markers preserve surrounding
 source. Ambiguous sensitive fragments still withhold the unsafe suffix.
 
+Large source previews use declaration names and source positions. An explicit
+`outline=true` request returns signatures in the requested source range.
+Neither form of outline proves that a file was fully read. A prefix sample
+does not establish the number of lines or symbols in the unread suffix.
+
+Literal shell searches include neighboring lines by default. With
+`context_lines=0` each stream labels its matches once and omits surrounding
+lines. Match counts cover the retained capture even when the result budget
+cannot fit every matching line.
+
 For long `task_output` receipts, the task ID, terminal status, wait result
 and execution facts take precedence over log text in the first model view.
 The full sanitized receipt remains recoverable through its artifact.
