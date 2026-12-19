@@ -287,6 +287,8 @@ function SessionInfoModal({ open, chatId, onOpenChange }: { open: boolean; chatI
       return;
     }
     let cancelled = false;
+    // In-flight reads must not overwrite a confirmed ID or show an old error.
+    let runtimeReady = false;
     let attempts = 0;
     setDetail(null);
     setError(null);
@@ -294,15 +296,17 @@ function SessionInfoModal({ open, chatId, onOpenChange }: { open: boolean; chatI
       attempts += 1;
       getChat(chatId)
         .then((next) => {
-          if (!cancelled) {
+          if (!cancelled && !runtimeReady) {
+            runtimeReady = Boolean(next.session?.backendSessionId);
             setDetail(next);
-            if (next.session?.backendSessionId || attempts >= 10) {
+            if (runtimeReady) setError(null);
+            if (runtimeReady || attempts >= 10) {
               window.clearInterval(interval);
             }
           }
         })
         .catch((reason) => {
-          if (!cancelled) {
+          if (!cancelled && !runtimeReady) {
             setError(reason instanceof Error ? reason.message : 'Failed to load session info.');
             window.clearInterval(interval);
           }
