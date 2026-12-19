@@ -28,12 +28,9 @@ struct ProviderCase {
     cache_capability: Option<CacheCapability>,
 }
 
-/// The provider/cache-capability shapes we need to keep honest.
-///
-/// Keep this list in sync with `cache_placement::VolatilePlacement` — any
-/// newly added provider classification should get a row here before
-/// shipping, or the matrix is lying.
-const PROVIDER_MATRIX: &[ProviderCase] = &[
+// Group fixtures by cache protocol. Every family runs the same tool journey
+// and participates in the shared placement and delivery checks.
+const MARKER_ISOLATED: &[ProviderCase] = &[
     ProviderCase {
         label: "anthropic-claude",
         provider: "anthropic",
@@ -60,6 +57,9 @@ const PROVIDER_MATRIX: &[ProviderCase] = &[
         is_marker_isolated: true,
         cache_capability: None,
     },
+];
+
+const AUTO_PREFIX: &[ProviderCase] = &[
     ProviderCase {
         label: "openai-gpt",
         provider: "openai",
@@ -98,6 +98,9 @@ const PROVIDER_MATRIX: &[ProviderCase] = &[
             reuse_scope: Some(CacheReuseScope::ConversationTurns),
         }),
     },
+];
+
+const STRICT_HISTORY: &[ProviderCase] = &[
     ProviderCase {
         label: "minimax",
         provider: "openai",
@@ -123,6 +126,14 @@ const PROVIDER_MATRIX: &[ProviderCase] = &[
         }),
     },
 ];
+
+fn provider_matrix() -> impl Iterator<Item = ProviderCase> {
+    MARKER_ISOLATED
+        .iter()
+        .chain(AUTO_PREFIX)
+        .chain(STRICT_HISTORY)
+        .copied()
+}
 
 fn response(case: ProviderCase, text: &str, call: Option<(&str, &str)>) -> ProviderResponse {
     let calls = call.map(|(id, path)| json!([{"id":id,"type":"function","function":{"name":"read_file","arguments":json!({"path":path}).to_string()}}]));
@@ -329,8 +340,26 @@ fn assert_native_protocol(case: ProviderCase, wire: &Value) {
 
 #[tokio::test]
 #[serial_test::serial(prompt_cache_env)]
-async fn matrix_actual_tool_and_user_journeys_preserve_native_prefix_and_pairing() {
-    for case in PROVIDER_MATRIX.iter().copied() {
+async fn matrix_marker_isolated_tool_and_user_journeys() {
+    assert_native_journeys(MARKER_ISOLATED).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(prompt_cache_env)]
+async fn matrix_auto_prefix_tool_and_user_journeys() {
+    assert_native_journeys(AUTO_PREFIX).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(prompt_cache_env)]
+async fn matrix_strict_history_tool_and_user_journeys() {
+    assert_native_journeys(STRICT_HISTORY).await;
+}
+
+// Each row exercises five real HTTP exchanges. Keep each protocol family
+// independently runnable under the normal per-test deadline.
+async fn assert_native_journeys(cases: &[ProviderCase]) {
+    for &case in cases {
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             case.label,
             move |request| {
@@ -492,7 +521,7 @@ async fn matrix_actual_tool_and_user_journeys_preserve_native_prefix_and_pairing
 #[serial_test::serial(prompt_cache_env)]
 async fn matrix_runtime_injections_keep_canonical_history_and_delivery_policy() {
     use astra_runtime::turn::agentic_loop::host::VolatileKind;
-    for case in PROVIDER_MATRIX.iter().copied() {
+    for case in provider_matrix() {
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             case.label,
             move |request| {
@@ -609,8 +638,7 @@ async fn completed_read_state() -> (
     astra_runtime::turn::agentic_loop::host::AgenticLoopState,
     ProviderGateway,
 ) {
-    let case = *PROVIDER_MATRIX
-        .iter()
+    let case = provider_matrix()
         .find(|case| case.label == "openai-gpt")
         .unwrap();
     let gateway = ProviderGateway::start(vec![ProviderScript::new(
@@ -662,8 +690,7 @@ async fn completed_read_state() -> (
 #[serial_test::serial(prompt_cache_env)]
 async fn deepseek_required_settlement_keeps_stable_system_prefix() {
     use astra_runtime::turn::agentic_loop::host::VolatileKind;
-    let case = *PROVIDER_MATRIX
-        .iter()
+    let case = provider_matrix()
         .find(|case| case.label == "deepseek-v4-openai-compatible")
         .unwrap();
     let prefix = completed_read_prefix().await;
@@ -986,10 +1013,7 @@ async fn provider_switch_replaces_live_authority_without_leaking_frame_syntax() 
 async fn optional_revisions_distinguish_current_user_only_from_tail_suffix() {
     use astra_runtime::turn::agentic_loop::host::{AgenticLoopHost, VolatileKind};
     for label in ["strict-history-all-volatile", "openai-gpt"] {
-        let case = *PROVIDER_MATRIX
-            .iter()
-            .find(|case| case.label == label)
-            .unwrap();
+        let case = provider_matrix().find(|case| case.label == label).unwrap();
         let (mut state, source_gateway) = completed_read_state().await;
         let canonical = state.messages.clone();
         // This host uses a different admitted endpoint. Its public history
