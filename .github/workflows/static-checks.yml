@@ -1,4 +1,6 @@
 name: Static Checks
+run-name: >-
+  ${{ github.event.pull_request.draft && 'Draft / ' || '' }}${{ github.event.pull_request.number && format('Static Checks pr={0}', github.event.pull_request.number) || '' }}
 
 permissions:
   contents: read
@@ -8,17 +10,23 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 env:
+  ACTIONLINT_MODULE: github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# A skipped job can satisfy branch protection. Always run the aggregate under
+# a distinct name on drafts, and guard every consumer: a skipped scope alone
+# would trigger fail-safe coverage. Keep path-filtered job names literal.
 jobs:
   scope:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Determine static-check scope
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -43,7 +51,7 @@ jobs:
   docker-dependencies:
     name: Validate Docker dependency inputs
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.rust == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.rust == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -64,30 +72,52 @@ jobs:
           cache-to: type=gha,scope=ci-docker-dependencies,mode=max,ignore-error=true
 
   check:
-    # Preserve the existing required check name without serializing compilation.
-    needs: [scope, lint, docker-dependencies]
+    # Give drafts early static feedback without publishing the required check.
+    name: "${{ github.event.pull_request.draft && 'Draft: repository checks' || 'check' }}"
+    needs: [scope, lint, docker-dependencies, sdk, web]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.event.pull_request.draft && 10 || 5 }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event.pull_request.draft == true
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/repository-checks
+        if: github.event.pull_request.draft == true
+        with:
+          actionlint-module: ${{ env.ACTIONLINT_MODULE }}
+          lint-workflows: 'true'
       - name: Require static gates
+        if: github.event.pull_request.draft != true
         shell: bash
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SDK_RESULT: ${{ needs.sdk.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+          SDK_REQUIRED: ${{ needs.scope.outputs.sdk }}
+          WEB_REQUIRED: ${{ needs.scope.outputs.web }}
           LINT_RESULT: ${{ needs.lint.result }}
           DOCKER_RESULT: ${{ needs.docker-dependencies.result }}
-          DOCKER_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.rust == 'true' }}
+          DOCKER_REQUIRED: ${{ needs.scope.outputs.rust }}
         run: |
           set -euo pipefail
+          test "$SCOPE_RESULT" = success
           test "${LINT_RESULT}" = success
-          if [ "${DOCKER_REQUIRED}" = true ]; then
-            test "${DOCKER_RESULT}" = success
-          else
-            case "${DOCKER_RESULT}" in success|skipped) ;; *) exit 1 ;; esac
-          fi
+          require_lane() {
+            if [[ "$2" == success || ( "$1" == false && "$2" == skipped ) ]]; then
+              return 0
+            fi
+            echo "::error::$3 returned $2 (required=$1)"
+            return 1
+          }
+          require_lane "$DOCKER_REQUIRED" "$DOCKER_RESULT" Docker
+          require_lane "$SDK_REQUIRED" "$SDK_RESULT" SDK
+          require_lane "$WEB_REQUIRED" "$WEB_RESULT" Web
 
   lint:
     needs: scope
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -96,27 +126,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Validate repository metadata and documentation
-        run: python3 scripts/ci/validate_repository.py
-      - name: Set up Go for actionlint
-        if: env.RUN_CI_CONTRACTS == 'true'
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - uses: ./.github/actions/repository-checks
         with:
-          go-version: '1.25.14'
-          cache: false
-      - name: Validate GitHub Actions workflows
-        if: env.RUN_CI_CONTRACTS == 'true'
-        env:
-          GOTOOLCHAIN: local
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint-module: ${{ env.ACTIONLINT_MODULE }}
+          lint-workflows: ${{ env.RUN_CI_CONTRACTS }}
       - name: Test CI contracts
         run: |
+          # Both paths exercise the YAML-based draft and merge queue contracts.
+          python3 -m venv "$RUNNER_TEMP/ci-contracts"
+          source "$RUNNER_TEMP/ci-contracts/bin/activate"
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: -r scripts/ci/requirements.txt
           if [[ "$RUN_CI_CONTRACTS" == "true" ]]; then
             python3 -m unittest discover -s scripts/ci -p 'test_*.py'
           else
             # Name required suites explicitly so a missing module fails the check.
             PYTHONPATH=scripts/ci python3 -m unittest \
-              test_capability_reference test_pr_capability_assessment test_prepare_release_version
+              test_capability_reference test_pr_capability_assessment test_prepare_release_version test_draft_queue
           fi
       - name: Validate Terminal-Bench harness contracts
         if: ${{ needs.scope.result != 'success' || needs.scope.outputs.harness == 'true' }}
@@ -165,7 +190,7 @@ jobs:
     # Keep this required check name literal and unambiguous for queue injection.
     name: "Astra SDK (typecheck, test+coverage, build)"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.sdk == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.sdk == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -188,7 +213,7 @@ jobs:
   web:
     name: "web (typecheck, test, build)"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.web == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.web == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

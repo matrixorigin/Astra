@@ -896,8 +896,8 @@ class EntrypointTests(unittest.TestCase):
         api.run_conclusion = api.test_conclusion = "failure"
         self.assertEqual(self.invoke(api, "wait"), (1, "result=failure\n"))
 
-    def test_updated_or_closed_pr_does_not_start_hosted_tests(self):
-        for change in ({"state": "closed"}, {"state": "closed", "head": {"sha": HEAD, "repo": None}},
+    def test_updated_closed_or_draft_pr_cancels_obsolete_work(self):
+        for change in ({"draft": True}, {"state": "closed"}, {"state": "closed", "head": {"sha": HEAD, "repo": None}},
                        {"head": {"sha": "d" * 40, "repo": {"id": 42}}}):
             api = ApiFixture()
             api.pr.update(change)
@@ -960,7 +960,8 @@ class EntrypointTests(unittest.TestCase):
         # Assert the actual workflow contract without emulating Actions' evaluator.
         condition = re.search(r"    if: >-\n(.*?)\n    runs-on:", scheduler, re.S)[1]
         self.assertEqual(" ".join(condition.split()),
-            "(github.event.workflow_run.event == 'pull_request' || "
+            "((github.event.workflow_run.event == 'pull_request' && "
+            "!startsWith(github.event.workflow_run.display_title, 'Draft / ')) || "
             "(github.event.workflow_run.event == 'push' && "
             "github.event.workflow_run.head_branch == 'main'))")
 

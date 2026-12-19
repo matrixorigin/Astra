@@ -1,6 +1,6 @@
 name: Test Suite
 run-name: >-
-  Test Suite pr=${{ github.event.pull_request.number || 0 }} base=${{ github.event.pull_request.base.sha || github.event.before }} head=${{ github.event.pull_request.head.sha || github.sha }} merge=${{ github.sha }}
+  ${{ github.event.pull_request.draft && 'Draft / ' || '' }}Test Suite pr=${{ github.event.pull_request.number || 0 }} base=${{ github.event.pull_request.base.sha || github.event.before }} head=${{ github.event.pull_request.head.sha || github.sha }} merge=${{ github.sha }}
 
 permissions:
   contents: read
@@ -10,9 +10,10 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 defaults:
@@ -23,8 +24,12 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# A skipped job can satisfy branch protection. Always run the aggregate under
+# a distinct name on drafts, and guard every consumer: a skipped scope alone
+# would trigger fail-safe coverage. Keep path-filtered job names literal.
 jobs:
   scope:
+    if: ${{ github.event.pull_request.draft != true }}
     name: Determine test scope
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -55,7 +60,7 @@ jobs:
     name: Resolve macOS execution
     needs: scope
     if: >-
-      !cancelled() && needs.scope.result == 'success' &&
+      !cancelled() && github.event.pull_request.draft != true && needs.scope.result == 'success' &&
       needs.scope.outputs.test_macos == 'true' &&
       (needs.scope.outputs.macos_runner == '["self-hosted","macOS","ARM64","mac-arm64-mini"]' ||
        needs.scope.outputs.macos_runner == '["self-hosted","macOS","ARM64","mac-arm64-main"]')
@@ -96,7 +101,7 @@ jobs:
   cli-test-build:
     name: "Test: shared CLI executables"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true') }}
     runs-on: ubuntu-latest
     # This job also builds and exercises the fresh Server compatibility target;
     # cold builds can exhaust the old deadline after the CLI inventory passes.
@@ -177,7 +182,7 @@ jobs:
   shard-a:
     name: "Test: astra-cli (${{ matrix.segment }})"
     needs: [scope, cli-test-build]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -200,7 +205,7 @@ jobs:
   shard-b:
     name: "Test: astra-runtime"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_runtime == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_runtime == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -220,7 +225,7 @@ jobs:
   shard-c:
     name: "Test: turn-core + services + plan"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_services == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_services == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -240,7 +245,7 @@ jobs:
   shard-d:
     name: "Test: core crates + bridge hooks"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_core == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -282,7 +287,7 @@ jobs:
   vendored-terminal:
     name: "Test: vendored terminal (${{ matrix.os }})"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -305,7 +310,7 @@ jobs:
   terminal-pty:
     name: "Test: terminal PTY (${{ matrix.os }})"
     needs: [scope, terminal-pty-shards, terminal-pty-shards-macos]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -334,7 +339,7 @@ jobs:
   terminal-pty-shards:
     name: "Terminal: ${{ matrix.segment }} (${{ matrix.os }})"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -364,7 +369,7 @@ jobs:
   macos-workspace-coordination:
     name: "Test: macOS workspace coordination"
     needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -392,7 +397,7 @@ jobs:
     name: "Test: hosted macOS bundle"
     needs: scope
     if: >-
-      !cancelled() && needs.scope.result == 'success' &&
+      !cancelled() && github.event.pull_request.draft != true && needs.scope.result == 'success' &&
       needs.scope.outputs.test_macos == 'true' &&
       needs.scope.outputs.macos_runner == '["macos-15"]'
     runs-on: macos-15
@@ -421,7 +426,7 @@ jobs:
   vendored-terminal-macos:
     name: "Test: vendored terminal (macos-15)"
     needs: [scope, macos-workspace-coordination-tests]
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -433,7 +438,7 @@ jobs:
   terminal-pty-shards-macos:
     name: "Terminal: ${{ matrix.segment }} (macos-15)"
     needs: [scope, macos-workspace-coordination-tests]
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -449,7 +454,7 @@ jobs:
   macos-workspace-coordination-tests:
     name: "macOS workspace coordination contracts"
     needs: [scope, macos-plan, macos-hosted, terminal-pty-shards, vendored-terminal]
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -503,26 +508,60 @@ jobs:
   # Preserve the required core check while its package groups run separately.
   # The aggregate requires all selected online jobs, including integration.
   test-online-core:
-    name: "Test: online (core)"
-    needs: [scope, test-online, moi-compatibility]
+    # Keep this required result tied to the whole test run, including the
+    # shards whose skipped status GitHub would otherwise accept on a draft.
+    name: "${{ github.event.pull_request.draft && 'Draft: Rust formatting' || 'Test: online (core)' }}"
+    needs: [scope, test-online, moi-compatibility, shard-a, shard-b, shard-c, shard-d, macos-workspace-coordination]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.event.pull_request.draft && 10 || 5 }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event.pull_request.draft == true
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        if: github.event.pull_request.draft == true
+      - name: Check Rust formatting
+        if: github.event.pull_request.draft == true
+        run: make format-check
       - name: Require online shards
+        if: github.event.pull_request.draft != true
         shell: bash
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
           SHARDS_RESULT: ${{ needs.test-online.result }}
           MOI_EXPECTED: ${{ needs.scope.result == 'success' && needs.scope.outputs.moi_compatibility == 'false' && 'skipped' || 'success' }}
           MOI_RESULT: ${{ needs.moi-compatibility.result }}
+          CLI_RESULT: ${{ needs.shard-a.result }}
+          MAC_RESULT: ${{ needs.macos-workspace-coordination.result }}
+          RUNTIME_RESULT: ${{ needs.shard-b.result }}
+          SERVICES_RESULT: ${{ needs.shard-c.result }}
+          CORE_RESULT: ${{ needs.shard-d.result }}
+          RUNTIME_REQUIRED: ${{ needs.scope.outputs.test_runtime }}
+          SERVICES_REQUIRED: ${{ needs.scope.outputs.test_services }}
+          CORE_REQUIRED: ${{ needs.scope.outputs.test_core }}
         run: |
           set -euo pipefail
+          test "$SCOPE_RESULT" = success
           test "$SHARDS_RESULT" = success
           test "$MOI_RESULT" = "$MOI_EXPECTED"
+          test "$CLI_RESULT" = success
+          test "$MAC_RESULT" = success
+          require_lane() {
+            if [[ "$2" == success || ( "$1" == false && "$2" == skipped ) ]]; then
+              return 0
+            fi
+            echo "::error::$3 returned $2 (required=$1)"
+            return 1
+          }
+          require_lane "$RUNTIME_REQUIRED" "$RUNTIME_RESULT" Runtime
+          require_lane "$SERVICES_REQUIRED" "$SERVICES_RESULT" Services
+          require_lane "$CORE_REQUIRED" "$CORE_RESULT" Core
 
   moi-compatibility:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.moi_compatibility != 'false') }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true && (needs.scope.result != 'success' || needs.scope.outputs.moi_compatibility != 'false') }}
     name: "Test: MOI fresh-Astra compatibility"
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -571,7 +610,7 @@ jobs:
   test-online:
     name: "Test: online (${{ matrix.lane }})"
     needs: scope
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:

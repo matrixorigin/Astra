@@ -93,7 +93,7 @@ sys.exit(17 if sys.argv[1] == os.environ["FAIL_COMMAND"] else 0)
                     env={**os.environ, "TEST_RESULT": status}, capture_output=True)
                 self.assertEqual(result.returncode == 0, status == "success")
         self.assertIn("needs: [scope, cli-test-build]", self.consumer)
-        self.assertIn("if: ${{ !cancelled() }}", self.consumer)
+        self.assertIn("if: ${{ !cancelled() && github.event.pull_request.draft != true }}", self.consumer)
         for section in (self.producer, self.consumer):
             self.assertIn("needs.scope.result != 'success'", section)
             self.assertIn("needs.scope.outputs.test_cli == 'true'", section)
@@ -238,15 +238,33 @@ class ParallelGateTests(unittest.TestCase):
     def test_online_gate_requires_all_matrix_jobs_to_succeed(self):
         script = workflow_run_script(".github/workflows/test.yml", "Require online shards")
         statuses = ("success", "failure", "cancelled", "skipped", "")
+        optional = ("RUNTIME", "SERVICES", "CORE")
+        lanes = ("SCOPE", "CLI", "MAC", *optional)
+        baseline = {
+            **os.environ, "SHARDS_RESULT": "success", "MOI_RESULT": "success", "MOI_EXPECTED": "success",
+            **{f"{lane}_RESULT": "success" for lane in lanes},
+            **{f"{lane}_REQUIRED": "true" for lane in optional},
+        }
         for expected in ("success", "skipped"):
             for status in statuses:
                 for moi_status in statuses:
                     with self.subTest(status=status, moi_status=moi_status, expected=expected):
                         result = subprocess.run(["bash", "-c", script], env={
-                            **os.environ, "SHARDS_RESULT": status, "MOI_RESULT": moi_status,
+                            **baseline, "SHARDS_RESULT": status, "MOI_RESULT": moi_status,
                             "MOI_EXPECTED": expected,
                         }, capture_output=True, text=True)
                         self.assertEqual(result.returncode == 0, status == "success" and moi_status == expected)
+
+        for lane in lanes:
+            for status in statuses:
+                for required in (("true", "false", "") if lane in optional else ("true",)):
+                    with self.subTest(lane=lane, status=status, required=required):
+                        env = {**baseline, f"{lane}_RESULT": status}
+                        if lane in optional:
+                            env[f"{lane}_REQUIRED"] = required
+                        result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
+                        success = status == "success" or (required == "false" and status == "skipped")
+                        self.assertEqual(result.returncode == 0, success)
 
     def test_parallel_jobs_depend_only_on_scope_and_gates_depend_on_shards(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
@@ -261,12 +279,12 @@ class ParallelGateTests(unittest.TestCase):
         self.assertIn("needs.scope.outputs.test_cli == 'true'", terminal)
         self.assertIn("needs.scope.outputs.test_core == 'true'", terminal)
         self.assertIn("needs.terminal-pty-shards.result", terminal)
-        self.assertIn("if: ${{ !cancelled() }}", terminal)
+        self.assertIn("if: ${{ !cancelled() && github.event.pull_request.draft != true }}", terminal)
         coordination = workflow.split("\n  macos-workspace-coordination:\n", 1)[1].split("\n  macos-workspace-coordination-tests:", 1)[0]
         self.assertIn('name: "Test: macOS workspace coordination"', coordination)
         self.assertIn("needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]", coordination)
         self.assertIn("needs.scope.result != 'success'", coordination)
-        self.assertIn("if: ${{ !cancelled() }}", coordination)
+        self.assertIn("if: ${{ !cancelled() && github.event.pull_request.draft != true }}", coordination)
         contracts = workflow.split("\n  macos-workspace-coordination-tests:\n", 1)[1].split("    steps:\n", 1)[0]
         self.assertIn("needs: [scope, macos-plan, macos-hosted, terminal-pty-shards, vendored-terminal]", contracts)
         hosted = workflow.split("\n  macos-hosted:\n", 1)[1].split("    steps:\n", 1)[0]
@@ -279,8 +297,8 @@ class ParallelGateTests(unittest.TestCase):
         self.assertIn('ASTRA_TEST_DB_IT_TEST_THREADS: "1"', online)
         self.assertIn("run: make dev-deps-up", online)
         core = workflow.split("\n  test-online-core:\n", 1)[1].split("\n  test-online:", 1)[0]
-        self.assertIn('name: "Test: online (core)"', core)
-        self.assertIn("needs: [scope, test-online, moi-compatibility]", core)
+        self.assertIn("github.event.pull_request.draft && 'Draft: Rust formatting' || 'Test: online (core)'", core)
+        self.assertIn("needs: [scope, test-online, moi-compatibility, shard-a, shard-b, shard-c, shard-d, macos-workspace-coordination]", core)
         self.assertIn("needs.test-online.result", core)
         self.assertIn("needs.moi-compatibility.result", core)
         self.assertIn("if: ${{ !cancelled() }}", core)

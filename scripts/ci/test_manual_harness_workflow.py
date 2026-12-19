@@ -49,16 +49,17 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                    "loveRhythm1990/Astra": 1355489820}
 
         def allowed(name, repo_id, *, event="pull_request_target", actor="contributor", author="contributor",
-                    destination="matrixorigin/Astra"):
+                    destination="matrixorigin/Astra", draft=False):
             github = SimpleNamespace(repository=destination, event_name=event, actor=actor,
                 event=SimpleNamespace(repository=SimpleNamespace(id=100),
-                    pull_request=SimpleNamespace(user=SimpleNamespace(login=author), head=SimpleNamespace(
+                    pull_request=SimpleNamespace(draft=draft, user=SimpleNamespace(login=author), head=SimpleNamespace(
                         repo=SimpleNamespace(full_name=name, id=repo_id)))))
-            return eval(expression, {"__builtins__": {}}, {"github": github})
+            return eval(expression, {"__builtins__": {}}, {"github": github, "false": False})
 
         for name, repo_id in trusted.items():
             with self.subTest(name=name):
                 self.assertTrue(allowed(name, repo_id))
+                self.assertFalse(allowed(name, repo_id, draft=True))
                 self.assertFalse(allowed(name, repo_id + 1))
                 self.assertFalse(allowed("attacker/Astra", repo_id))
                 self.assertFalse(allowed(name, repo_id, actor="dependabot[bot]"))
@@ -67,6 +68,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         self.assertFalse(allowed("attacker/Astra", 999))
         self.assertFalse(allowed("", 0))  # Deleted/absent head repository.
         self.assertTrue(allowed("matrixorigin/Astra", 100))
+        self.assertFalse(allowed("matrixorigin/Astra", 100, draft=True))
         self.assertFalse(allowed("matrixorigin/Astra", 101))
         self.assertFalse(allowed("matrixorigin/Astra", 100, actor="maintainer", author="dependabot[bot]"))
         self.assertTrue(allowed("", 0, event="push", actor="dependabot[bot]"))
