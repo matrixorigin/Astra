@@ -157,7 +157,8 @@ content as a historical observation. If exact current bytes are needed, use an \
 ordinary admitted read tool after compaction and never imply a file was refreshed.\n\n\
 ### Current State\n\
 Tie verified findings to evidence and revision or scope. Preserve earlier \
-outcomes and receipt IDs. Distinguish the latest attempt from cumulative \
+outcomes. Copy IDs verbatim from their source or describe where to verify them. \
+Distinguish the latest attempt from cumulative \
 results and process exit from task completion.";
 
 /// Which history projection an inline compaction request is allowed to use.

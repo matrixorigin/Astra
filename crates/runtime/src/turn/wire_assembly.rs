@@ -631,7 +631,7 @@ pub(crate) fn project_artifact_recovery_guidance(
     };
     let replacement = (has_artifact || active_guidance).then(|| {
         let search = if has_history && !matches!(route, ArtifactRecoveryRoute::Unavailable) {
-            " Check visible user messages first for requirements and corrections. Context-history snapshots may predate later turns. Use Earliest linked history for early events, or follow the latest snapshot back for intermediate ones. Within a snapshot, prefer find with a distinctive literal. Stop once verified."
+            " Check visible user messages for corrections. Snapshots can predate later turns. Summaries may misquote values. Copy exact details from original messages or tool results. Use Earliest linked history for early events or follow links for intermediate ones. For known text, prefer find with a distinctive literal. Stop once verified."
         } else {
             ""
         };
@@ -2511,19 +2511,19 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(guidance.len(), 1);
             let text = guidance[0]["content"].as_str().unwrap();
-            assert_eq!(
-                text.contains("Earliest linked history"),
-                !matches!(route, ArtifactRecoveryRoute::Unavailable)
-            );
             assert!(text.contains(expected));
-            assert_eq!(
-                text.contains("visible user messages"),
-                !matches!(route, ArtifactRecoveryRoute::Unavailable)
-            );
-            assert_eq!(
-                text.contains("prefer find"),
-                !matches!(route, ArtifactRecoveryRoute::Unavailable)
-            );
+            for guidance in [
+                "Earliest linked history",
+                "visible user messages",
+                "original messages or tool results",
+                "prefer find",
+            ] {
+                assert_eq!(
+                    text.contains(guidance),
+                    !matches!(route, ArtifactRecoveryRoute::Unavailable),
+                    "{guidance}"
+                );
+            }
         }
         preamble.clear();
         project_artifact_recovery_guidance(

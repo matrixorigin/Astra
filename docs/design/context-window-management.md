@@ -484,5 +484,10 @@ of the page. It starts no earlier than the requested offset and prioritizes
 fitting the literal. The literal is limited to 256 UTF-8 bytes. Search uses
 the same authorized content as paging. Tool results are searched during
 digest verification.
+A default history search normally returns up to 2 KiB. When searching from
+the beginning, a match in the opening turn can include its tool results up
+to the ordinary 8 KiB page limit. An explicit byte budget still applies.
+Use the original message or tool result for exact values. Generated summaries
+can misquote them.
 A miss applies only to that artifact. Continue with the returned offset and omit
 `find`. Explain artifacts support paging only.

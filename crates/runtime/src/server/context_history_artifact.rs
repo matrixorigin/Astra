@@ -244,7 +244,11 @@ fn first_turn_end(prefix: &str) -> Option<(usize, &'static str)> {
             ));
         }
         has_result |= astra_turn_types::tool_result_count(&message) > 0;
-        rest = rest[messages.byte_offset()..].strip_prefix(',')?;
+        rest = &rest[messages.byte_offset()..];
+        if has_result && rest == "]" {
+            return Some((prefix.len(), ""));
+        }
+        rest = rest.strip_prefix(',')?;
     }
 }
 
@@ -258,40 +262,54 @@ fn history_window(
     let find = astra_turn_core::tool_result_storage::artifact_find(args)?;
     // A large replay can immediately exhaust the window that triggered
     // compaction. Keep the transcript intact and bound just this page.
-    let max_bytes = if find.is_some() && args.get("max_bytes").is_none() {
-        2048
-    } else {
-        max_bytes.min(16 * 1024)
+    let limit = max_bytes.min(16 * 1024);
+    let remaining = transcript
+        .get(offset..)
+        .ok_or("Invalid UTF-8 history offset")?;
+    let opening_turn = || {
+        let end = remaining.floor_char_boundary(limit.min(remaining.len()));
+        first_turn_end(&remaining[..end])
     };
+    let default_search = find.is_some() && args.get("max_bytes").is_none();
+    let max_bytes = if default_search {
+        limit.min(2048)
+    } else {
+        limit
+    };
+    let mut page_bytes = max_bytes;
+    let mut hint = "";
     if let Some(needle) = find {
-        let remaining = transcript
-            .get(offset..)
-            .ok_or("Invalid UTF-8 history offset")?;
         let Some(hit) = remaining.find(needle) else {
             return Ok(format!(
                 "No literal match in this history artifact from byte {offset}."
             ));
         };
-        let before =
-            astra_turn_core::tool_result_storage::literal_search_lookbehind(needle, max_bytes);
-        offset += remaining.ceil_char_boundary(hit.saturating_sub(before));
-    }
-    // A summary links backwards, whereas byte pagination moves forwards.
-    // Keep the first page focused on that choice before replaying newer logs.
-    let mut page_bytes = max_bytes;
-    let mut hint = "";
-    if find.is_none() {
-        let remaining = transcript
-            .get(offset..)
-            .ok_or("Invalid UTF-8 history offset")?;
-        if offset == 0 && remaining.len() > max_bytes {
-            let page = &remaining[..remaining.floor_char_boundary(max_bytes)];
-            (page_bytes, hint) = first_turn_end(page).unwrap_or((max_bytes, ""));
+        let before = astra_turn_core::tool_result_storage::literal_search_lookbehind(needle, limit);
+        let start = remaining.ceil_char_boundary(hit.saturating_sub(before));
+        // A literal can match the request before the call it describes.
+        // Prefer the same bounded turn as a normal read when it contains
+        // the hit. Never cross the cursor or override an explicit limit.
+        let hit_end = hit + needle.len();
+        if default_search
+            && offset == 0
+            && hit_end <= limit
+            && let Some((end, boundary)) = opening_turn()
+            && end >= hit_end
+        {
+            page_bytes = end - start;
+            hint = boundary;
+        }
+        offset += start;
+    } else {
+        // A summary links backwards, whereas byte pagination moves forwards.
+        // Keep the first page focused on that choice before replaying newer logs.
+        if offset == 0 && remaining.len() > limit {
+            (page_bytes, hint) = opening_turn().unwrap_or((limit, ""));
         }
         let lookahead = CONTEXT_HISTORY_ARTIFACT_URI_PREFIX.len()
             + CONTEXT_HISTORY_MANIFEST_ID_PREFIX.len()
             + 64;
-        let end = remaining.floor_char_boundary((max_bytes + lookahead).min(remaining.len()));
+        let end = remaining.floor_char_boundary((limit + lookahead).min(remaining.len()));
         let prefix = &remaining[..end];
         let mut links =
             astra_turn_core::cloud::history_summary::context_history_artifact_links(prefix);
@@ -683,6 +701,44 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn history_search_keeps_the_matching_call_and_result_together_within_budget() {
+        let mut messages = vec![
+            json!({"role":"user","content":"check the status"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a","function":{"name":"lookup","arguments":"x".repeat(2400)}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"original value: 一二三"}),
+        ];
+        let query = json!({"find":"check the status"});
+        let only =
+            history_window("history", &json!(messages).to_string(), &query, 0, 8192).unwrap();
+        assert!(only.contains("original value: 一二三"));
+        messages.push(json!({"role":"user","content":"next request"}));
+        messages.push(json!({"role":"tool","content":"noise".repeat(3000)}));
+        let transcript = json!(messages).to_string();
+        let first = history_window("history", &transcript, &query, 0, 8192).unwrap();
+        assert!(first.contains("original value: 一二三"));
+        assert!(!first.contains("next request"));
+        let later = history_window(
+            "history",
+            &transcript,
+            &json!({"find":"next request"}),
+            0,
+            8192,
+        )
+        .unwrap();
+        assert!(later.contains("next request"));
+        let small = history_window(
+            "history",
+            &transcript,
+            &json!({"find":"check the status","max_bytes":512}),
+            0,
+            512,
+        )
+        .unwrap();
+        assert!(small.contains("offset=512, max_bytes=512"));
+        assert!(!small.contains("original value"));
     }
 
     #[test]
