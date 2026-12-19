@@ -554,6 +554,7 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     for term in [
         "to=parent",
         "message_type=question",
+        "message_type=answer",
         "request_id",
         "text only",
     ] {
