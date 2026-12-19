@@ -2099,7 +2099,7 @@ async fn foreground_bash_keeps_both_ends_beyond_the_raw_preview_limit() {
 }
 
 #[tokio::test]
-async fn large_foreground_output_uses_existing_task_controls_without_workspace_files() {
+async fn task_output_keeps_large_foreground_capture_without_repeating_the_command() {
     let (workspace, executor) = fixture();
     let result = call(
         &executor,
@@ -2112,6 +2112,8 @@ async fn large_foreground_output_uses_existing_task_controls_without_workspace_f
     assert_eq!(fields["exit_code"], 7);
     let id = fields["task_id"].as_str().unwrap();
     assert!(result.output.contains("task_output"));
+    assert_eq!(fields["bash_output_capture"]["complete"], true);
+    assert!(result.output.contains("Capture complete"));
     assert!(!workspace.path().join("astra-bash-outputs").exists());
     let mut registry = executor.background_tasks.clone();
     assert_eq!(registry.all_tasks().count(), 0);
@@ -2132,7 +2134,13 @@ async fn large_foreground_output_uses_existing_task_controls_without_workspace_f
         json!({"task_id":id,"pattern":"20000"}),
     )
     .await;
-    assert!(!last.is_error && last.output.contains("20000"), "{last:?}");
+    assert!(!last.is_error, "{last:?}");
+    assert_eq!(
+        last.tool_result_fields.as_ref().unwrap()["background_task_observation"]["matching_lines"],
+        1
+    );
+    assert!(last.output.lines().any(|line| line == "20000: 20000"));
+    assert!(!last.output.contains("seq 1 20000"));
     let private = executor.background_tasks.get(id).unwrap().stdout_path;
     assert!(private.exists());
     assert_eq!(registry.all_tasks().count(), 0);

@@ -614,29 +614,20 @@ pub(crate) async fn background_task_output_search_snapshot(
     max_bytes: usize,
 ) -> Result<crate::edge_tools::BgTaskOutputSearchSnapshot, BackgroundTaskError> {
     background_registry.drain_join_set();
-    let (status, title, output_ref, output_complete) = {
-        let handle = background_registry
-            .get(task_id)
-            .ok_or_else(|| BackgroundTaskError::not_found(task_id))?;
-        (
-            handle.work_unit_status(),
-            handle.description.clone(),
-            handle.output_reference(),
-            handle.output_complete(),
-        )
-    };
+    let (status, output_complete) = background_registry
+        .get(task_id)
+        .map(|handle| (handle.work_unit_status(), handle.output_complete()))
+        .ok_or_else(|| BackgroundTaskError::not_found(task_id))?;
     let (output, matching_lines, truncated) = background_registry
         .search_combined_output_async(task_id, pattern, context_lines, max_bytes)
         .await?;
 
     Ok(crate::edge_tools::BgTaskOutputSearchSnapshot {
         kind: "shell".to_string(),
-        title: Some(title),
         output,
         matching_lines,
         truncated,
         status,
-        output_ref,
         output_complete: background_registry
             .get(task_id)
             .and_then(|handle| handle.output_complete())

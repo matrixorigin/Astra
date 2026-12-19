@@ -102,8 +102,9 @@ terminal flag, output and available execution facts. An observation can
 succeed even when the task fails. For a normal command exit, successful reads
 return the requested bytes and exit facts without replaying the notification
 preview in each window. A failed read can still report the owner's failure
-summary. Structured shell output omits the task title, which can contain the
-original command. The local task panel and `task_list`
+summary. A truncated preview is distinct from an incomplete capture.
+Shell output windows and literal searches omit the task title, which can
+contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
 terminal event. Independent observations may run concurrently. Input,
 cancellation and approval boundaries preserve ordering. Ordinary completion

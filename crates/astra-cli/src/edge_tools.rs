@@ -887,12 +887,10 @@ struct FanoutTaskOutputProjection {
 #[derive(Debug, Clone)]
 pub struct BgTaskOutputSearchSnapshot {
     pub kind: String,
-    pub title: Option<String>,
     pub output: String,
     pub matching_lines: u64,
     pub truncated: bool,
     pub status: BgTaskOutputStatus,
-    pub output_ref: String,
     pub output_complete: Option<bool>,
 }
 
@@ -1239,25 +1237,6 @@ fn format_background_task_output_search(
         "cancelled" => "stopped",
         other => other,
     };
-    let title = snapshot
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .map(|title| {
-            let title =
-                astra_text_utils::credential_redaction::redact_credentials_for_display(title).0;
-            format!(" · title {}", title.trim())
-        })
-        .unwrap_or_default();
-    let output_ref = if snapshot.output_ref.trim().is_empty() {
-        String::new()
-    } else {
-        let output_ref = astra_text_utils::credential_redaction::redact_credentials_for_display(
-            &snapshot.output_ref,
-        )
-        .0;
-        format!(" · output_ref {output_ref}")
-    };
     let truncation = if snapshot.truncated {
         " · result_truncated true"
     } else {
@@ -1269,7 +1248,7 @@ fn format_background_task_output_search(
         ""
     };
     let header = format!(
-        "Search {kind} output {task_id}\npattern {pattern:?} · {} matching {} · context_lines {context_lines} · terminal {} · {status_label}{truncation}{incomplete}{title}{output_ref}",
+        "Search {kind} output {task_id}\npattern {pattern:?} · {} matching {} · context_lines {context_lines} · terminal {} · {status_label}{truncation}{incomplete}",
         snapshot.matching_lines,
         if snapshot.matching_lines == 1 {
             "line"
