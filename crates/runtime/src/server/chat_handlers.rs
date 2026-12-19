@@ -5,7 +5,9 @@ use crate::server::{
     run::handlers::transform_stream_run_events_for_client,
 };
 use astra_server_types::{CompactSessionRequest, CompactSessionResponse, CompactSessionStatus};
-use astra_services::runs::{RunStartIdempotency, RunStartIdempotencyKind};
+use astra_services::runs::{
+    RunStartIdempotency, RunStartIdempotencyKind, transform_run_event_for_client,
+};
 use axum::Extension;
 
 /// A chunked upload can exceed the limit during extraction, before either
@@ -398,7 +400,7 @@ async fn compact_session_result(
     mut stream: astra_services::ChatStreamRecord,
 ) -> Result<CompactSessionResponse, (StatusCode, Json<ErrorResponse>)> {
     let run_id = stream.run_id;
-    let mut retained = transform_stream_run_events_for_client(&run_id, stream.events).into_iter();
+    let mut retained = stream.events.into_iter();
     loop {
         let event = match retained.next() {
             Some(event) => event,
@@ -410,6 +412,9 @@ async fn compact_session_result(
                 None => return Err(unconfirmed_compaction(&run_id)),
             },
         };
+        // A live reattachment can deliver durable envelopes just like retained replay.
+        // Require the canonical receipt's own run ID and status on every path.
+        let event = transform_run_event_for_client(event);
         if event["type"] != "run_finished" || event["run_id"] != run_id {
             continue;
         }
@@ -1211,6 +1216,68 @@ pub(crate) mod chat_stream_lifecycle_tests {
         let status = response.status();
         let bytes = body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn compact_requires_the_same_root_receipt_on_live_reattach_and_replay() {
+        use serde_json::{Value, json};
+
+        fn stream(events: Vec<Value>, live: Vec<Value>) -> ChatStreamRecord {
+            let (tx, rx) = tokio::sync::mpsc::channel(live.len().max(1));
+            for event in live {
+                tx.try_send(event).unwrap();
+            }
+            ChatStreamRecord {
+                attachment_completion: None,
+                session_id: "s".into(),
+                run_id: "root".into(),
+                events,
+                event_rx: Some(rx.into()),
+            }
+        }
+
+        let stats = json!({"tokens_before":42,"tokens_after":42,"messages_removed":0});
+        let live = json!({"type":"run_finished","run_id":"root","status":"completed","context_compaction":stats});
+        let durable = json!({"event_type":"run_finished","data":{
+            "run_id":"root","status":"completed","context_compaction":stats
+        }});
+        let child =
+            json!({"event_type":"run_finished","data":{"run_id":"child","status":"failed"}});
+        for source in [
+            stream(vec![], vec![live]),
+            stream(vec![child.clone()], vec![durable.clone()]),
+            stream(vec![durable.clone()], vec![]),
+        ] {
+            let result = super::compact_session_result(source).await.unwrap();
+            assert_eq!(result.status, super::CompactSessionStatus::Unchanged);
+            assert_eq!(result.tokens_after, 42);
+            assert_eq!(result.run_id, "root");
+        }
+
+        for (data, expected) in [
+            (child, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                json!({"type":"run_finished","status":"completed","context_compaction":stats}),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                json!({"type":"run_finished","run_id":"root","context_compaction":stats}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"event_type":"run_finished","data":{"run_id":"root","status":"failed","error_code":"context_compaction_pending_input"}}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"event_type":"run_finished","data":{"run_id":"root","status":"completed","context_not_saved":true,"context_compaction":stats}}),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let (status, _) = super::compact_session_result(stream(vec![], vec![data]))
+                .await
+                .unwrap_err();
+            assert_eq!(status, expected);
+        }
     }
 
     #[tokio::test]

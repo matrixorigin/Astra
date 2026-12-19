@@ -109,7 +109,10 @@ words in chat has no special meaning. The Server accepts no replacement text,
 tool grants or client history in this request.
 
 The existing Run admission fence checks the Session, cursor and model. An exact
-replay attaches to that Run. A busy Session, stale attachment or pending
+replay attaches to that Run. Live delivery, reattachment and settled replay
+all require an explicit terminal receipt for the bound Run. A closed stream
+without that receipt leaves the outcome unconfirmed.
+A busy Session, stale attachment or pending
 interrupted input must be resolved before a new action. An opening with no text
 or images carries the Context grant but does not enter the input recovery index.
 A failed compaction can therefore be retried with a new action ID. Interrupted
