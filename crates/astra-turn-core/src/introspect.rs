@@ -30,6 +30,10 @@ pub struct IntrospectSnapshot {
     /// not manufacture zero-valued progress or capacity from that absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_feedback: Option<crate::context_feedback::RuntimeFeedbackFrame>,
+    /// Link to an earlier run in retained history. The server still resolves
+    /// scope and authority on an exact lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_retained_run_id: Option<uuid::Uuid>,
     /// Number of user/session turns elapsed since this snapshot was captured.
     /// Live snapshots use 0; holders that serve older snapshots can increment
     /// this before rendering.
@@ -913,6 +917,13 @@ pub fn render_introspect_request(
         ObservationFacet::Overview => render_all(snapshot),
         ObservationFacet::Cache => render_edge_local_unavailable(&live_request),
     };
+    let body = if let Some(run) = prior_run_link(snapshot, request) {
+        format!(
+            "Earlier run in retained history. Read its record with explain={{\"target\":\"run\",\"run_id\":\"{run}\"}}.\n\n{body}"
+        )
+    } else {
+        body
+    };
     let body = if let Some(usage) = judgment_usage_view(snapshot, request) {
         format!("{body}\n\n{}", usage.render_for_depth(request.depth))
     } else {
@@ -1032,6 +1043,19 @@ fn valid_evidence_revision(value: &str) -> Option<&str> {
         return None;
     }
     Some(value)
+}
+
+fn prior_run_link(
+    snapshot: &IntrospectSnapshot,
+    request: &IntrospectRequest,
+) -> Option<uuid::Uuid> {
+    match request.facet {
+        ObservationFacet::Session
+        | ObservationFacet::Recent
+        | ObservationFacet::Trace
+        | ObservationFacet::Overview => snapshot.prior_retained_run_id,
+        _ => None,
+    }
 }
 
 fn render_edge_local_unavailable(request: &IntrospectRequest) -> String {
@@ -2498,6 +2522,7 @@ mod tests {
     fn sample_snapshot() -> IntrospectSnapshot {
         IntrospectSnapshot {
             runtime_feedback: Some(test_runtime_feedback(8, 8, 12)),
+            prior_retained_run_id: None,
             snapshot_age_turns: 0,
             alerts: vec![
                 "cache_regression: hit rate dropped 20% in 3 turns".into(),

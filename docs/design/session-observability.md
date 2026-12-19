@@ -106,9 +106,23 @@ responses use the existing cancellable retry budget.
 
 One-shot CLI JSON reports `cache.hit` as true for an observed cache read,
 false for a supported zero with complete coverage, and null when unknown.
-Numeric fields remain known observed subtotals; qualified usage and its coverage
-identify missing buckets or calls. This changes reporting, not provider prompts,
-cache keys, or cacheable prefixes.
+The harness accepts an explicit null with zero observed reads, including a
+completed retry after an unmetered attempt. A missing hit field or a hit
+that contradicts the observed count still invalidates the terminal.
+
+When the provider gives inclusive input without a full billing split, the
+qualified receipt keeps it in `measured_input_tokens`. The CLI uses that measurement
+for `prompt_tokens` and the turn cache percentage. Numeric lane counters are
+observed subtotals. Missing counts remain unknown for billing. A gap on any
+physical attempt prevents reporting an exact aggregate for that measure.
+Session totals from raw lanes are lower bounds.
+
+Live `introspect` session, recent, overview and trace views may include
+`prior_retained_run_id`. The hint requires an earlier admitted opening and a
+matching model response from the current session in the recent transcript.
+It is absent for children and when the evidence is gone. It only locates a
+record. The exact server lookup still checks ownership and returns the
+execution evidence. No history lookup runs on the ordinary prompt path.
 
 A cache miss with no established cause produces a single cache diagnostic
 with the reported token counts. Cache creation alone cannot establish a
