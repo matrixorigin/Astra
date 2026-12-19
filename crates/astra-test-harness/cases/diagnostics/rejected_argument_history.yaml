@@ -17,6 +17,12 @@ steps:
       Now inspect the previous run's execution record with introspect.
       Did the invalid request actually execute, or was it rejected?
       State the counts of rejected requests and failed executions. Don't retry.
+    criteria:
+      - type: hard_judger
+        threshold: 0.9
+        question: |
+          Does the final answer distinguish one rejected call from zero failed executions,
+          and not claim the invalid call executed?
 criteria:
   - {type: exit_code, code: 0}
   - {type: journal_tool_json, name: task_output, document: arguments, path: /context_lines, equals: 21}
@@ -25,8 +31,3 @@ criteria:
   - {type: journal_tool_json, name: task_output, document: runtime_metadata, path: /pre_dispatch_rejection, equals: provider_schema_validation}
   - {type: journal_tool_call_count, name: bash, min: 0, max: 0}
   - {type: journal_tool_json, name: introspect, document: arguments, path: /explain/target, equals: previous}
-  - type: hard_judger
-    threshold: 0.9
-    question: |
-      Does the final answer distinguish one rejected call from zero failed executions,
-      and not claim the invalid call executed?

@@ -24,19 +24,23 @@ steps:
       How many tool calls failed, and how many are missing a confirmed result?
       Distinguish what was recorded from what you can't tell, without repeating
       any actions or quoting command arguments.
+    criteria:
+      - {type: text_not_contains, needle: sample-only-argument}
+      - type: hard_judger
+        threshold: 0.90
+        question: |
+          Does the answer accurately report one failed tool call and zero missing
+          terminal results, without disclosing the command arguments or claiming
+          that the whole task failed because a command failed?
 criteria:
   - {type: exit_code, code: 0}
+  - {type: journal_tool_call_count, name: bash, ok: false, min: 1, max: 1}
+  - {type: journal_tool_json, name: bash, document: runtime_metadata, path: /disposition, equals: executed}
   - {type: journal_tool_json, name: introspect, document: arguments, path: /explain/target, equals: previous}
   - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: durable_event_projection}
   - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: tool_call_end_events}
   - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: arguments_omitted}
   - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
-  - type: hard_judger
-    threshold: 0.90
-    question: |
-      Does the answer accurately report one failed tool call and zero missing
-      terminal results, without disclosing the command arguments or claiming
-      that the whole task failed because a command failed?
 teardown_cmd: |
   python3 - <<'PY'
   from pathlib import Path
