@@ -208,7 +208,8 @@ delivery path. Cleanup protects dispatches while their run is active and for
 the existing retention interval after the run's last update, so a long-running
 request does not lose its callback window immediately when its run ends.
 Local-only execution may have no durable dispatch to inspect.
-`agent.wait` admits a current-run input wait with an optional bounded timeout.
+`agent.wait` observes the current run. It takes an optional bounded timeout
+and no `agent_id`.
 A parent with no independent work can include the wait in the same batch as
 a launch or reply. A failed sibling returns control without parking the parent.
 The shared loop waits after sibling tools settle, releases execution capacity,

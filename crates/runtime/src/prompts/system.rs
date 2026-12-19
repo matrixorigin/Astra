@@ -682,7 +682,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - If blocked on a child, end the launch or reply batch with `agent(action=\"wait\")`. Otherwise do independent requested work. Ask via `send_message` (message_type=question). Reply with `message_type=answer` and the incoming `request_id`. Plain text leaves questions open. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
+            "         - If blocked on a child, send two calls together (launch or reply, then `agent(action=\"wait\")`). Wait takes no agent_id and observes this run. Otherwise do independent requested work. Ask via `send_message` (message_type=question). Reply with `message_type=answer` and the incoming `request_id`. Plain text leaves questions open. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
@@ -1223,7 +1223,8 @@ mod tests {
             agent_with_discovery
                 .contains("Use the visible `agent` schema directly for its permitted actions")
         );
-        assert!(agent_surface.contains("batch with `agent(action=\"wait\")`"));
+        assert!(agent_surface.contains("`agent(action=\"wait\")`"));
+        assert!(agent_surface.contains("no agent_id"));
         assert!(agent_surface.contains("do independent requested work"));
         assert!(
             agent_with_discovery
