@@ -562,6 +562,39 @@ fn seed_trusted_workspace(home: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_turn_persists_background_completion_before_the_assistant_finishes() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_orchestration(MockScenario::BackgroundThenQuestion)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Start the task and ask me what to do next.");
+    astra.wait_for("Approval · Bash", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for_screen("detached shell callback", UI_TRANSITION_TIMEOUT, |_| {
+        !mock.tool_results().is_empty()
+    });
+    std::fs::write(home.path().join("release-background"), "go").unwrap();
+    // No turn-end flush is possible until we release the mock response.
+    astra.wait_for_screen("terminal shell history in the first session", UI_TRANSITION_TIMEOUT, |_| {
+        std::fs::read_dir(home.path().join(".astra/sessions/v1/users")).unwrap()
+            .flatten()
+            .filter_map(|owner| {
+                let path = owner.path().join("sessions/mock-session/workspace.yaml");
+                serde_yaml_ng::from_slice::<astra_services::session_workspace::WorkspaceMetadata>(
+                    &std::fs::read(path).ok()?).ok()
+            })
+            .any(|workspace| workspace.background_shell_tasks.iter().any(|task| task.status == "completed"))
+    });
+    mock.release_held_response();
+    astra.wait_for("Which option should I choose?", UI_TRANSITION_TIMEOUT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_turn_does_not_restart_when_background_shell_finishes() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
@@ -4456,6 +4489,68 @@ async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sending_keeps_composer_editable_during_workspace_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    let _journey = pty_journey_lock().lock().await;
+    let mock =
+        astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(axum::Router::new())
+            .await
+            .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    seed_trusted_workspace(root);
+    PtyAstra::seed_standalone_profile(root);
+    let git = root.join("git");
+    std::fs::write(
+        &git,
+        r#"#!/bin/sh
+if [ "$3" = "--git-common-dir" ]; then
+    touch "$HOME/probing"
+    n=0
+    while [ ! -f "$HOME/release" ] && [ "$n" -lt 300 ]; do
+        sleep 0.05
+        n=$((n+1))
+    done
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned()).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    let mut astra = PtyAstra::spawn_with_env(
+        root,
+        &mock.base_url,
+        "pty-journey-token",
+        &["--model", "mock-model"],
+        &[("PATH", &path)],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("first request");
+    astra.wait_for_screen("pending Git probe", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Sending") && root.join("probing").exists()
+    });
+    astra.write(b"next drafx");
+    astra.wait_for("next drafx", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x7ft");
+    astra.wait_for("next draft", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+    std::fs::write(root.join("release"), "").unwrap();
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert!(astra.current_screen().contains("next draft"));
+    assert_eq!(mock.received_requests()[0]["message"], "first request");
+    astra.write(b"\x15");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 fn spawn_with_clipboard(
     home: &std::path::Path,
     api_url: &str,
@@ -4909,6 +5004,20 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
+fn send_prompt_record(
+    mock: &astra_cli::cli::mock_llm::MockLlmServer,
+    run: &str,
+    prompt: astra_turn_core::context_assembly_trace::SystemPromptBreakdown,
+) {
+    mock.send_held_stream_event(serde_json::json!({
+        "type":"context_meta","run_id":run,
+        "context_manifest_trace":{"request_identity":{
+            "request_id":run,"request_hash":"mock","round":1,"attempt":0
+        }},
+        "system_prompt_breakdown":prompt
+    }));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
@@ -4939,6 +5048,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
         memory_admission_recorded: true,
         repository_memories: vec![MemoryInjection {
+            is_topic: true,
             memory_id: "release-note".into(),
             memory_type: "semantic".into(),
             content_preview: "Ship in pairs".into(),
@@ -4947,13 +5057,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         }],
         ..Default::default()
     };
-    mock.send_held_stream_event(json!({
-        "type":"context_meta","run_id":"mock-run-agent-root",
-        "context_manifest_trace":{"request_identity":{
-            "request_id":"mock-run-agent-root","request_hash":"mock","round":1,"attempt":0
-        }},
-        "system_prompt_breakdown":prompt
-    }));
+    send_prompt_record(&mock, "mock-run-agent-root", prompt);
     // Observe a subsequent event before releasing the terminal response.
     mock.send_held_stream_event(json!({"type":"text_delta","content":" Review received."}));
     astra.wait_for("Review received", UI_TRANSITION_TIMEOUT);
@@ -4962,6 +5066,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
     astra.paste_and_submit("/memory context");
     astra.wait_for("Ship in pairs", UI_TRANSITION_TIMEOUT);
     assert!(astra.current_screen().contains("timed out"));
+    assert!(astra.current_screen().contains("Topic preview"));
     astra.write(b"\r");
     astra.wait_for("/memory show -- release-note", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
@@ -4973,6 +5078,9 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
+    use astra_turn_core::context_assembly_trace::{
+        MemoryOrganizationCoverage, SystemPromptBreakdown,
+    };
     let _journey = pty_journey_lock().lock().await;
     let mock =
         astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(axum::Router::new())
@@ -5022,10 +5130,26 @@ async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
             .get("memory_organization")
             .is_none()
     );
+    send_prompt_record(
+        &mock,
+        "mock-run-2",
+        SystemPromptBreakdown {
+            memory_admission_recorded: true,
+            memory_organization: Some(MemoryOrganizationCoverage {
+                user_messages: 1,
+                history_limited: false,
+                notes_limited: true,
+            }),
+            ..Default::default()
+        },
+    );
     mock.release_held_response();
-    astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.matches("total ·").count() >= 2
-    });
+    astra.wait_for(
+        "1 user message · 0 saved previews (partial view)",
+        UI_TRANSITION_TIMEOUT,
+    );
+    assert!(astra.current_screen().contains("/memory context"));
+    assert_eq!(mock.received_requests().len(), 2);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }

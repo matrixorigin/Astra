@@ -376,11 +376,18 @@ pub enum AdmittedToolCallControl {
     FailedClosed,
 }
 
+/// Server-observed handoff to the Edge transport, never supplied by a callback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EdgeDispatch {
+    pub started_at_ms: u64,
+    pub parallel_batch: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdmittedToolCallOutcome {
     pub results: Vec<EdgeToolExecResult>,
-    /// Batch number assigned by the delivery owner at dispatch, keyed by call ID.
-    pub(crate) concurrent_edge_batches: std::collections::HashMap<String, usize>,
+    /// Only fresh handoffs in this round, keyed by exact call ID.
+    pub(crate) edge_dispatches: std::collections::HashMap<String, EdgeDispatch>,
     /// Server-owned preflight failures rejoin canonical admission rejections.
     pub pre_execution_rejections: Vec<RejectedToolCall>,
     pub control: AdmittedToolCallControl,
@@ -873,6 +880,12 @@ pub trait AgenticLoopHost: Send {
     /// stream and persist it, but must not inject it into conversational
     /// messages or infer control state from its display text.
     fn on_agent_communication(&mut self, _event: astra_messaging::AgentCommunicationEvent) {}
+
+    fn on_agent_result_delivery(
+        &mut self,
+        _receipt: crate::orchestration::agent_tool::AgentDeliveryReceipt,
+    ) {
+    }
 
     /// Publish a versioned Work-board projection after a successful tool
     /// result has reached the canonical tool-result convergence boundary.
@@ -6612,7 +6625,7 @@ pub(crate) mod tests {
         direct_context_errors: bool,
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
-        concurrent_edge_batches: HashMap<String, usize>,
+        edge_dispatches: HashMap<String, EdgeDispatch>,
         pre_execution_rejection: Option<String>,
         current_turn: usize,
         pub(crate) provider_call_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -6688,7 +6701,7 @@ pub(crate) mod tests {
                 provider_error_before_turn: None,
                 direct_context_errors: false,
                 admitted_results_by_turn,
-                concurrent_edge_batches: HashMap::new(),
+                edge_dispatches: HashMap::new(),
                 pre_execution_rejection: None,
                 current_turn: 0,
                 valid_tools: HashSet::new(),
@@ -7056,7 +7069,7 @@ pub(crate) mod tests {
             if !scripted.is_empty() {
                 return AdmittedToolCallOutcome {
                     results: scripted,
-                    concurrent_edge_batches: std::mem::take(&mut self.concurrent_edge_batches),
+                    edge_dispatches: std::mem::take(&mut self.edge_dispatches),
                     ..Default::default()
                 };
             }
@@ -7650,6 +7663,12 @@ pub(crate) mod tests {
 
     fn make_terminal_agent_fanout_edge_tool(group_id: &str) -> EdgeToolExecResult {
         let mut fields = control_plane_runtime_environment_fields();
+        fields.extend(
+            astra_tools::ToolResult::text(String::new())
+                .with_source_bounded_model_projection()
+                .metadata
+                .unwrap(),
+        );
         astra_core::work_unit::WorkUnitObservation::new(
             group_id,
             "agent_fanout",
@@ -7669,9 +7688,9 @@ pub(crate) mod tests {
             "terminal": 3,
             "completed": 3,
             "results": [
-                {"slot_index": 0, "agent_id": "child-0", "result": {"result_family": "child_result", "agent_id": "child-0", "status": "completed", "result": "finding-a"}},
-                {"slot_index": 1, "agent_id": "child-1", "result": {"result_family": "child_result", "agent_id": "child-1", "status": "completed", "result": "finding-b"}},
-                {"slot_index": 2, "agent_id": "child-2", "result": {"result_family": "child_result", "agent_id": "child-2", "status": "completed", "result": "finding-c"}}
+                {"slot_index": 0, "agent_id": "child-0", "result_bytes":9,"result_start_offset":0,"result_end_offset":9,"result_truncated":false,"result": {"result_family": "child_result", "agent_id": "child-0", "status": "completed", "result": "finding-a"}},
+                {"slot_index": 1, "agent_id": "child-1", "result_bytes":9,"result_start_offset":0,"result_end_offset":9,"result_truncated":false,"result": {"result_family": "child_result", "agent_id": "child-1", "status": "completed", "result": "finding-b"}},
+                {"slot_index": 2, "agent_id": "child-2", "result_bytes":9,"result_start_offset":0,"result_end_offset":9,"result_truncated":false,"result": {"result_family": "child_result", "agent_id": "child-2", "status": "completed", "result": "finding-c"}}
             ]
         })
         .to_string();
@@ -9129,8 +9148,18 @@ pub(crate) mod tests {
             text_result("done", 15, 5, Some(30)),
         ])
         .with_valid_tools(&["read_file", "list_dir"]);
-        host.concurrent_edge_batches =
-            HashMap::from([("req-read_file".into(), 0), ("req-list_dir".into(), 0)]);
+        host.edge_dispatches = ["req-read_file", "req-list_dir"]
+            .into_iter()
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    EdgeDispatch {
+                        started_at_ms: 1234,
+                        parallel_batch: Some(0),
+                    },
+                )
+            })
+            .collect();
         let mut state = make_state();
 
         let _ = run_agentic_loop_with_host(&mut host, &mut state).await;
@@ -9143,6 +9172,17 @@ pub(crate) mod tests {
         assert!(read.batch_id.is_some());
         assert_eq!(missing.batch_id, read.batch_id);
         assert_eq!(missing.parallel, Some(true));
+        let events = state
+            .step_recorder
+            .events()
+            .iter()
+            .filter_map(|event| event.payload.as_ref())
+            .filter(|payload| payload["call_id"] == "req-read_file")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event["dispatch_started_at_ms"], 1234);
+        }
     }
 
     #[tokio::test]
@@ -10585,8 +10625,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn terminal_foreground_fanout_pages_then_allows_parent_verification() {
+    fn paginated_terminal_start() -> (EdgeToolExecResult, usize, String) {
         // Match the producer's default window, without aggregate re-windowing.
         let page_bytes = 8_192_usize;
         let child_text = format!(
@@ -10607,6 +10646,7 @@ pub(crate) mod tests {
         let mut output: Value = serde_json::from_str(&fanout.output).unwrap();
         for slot in [0, 1] {
             output["results"][slot]["result_truncated"] = json!(true);
+            output["results"][slot]["result_version"] = json!("v1");
             output["results"][slot]["result_start_offset"] = json!(0);
             output["results"][slot]["result_end_offset"] = json!(page_bytes);
             output["results"][slot]["result_bytes"] = json!(child_text.len());
@@ -10616,6 +10656,51 @@ pub(crate) mod tests {
             ));
         }
         fanout.output = output.to_string();
+        (fanout, page_bytes, child_text)
+    }
+
+    #[tokio::test]
+    async fn unread_fanout_blocks_tool_success_and_ordinary_text_stop() {
+        let (fanout, page_bytes, _) = paginated_terminal_start();
+        let mut host = MockHost::new(vec![
+            edge_tool_result(vec![fanout], 10, 5, None),
+            text_result("Partial review", 10, 5, None),
+        ])
+        .with_valid_tools(&["agent_fanout"])
+        .with_stop_after_success_completion("agent_fanout", Some("premature success"));
+        let mut state = make_state();
+        state.current_run_id = Some("review-parent".into());
+        state.current_run_owner_generation = Some(1);
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(host.turn_count(), 2);
+        assert_eq!(state.final_text, "Partial review");
+        let interruption = state.interruption.as_ref().expect("unread evidence");
+        assert_eq!(
+            interruption.kind,
+            astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete
+        );
+        assert_eq!(
+            interruption.resume_action,
+            astra_turn_core::interruption::ResumeAction::ContinueImmediately
+        );
+        let astra_pipeline::step_protocol::RunExecutionControl::V4 {
+            completion_settlement,
+            ..
+        } = state.run_execution_control_snapshot().unwrap();
+        assert!(completion_settlement.deferred_success_completion.is_none());
+        let pending = completion_settlement.foreground_fanout_pagination.unwrap();
+        assert_eq!(pending.group_id, "review-group");
+        assert_eq!(
+            pending.pending_slots,
+            BTreeMap::from([(0, page_bytes as u64), (1, page_bytes as u64)])
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_foreground_fanout_pages_then_allows_parent_verification() {
+        let (fanout, page_bytes, child_text) = paginated_terminal_start();
         let mut turns = vec![edge_tool_result(vec![fanout], 10, 5, None)];
         // Arrival order is independent of slot order; each exact tail is required.
         for slot in [1, 0] {
@@ -10623,7 +10708,7 @@ pub(crate) mod tests {
                 "status":"completed","group_id":"review-group","target_count":3,
                 "active":0,"terminal":3,"completed":3,
                 "result_read":{"slot_index":slot,"offset":page_bytes,"max_bytes":page_bytes},
-                "results":[{"slot_index":slot,"result_start_offset":page_bytes,
+                "results":[{"slot_index":slot,"result_version":"v1","result_start_offset":page_bytes,
                     "result_end_offset":child_text.len(),"result_bytes":child_text.len(),"result_truncated":true,
                     "result":{"result_family":"child_result","agent_id":format!("child-{slot}"),
                         "status":"completed","result":&child_text[page_bytes..]}}]
@@ -14908,10 +14993,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         state.step_recorder.end_llm_round(
             "model",
             astra_turn_types::InferencePurpose::PrimaryAgent,
-            1,
-            1,
-            0,
-            0,
+            None,
             3,
         );
         let snapshot = build_introspect_snapshot(&state, String::new(), None);

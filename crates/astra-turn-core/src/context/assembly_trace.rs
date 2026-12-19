@@ -143,6 +143,33 @@ pub fn preview_snippet(content: &str, max_chars: usize) -> String {
 
 // ─── System Prompt Breakdown ─────────────────────────────────────────────────
 
+/// One bounded automatic lookup, independent of explicit memory
+/// tool history and of how many excerpts fit in the final request.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PromptMemoryLookup {
+    pub outcome: astra_turn_types::MemoryRetrievalOutcome,
+    pub available: usize,
+    pub reused: bool,
+}
+
+/// Retained tool results are historical evidence, never fresh authorization
+/// or proof that a record still exists. No additional note text is copied.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryToolEvidence {
+    pub results: usize,
+    pub ids: Vec<String>,
+    pub incomplete: bool,
+}
+
+/// Evidence available to an explicit organization request. Saved previews
+/// are counted from admitted_memories(), never from an earlier list result.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MemoryOrganizationCoverage {
+    pub user_messages: usize,
+    pub history_limited: bool,
+    pub notes_limited: bool,
+}
+
 /// Detailed breakdown of system prompt token allocation.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemPromptBreakdown {
@@ -152,6 +179,14 @@ pub struct SystemPromptBreakdown {
     pub skills_injected: Vec<SkillInjection>,
     /// Environment context (cwd, git info, etc.) tokens.
     pub environment_tokens: u32,
+    #[serde(default)]
+    pub memory_index: PromptMemoryLookup,
+    #[serde(default)]
+    pub compaction_memory: PromptMemoryLookup,
+    #[serde(default)]
+    pub memory_history: MemoryToolEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_organization: Option<MemoryOrganizationCoverage>,
     /// Optional opening-read diagnostics. Never includes backend text or note contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_opening_issue: Option<String>,
@@ -173,7 +208,7 @@ pub struct SystemPromptBreakdown {
 }
 
 impl SystemPromptBreakdown {
-    /// None means admission was not observed. An empty slice means no fresh excerpts were added.
+    /// None means admission was not observed. An empty slice means no saved excerpts were visible.
     pub fn admitted_memories(&self) -> Option<&[MemoryInjection]> {
         self.memory_admission_recorded
             .then_some(&self.repository_memories)
@@ -221,6 +256,9 @@ pub struct SkillInjection {
 pub struct MemoryInjection {
     pub memory_id: String,
     pub memory_type: String,
+    /// A short pointer to a record that can be expanded by ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_topic: bool,
     pub tokens: u32,
     pub relevance_score: f64,
     /// First ~100 chars of content for identification.
@@ -232,6 +270,7 @@ impl MemoryInjection {
         Self {
             memory_id: id.to_owned(),
             memory_type: kind.to_owned(),
+            is_topic: false,
             tokens: estimate_text_tokens(text).max(1),
             relevance_score,
             content_preview: preview_snippet(text, 100),

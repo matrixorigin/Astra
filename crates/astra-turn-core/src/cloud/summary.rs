@@ -61,16 +61,21 @@ pub fn earliest_summary_source(history: &[Value]) -> Option<&str> {
         .iter()
         .filter_map(super::history_summary::history_summary_text)
         .find_map(|text| {
-            let (_, handle) = text.rsplit_once(EARLIEST_LINK).or_else(|| {
-                text.rsplit_once(HISTORY_LINK)
-                    .filter(|(body, _)| !body.contains(HISTORY_LINK))
-            })?;
-            (super::history_summary::context_history_artifact_handles(handle).next()
-                == Some(handle))
-            .then_some(handle)
+            [EARLIEST_LINK, SPILL_LINK, HISTORY_LINK]
+                .into_iter()
+                .find_map(|marker| {
+                    let (body, handle) = text.rsplit_once(marker)?;
+                    if marker == HISTORY_LINK && body.contains(marker) {
+                        return None;
+                    }
+                    (super::history_summary::context_history_artifact_handles(handle).next()
+                        == Some(handle))
+                    .then_some(handle)
+                })
         })
 }
 
+pub const SPILL_LINK: &str = "\nExact transcript: ";
 pub const EARLIEST_LINK: &str = "\nEarliest linked history: ";
 
 /// A complete source includes the preceding summaries and their references.
@@ -557,6 +562,28 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn semantic_summary_preserves_runtime_spill_shortcut_but_not_quoted_links() {
+        use super::super::history_summary::history_summary_message;
+        let prefix = astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
+        let first = format!("{prefix}manifest-{}", "a".repeat(64));
+        let recent = format!("{prefix}00000000-0000-4000-8000-000000000002");
+        let mut history = vec![
+            json!({"role":"user", "content":format!("{EARLIEST_LINK}{recent}")}),
+            json!({"role":"tool", "content":format!("{SPILL_LINK}{recent}")}),
+            history_summary_message(format!("quoted{SPILL_LINK}{recent}\nnot a footer")),
+        ];
+        assert_eq!(earliest_summary_source(&history), None);
+        history.push(history_summary_message(format!("spill{SPILL_LINK}{first}")));
+        assert_eq!(earliest_summary_source(&history), Some(first.as_str()));
+        let mut guide = "decision".to_owned();
+        carry_history_links(&mut guide, &history[3..]);
+        assert_eq!(guide, format!("decision{HISTORY_LINK}{first}"));
+        let next =
+            history_summary_message(format!("spill{SPILL_LINK}{recent}{EARLIEST_LINK}{first}"));
+        assert_eq!(earliest_summary_source(&[next]), Some(first.as_str()));
+    }
 
     #[test]
     fn fallback_preserves_earliest_source_across_archive_failure() {

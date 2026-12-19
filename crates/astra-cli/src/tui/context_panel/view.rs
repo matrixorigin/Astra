@@ -1076,7 +1076,9 @@ fn append_memory_focus(out: &mut Vec<Line<'static>>, focus: &super::model::Memor
     if focus.is_empty() {
         return;
     }
-    if !focus.has_retrieval_activity() && focus.has_prompt_injections() {
+    if let Some(summary) = &focus.prompt_summary {
+        out.push(Line::raw(format!("    └ {summary}")));
+    } else if !focus.has_retrieval_activity() && focus.has_prompt_injections() {
         out.push(Line::from(vec![
             Span::raw("    └ "),
             Span::styled(
@@ -1179,7 +1181,9 @@ fn append_memory_focus(out: &mut Vec<Line<'static>>, focus: &super::model::Memor
 }
 
 fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::model::MemoryFocus) {
-    if focus.has_retrieval_activity() {
+    if let Some(summary) = &focus.prompt_summary {
+        out.push(Line::raw(format!("    └ {summary}")));
+    } else if focus.has_retrieval_activity() {
         out.push(Line::from(vec![
             Span::raw("    └ "),
             Span::styled(
@@ -2167,6 +2171,7 @@ mod tests {
         }];
         t.system_prompt.memory_admission_recorded = true;
         t.system_prompt.repository_memories = vec![MemoryInjection {
+            is_topic: false,
             memory_id: "repo".into(),
             memory_type: "repository".into(),
             tokens: 80,
@@ -2202,6 +2207,7 @@ mod tests {
         let mut t = trace(100_000, 0, 0, 0, 0, 0);
         t.system_prompt.memory_admission_recorded = true;
         t.system_prompt.repository_memories = vec![MemoryInjection {
+            is_topic: false,
             memory_id: "repo".into(),
             memory_type: "repository".into(),
             tokens: 80,
@@ -2323,7 +2329,7 @@ mod tests {
             diagnostics_context: None,
             read_activity: Default::default(),
         });
-        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, None);
         let state = ViewState {
             focus: Some(Section::Session),
             expanded: Some(Section::Session),
@@ -2422,7 +2428,7 @@ mod tests {
         snap.cwd = Some("~/github/astra".into());
         snap.git_branch = Some("improve_tui3".into());
         snap.model = Some("test-model-x");
-        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, None);
         let state = ViewState {
             focus: Some(Section::SystemPrompt),
             expanded: Some(Section::SystemPrompt),
@@ -2452,7 +2458,7 @@ mod tests {
         t.system_prompt.environment_tokens = 500;
         let mut snap = ContextSnapshot::default();
         snap.cwd = Some("~/code".into());
-        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, None);
         let state = ViewState::collapsed(Some(Section::SystemPrompt));
         let text: String = build_lines_with(&b, 80, state)
             .iter()
@@ -2711,7 +2717,7 @@ mod tests {
             preview: "local transcript item".into(),
             body: "local transcript body that must not be attributed to the prompt trace".into(),
         });
-        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, None);
         let state = ViewState {
             focus: Some(Section::History),
             expanded: Some(Section::History),

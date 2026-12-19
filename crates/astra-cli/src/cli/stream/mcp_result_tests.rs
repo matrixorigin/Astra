@@ -2,7 +2,8 @@
 
 use super::*;
 use astra_runtime::turn::agentic::headless_round::{
-    HeadlessToolRoundCtx, NoopHeadlessTerminal, run_agentic_headless_tool_round,
+    HeadlessRoundOutcome, HeadlessToolRoundCtx, NoopHeadlessTerminal,
+    run_agentic_headless_tool_round,
 };
 use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
 use astra_thin_client::ToolResultRequest;
@@ -168,6 +169,40 @@ async fn callback_through_pipeline(
         "mcp"
     );
 
+    let (mut message, record, _) = record_edge_callback(&api, &callback, tool, args).await;
+    assert_eq!(
+        record.effective_disposition(),
+        if uncertain {
+            ToolCallDisposition::Unknown
+        } else {
+            ToolCallDisposition::Executed
+        }
+    );
+    assert_eq!(record.ok, callback.status == "completed");
+    assert_eq!(
+        record.tool_call_id.as_deref(),
+        Some(callback.request_id.as_str())
+    );
+    // Check the durable journal representation, not just runtime-only fields.
+    let record: ToolCallRecord =
+        serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+    astra_turn_core::tool::result::advisory::project_advisories(&mut message);
+    let calls = original_connection
+        .call_log
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
+    (callback, message, record, calls)
+}
+
+pub(super) async fn record_edge_callback(
+    api: &astra_thin_client::ThinClient,
+    callback: &ToolResultRequest,
+    tool: String,
+    args: Value,
+) -> (Value, ToolCallRecord, HeadlessRoundOutcome) {
     // Use the actual serialized HTTP callback for the server-side result row.
     // The cloud ledger supplies tool/args from the original dispatch identity.
     let edge_results = vec![EdgeToolExecResult {
@@ -189,17 +224,20 @@ async fn callback_through_pipeline(
     let mut messages = Vec::new();
     let mut tool_results = Vec::new();
     let mut records = Vec::new();
-    let mut recorder =
-        astra_pipeline::step_recorder::StepRecorder::new("test-user", "mcp-session", "test-task");
+    let mut recorder = astra_pipeline::step_recorder::StepRecorder::new(
+        "test-user",
+        &callback.session_id,
+        "test-task",
+    );
     recorder.begin_turn(1);
-    run_agentic_headless_tool_round(HeadlessToolRoundCtx {
+    let outcome = run_agentic_headless_tool_round(HeadlessToolRoundCtx {
         provider_continuation: None,
         canonical_result_budget: 1024 * 1024,
         round_records_start: 0,
         turn_index: 0,
         session_turn: 1,
         quiet: true,
-        api: &api,
+        api,
         token: "tok",
         current_user_id: None,
         current_session_id: None,
@@ -244,32 +282,8 @@ async fn callback_through_pipeline(
     .await;
     assert_eq!(records.len(), 1);
     let record = records.pop().unwrap();
-    assert_eq!(
-        record.effective_disposition(),
-        if uncertain {
-            ToolCallDisposition::Unknown
-        } else {
-            ToolCallDisposition::Executed
-        }
-    );
-    assert_eq!(record.ok, callback.status == "completed");
-    assert_eq!(
-        record.tool_call_id.as_deref(),
-        Some(callback.request_id.as_str())
-    );
-    // Check the durable journal representation, not just runtime-only fields.
-    let record: ToolCallRecord =
-        serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
-    let mut message = messages.into_iter().find(|m| m["role"] == "tool").unwrap();
-    astra_turn_core::tool::result::advisory::project_advisories(&mut message);
-    let calls = original_connection
-        .call_log
-        .read()
-        .await
-        .iter()
-        .cloned()
-        .collect();
-    (callback, message, record, calls)
+    let message = messages.into_iter().find(|m| m["role"] == "tool").unwrap();
+    (message, record, outcome)
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 use crate::prompts::{CompactConfig, CompactionTier};
+use crate::turn::agentic_loop::host::{VolatileInjection, VolatileKind};
 use astra_turn_core::compression_types::{
     CompressionResult, DUPLICATE_OUTPUT_CALL_ID_FIELD, TokenBudget, artifact_result_matches_body,
     calls_have_same_identity, duplicate_output_notice, duplicate_output_reference,
@@ -34,7 +35,47 @@ pub(crate) fn prepare_conversation_summary(
     system_prompt_tokens: Option<usize>,
     sent_prefix: Option<usize>,
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
-    let keep = summary_keep_mask(messages, spill_count)?;
+    let keep = summary_keep_mask(messages, spill_count, SummaryCoverage::Semantic)?;
+    prepare_retained_summary(
+        messages,
+        keep,
+        summary,
+        schema_tokens,
+        max_tokens,
+        system_prompt_tokens,
+        sent_prefix,
+    )
+}
+
+/// The caller must persist the exact source before installing this candidate.
+pub(crate) fn prepare_archive_summary(
+    state: &crate::turn::agentic_loop::host::AgenticLoopState,
+    spill_count: usize,
+    summary: Value,
+) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
+    let keep = summary_keep_mask(&state.messages, spill_count, SummaryCoverage::ExactArchive)?;
+    prepare_retained_summary(
+        &state.messages,
+        keep,
+        summary,
+        state.pinned_tool_schema_tokens as usize,
+        state.max_turn_input_tokens,
+        crate::prompts::measured_prompt_tokens_from_manifest(
+            state.last_llm_context_manifest_trace.as_ref(),
+        ),
+        state.last_request_message_count,
+    )
+}
+
+fn prepare_retained_summary(
+    messages: &[Value],
+    keep: Vec<bool>,
+    summary: Value,
+    schema_tokens: usize,
+    max_tokens: u64,
+    system_prompt_tokens: Option<usize>,
+    sent_prefix: Option<usize>,
+) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
     let first_removed = keep.iter().position(|keep| !keep)?;
     let mut compacted = Vec::with_capacity(messages.len());
     let mut mapped_prefix = sent_prefix.map(|_| 0usize);
@@ -81,7 +122,11 @@ pub(crate) fn prepare_conversation_summary(
 /// preflight.  The mask is derived from semantic messages, but the eventual
 /// rewrite still retains the original wire messages so provider continuation
 /// metadata is never copied into the summary input or reconstructed by guess.
-fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>> {
+fn summary_keep_mask(
+    messages: &[Value],
+    spill_count: usize,
+    coverage: SummaryCoverage,
+) -> Option<Vec<bool>> {
     if spill_count == 0 || spill_count > messages.len() {
         return None;
     }
@@ -116,12 +161,88 @@ fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>
                 || authority.protected[index]
         })
         .collect();
-    if let Some(index) = unobserved_tool_result(semantic) {
+    if let Some(index) = unobserved_tool_result(semantic, coverage) {
         keep[index] = true;
     }
     close_retained_dependencies(semantic, &mut keep);
     (authority_retention(semantic, Some(&keep), None, true)?.active == authority.active)
         .then_some(keep)
+}
+
+/// Only the exact archive path requires a readable source before installing
+/// the rewrite. A semantic summary can succeed even when archiving fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SummaryCoverage {
+    Semantic,
+    ExactArchive,
+}
+
+/// A message-count preference must not pin an oversized completed tool batch.
+/// The shared retention mask still protects active work and dependencies.
+pub(crate) fn budgeted_summary_tail(
+    messages: &[Value],
+    input_budget: u64,
+    preferred: usize,
+    pending: &[VolatileInjection],
+    coverage: SummaryCoverage,
+) -> usize {
+    // Zero means the model did not declare an input limit.
+    let mut remaining = if input_budget == 0 {
+        u64::MAX
+    } else {
+        input_budget / 4
+    };
+    let mut keep_recent = 0;
+    for (index, message) in messages.iter().rev().enumerate() {
+        let cost = crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(message));
+        let Some(rest) = remaining.checked_sub(cost as u64) else {
+            break;
+        };
+        remaining = rest;
+        if astra_turn_types::tool_result_count(message) == 0 {
+            keep_recent = index + 1;
+            if keep_recent >= preferred {
+                break;
+            }
+        }
+    }
+    keep_recent.max(required_summary_tail(messages, pending, coverage))
+}
+
+/// Volatile retry controls are leased separately from history. A failed
+/// dispatch restores the lease, so even a reply larger than the entire tail
+/// budget must remain available verbatim on the next request. Count from the
+/// end of the actual projection, including any intervening guidance.
+pub(crate) fn required_summary_tail(
+    messages: &[Value],
+    pending: &[VolatileInjection],
+    coverage: SummaryCoverage,
+) -> usize {
+    let needs_reply = pending.iter().any(|entry| match entry.kind {
+        VolatileKind::CanonicalWorkEstablishmentRetry => true,
+        VolatileKind::OutputCapContinuation => !match &entry.payload {
+            Value::String(encoded) => is_textless_output_cap(encoded),
+            facts => textless_output_cap_facts(facts),
+        },
+        _ => false,
+    });
+    if needs_reply {
+        let reply = messages.iter().rposition(|message| {
+            message["role"] == "assistant" && !astra_turn_types::is_runtime_owned_message(message)
+        });
+        // A malformed retry without a replay target cannot authorize a rewrite.
+        return messages.len() - reply.unwrap_or(0);
+    }
+    // Pair adjustment expands this boundary to the start of the whole batch.
+    unobserved_tool_result(messages, coverage).map_or(0, |index| messages.len() - index)
+}
+
+fn textless_output_cap_facts(facts: &Value) -> bool {
+    facts["schema"] == "output_cap_continuation.v1" && facts["has_partial_response"] == false
+}
+
+fn is_textless_output_cap(payload: &str) -> bool {
+    serde_json::from_str::<Value>(payload).is_ok_and(|facts| textless_output_cap_facts(&facts))
 }
 
 /// Skip work unless new evidence can move and the removable messages alone
@@ -131,9 +252,23 @@ pub(crate) fn summary_spill_count(
     preferred_keep: usize,
     minimum_cost: impl FnOnce(usize) -> usize,
 ) -> usize {
+    summary_spill_count_with_coverage(
+        messages,
+        preferred_keep,
+        SummaryCoverage::Semantic,
+        minimum_cost,
+    )
+}
+
+pub(crate) fn summary_spill_count_with_coverage(
+    messages: &[Value],
+    preferred_keep: usize,
+    coverage: SummaryCoverage,
+    minimum_cost: impl FnOnce(usize) -> usize,
+) -> usize {
     let requested = messages.len().saturating_sub(preferred_keep);
     let count = adjust_spill_boundary_for_tool_pairs(messages, requested);
-    let Some(keep) = summary_keep_mask(messages, count) else {
+    let Some(keep) = summary_keep_mask(messages, count, coverage) else {
         return 0;
     };
     let minimum = minimum_cost(count);
@@ -231,50 +366,38 @@ pub(crate) fn adjust_spill_boundary_for_tool_pairs(
 }
 
 pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
+    const OBSERVATIONS: &str = "[Spill observations]\n";
     let mut historical_summaries = Vec::new();
-    let mut user_messages = Vec::new();
-    let mut tools_used = Vec::new();
+    let mut tool_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut file_operation_targets = Vec::new();
-    let mut errors = Vec::new();
-    let mut assistant_updates = Vec::new();
+    let mut assistant_updates = VecDeque::with_capacity(5);
 
-    // Synthetic/system-injected user messages that shouldn't count as "requests".
-    const SYNTHETIC_USER_PREFIXES: &[&str] = &[
-        "[attention:",
-        "[session-anchor]",
-        "[working-set:",
-        "(cached",
-    ];
-    let is_synthetic_user = |s: &str| {
-        SYNTHETIC_USER_PREFIXES
-            .iter()
-            .any(|p| s.trim_start().starts_with(p))
-    };
-
-    // Extract plain text from a `content` field that may be a string or an
-    // array of content blocks (Anthropic shape).
-    let content_text = |v: &serde_json::Value| -> Option<String> {
+    // Bound the copy itself, not just the rendered preview. Provider-private
+    // reasoning and tool blocks must not enter the assistant's visible update.
+    let content_text = |v: &Value| -> Option<String> {
         if let Some(s) = v.as_str() {
-            return Some(s.to_string());
+            return Some(s.chars().take(200).collect());
         }
-        if let Some(arr) = v.as_array() {
-            let mut out = String::new();
-            for b in arr {
-                let ty = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                if ty == "text" {
-                    if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                        if !out.is_empty() {
-                            out.push('\n');
-                        }
-                        out.push_str(t);
-                    }
+        let mut out = String::new();
+        let mut remaining = 200;
+        for block in v.as_array()? {
+            if block["type"] == "text"
+                && let Some(text) = block["text"].as_str()
+            {
+                if !out.is_empty() {
+                    out.push('\n');
+                    remaining -= 1;
+                }
+                for ch in text.chars().take(remaining) {
+                    out.push(ch);
+                    remaining -= 1;
+                }
+                if remaining == 0 {
+                    break;
                 }
             }
-            if !out.is_empty() {
-                return Some(out);
-            }
         }
-        None
+        Some(out)
     };
 
     // Record a mutation target as an unverified operation. Paths from
@@ -282,17 +405,27 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
     // spill summary: failed exploratory reads often contain stale or deleted
     // paths, and promoting those into a system summary makes the next turn
     // treat them as current workspace facts.
-    let mut record_tool = |name: &str, args: &serde_json::Value| {
-        let path = args.get("path").and_then(|p| p.as_str());
-        if let Some(path) = path
-            && matches!(name, "str_replace" | "write_file" | "multi_edit")
-            && !file_operation_targets
-                .iter()
-                .any(|existing| existing == path)
+    let mut record_tool = |name: &str, args: &Value| {
+        *tool_counts.entry(name.to_owned()).or_default() += 1;
+        if file_operation_targets.len() == 20
+            || !matches!(name, "str_replace" | "write_file" | "multi_edit")
         {
-            file_operation_targets.push(path.to_owned());
+            return;
         }
-        tools_used.push(name.to_string());
+        // Only the path is needed, even for a multi-megabyte write payload.
+        #[derive(Deserialize)]
+        struct Target {
+            path: String,
+        }
+        let path = match args.as_str() {
+            Some(text) => serde_json::from_str::<Target>(text).ok().map(|t| t.path),
+            None => args["path"].as_str().map(str::to_owned),
+        };
+        if let Some(path) = path
+            && !file_operation_targets.contains(&path)
+        {
+            file_operation_targets.push(path);
+        }
     };
 
     for msg in messages {
@@ -300,73 +433,44 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
             continue;
         }
         if let Some(summary) = astra_turn_core::cloud::history_summary::history_summary_text(msg) {
-            historical_summaries.push(summary);
+            // Preserve the semantic guide, not a new copy of every mechanical
+            // preview. Older observations remain reachable via the snapshot.
+            let guide = summary
+                .strip_prefix("[Context compressed — ")
+                .and_then(|rest| rest.split_once(" earlier messages]\n\n"))
+                .and_then(|(_, body)| body.split_once(OBSERVATIONS))
+                .map_or(summary, |(guide, _)| guide.trim_end());
+            if !guide.is_empty() {
+                historical_summaries.push(guide);
+            }
             continue;
         }
-        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        match role {
-            "user" => {
-                if let Some(content) = msg.get("content").and_then(content_text) {
-                    if !is_synthetic_user(&content) {
-                        let preview: String = content.chars().take(150).collect();
-                        user_messages.push(preview);
-                    }
+        // summary_keep_mask already retains *every* human input verbatim.
+        // Replaying the oldest requests here can override later corrections.
+        if msg["role"] != "assistant" {
+            continue;
+        }
+        if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tool_calls {
+                let function = &tc["function"];
+                let name = function["name"].as_str().unwrap_or("?");
+                record_tool(name, &function["arguments"]);
+            }
+        }
+        if let Some(arr) = msg["content"].as_array() {
+            for block in arr {
+                if block["type"] == "tool_use" {
+                    record_tool(block["name"].as_str().unwrap_or("?"), &block["input"]);
                 }
             }
-            "assistant" => {
-                // OpenAI-shape: top-level `tool_calls`.
-                if let Some(tool_calls) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-                    for tc in tool_calls {
-                        let name = tc
-                            .get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("?");
-                        let args_str = tc
-                            .get("function")
-                            .and_then(|f| f.get("arguments"))
-                            .and_then(|a| a.as_str())
-                            .unwrap_or("");
-                        let parsed: serde_json::Value =
-                            serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
-                        record_tool(name, &parsed);
-                    }
-                }
-                // Anthropic-shape: content array with `tool_use` blocks.
-                if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
-                    for block in arr {
-                        if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                            let name = block.get("name").and_then(|n| n.as_str()).unwrap_or("?");
-                            let input = block
-                                .get("input")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null);
-                            record_tool(name, &input);
-                        }
-                    }
-                }
-                // Preserve bounded visible decisions and progress; never copy
-                // provider-private reasoning blocks into a model summary.
-                if let Some(text) = msg.get("content").and_then(content_text) {
-                    if !text.trim().is_empty() {
-                        assistant_updates.push(text.chars().take(200).collect::<String>());
-                    }
-                }
-                // Error mentions in assistant text — require word boundaries
-                // to avoid false positives like "no errors" or "won't fail".
-                if let Some(text) = msg.get("content").and_then(content_text) {
-                    let looks_like_error = text.contains(": error")
-                        || text.contains("Error:")
-                        || text.contains("panicked")
-                        || text.contains("traceback")
-                        || text.contains("Traceback");
-                    if looks_like_error && errors.len() < 5 {
-                        let preview: String = text.chars().take(100).collect();
-                        errors.push(preview);
-                    }
-                }
+        }
+        if let Some(text) = content_text(&msg["content"])
+            && !text.trim().is_empty()
+        {
+            if assistant_updates.len() == 5 {
+                assistant_updates.pop_front();
             }
-            _ => {}
+            assistant_updates.push_back(text);
         }
     }
 
@@ -385,17 +489,10 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         summary.push_str("\n\n");
     }
 
-    if !user_messages.is_empty() {
-        summary.push_str("**User requests:**\n");
-        for (i, msg) in user_messages.iter().take(10).enumerate() {
-            summary.push_str(&format!("{}. {}\n", i + 1, msg));
-        }
-        summary.push('\n');
-    }
-
+    summary.push_str(OBSERVATIONS);
     if !assistant_updates.is_empty() {
         summary.push_str("**Assistant updates:**\n");
-        for update in assistant_updates.iter().rev().take(5).rev() {
+        for update in assistant_updates {
             summary.push_str(&format!("- {update}\n"));
         }
         summary.push('\n');
@@ -411,16 +508,11 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         );
     }
 
-    if !tools_used.is_empty() {
-        // Deduplicate and count
-        let mut tool_counts: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        for t in &tools_used {
-            *tool_counts.entry(t.as_str()).or_default() += 1;
-        }
+    if !tool_counts.is_empty() {
+        let calls: usize = tool_counts.values().sum();
         let mut sorted: Vec<_> = tool_counts.into_iter().collect();
         sorted.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        summary.push_str(&format!("**Tools used ({} calls):**\n", tools_used.len()));
+        summary.push_str(&format!("**Tools used ({calls} calls):**\n"));
         for (tool, count) in sorted.iter().take(15) {
             if *count > 1 {
                 summary.push_str(&format!("- {tool} ×{count}\n"));
@@ -431,16 +523,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         summary.push('\n');
     }
 
-    if !errors.is_empty() {
-        summary.push_str("**Errors encountered:**\n");
-        for e in &errors {
-            summary.push_str(&format!("- {e}\n"));
-        }
-    }
-
-    if summary.is_empty() {
-        summary.push_str("(no structured content extracted from spilled messages)");
-    }
+    summary.push_str("Follow the retained user messages, including later corrections, over historical observations.");
 
     astra_turn_core::cloud_summary::history_preview(&summary)
 }
@@ -617,27 +700,36 @@ fn close_retained_dependencies(messages: &[Value], keep: &mut [bool]) {
 
 /// Keep an unobserved tool batch paired until the next model response.
 /// Individual result bodies remain eligible for normal bounded compaction.
-pub(crate) fn unobserved_tool_result(messages: &[Value]) -> Option<usize> {
-    let latest_user = messages
-        .iter()
-        .rposition(astra_turn_types::is_human_user_message);
-    let latest_result = messages.iter().rposition(|message| {
-        matches!(
-            message.get("role").and_then(Value::as_str),
-            Some("tool" | "tool_result")
-        ) || (message.get("role").and_then(Value::as_str) == Some("user")
-            && message
-                .get("content")
-                .and_then(Value::as_array)
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result")))
-    });
-    latest_result.filter(|&index| {
-        latest_user.is_none_or(|user| index > user)
-            && !messages[index + 1..].iter().any(|message| {
-                message["role"] == "assistant"
-                    && !astra_turn_types::is_runtime_owned_message(message)
-            })
-    })
+fn unobserved_tool_result(messages: &[Value], coverage: SummaryCoverage) -> Option<usize> {
+    use astra_turn_types::ObjectiveRelation;
+
+    for (index, message) in messages.iter().enumerate().rev() {
+        if message["role"] == "assistant" && !astra_turn_types::is_runtime_owned_message(message) {
+            break;
+        }
+        // Only the admitted opening can start a different Run; even a
+        // replacement instruction delivered as guidance is not an observation.
+        // A correction can still depend on the interrupted batch. When the
+        // asynchronous judge has not resolved the opening, require an exact
+        // recovery link before moving that evidence out of live history.
+        if astra_turn_types::run_user_input_provenance(message).is_some_and(|input| input.opening) {
+            let relation = match astra_turn_types::user_turn_semantics(message) {
+                Ok(Some(semantics)) => semantics.objective_relation,
+                Ok(None) => ObjectiveRelation::Unknown,
+                Err(_) => continue,
+            };
+            if relation == ObjectiveRelation::Replace
+                || (relation == ObjectiveRelation::Unknown
+                    && coverage == SummaryCoverage::ExactArchive)
+            {
+                break;
+            }
+        }
+        if message["role"] == "tool_result" || astra_turn_types::tool_result_count(message) > 0 {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// Identify the active frames and the messages they depend on without making
@@ -713,12 +805,7 @@ fn authority_retention(
                 plan.protected[index] = true;
                 // Only a typed textless cap can have no preceding assistant.
                 // Older continuation frames still require their entire pair.
-                if kind == "output_cap_continuation"
-                    && serde_json::from_str::<Value>(&frame.payload).is_ok_and(|facts| {
-                        facts["schema"] == "output_cap_continuation.v1"
-                            && facts["has_partial_response"] == false
-                    })
-                {
+                if kind == "output_cap_continuation" && is_textless_output_cap(&frame.payload) {
                     continue;
                 }
                 if matches!(
@@ -1196,6 +1283,8 @@ pub struct CompactResult {
     pub boundary: Option<CompactBoundary>,
     /// The tier that was applied.
     pub tier: CompactionTier,
+    /// Fresh working-note lookup, independent of which notes survive binding.
+    pub memory_lookup: astra_turn_core::context_assembly_trace::PromptMemoryLookup,
     /// Additional current-session working memories retrieved during
     /// compaction. These stay structured so callers can re-run the shared
     /// Memory binder and preserve identity, ranking, budgeting, and
@@ -1340,6 +1429,7 @@ pub(crate) fn compact_tiered_impl(
         messages: compacted,
         boundary,
         tier,
+        memory_lookup: Default::default(),
         retrieved_memory_entries: Vec::new(),
         history_summary: None,
     }
@@ -1375,17 +1465,28 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn spill_summary_keeps_user_text_that_starts_with_a_retired_memory_marker() {
-        let messages = [json!({
-            "role": "user",
-            "content": "[session-memory:example] Please investigate this text"
-        })];
-
+    fn spill_keeps_user_text_that_starts_with_a_retired_memory_marker_verbatim_once() {
+        let messages = [
+            user("[session-memory:example] Please investigate this text"),
+            assistant(&"long observation ".repeat(400)),
+            user("[attention:correction] Only report the evidence"),
+        ];
         let summary = build_spill_summary(&messages);
-        assert!(
-            summary.contains("Please investigate this text"),
-            "{summary}"
-        );
+        let (result, _) = prepare_conversation_summary(
+            &messages,
+            messages.len(),
+            astra_turn_core::cloud::history_summary::history_summary_message(summary),
+            0,
+            32_768,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.messages[0], messages[0]);
+        assert_eq!(result.messages[2], messages[2]);
+        let rendered = serde_json::to_string(&result.messages).unwrap();
+        assert_eq!(rendered.matches("Please investigate this text").count(), 1);
+        assert_eq!(rendered.matches("Only report the evidence").count(), 1);
     }
 
     #[test]
@@ -1527,6 +1628,7 @@ mod tests {
             )),
             messages: candidate.messages,
             tier: CompactionTier::AggressivePrune,
+            memory_lookup: Default::default(),
             retrieved_memory_entries: Vec::new(),
             history_summary: None,
         };

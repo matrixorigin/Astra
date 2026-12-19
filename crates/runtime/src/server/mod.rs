@@ -296,10 +296,12 @@ pub async fn serve(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
         &state,
         bg_cancel.clone(),
     ));
-    bg_handles.push(spawn_memoria_health_refresh(
-        state.clone(),
-        bg_cancel.clone(),
-    ));
+    if state.cached_memoria_health() != crate::MemoriaHealth::Disabled {
+        bg_handles.push(spawn_memoria_health_refresh(
+            state.clone(),
+            bg_cancel.clone(),
+        ));
+    }
     if let Some(ref pool) = state.shared_pool {
         bg_handles.push(spawn_data_cleanup(pool.clone(), bg_cancel.clone()));
         bg_handles.push(edge::runner_inference::spawn_recovery(
@@ -400,13 +402,11 @@ fn spawn_memoria_health_refresh(
     cancel: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(PROBE_INTERVAL) => {
-                    let _ = state.refresh_memoria_health_if_stale(PROBE_INTERVAL).await;
-                }
+                _ = state.refresh_requested_memoria_health() => {}
             }
         }
     })

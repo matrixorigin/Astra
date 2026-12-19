@@ -1,7 +1,7 @@
 # Memory
 
 > Status: target design contract.
-> Last updated: 2026-07-07.
+> Last updated: 2026-12-19.
 
 Memory owns durable knowledge across and within sessions. Context injection uses memory, but memory lifecycle, provenance, confidence, and deletion belong here.
 
@@ -63,13 +63,19 @@ before sending a purge. The read and purge are separate requests.
 
 ## Loading policy
 
-Memory loading is intent-driven:
+| Layer | What the model can use | How it is loaded |
+| --- | --- | --- |
+| L1 · Preferences | Durable preferences and corrections saved as unscoped profiles | A small, reusable set of excerpts |
+| L2 · Project index | Topics and decisions saved under the exact Git subject | Short excerpts with IDs in the same budget |
+| L3 · Details | Specific facts, decisions and their context | Authorized `memory.expand` by ID or `memory.recall` by topic |
+| L4 · Evidence | Available conversation history, tool results and execution records | Existing history and authorized inspection tools |
 
-- current task determines candidate memories;
-- recent session facts outrank old memory on conflict;
-- procedural memory should be loaded at point of use;
-- low-confidence memory should be marked as uncertain;
-- sensitive memory follows permission and redaction policy.
+The model chooses relevance. Current instructions and live observations take
+precedence. L1 and L2 use the same bounded Memoria pages and the notes'
+own wording. They can use explicit topic tags and importance to choose
+which entries get more space. There is no extra model call. A missing topic
+cannot establish absence. Sensitive records remain subject to permission
+and redaction policy.
 
 ## Backend boundary
 
@@ -90,7 +96,7 @@ background extraction queue or discovery scan.
 
 When memory is enabled and admitted, the model can directly call `recall`,
 `expand`, `profile`, or `remember` on its first request. Use available context
-first. An opening excerpt has an ID for reading missing detail. An explicit
+first. A saved excerpt has an ID for reading missing detail. An explicit
 save or lookup can return its receipt on the next model request without a
 separate tool discovery round. No call is required on ordinary turns.
 Direct saves accept content, memory type and project. Use `profile` for
@@ -98,7 +104,7 @@ preferences, `semantic` for lasting facts and `working` for session notes.
 Only `recall` accepts `scope=session` or `view`. Use `cursor` for `profile`
 pagination and `level` for `expand` depth on the full contract.
 The same compact tool definition stays visible after an empty or unavailable
-opening read. It grants no additional read or write permissions. A server
+index read. It grants no additional read or write permissions. A server
 without a memory binding offers neither the direct tool nor its full contract.
 Checking the binding makes no network or authorization request.
 
@@ -126,7 +132,12 @@ notes may still be relevant. The model can recall by topic and inspect exact
 IDs. The memory tool leaves trust levels to Memoria. The model cannot
 assign a `trust_tier` to its own writes.
 An update requires the latest observation of that ID to include the full note.
-If a newer preview is truncated, expand the note before replacing it.
+Expand a shortened preview or one from another project before replacing it.
+The project name alone can match across different checkouts.
+For a new project note the model should preserve the project's name in
+`project` and the note text. A name chosen at the user's request can
+identify a user decision. An assistant reply alone cannot establish one.
+The current Git root is relevant only to decisions about that repository.
 Reads can run together. Organization admits at most one write per batch so
 the model sees its receipt before another change can be sent. The model
 can correct an argument rejection. An unsuccessful check, access
@@ -135,8 +146,11 @@ Check the receipts before retrying. An earlier confirmed write remains in effect
 
 The model receives a bounded history view for this request. It includes up to
 6,000 characters of recent human input, 2,400 of assistant replies, 2,400 of
-compaction summaries and 280 per saved preview. These are independent ceilings,
-including per-message overhead. Tool output from older turns and detected
+compaction summaries and 280 per saved preview. The message budgets include
+per-message overhead. Long excerpts preserve both ends with a visible
+`[…]` gap so a late correction can survive. Neither a fragment spanning a
+gap nor a suggestion in a summary or reply can establish durable intent.
+Tool output from older turns and detected
 sensitive requests and their replies are omitted. Previous organization
 reports are excluded. A visible memory deletion cuts off earlier
 evidence. This is not a deletion ledger. A removal outside the conversation
@@ -147,12 +161,17 @@ excerpts. The fresh session notes follow those excerpts, just before the
 command. On consecutive requests the view also indicates that there was no
 new conversation. The earlier request alone cannot establish a successful
 save. The model can still reconcile missed topics or retry a failed check.
-Before a plain `remember`, Astra checks for a complete note with the same
-content, type and storage subject in the current snapshot. An exact match
-prevents a redundant write. A partial preview or a matching project name
-alone is insufficient: different Git roots and plain projects can share a
-name. The model judges paraphrases and corrections.
-The model should reply in the language of the latest user conversation.
+Before `remember`, Astra checks complete notes in the snapshot and confirmed
+writes from this command. Equal content, type and storage subject prevent
+duplicate saves even when optional tags or importance differ. Newer reads
+and corrections supersede matching earlier evidence. A partial preview or
+a matching project name alone is insufficient because different Git roots
+and plain projects can share a name. The model judges paraphrases and corrections.
+The response should explain what was checked, any gaps, and what changed
+or why nothing changed, in the language of the latest user conversation.
+The final prompt trace separately reports how many user messages and
+saved previews survived. It flags partial history and partial note coverage.
+An empty checked page remains distinguishable from a missing snapshot.
 The snapshot and memory schema remain stable across tool rounds.
 The command keeps its own tool results. The next ordinary request returns to
 the conversation's original history and tool surface, including the visible
@@ -161,18 +180,34 @@ command and its results. Actual provider cache hits depend on provider policy.
 The model decides what merits saving. Prefer explicit lasting decisions and
 corrections over one-off exceptions or guesses. Reuse equivalent notes and
 preserve unrelated details. Updates require an exact ID seen in a complete
-preview or tool read. Expand a shortened note first. A correction still uses
+preview from the current scope or a full tool read. A correction still uses
 the existing snapshot and write authorization checks. No scan guarantees a
 complete comparison. A no-op can finish in one model request. Reads and
 changes can add rounds.
 
 ### Inspecting saved excerpts
 
-The view covers excerpts supplied for the current request. It excludes prior
-cache snapshots and tool results retained as history. During organization,
-the runtime also reports the saved notes from the bounded command snapshot
-when the complete snapshot survives final assembly. If it cannot verify the
-snapshot, the view reports that details are unavailable.
+The view describes the last assembled provider request of the completed turn.
+After final budgeting the runtime verifies the exact typed memory section.
+It clears dropped excerpts and marks ambiguous delivery as unverified.
+A human message with the same words cannot count as an injected section.
+During organization, saved excerpts count only when the complete command
+snapshot survives final assembly.
+
+The context event distinguishes the automatic index, working notes after
+compaction and existing tool results in history. `memory_index` reports
+availability, reuse and the lookup outcome. A read still in flight at dispatch
+is `pending`. A snapshot retired by a write is `invalidated`. Neither condition
+waits for a refresh or implies a service outage. `compaction_memory` reports the
+working-note lookup separately, so a successful index cannot mask its failure.
+A complete result with zero eligible entries covers only the checked window.
+`memory_history` counts retained memory tool results, including failures, and
+lists up to 16 distinct IDs from recognizable note bodies. Inspection starts
+with the newest results, parses at most 64 KiB and marks incomplete details.
+An ID-only mutation receipt supplies no note text. The runtime manifest records
+admitted IDs, types and estimated text tokens without copying note bodies.
+A retained result proves neither current access nor freshness. Existing chat,
+tool output and logs have their own retention policies.
 
 The context binder records previews in the order selected after deduplication
 and budgeting. It keeps the highest-ranked entry for each saved ID and
@@ -187,7 +222,7 @@ that entry and tries the next note. Trailing pagination guidance is included
 only when it fits in full.
 Inventory warnings remain visible to the model and do not count as notes. When
 volatile delivery is suppressed the prompt report has no such entries.
-The existing context event carries the result and any opening read failure
+The existing context event carries the result and any index read failure
 to the CLI. Only a breakdown with `memory_admission_recorded: true` confirms
 which excerpts were included. Earlier producers used `repository_memories`
 for candidates. A new root context event replaces the previous breakdown,
@@ -195,8 +230,10 @@ even when the new event omits it. Progress events can be lost, so the CLI
 keeps the breakdown at settlement only when its request ID matches the
 terminal request ID. Late progress cannot replace the settled prompt.
 Missing evidence leaves the preview unavailable.
-The opening read failure category stays visible across tool rounds in the
-same turn. It carries no backend response text or excerpts from earlier requests.
+Diagnostics distinguish a skipped check, work still pending at dispatch,
+failure, partial coverage, a checked empty window and reuse. They contain
+no upstream response bodies. A pending read can supply a later model request
+in the same turn, without starting another check.
 `/memory context` reads the completed turn’s local trace. The view describes
 assembly only. It cannot establish that a note influenced the answer.
 Both `/memory context` and `/context` hide prompt excerpts when memory is off
@@ -204,62 +241,121 @@ or the current session and turn cannot be verified. Historical traces can
 still supply usage and compaction diagnostics. Reading the current note
 uses the usual authorized route.
 
-### Opening hints
+### Session index
 
-On a fresh interactive chat the runtime can read up to five unscoped profile
-excerpts and up to three matching Git project excerpts. Each read requests
-up to twice its display limit (ten profiles or six project records), then
-validates the entire page before counting each eligible ID once in page order.
-Within each page, opening hints also keep just the first eligible copy of a
-complete note of the same type and subject, ignoring outer whitespace. Compare
-full text before clipping: matching prefixes, partial records and notes in
-other scopes remain independent. Explicit profile browsing and organization
-still expose distinct IDs. Conflicting copies of one ID invalidate the page.
-This tolerates a full window of
-excluded records without another query. Older notes can still require
-explicit recall. The project page requires an exact local Git subject and
-excludes working notes. The CLI
-derives the subject in the existing branch query, using the repository
-name and a digest of the absolute Git common directory. Linked worktrees
-share it. Different paths with the same basename produce different subjects.
-The hint carries no directory path or remote URL. If Git cannot identify a
-supported checkout, only the profile page is requested.
+A permitted interactive root input starts at most one optional check during
+normal request preparation. Admission requires enabled memory, a usable tool
+binding and a provider accepting optional context. Headless runs, delegated
+work, Work runs, explicit organization, reconciliation and manual compaction
+skip it. Model dispatch never waits for the index. The runtime samples the
+result after preparing the tool catalog, just before binding the prompt.
+A late result can join a compaction pass or the next tool round. The process
+admits at most 16 concurrent optional checks without queuing excess requests.
+Explicit operations have their own path.
 
-Both pages use one current read authorization and run in parallel under a
-shared 250 ms deadline that includes authorization. A failed page does not
-discard a valid sibling. Chat continues after denial or timeout. An unavailable
-page says nothing about whether a preference exists. Each page backs off
-independently after two service failures. Two consecutive authorization
-timeouts pause both optional reads. After 30 seconds one new opening can
-probe the failed step with fresh authorization. If all requested pages are
-cooling down the server skips the grant lookup too. These shared counters
-hold no memory content or credentials. Account-specific denials and rate
-limits do not trip them. Explicit commands remain available.
+The tool gateway, safety snapshots, session lists and cold index reads share
+HTTP connections within the process. Loopback and remote targets use separate
+clients to preserve proxy policy. Clients reject redirects and store no owner
+or credentials. Each request supplies its own authorization and deadline.
+Index reads validate the owner and queried scope of every returned row.
 
-No retry runs on later model rounds, continuation turns or recovery.
-Headless runs, delegated agents, Work, manual compaction and providers
-that suppress optional context skip this read.
+Each eligible new human input needs a current read grant before any reuse.
+On a database-backed server, the grant check can still issue an authorization
+query on a cache hit. A hit skips the Memoria list requests. Ordinary tool
+continuations reuse the input's check and issue no index queries.
+The in-process cache binds the session to the Astra user, resolved owner,
+backend, credential identity and exact project. It stores no credential or
+grant. Each validated page, including an empty window, is reusable for five
+minutes from acquisition. Age is checked on access, with no periodic refresh
+or sliding extension. Other processes' writes become visible on a subsequent
+eligible input after this interval. A long tool loop does not poll for changes.
+The least recently used index is evicted above 16,384 sessions. This cache
+cannot evict an explicit recall selection used for deletion.
 
-Opening notes share a budget of 768 source characters. Each selected note
-gets up to 96 characters first. Spare space can finish notes of up to 280
-characters in page order. Longer records and partial results remain
-excerpts. The context binder budgets labels, IDs, ellipses and note text
-together outside the stable instruction prefix. It marks any further cut
-to a note with an ellipsis.
+Idle sessions schedule no index reads or grant checks. Operational
+[health checks](../reference/api-reference.md#get-health) are independent
+of these indexes. A configured server probes storage once at startup and
+then only on diagnostic demand. Neither operation reads a user's index.
 
-The model can use relevant saved guidance directly. It can expand an
-excerpt by ID or recall a missing topic if that would affect the answer.
-Current instructions win. The client stores no copy of the pages.
+Local write dispatch invalidates all indexes for the owner before sending the
+mutation, including updates, deletion and writes with uncertain outcomes.
+The bounded index and recall registries track sessions by owner, including
+pending reads. Under one lock, dispatch checks any supplied selection, retires
+that owner's indexes and pending selections, and clears completed selections
+that overlap the targets (all when the targets are unknown). It does not scan
+other accounts. Reads racing a write cannot publish a new selection or index;
+the fence stays up until the last overlapping write finishes or is cancelled.
+Disconnect and credential replacement also retire the owner's local indexes
+and recall selections. The session reserves its slot before authorization.
+A late grant or page cannot restore a retired slot. Other instances check
+authorization on the next eligible human input. A denied grant, changed
+scope, session reset or eviction prevents reuse.
+Tool continuations and provider retries drop retired excerpts and wait for
+the next human input to refresh. Already dispatched requests cannot be
+recalled. Explicit reads always check current permissions independently.
+
+On a miss the runtime reads one page of up to ten profiles and one of up to
+six project records when a Git subject is available. It validates every row
+before filtering. Complete duplicate notes of the same type and subject share
+a slot after trimming outer whitespace. Matching prefixes and partial records
+remain distinct. Conflicting copies of one ID invalidate the page.
+
+Up to five unscoped preferences and three project notes receive detailed
+excerpts. Remaining eligible records on those pages receive short topic
+hints with their own IDs. If the index is full, detailed notes get twice
+the body budget of topic hints. Short notes release unused space to the
+others. When a page exceeds its detailed slots, higher
+explicit importance wins. With equal importance, a repeated first tag
+yields to new topics and untagged notes. Remaining ties keep page order.
+The tags themselves are never injected by this ranking step.
+The cursor stays with the last eligible preference in backend order and
+is withheld if any preference is omitted. The runtime never follows it
+automatically. Use `expand` for an exact ID or `recall` for missing context.
+
+The project page requires an exact Git subject and excludes working notes.
+The CLI derives the subject in its existing branch query from the repository
+name and a digest of the absolute Git common directory. Linked worktrees share
+it. Separate clones normally have different subjects. The hint carries no
+path or remote URL. Without a supported checkout only the profile page is
+read. General topics outside this scope remain available through explicit
+recall.
+
+The two pages run in parallel within one 250 ms deadline including
+authorization. Concurrent readers of the same page share its fetch. A
+temporary page failure preserves the other page. The next eligible input
+only retries the missing page. An explicit access denial on either page
+retires the entire index. Each page backs off independently after two
+service failures. Two consecutive grant timeouts pause both reads.
+After 30 seconds one new check can probe the failed step.
+When every requested page is cooling down, the server skips grant lookup.
+Account-specific denials and rate limits do not trip the shared circuits.
+
+The index retains at most 32 source characters per topic and 280 per detailed
+entry. These limits bound cache size, not the page's display budget. Only the
+binder budgets the page, after any working-note omission notice. It reserves
+space for identities before sharing the remaining budget
+across bodies, so long multilingual notes can coexist. The rendered index is capped
+at 768 estimated tokens including heading, IDs, labels, separators, ellipses
+and cursor guidance. The outer section budget can reduce it further.
+Compaction working notes use remaining section space. A working-note omission
+notice retains priority. See [context and prompt](context-and-prompt.md#memory-injection)
+for placement and cache behavior.
 
 ### Compaction and restore
 
-Context compaction can still read
-session-scoped working memories under the current read grant. When bounded
-retrieval reaches its limit or a record does not fit the memory budget, a
-volatile context notice tells the model that working memories may be missing
+Automatic compaction decides what needs reducing before it considers saved
+notes. A high pressure tier alone never starts a working-memory read. On the
+first actual reduction of a run, the server can check session-scoped working
+notes with a fresh grant. This optional read shares the process capacity limit
+and has a 250 ms deadline. Repeating a request-local reduction in subsequent
+tool rounds does not repeat the read. Slow or unavailable memory cannot
+cancel a valid reduction. Explicit recall remains available independently.
+
+When retrieval reaches its limit or a record does not fit the memory budget,
+a volatile context notice tells the model that working memories may be missing
 and can be recalled when relevant, subject to the available context budget.
-Retrieval reserves space using the history estimator. The binder measures
-rendered text with the section estimator without charging the reservation again.
+Retrieval caps candidates using the history estimator. The binder measures
+the rendered section, and the final wire check charges the delivered content.
 When no full record fits the retrieval budget, a bounded prefix can still
 reach the binder alongside the notice. The prefix uses the same token estimator
 as retrieval, including for mixed-language notes. Freshness labels precede
@@ -321,7 +417,7 @@ reads, a continuation cursor must be a 32-digit hexadecimal ID matching
 the final record. Memoria returns IDs in descending order, so each new cursor
 must be strictly smaller than the previous one. An inconsistent page cannot
 offer another page or a deletion action.
-Opening hints offer the last profile ID as a cursor only when more records
+The index offers the last profile ID as a cursor only when more records
 are available, the ID is valid, and the selected preferences and the complete
 hint all fit in the prompt. A cursor must not skip a preference omitted by ranking. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
@@ -351,11 +447,14 @@ Only returned IDs enter the selection. Strict session recall keeps its original
 request limit and order so unranked additions never displace ranked hits.
 The default overview includes up to 280 characters of each note. Compact uses 96. Longer
 notes carry `truncated: true`. Use `expand` with the returned ID for the
-current record or request `view: full` explicitly. Previews are excerpts,
-not generated summaries. They are derived on read, so a correction cannot
-leave a separate summary behind. No per-user directory or memory content is
-inserted into the stable prompt prefix. Tool results enter the conversation
-only when requested.
+current record or request `view: full` explicitly. Recall never adds an age
+label to `content`. The optional `freshness` field and compaction labels use
+elapsed 24-hour days from the RFC 3339 `observed_at` (otherwise `updated_at`),
+including its UTC offset. Invalid or future timestamps and ages under two days
+have no label. Previews are excerpts, not generated summaries. They are derived
+on read, so a correction cannot leave a separate summary behind. No per-user
+directory or memory content is inserted into the stable prompt prefix. Tool
+results enter the conversation only when requested.
 
 Remember stores tags and importance in Memoria's `extra_metadata`. These
 annotations do not set confidence or affect ranking. Update corrects content
@@ -495,7 +594,10 @@ purge counts, newly created snapshot/feedback identifiers and bounded status
 categories. Backend warning text is replaced by a local purge warning, and
 mutation HTTP errors retain their structured status/remediation without the
 upstream body. Pending/partial statuses remain distinguishable from completed
-writes. HTTP 206 cannot confirm a mutation, even with a success body.
+writes. The tool and the management API share the same validated deletion
+receipt with requested, deleted and unresolved counts. Only a complete
+match confirms all requested IDs. A partial count cannot identify which
+notes were removed. HTTP 206 cannot confirm a mutation, even with a success body.
 Completed stores and corrections require an exact, unambiguous memory ID
 and cannot return an inactive record. This projection is shared
 by direct and Server-proxy tools for every grant; it adds no read request or
@@ -604,7 +706,7 @@ reported as a backend outage, nor may an outage be converted into consent denial
 
 For project-specific writes, supply the stable project name in both
 `remember.project` and the content. The CLI sends the same Git hint on
-later turns so explicit saves and recalls match the opening page. An exact,
+later turns so explicit saves and recalls match the automatic index. An exact,
 case-sensitive match to the Git root name uses the local Git subject.
 Other names use the Memoria subject `project:<name>` and require explicit
 lookup. Existing notes keep their subjects. `recall.project` applies the

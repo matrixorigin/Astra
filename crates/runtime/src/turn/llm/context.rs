@@ -1139,11 +1139,16 @@ pub(crate) fn assemble_context_pipeline(
     };
     let mut system_messages = vec![json!({"role": "system", "content": stable_content})];
     let mut volatile_text = String::new();
+    let mut memory_context = None;
     if inject_volatile {
         for block in blocks
             .iter()
             .filter(|block| block.scope == CacheScope::None && !block.text.is_empty())
         {
+            if block.kind == astra_turn_core::section_types::SectionKind::Memory {
+                memory_context = crate::turn::wire_assembly::memory_context_message(&block.text);
+                continue;
+            }
             if !volatile_text.is_empty()
                 && !volatile_text.ends_with('\n')
                 && !block.text.starts_with('\n')
@@ -1173,6 +1178,7 @@ pub(crate) fn assemble_context_pipeline(
             &mut system_messages,
         );
     }
+    volatile_preamble.extend(memory_context);
     volatile_preamble.splice(0..0, rehomed_append_only_authority);
     volatile_preamble.extend(
         crate::turn::wire_assembly::required_runtime_preamble_message(
@@ -2800,8 +2806,8 @@ mod context_cache_contract_tests {
             cache_enabled: true,
             is_anthropic: false,
         };
-        let assemble = |memories: &[MemoriaMemory], more| {
-            let entries = build_retrieved_working_memory_entries(memories, 4_000, more);
+        use astra_turn_core::context_sources::MemoryEntry;
+        let bind = |entries: Vec<MemoryEntry>| {
             let reserved: usize = entries
                 .iter()
                 .map(|e| crate::prompts::estimate_str_tokens(&e.content))
@@ -2828,6 +2834,34 @@ mod context_cache_contract_tests {
                 .collect::<String>();
             (text, output.breakdown.repository_memories)
         };
+        let assemble = |memories: &[MemoriaMemory], more| {
+            bind(build_retrieved_working_memory_entries(
+                memories, 4_000, more,
+            ))
+        };
+        // A complete profile is not a substitute for current work. Exercise
+        // both ranking orders and both retrieval- and binding-time omissions.
+        for (score, more) in [(1.0, false), (-1.0, true)] {
+            let mut entries = build_retrieved_working_memory_entries(
+                &[working("active", "检查日志".repeat(300), score)],
+                4_000,
+                more,
+            );
+            let mut profile = MemoryEntry::new("Saved preference: concise")
+                .with_memory_identity("style", "profile")
+                .with_source("memoria.profile");
+            profile.profile_cursor = true;
+            entries.push(profile);
+            let (text, notes) = bind(entries);
+            assert_eq!(text.matches("working memories may be missing").count(), 1);
+            assert!(text.contains("Saved preference: concise"));
+            assert!(text.contains("检查日志") && text.ends_with('…'), "{text}");
+            assert_eq!(notes.len(), 2);
+            assert!(
+                notes.iter().any(|note| note.memory_id == "active"
+                    && note.content_preview.starts_with("检查日志"))
+            );
+        }
         // Including headers and both markers, every pair costs 225 section tokens.
         for unit in ["abcd", "猫", "é", "🚲"] {
             let (text, notes) = assemble(
@@ -3292,29 +3326,8 @@ mod context_cache_contract_tests {
 
     #[test]
     fn shared_assembly_prompt_override_is_cached_until_new_session() {
-        let _lock = astra_core::sync_poison::recover_mutex_lock(
-            &crate::turn::prompt_cache::CACHE_ENV_MUTEX,
-        );
-        struct RestoreOverride(Option<std::ffi::OsString>);
-        impl Drop for RestoreOverride {
-            fn drop(&mut self) {
-                // SAFETY: this test holds the shared prompt environment mutex.
-                unsafe {
-                    if let Some(value) = self.0.take() {
-                        std::env::set_var("ASTRA_PROMPT_OVERRIDES_DIR", value);
-                    } else {
-                        std::env::remove_var("ASTRA_PROMPT_OVERRIDES_DIR");
-                    }
-                }
-            }
-        }
-        let _restore = RestoreOverride(std::env::var_os("ASTRA_PROMPT_OVERRIDES_DIR"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core_rules.txt");
-        // SAFETY: this test holds the shared prompt environment mutex.
-        unsafe {
-            std::env::set_var("ASTRA_PROMPT_OVERRIDES_DIR", dir.path());
-        }
         let tools = vec![tool("bash")];
         let restricted = HashSet::new();
         let edge = Map::new();
@@ -3323,6 +3336,15 @@ mod context_cache_contract_tests {
             is_anthropic: false,
         };
         let assemble = |state: &mut AgenticLoopState| {
+            // Use the session's normal one-time initializer with a private
+            // directory. A process-wide override leaks into concurrent turns.
+            state
+                .pipeline_session
+                .as_mut()
+                .unwrap()
+                .static_sections_or_init(|| {
+                    crate::prompts::static_sections_for_test(Some(dir.path()))
+                });
             let output = assemble_context_pipeline(context_contract_input(
                 state,
                 ToolSurfacePlan::from_visible_tools(&tools, &restricted),

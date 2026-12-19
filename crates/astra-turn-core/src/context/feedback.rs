@@ -13,6 +13,10 @@ pub struct RuntimeFeedbackIdentity {
     pub run_id: String,
     pub agent_id: String,
     pub model_id: String,
+    /// Admitted catalog identity. The policy/display name can be an alias
+    /// shared by unrelated offerings; local observations may have no offering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offering_id: Option<String>,
     pub topology: astra_services::ModelRequestTopology,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<crate::context_assembly_trace::ModelRequestTraceIdentity>,
@@ -500,6 +504,7 @@ mod tests {
                 run_id: "run".to_string(),
                 agent_id: "agent".to_string(),
                 model_id: "model".to_string(),
+                offering_id: None,
                 topology: astra_services::ModelRequestTopology::CliServer,
                 request: None,
             },

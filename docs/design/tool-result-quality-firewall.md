@@ -40,6 +40,13 @@ continue. Explicit verification requires affirmative evidence for the check.
 Recovery guidance preserves uncertainty when the executor cannot confirm
 an exit status.
 
+Successful execution can deliver partial evidence. Source reads identify the
+last complete line, requested end and file length when a range exceeds the
+budget. Retained shell output can be searched or paged without repeating the
+command. Recover the evidence needed for a claim or describe the gap.
+Ordinary escaped JSON keys and complete redaction markers preserve surrounding
+source. Ambiguous sensitive fragments still withhold the unsafe suffix.
+
 ## Result envelope
 
 Tool results should be normalized into an envelope:

@@ -31,7 +31,8 @@ pub fn append_locked_jsonl(file: &mut File, batch: &[u8], kind: AppendKind) -> i
             "unterminated JSONL batch",
         ));
     }
-    let mut start = file.metadata()?.len();
+    let before = file.metadata()?;
+    let mut start = before.len();
     if start > 0 {
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
@@ -81,6 +82,9 @@ pub fn append_locked_jsonl(file: &mut File, batch: &[u8], kind: AppendKind) -> i
             ));
         }
         return Err(error);
+    }
+    if kind != AppendKind::StepEvent {
+        super::projection::note_append(&before, file, written);
     }
     Ok(())
 }

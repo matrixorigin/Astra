@@ -10165,6 +10165,22 @@ fn transcript_session_id(requested: Option<String>, current: Option<String>) -> 
     requested.or(current)
 }
 
+// Keep a bare slash command paired with its eventual answer. If this
+// step added feedback, show it now even when a retry form or another
+// picker remains open. Otherwise the user cannot see why setup stopped.
+fn finish_model_setup_step(
+    pane: &BottomPane,
+    widget: &mut chat_widget::ChatWidget,
+    history_before: usize,
+    flush: impl FnOnce(&mut chat_widget::ChatWidget),
+) -> bool {
+    let pending = pane.has_active_view() || pane.pending_model_setup_read.is_some();
+    if !pending || widget.history().len() > history_before {
+        flush(widget);
+    }
+    pending
+}
+
 fn next_pending_deferred_slash_flush(result: &slash_dispatch::SlashResult) -> bool {
     matches!(result, slash_dispatch::SlashResult::Deferred)
 }
@@ -11022,6 +11038,7 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completed) = model_setup_tasks.join_next(), if !model_setup_tasks.is_empty() => {
+                let history_before = chat_widget.history().len();
                 if model_setup_view_open { bottom_pane.close_active_view(); model_setup_view_open = false; }
                 match completed {
                     Ok((owner, epoch, result)) if owner.is_current() && epoch == state.session_attachment_epoch => {
@@ -11070,21 +11087,19 @@ pub(crate) async fn run_tui_session(
                                 bottom_pane.clear_model_catalog();
                                 if status != "connected" {
                                     chat_widget.commit_system(history_cell::system::SystemCell::response(format!("ChatGPT authorization saved: {status}. Use /model manage to reconnect or choose another source.")));
-                                    pending_deferred_slash_flush = true;
-                                    frame_requester.schedule_frame();
-                                    continue;
+                                } else {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT connected. Loading models; Esc cancels model selection and keeps the connection."));
+                                    model_setup_phase.reset();
+                                    model_setup_cancel = tokio_util::sync::CancellationToken::new();
+                                    let api = api.clone();
+                                    let cancel = model_setup_cancel.clone();
+                                    let phase = model_setup_phase.clone();
+                                    let progress = model_setup_progress_tx.clone();
+                                    model_setup_tasks.spawn(async move {
+                                        let result = super::model_setup::run(super::model_setup::Action::Models(connection_id), api, owner.clone(), cancel, phase, progress).await;
+                                        (owner, epoch, result)
+                                    });
                                 }
-                                chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT connected. Loading models; Esc cancels model selection and keeps the connection."));
-                                model_setup_phase.reset();
-                                model_setup_cancel = tokio_util::sync::CancellationToken::new();
-                                let api = api.clone();
-                                let cancel = model_setup_cancel.clone();
-                                let phase = model_setup_phase.clone();
-                                let progress = model_setup_progress_tx.clone();
-                                model_setup_tasks.spawn(async move {
-                                    let result = super::model_setup::run(super::model_setup::Action::Models(connection_id), api, owner.clone(), cancel, phase, progress).await;
-                                    (owner, epoch, result)
-                                });
                             }
                             Ok(super::model_setup::Outcome::Models { connection_id, slugs, existing }) => {
                                 let mut choices: Vec<_> = existing.into_iter().map(|(id, name)|
@@ -11124,14 +11139,11 @@ pub(crate) async fn run_tui_session(
                                 choices.push(("Add a personal model".into(), None, super::model_setup::Action::Sources));
                                 super::model_setup::choices(&mut bottom_pane, "Your personal connections", choices);
                             }
-                            Ok(super::model_setup::Outcome::Saved { model_id, catalog }) => {
-                                let Ok(catalog) = catalog else {
-                                    bottom_pane.clear_model_catalog();
-                                    chat_widget.commit_system(history_cell::system::SystemCell::response("Model change saved. Could not refresh models; reopen /model to retry without saving again."));
-                                    pending_deferred_slash_flush = true;
-                                    frame_requester.schedule_frame();
-                                    continue;
-                                };
+                            Ok(super::model_setup::Outcome::Saved { catalog: Err(_), .. }) => {
+                                bottom_pane.clear_model_catalog();
+                                chat_widget.commit_system(history_cell::system::SystemCell::response("Model change saved. Could not refresh models; reopen /model to retry without saving again."));
+                            }
+                            Ok(super::model_setup::Outcome::Saved { model_id, catalog: Ok(catalog) }) => {
                                 bottom_pane.cache_model_catalog(catalog);
                                 let current_usable = super::model_setup::current_model_is_usable(
                                     state.model.as_ref(), bottom_pane.current_model_catalog(),
@@ -11172,7 +11184,12 @@ pub(crate) async fn run_tui_session(
                     Ok(_) => {},
                     Err(_) => chat_widget.commit_system(history_cell::system::SystemCell::error("Model setup task did not complete. Reopen /model.")),
                 }
-                pending_deferred_slash_flush = true;
+                pending_deferred_slash_flush = finish_model_setup_step(
+                    &bottom_pane, &mut chat_widget, history_before, |widget| {
+                        let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                        flush_chat_widget(&mut guard, widget, width);
+                    },
+                );
                 frame_requester.schedule_frame();
             }
             Some(progress) = login_progress_rx.recv() => {
@@ -12834,8 +12851,6 @@ pub(crate) async fn run_tui_session(
                                         ) = Some(preinstalled_run_control.clone());
                                         let foreground_wait_control_for_ctrl_b =
                                             state.foreground_wait_control.clone();
-                                        let background_registry_turn_session_id =
-                                            state.session_id.clone();
                                         let background_registry_turn_model = state.model.as_deref().map(str::to_string);
                                         let bg_task_list_cache_for_turn =
                                             state.bg_task_list_cache.clone();
@@ -13268,7 +13283,7 @@ pub(crate) async fn run_tui_session(
                                                                 &receipt.intent_id, receipt.event_index,
                                                             );
                                                             if turn_projection_drained {
-                                                                let session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                let session = permission_control.bound_session_id();
                                                                 if let Some(session) = session {
                                                                     let _ = spawn_primary_guidance_reconciliation(
                                                                         api.clone().without_bearer_provider(), turn_model_owner.clone(),
@@ -13672,7 +13687,7 @@ pub(crate) async fn run_tui_session(
                                                                         }
                                                                         let (command, args) = slash_dispatch::resolved_slash(&queued_text);
                                                                         if !command.is_empty() {
-                                                                            let bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                            let bound_session = permission_control.bound_session_id();
                                                                             let session_id = bound_session.as_deref().or(turn_session_id.as_deref());
                                                                             let result = slash_dispatch::dispatch_panel(command, args, &mut slash_dispatch::PanelContext {
                                                                                 api: turn_api, profile, session_id, attachment_epoch: live_session_attachment_epoch, owner: &turn_model_owner,
@@ -14276,7 +14291,7 @@ pub(crate) async fn run_tui_session(
                                                     }
                                                     if let TuiAppEvent::SessionBound(session_id) = &ae {
                                                         permission_control.bind_session(session_id);
-                                                        let bound = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session);
+                                                        let bound = permission_control.bound_session_id();
                                                         let Some(epoch) = live_turn_attachment_epoch(
                                                             turn_session_id.as_deref(), turn_session_attachment_epoch,
                                                             bound.as_deref(), session_id,
@@ -14284,6 +14299,20 @@ pub(crate) async fn run_tui_session(
                                                             tracing::warn!("ignored conflicting session binding on active turn");
                                                             continue;
                                                         };
+                                                        if live_session_attachment_epoch != epoch {
+                                                            // A shell may have already finished before its
+                                                            // first session identity reached the foreground.
+                                                            background_registry.rebind_output_dir_for_new_tasks(
+                                                                background_task_output_dir(bound.as_deref()),
+                                                            );
+                                                            persist_background_task_projections_if_changed(
+                                                                &mut background_registry,
+                                                                bound.as_deref(),
+                                                                background_registry_turn_model.as_deref(),
+                                                                &mut background_task_projection_cache,
+                                                                Some(&file_writer),
+                                                            ).await;
+                                                        }
                                                         live_session_attachment_epoch = epoch;
                                                     }
                                                     if let TuiAppEvent::RunBound(run_id) = &ae
@@ -14327,7 +14356,7 @@ pub(crate) async fn run_tui_session(
                                                         // finalized by the immediately following
                                                         // TurnComplete/TurnError reducer.
                                                         turn_projection_drained = true;
-                                                        let session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                        let session = permission_control.bound_session_id();
                                                         let run_id = active_remote_run_rx.borrow().clone();
                                                         let auth = preinstalled_run_control.admitted_auth().borrow().clone();
                                                         if let (Some(session), Some(run_id), Some(auth)) = (session, run_id, auth) {
@@ -14674,7 +14703,7 @@ pub(crate) async fn run_tui_session(
                                                                 background_registry.owner_scope(),
                                                                 &local_agent_snapshot,
                                                                 &restored_local_agent_task_projections,
-                                                                background_registry_turn_session_id.as_deref(),
+                                                                permission_control.bound_session_id().as_deref(),
                                                                 background_registry_turn_model.as_deref(),
                                                                 &mut background_local_agent_projection_cache,
                                                                 Some(&file_writer),
@@ -14729,7 +14758,7 @@ pub(crate) async fn run_tui_session(
                                                     if background_commands_mutated || !bg_events.is_empty() {
                                                         persist_background_task_projections_if_changed(
                                                             &mut background_registry,
-                                                            background_registry_turn_session_id.as_deref(),
+                                                            permission_control.bound_session_id().as_deref(),
                                                             background_registry_turn_model.as_deref(),
                                                             &mut background_task_projection_cache,
                                                             Some(&file_writer),
@@ -14855,7 +14884,7 @@ pub(crate) async fn run_tui_session(
                                     };
 
                                     drop(active_remote_run_id);
-                                    let first_bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                    let first_bound_session = permission_control.bound_session_id();
                                     let presented_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
                                     let same_turn_scope = turn_model_owner == presented_owner && turn_model_owner.is_current() && model_selection_attachment_matches(
                                         turn_model_session.as_deref(), turn_model_epoch,
@@ -15162,6 +15191,17 @@ pub(crate) async fn run_tui_session(
                                                 .and(state.total_session_cost),
                                         };
                                         finish_turn_projection(&mut chat_widget, ctx, &turn_result);
+                                        if turn_succeeded && same_turn_scope
+                                            && let Some(summary) = slash_dispatch::new_organization_summary(
+                                                &state,
+                                                bottom_pane.footer.recovered_request_context,
+                                                pre_cached_context_trace_turn_id.as_deref(),
+                                            )
+                                        {
+                                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                                format!("{summary} · /memory context"),
+                                            ));
+                                        }
                                     }
                                     // Flush everything new from the widget
                                     // (assistant cell + tool cells +
@@ -15384,6 +15424,7 @@ pub(crate) async fn run_tui_session(
                                     }
 
                                     if let bottom_pane::view::ViewResult::ModelSetup(action) = &result {
+                                        let history_before = chat_widget.history().len();
                                         model_picker_scope = None;
                                         use super::model_setup::Action;
                                         match action.clone() {
@@ -15416,7 +15457,12 @@ pub(crate) async fn run_tui_session(
                                                 chat_widget.commit_system(history_cell::system::SystemCell::info("Configuring your personal model…"));
                                             }
                                         }
-                                        pending_deferred_slash_flush = true;
+                                        pending_deferred_slash_flush = finish_model_setup_step(
+                                            &bottom_pane, &mut chat_widget, history_before, |widget| {
+                                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                                                flush_chat_widget(&mut guard, widget, width);
+                                            },
+                                        );
                                         bottom_pane.sync_popups();
                                         frame_requester.schedule_frame();
                                         continue;
@@ -34342,6 +34388,56 @@ mod tests {
             transcript_session_id(None, Some("session-current".into())).as_deref(),
             Some("session-current")
         );
+    }
+
+    #[test]
+    fn model_setup_explains_unavailable_source_while_picker_stays_open() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        let message = super::super::model_setup::unavailable_message(
+            &serde_json::json!({"reason": "workspace_required"}),
+        );
+        widget.commit_system(history_cell::system::SystemCell::info(message));
+        super::super::model_setup::show_sources(&mut pane, false);
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(pending);
+        assert!(pane.has_active_view());
+        assert!(
+            render_history_batch_lines(&cells, 120)
+                .iter()
+                .any(|line| line.to_string().contains("astra auth workspace"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
+    }
+
+    #[test]
+    fn model_setup_feedback_flushes_denial_without_another_slash_command() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        super::super::model_setup::show_sources(&mut pane, true);
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |_| {
+            panic!("picker still open")
+        });
+        assert!(pending);
+
+        pane.close_active_view();
+        widget.commit_system(history_cell::system::SystemCell::error("Source disabled"));
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(should_flush_ambient_commits(pending));
+        assert!(
+            render_history_batch_lines(&cells, 80)
+                .iter()
+                .any(|line| line.to_string().contains("Source disabled"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
     }
 
     #[test]

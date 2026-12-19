@@ -52,7 +52,6 @@ pub use explain_wire::decode_explain_analyze_wire;
 mod inference;
 pub mod interruption;
 mod memory_ranking;
-mod memory_structure;
 mod permission_mode;
 pub use permission_mode::{
     ChildPermissionMode, EXECUTOR_PERMISSION_MODE_CONTEXT_KEY, ManualApprovalPolicy, PermissionMode,
@@ -135,15 +134,7 @@ pub use inference::{
     RequestedModelPolicyError, client_direct_execution_field, resolve_requested_model_selection,
     resolve_requested_model_selector,
 };
-pub use memory_ranking::{
-    MemoryRetrievalOutcome, PERSISTENT_TYPES, RankableMemory, SESSION_SCOPED_TYPE,
-    freshness_suffix_for, is_persistent_type, partition_by_scope, rfc3339_days_ago,
-    sort_by_retrieval_score,
-};
-pub use memory_structure::{
-    PERSISTENT_MEMORY_TYPES, PersistentStoreRejection, is_persistent_memory_type,
-    should_store_persistent_memory, validate_persistent_memory_content,
-};
+pub use memory_ranking::{MemoryRetrievalOutcome, freshness_label_for};
 pub use provider_canonical_transition::{
     CanonicalPrefixIdentityV1, MAX_PROVIDER_CANONICAL_RECOVERY_BYTES,
     MAX_PROVIDER_CANONICAL_TRANSITION_BYTES, MAX_PROVIDER_CANONICAL_TRANSITION_DURABLE_BYTES,

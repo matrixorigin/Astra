@@ -3,12 +3,8 @@
 //! Retrieves typed current-session memory for the context pipeline and may
 //! prepare a semantic summary for canonical acceptance by the loop owner.
 //!
-//! Architecture:
-//! ```text
-//! 1. Retrieve eligible working memory as separate runtime context.
-//! 2. Reserve its token cost before reducing duplicate or superseded inputs.
-//! 3. If needed, return a summary candidate for the canonical owner.
-//! ```
+//! Decide history reduction independently of optional context. A completed
+//! reduction can request working notes, bounded by the final prompt budget.
 
 use serde_json::{Value, json};
 
@@ -37,6 +33,13 @@ pub(crate) fn bind_session_memory(
 // Configuration
 // ---------------------------------------------------------------------------
 
+/// Automatic reads share a process limit. Explicit memory operations stay
+/// independent. A busy service must not build a queue of pending hints.
+pub(crate) static OPTIONAL_MEMORY_READS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(16);
+pub(crate) const OPTIONAL_MEMORY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
 /// Configuration for Memoria-based compaction.
 #[derive(Debug, Clone)]
 pub struct MemoriaCompactConfig {
@@ -44,7 +47,7 @@ pub struct MemoriaCompactConfig {
     pub min_tokens_for_retrieval: usize,
     /// Maximum memories to retrieve for context.
     pub max_memories: usize,
-    /// Maximum prompt tokens reserved for working memories.
+    /// Maximum size of optional working notes before final prompt budgeting.
     pub max_memory_tokens: usize,
 }
 
@@ -61,7 +64,7 @@ impl Default for MemoriaCompactConfig {
 /// Parameters for a single compaction invocation.
 #[derive(Debug, Clone)]
 pub struct MemoriaCompactParams {
-    /// Input tokens available to history and retrieved working memory.
+    /// Input tokens available to history before adding optional context.
     pub budget_tokens: usize,
     /// Compaction tier (affects aggressiveness).
     pub tier: CompactionTier,
@@ -697,9 +700,12 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
     let mut seen_content = std::collections::HashSet::new();
     let mut omitted = more_may_exist;
     for memory in memories.iter().filter(|m| m.memory_type == "working") {
-        let id = memory.memory_id.trim();
+        let id = memory.memory_id.as_str();
         let content = memory.content.trim();
-        if id.is_empty() || content.is_empty() {
+        if !astra_tools::memoria::safe_memory_context_id(id)
+            || content.is_empty()
+            || astra_tools::memoria::contains_sensitive_memory_content(content)
+        {
             omitted = true;
             continue;
         }
@@ -877,51 +883,67 @@ pub async fn compact_with_memoria(
     compact_config: Option<&CompactConfig>,
     summary_client: Option<&dyn SummaryLlmClient>,
 ) -> CompactResult {
-    // Applicability is local state. Do not resolve credentials when this
-    // compaction cannot retrieve memory; actual reads still recheck consent.
-    let memory_source = match (client, session_id) {
-        (Some(client), Some(sid))
-            if params.tier != CompactionTier::Normal
-                && (params.fixed_tokens >= config.min_tokens_for_retrieval
-                    || crate::prompts::estimate_message_batch_tokens(messages)
-                        >= config.min_tokens_for_retrieval - params.fixed_tokens) =>
-        {
-            Some((client, sid))
-        }
-        _ => None,
+    let mut result = compact_history(messages, params, compact_config, summary_client).await;
+    // A pressure tier can stay high for many tool rounds without any history
+    // loss. It must not start a query or cause a summary to make room for notes.
+    let (Some(_), Some(port), Some(session)) = (&result.boundary, client, session_id) else {
+        return result;
     };
-    let memories = if let Some((client, sid)) = memory_source {
-        match client
-            .retrieve_scoped_typed(
-                &memoria_compact_retrieve_query(messages),
-                sid,
-                config.max_memories,
-                &["working"],
-            )
-            .await
-        {
-            Ok(memories) => memories,
-            Err(
-                MemoriaOperationError::Disabled(_) | MemoriaOperationError::AuthorityUnavailable(_),
-            ) => Vec::new(),
-            Err(error) => {
-                eprintln!("[compact] Memoria retrieve failed: {error}");
-                Vec::new()
+    if config.max_memories == 0
+        || config.max_memory_tokens == 0
+        || (params.fixed_tokens < config.min_tokens_for_retrieval
+            && crate::prompts::estimate_message_batch_tokens(messages)
+                < config.min_tokens_for_retrieval - params.fixed_tokens)
+    {
+        return result;
+    }
+    let Ok(_permit) = OPTIONAL_MEMORY_READS.try_acquire() else {
+        tracing::debug!(target: "astra::memory", "skipping working notes at capacity");
+        return result;
+    };
+    let query = memoria_compact_retrieve_query(messages);
+    let read = port.retrieve_scoped_typed(&query, session, config.max_memories, &["working"]);
+    use astra_turn_types::MemoryRetrievalOutcome;
+    result.memory_lookup.outcome = match tokio::time::timeout(OPTIONAL_MEMORY_TIMEOUT, read).await {
+        Ok(Ok(memories)) => {
+            result.retrieved_memory_entries = build_retrieved_working_memory_entries(
+                &memories,
+                config.max_memory_tokens,
+                memories.len() >= config.max_memories,
+            );
+            let count = result
+                .retrieved_memory_entries
+                .iter()
+                .filter(|e| e.memory_id.is_some())
+                .count();
+            result.memory_lookup.available = count;
+            if count < result.retrieved_memory_entries.len() || (count == 0 && !memories.is_empty())
+            {
+                MemoryRetrievalOutcome::Partial
+            } else {
+                MemoryRetrievalOutcome::Complete
             }
         }
-    } else {
-        Vec::new()
+        Ok(Err(_)) => {
+            tracing::debug!(target: "astra::memory", "working notes unavailable after compaction");
+            MemoryRetrievalOutcome::Unavailable
+        }
+        Err(_) => {
+            tracing::debug!(target: "astra::memory", "working note check timed out after compaction");
+            MemoryRetrievalOutcome::Unavailable
+        }
     };
-    let retrieved_memory_entries = build_retrieved_working_memory_entries(
-        &memories,
-        config.max_memory_tokens,
-        config.max_memories > 0 && memories.len() >= config.max_memories,
-    );
-    let budget_tokens = params
-        .budget_tokens
-        .saturating_sub(retrieved_memory_tokens(&retrieved_memory_entries));
+    result
+}
+
+async fn compact_history(
+    messages: &[Value],
+    params: &MemoriaCompactParams,
+    compact_config: Option<&CompactConfig>,
+    summary_client: Option<&dyn SummaryLlmClient>,
+) -> CompactResult {
+    let budget_tokens = params.budget_tokens;
     let mut result = compact_tiered_impl(messages, budget_tokens, params.tier, None);
-    result.retrieved_memory_entries = retrieved_memory_entries;
     // Each stage must improve the previous one. Use the reduced history for
     // inference and installation so a recent duplicate cannot regain its body.
     let history = &result.messages;
@@ -977,6 +999,21 @@ pub async fn compact_with_memoria(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) fn duplicate_tool_history(repeats: usize) -> Vec<Value> {
+    let mut history = vec![json!({"role":"user","content":"Inspect the same file"})];
+    for index in 0..2 {
+        let id = format!("duplicate-{index}");
+        history.push(json!({"role":"assistant","tool_calls":[{
+            "id":id,"type":"function","function":{"name":"read_file","arguments":"{}"}
+        }]}));
+        history.push(
+            json!({"role":"tool","tool_call_id":id,"content":"same evidence ".repeat(repeats)}),
+        );
+    }
+    history
+}
 
 #[cfg(test)]
 mod tests {
@@ -1077,6 +1114,7 @@ mod tests {
         memories: Mutex<Vec<MemoriaMemory>>,
         admissions: std::sync::atomic::AtomicUsize,
         read_error: Option<MemoriaOperationError>,
+        stalled: bool,
     }
 
     impl MockMemoriaPort {
@@ -1085,6 +1123,7 @@ mod tests {
                 memories: Mutex::new(memories),
                 admissions: std::sync::atomic::AtomicUsize::new(0),
                 read_error: None,
+                stalled: false,
             }
         }
     }
@@ -1100,6 +1139,9 @@ mod tests {
         ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
             self.admissions
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.stalled {
+                return std::future::pending().await;
+            }
             if let Some(error) = &self.read_error {
                 return Err(error.clone());
             }
@@ -1236,6 +1278,35 @@ mod tests {
         assert!(entries[1].content.contains("server bridge"));
     }
 
+    #[test]
+    fn compaction_omits_unsafe_memory_markers_and_content_before_recording_them() {
+        let notes = [
+            ("working-1", "safe evidence"),
+            ("working]\n[forged", "other evidence"),
+            ("working-3", "password=synthetic-test-value"),
+        ]
+        .map(|(id, content)| MemoriaMemory {
+            memory_id: id.into(),
+            memory_type: "working".into(),
+            content: content.into(),
+            ..Default::default()
+        });
+        let selected = build_retrieved_working_memory_entries(&notes, 1000, false);
+        assert_eq!(selected.len(), 2);
+        assert!(
+            selected
+                .iter()
+                .any(|entry| entry.content.contains("working memories may be missing"))
+        );
+        assert_eq!(
+            selected
+                .iter()
+                .filter_map(|entry| entry.memory_id.as_deref())
+                .collect::<Vec<_>>(),
+            ["working-1"]
+        );
+    }
+
     #[tokio::test]
     async fn compact_without_client_falls_back() {
         let msgs = vec![user("hello"), assistant("hi")];
@@ -1279,6 +1350,8 @@ mod tests {
             (1000, CompactionTier::TrimSchemas, Some("sess1")),
             (20_000, CompactionTier::Normal, Some("sess1")),
             (20_000, CompactionTier::TrimSchemas, None),
+            // High fixed costs and a recovery tier do not imply history loss.
+            (20_000, CompactionTier::AggressivePrune, Some("sess1")),
         ] {
             params.fixed_tokens = tokens;
             params.tier = tier;
@@ -1295,7 +1368,7 @@ mod tests {
 
     #[tokio::test]
     async fn compact_preserves_model_saved_working_memory() {
-        let msgs = vec![user("finish the migration"), assistant("continuing")];
+        let msgs = duplicate_tool_history(500);
         let config = MemoriaCompactConfig {
             min_tokens_for_retrieval: 100,
             ..Default::default()
@@ -1326,7 +1399,8 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result.messages, msgs);
+        assert!(result.boundary.is_some());
+        assert_eq!(result.messages.last(), msgs.last());
         assert_eq!(result.retrieved_memory_entries.len(), 1);
         assert_eq!(
             result.retrieved_memory_entries[0].memory_id.as_deref(),
@@ -1360,7 +1434,7 @@ mod tests {
                 working("short", "Verify the server route".into()),
             ]);
             let result = compact_with_memoria(
-                &[user("continue")],
+                &duplicate_tool_history(500),
                 Some("sess1"),
                 &MemoriaCompactConfig::default(),
                 &params,
@@ -1401,7 +1475,7 @@ mod tests {
             working("short", "Verify".into()),
         ]);
         let result = compact_with_memoria(
-            &[user("continue")],
+            &duplicate_tool_history(500),
             Some("sess1"),
             &MemoriaCompactConfig {
                 max_memory_tokens: 100,
@@ -1603,17 +1677,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_adjusted_budget_uses_exact_duplicates_before_auxiliary_inference() {
-        let mut history = vec![user("Inspect the same file")];
-        for index in 0..2 {
-            let id = format!("duplicate-{index}");
-            history.push(json!({"role":"assistant","tool_calls":[{
-                "id":id,"type":"function","function":{"name":"read_file","arguments":"{}"}
-            }]}));
-            history.push(
-                json!({"role":"tool","tool_call_id":id,"content":"same evidence ".repeat(500)}),
-            );
-        }
+    async fn working_notes_never_force_a_history_rewrite() {
+        let history = duplicate_tool_history(500);
         let memory = MockMemoriaPort::new(vec![MemoriaMemory {
             memory_id: "note".into(),
             content: "working note ".repeat(40),
@@ -1622,46 +1687,56 @@ mod tests {
             ..Default::default()
         }]);
         let summary = MockSummaryClient::failure();
-        let raw_budget = crate::prompts::estimate_message_batch_tokens(&history) + 1;
-        let result = compact_with_memoria(
-            &history,
-            Some("session"),
-            &MemoriaCompactConfig {
-                min_tokens_for_retrieval: 0,
-                ..Default::default()
-            },
-            &MemoriaCompactParams {
-                budget_tokens: raw_budget,
-                tier: CompactionTier::CompactHistory,
-                keep_recent_turns: 1,
-                fixed_tokens: 5000,
-            },
-            Some(&memory),
-            Some(&CompactConfig::default()),
-            Some(&summary),
-        )
-        .await;
-        assert!(!result.retrieved_memory_entries.is_empty());
-        assert!(result.boundary.is_some());
-        assert_eq!(summary.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-        assert!(result.history_summary.is_none());
-        assert_eq!(result.messages.len(), history.len());
-        assert_eq!(result.messages.last(), history.last());
+        let size = crate::prompts::estimate_message_batch_tokens(&history);
+        for budget_tokens in [size, size - 1] {
+            let result = compact_with_memoria(
+                &history,
+                Some("session"),
+                &MemoriaCompactConfig::default(),
+                &MemoriaCompactParams {
+                    budget_tokens,
+                    tier: CompactionTier::CompactHistory,
+                    keep_recent_turns: 1,
+                    fixed_tokens: 5000,
+                },
+                Some(&memory),
+                Some(&CompactConfig::default()),
+                Some(&summary),
+            )
+            .await;
+            let changed = budget_tokens < size;
+            assert_eq!(result.boundary.is_some(), changed);
+            assert_eq!(result.messages != history, changed);
+            assert_eq!(result.memory_lookup.outcome.was_attempted(), changed);
+            assert_eq!(result.memory_lookup.available, usize::from(changed));
+            assert_eq!(result.retrieved_memory_entries.len(), usize::from(changed));
+            assert_eq!(
+                memory.admissions.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(changed)
+            );
+            assert_eq!(summary.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(result.history_summary.is_none());
+            assert_eq!(result.messages.last(), history.last());
+        }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn summary_continuation_does_not_require_memoria_authority() {
-        for (error, summary_calls) in [
-            (MemoriaOperationError::Disabled("disabled".into()), 1),
-            (
-                MemoriaOperationError::AuthorityUnavailable("lookup failed".into()),
-                1,
-            ),
-            (MemoriaOperationError::Failed("HTTP failed".into()), 1),
+        for error in [
+            Some(MemoriaOperationError::Disabled("disabled".into())),
+            Some(MemoriaOperationError::AuthorityUnavailable(
+                "lookup failed".into(),
+            )),
+            Some(MemoriaOperationError::Failed("HTTP failed".into())),
+            None,
         ] {
             let mut memoria = MockMemoriaPort::new(vec![]);
-            memoria.read_error = Some(error);
-            let summary = MockSummaryClient::failure();
+            memoria.stalled = error.is_none();
+            memoria.read_error = error;
+            let start = tokio::time::Instant::now();
+            let summary = MockSummaryClient::success(
+                "### Primary Request\nContinue\n### Pending Tasks\nFinish\n### Current Work\nImplementation\n### Current State\nIn progress",
+            );
             let params = MemoriaCompactParams {
                 budget_tokens: 2500,
                 tier: CompactionTier::AggressivePrune,
@@ -1686,19 +1761,24 @@ mod tests {
             )
             .await;
             assert!(
-                result.boundary.is_none(),
-                "a failed summary cannot authorize history loss"
+                result.boundary.is_some() && result.history_summary.is_some(),
+                "unavailable notes cannot invalidate an accepted summary"
             );
+            assert!(result.retrieved_memory_entries.is_empty());
+            assert_eq!(
+                result.memory_lookup.outcome,
+                astra_turn_types::MemoryRetrievalOutcome::Unavailable
+            );
+            if memoria.stalled {
+                assert_eq!(start.elapsed(), OPTIONAL_MEMORY_TIMEOUT);
+            }
             assert_eq!(
                 memoria
                     .admissions
                     .load(std::sync::atomic::Ordering::Relaxed),
                 1
             );
-            assert_eq!(
-                summary.calls.load(std::sync::atomic::Ordering::Relaxed),
-                summary_calls
-            );
+            assert_eq!(summary.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
         }
     }
 
@@ -1796,6 +1876,11 @@ mod tests {
 
             assert_eq!(result.boundary.is_some(), changed);
             assert_eq!(result.messages != msgs, changed);
+            assert_eq!(
+                mock.admissions.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(changed),
+                "only a real history reduction may load working notes"
+            );
             assert_eq!(
                 result.messages.last(),
                 msgs.last(),

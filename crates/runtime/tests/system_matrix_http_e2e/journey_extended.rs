@@ -154,7 +154,10 @@ pub async fn run_memory_proxy_user_isolation() {
         (ctx.session_id.as_str(), "note-1"),
         (other.as_str(), "note-2"),
     ] {
-        selections.record_recall_for_producer(session, Some(user_id), "test", 1, vec![id.into()]);
+        selections
+            .begin_recall(session, Some(user_id), "test", 1)
+            .unwrap()
+            .complete(vec![id.into()]);
     }
     let correction = json!({"new_content":"corrected", "user_id":"other", "memory_id":"note-2"});
     let (status, _) = put_json(app, "/memory/correct/note-1", None, correction.clone()).await;
@@ -188,7 +191,10 @@ pub async fn run_memory_proxy_user_isolation() {
         (ctx.session_id.as_str(), "note-1"),
         (other.as_str(), "note-2"),
     ] {
-        selections.record_recall_for_producer(session, Some(user_id), "test", 2, vec![id.into()]);
+        selections
+            .begin_recall(session, Some(user_id), "test", 2)
+            .unwrap()
+            .complete(vec![id.into()]);
     }
     let (status, _) = post_json(
         app,

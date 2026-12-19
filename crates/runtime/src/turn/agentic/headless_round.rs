@@ -48,7 +48,17 @@ pub struct HeadlessRoundOutcome {
     /// Exact server call IDs whose terminal event is owned by the shared
     /// headless loop. Runtime-route and edge-owned calls are excluded.
     pub shared_loop_terminal_call_ids: HashSet<String>,
+    pub(crate) fanout_starts:
+        HashMap<String, crate::turn::agentic_loop::host::ForegroundFanoutPagination>,
+    pub(crate) agent_receipts: Vec<crate::orchestration::agent_tool::AgentDeliveryReceipt>,
     pub(crate) accepted_sends: Vec<crate::orchestration::agent_tool::AcceptedAgentSend>,
+}
+
+#[cfg(feature = "e2e-hooks")]
+impl HeadlessRoundOutcome {
+    pub fn agent_receipts(&self) -> &[crate::orchestration::agent_tool::AgentDeliveryReceipt] {
+        &self.agent_receipts
+    }
 }
 
 /// Ordered views of one provider batch at the history/execution boundary.
@@ -304,12 +314,15 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
 pub async fn run_agentic_headless_tool_round<E: EdgeToolRoundRow>(
     ctx: HeadlessToolRoundCtx<'_, E>,
 ) -> HeadlessRoundOutcome {
-    run_agentic_headless_tool_round_with_action_fence(ctx, None).await
+    run_agentic_headless_tool_round_with_action_fence(ctx, None, None).await
 }
 
-pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundRow>(
+pub(crate) async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundRow>(
     ctx: HeadlessToolRoundCtx<'_, E>,
     action_fence: Option<&dyn HeadlessActionFence>,
+    edge_dispatches: Option<
+        &std::collections::HashMap<String, crate::turn::agentic_loop::host::EdgeDispatch>,
+    >,
 ) -> HeadlessRoundOutcome {
     let HeadlessToolRoundCtx {
         turn_index,
@@ -366,7 +379,6 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
     // step so every result that may later be compacted has an owner without
     // teaching each unhappy-path helper a second identity protocol.
     let history_start = messages.len();
-    let results_start = tool_results.len();
     if round_records_start > tool_call_records.len() {
         return HeadlessRoundOutcome {
             action_admission_error: Some("invalid tool-round record boundary".into()),
@@ -479,6 +491,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             current_turn_chain_id,
             durable_dispatch_admission,
             delegation_model_admissions,
+            edge_dispatches,
             tool_calls: logical_tool_calls,
             deferred_activations_by_call_id,
             runtime_control_calls_by_id,
@@ -585,7 +598,8 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             }
         }
     }
-    let outcome = pipeline.into_round_outcome();
+    let mut agent_deliveries = std::mem::take(&mut pipeline.agent_deliveries);
+    let mut outcome = pipeline.into_round_outcome();
     // Index only this batch: provider call IDs can recur in later rounds, and
     // scanning the full journal for every result is quadratic for large batches.
     #[derive(Default)]
@@ -620,7 +634,8 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             entry.record = Some(index);
         }
     }
-    for (index, result) in tool_results.iter().enumerate().skip(results_start) {
+    // prepare_headless_tool_round clears prior results, unlike the append-only history.
+    for (index, result) in tool_results.iter().enumerate() {
         if let Some(entry) = result["tool_call_id"]
             .as_str()
             .and_then(|id| batch.get_mut(id))
@@ -763,6 +778,25 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
                 // The original execution record remains authoritative, but
                 // the full result was not delivered to the model.
                 tool_call_records[index].runtime_model_result_full = None;
+            }
+        } else if let Some(pending) = message["tool_call_id"]
+            .as_str()
+            .and_then(|id| agent_deliveries.remove(id))
+        {
+            use super::super::headless_tool_pipeline::PendingAgentDelivery;
+            match pending {
+                PendingAgentDelivery::Local(delivery) => delivery.commit().await,
+                PendingAgentDelivery::Edge(challenge) => {
+                    if let (Some(run), Some(content)) =
+                        (current_run_id, message["content"].as_str())
+                    {
+                        outcome.agent_receipts.push(
+                            crate::orchestration::agent_tool::AgentDeliveryReceipt::new(
+                                run, challenge, content,
+                            ),
+                        );
+                    }
+                }
             }
         }
         if let Some(index) = result_index
@@ -1146,13 +1180,10 @@ mod tests {
         use crate::server::tool_local_execution::memory_producer_id;
         let session = uuid::Uuid::new_v4().to_string();
         let state = astra_memoria::memoria_runtime_state();
-        state.record_recall_for_producer(
-            &session,
-            None,
-            &memory_producer_id("run", "current"),
-            1,
-            vec!["m".into()],
-        );
+        state
+            .begin_recall(&session, None, &memory_producer_id("run", "current"), 1)
+            .unwrap()
+            .complete(vec!["m".into()]);
         let record = ToolCallRecord {
             name: "memory".into(),
             ok: true,
@@ -1904,6 +1935,27 @@ mod tests {
         assert_eq!(messages[2]["_tool_name"], "pre_resolved");
         assert_eq!(tool_results[0]["name"], "pre_resolved");
         assert_eq!(tool_results[1]["name"], "pre_resolved");
+    }
+
+    #[test]
+    fn independent_observations_share_a_batch_but_task_control_is_ordered() {
+        let calls = [
+            ("task_output", "a"),
+            ("task_output", "b"),
+            ("task_stop", "a"),
+            ("task_output", "a"),
+            ("task_input", "b"),
+        ]
+        .map(|(name, task_id)| {
+            json!({
+                "function": {"name": name, "arguments": json!({"task_id":task_id}).to_string()}
+            })
+        });
+        let batches = partition_tool_batches(&[0, 1, 2, 3, 4], &calls);
+        assert!(
+            matches!(&batches[..], [ToolBatch::Concurrent(first), ToolBatch::Serial(2),
+            ToolBatch::Concurrent(last), ToolBatch::Serial(4)] if first == &[0, 1] && last == &[3])
+        );
     }
 
     #[test]

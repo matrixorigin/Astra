@@ -79,11 +79,21 @@ pub(super) async fn auth_uc_bootstrap_handler(
     ))
 }
 
+// A connection change supersedes every outstanding index and recall selection
+// for this account. A broken local cache must never prevent disconnect.
+fn invalidate_memory_binding(user_id: &str) -> Option<impl Drop + '_> {
+    astra_memoria::memoria_runtime_state()
+        .begin_mutation(Some(user_id), &[], None)
+        .inspect_err(|_| tracing::warn!(target: "astra::memory", "could not retire the previous memory binding"))
+        .ok()
+}
+
 pub(super) async fn auth_memoria_disconnect_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     let user = state.auth_service.current_user(&headers).await?;
+    let _invalidate = invalidate_memory_binding(&user.user_id);
     state.auth_service.disconnect_memoria(&user.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -176,6 +186,8 @@ pub(super) async fn auth_memoria_handler(
         .auth_service
         .login_memoria(request.connection_key.trim())
         .await?;
+    // Login can replace the credential or reduce its scopes.
+    drop(invalidate_memory_binding(&login.tokens.user_id));
     tracing::info!(target: "astra_runtime::auth", request_id = %trace.log_id(), "Memoria login succeeded");
     Ok(Json(AuthMemoriaResponse {
         user_id: login.tokens.user_id,
@@ -944,13 +956,14 @@ fn normalize_exact_memory_purge_receipt(
             Err("memory backend returned an invalid pending purge receipt")
         };
     }
-    let requested_count = memory_ids.len() as u64;
+    let outcome = astra_memoria::exact_purge_outcome(&response, memory_ids)?;
     let astra_memoria::ExactPurgeOutcome {
+        requested_count,
         deleted_count,
+        unresolved_count,
         status,
-        identity_resolution,
-    } = astra_memoria::exact_purge_outcome(&response, memory_ids)?;
-    let unresolved_count = requested_count - deleted_count;
+        ..
+    } = outcome;
     let message = match status {
         "completed" => format!(
             "memory_purge: backend confirmed all {deleted_count} exact entries were removed"
@@ -962,16 +975,10 @@ fn normalize_exact_memory_purge_receipt(
             "memory_purge: backend confirmed {deleted_count}/{requested_count} exact entries removed; {unresolved_count} remain unresolved"
         ),
     };
-    let mut receipt = serde_json::json!({
-        "status": status,
-        "requested_count": requested_count,
-        "deleted_count": deleted_count,
-        "unresolved_count": unresolved_count,
-        "requested_memory_ids": memory_ids,
-        "identity_resolution": identity_resolution,
-        "receipt_source": "memoria_purge",
-        "message": message,
-    });
+    let mut receipt = serde_json::json!(outcome);
+    receipt["requested_memory_ids"] = serde_json::json!(memory_ids);
+    receipt["receipt_source"] = "memoria_purge".into();
+    receipt["message"] = message.into();
     if let Some(warning) = astra_tools::memoria::purge_warning(&response) {
         receipt["warning"] = warning.into();
     }
@@ -1939,19 +1946,26 @@ mod tests {
             Some("test".into()),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for (ids, status, deleted) in [
-            (["absent1", "absent2"], "not_found", 0),
-            (["found1", "absent2"], "partial", 1),
-            (["found1", "found2"], "completed", 2),
+        for (ids, status, deleted, resolution) in [
+            (
+                ["absent1", "absent2"],
+                "not_found",
+                0,
+                "none_requested_confirmed",
+            ),
+            (["found1", "absent2"], "partial", 1, "aggregate_count_only"),
+            (
+                ["found1", "found2"],
+                "completed",
+                2,
+                "all_requested_confirmed",
+            ),
         ] {
             let session = format!("server-purge-projection-{status}");
-            MemoriaToolGateway::record_recall_for_producer(
-                &session,
-                None,
-                "test",
-                1,
-                ids.map(str::to_owned).to_vec(),
-            );
+            astra_memoria::memoria_runtime_state()
+                .begin_recall(&session, None, "test", 1)
+                .unwrap()
+                .complete(ids.map(str::to_owned).to_vec());
             let result = gateway
                 .call(
                     "forget",
@@ -1961,7 +1975,8 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<Value>(&result).unwrap(),
                 json!({
-                    "status":status, "requested_count":2, "deleted_count":deleted, "unresolved_count":2-deleted
+                    "status":status, "requested_count":2, "deleted_count":deleted,
+                    "unresolved_count":2-deleted, "identity_resolution":resolution
                 })
             );
             // Even partial or absent matches make the original selection stale.

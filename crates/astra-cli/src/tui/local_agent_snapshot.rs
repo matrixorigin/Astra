@@ -448,7 +448,7 @@ mod tests {
     fn collected_fanout_result_suppresses_only_its_stale_attention_hint() {
         let mut group = AgentFanoutGroupProjection::new("review", "Review", 1);
         group
-            .record_spawn_accepted_with_run(0, "reviewer@run-review", Some("run-review".into()))
+            .record_spawn_accepted(0, "reviewer@run-review", "run-review")
             .unwrap();
         group
             .record_terminal_by_agent(
@@ -472,7 +472,7 @@ mod tests {
         };
         assert!(uncollected.notification_still_requires_reconciliation(&notification));
 
-        assert!(group.mark_result_collected("reviewer@run-review"));
+        assert!(group.mark_result_collected("reviewer@run-review", "run-review"));
         let collected = LocalAgentSnapshot {
             available: true,
             fanout_groups: vec![group],
@@ -491,10 +491,10 @@ mod tests {
     fn fanout_work_observation_uses_group_revision_and_terminal_truth() {
         let mut group = AgentFanoutGroupProjection::new("review", "Review", 2);
         group
-            .record_spawn_accepted_with_run(0, "reviewer-1", Some("run-1".into()))
+            .record_spawn_accepted(0, "reviewer-1", "run-1")
             .unwrap();
         group
-            .record_spawn_accepted_with_run(1, "reviewer-2", Some("run-2".into()))
+            .record_spawn_accepted(1, "reviewer-2", "run-2")
             .unwrap();
         group
             .record_terminal_by_agent("reviewer-1", AgentFanoutSlotStatus::Completed, None)
@@ -532,10 +532,10 @@ mod tests {
         let mut running = AgentFanoutGroupProjection::new("review", "Three reviews", 2);
         running.parent_run_id = Some("root-run".into());
         running
-            .record_spawn_accepted_with_run(0, "reviewer-1", Some("run-1".into()))
+            .record_spawn_accepted(0, "reviewer-1", "run-1")
             .unwrap();
         running
-            .record_spawn_accepted_with_run(1, "reviewer-2", Some("run-2".into()))
+            .record_spawn_accepted(1, "reviewer-2", "run-2")
             .unwrap();
         let before = LocalAgentSnapshot {
             available: true,
@@ -588,11 +588,7 @@ mod tests {
         running.parent_run_id = Some("root-run".into());
         for index in 0..3 {
             running
-                .record_spawn_accepted_with_run(
-                    index,
-                    format!("reviewer-{index}"),
-                    Some(format!("run-{index}")),
-                )
+                .record_spawn_accepted(index, format!("reviewer-{index}"), &format!("run-{index}"))
                 .unwrap();
         }
         let before = LocalAgentSnapshot {
@@ -728,7 +724,7 @@ mod tests {
     fn user_stopped_fanout_is_visible_without_scheduling_a_reconciliation_turn() {
         let mut group = AgentFanoutGroupProjection::new("review-stop", "Three reviews", 1);
         group
-            .record_spawn_accepted_with_run(0, "reviewer-0", Some("run-0".into()))
+            .record_spawn_accepted(0, "reviewer-0", "run-0")
             .unwrap();
         let before = LocalAgentSnapshot {
             available: true,
@@ -801,7 +797,7 @@ mod tests {
     fn fanout_launch_is_one_runtime_receipt_even_as_later_slots_arrive() {
         let mut group = AgentFanoutGroupProjection::new("review-group", "Three reviews", 3);
         group
-            .record_spawn_accepted_with_run(0, "reviewer-0", Some("run-0".into()))
+            .record_spawn_accepted(0, "reviewer-0", "run-0")
             .unwrap();
         let first_agent = agent(
             "reviewer-0",
@@ -826,7 +822,7 @@ mod tests {
         assert!(receipts[0].contains("Shift+↓ inspect"), "{receipts:?}");
 
         group
-            .record_spawn_accepted_with_run(1, "reviewer-1", Some("run-1".into()))
+            .record_spawn_accepted(1, "reviewer-1", "run-1")
             .unwrap();
         let second_agent = agent(
             "reviewer-1",

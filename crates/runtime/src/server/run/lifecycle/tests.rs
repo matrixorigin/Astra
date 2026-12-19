@@ -4768,6 +4768,7 @@ async fn fanout_parent_receipts_are_isolated_by_user_and_session() {
         .cache_terminal_fanout_result(
             "parent",
             "review",
+            None,
             first.spawner.fanout_result_generation("parent"),
             "private result".into(),
         )
@@ -4780,7 +4781,7 @@ async fn fanout_parent_receipts_are_isolated_by_user_and_session() {
         assert!(
             other
                 .spawner
-                .cached_terminal_fanout_result("parent", "review")
+                .cached_terminal_fanout_result("parent", "review", None)
                 .await
                 .is_none()
         );
@@ -4800,7 +4801,7 @@ async fn fanout_parent_receipts_are_isolated_by_user_and_session() {
     }
     assert_eq!(
         same.spawner
-            .cached_terminal_fanout_result("parent", "review")
+            .cached_terminal_fanout_result("parent", "review", None)
             .await
             .as_deref(),
         Some("private result")
@@ -5622,33 +5623,36 @@ fn run_status_as_str_matches_durable_status_constants() {
     assert_eq!(RunStatus::Cancelled.as_str(), STATUS_CANCELLED);
 }
 
+fn prior_turn_feedback() -> astra_turn_core::context_feedback::RuntimeFeedbackFrame {
+    serde_json::from_value(json!({
+        "schema_version": astra_turn_core::context_feedback::RuntimeFeedbackFrame::SCHEMA_VERSION,
+        "identity": {
+            "session_id": "session-1",
+            "run_id": "run-1",
+            "agent_id": "agent-1",
+            "model_id": "deepseek-v4-flash",
+            "topology": "server_only"
+        },
+        "progress": {
+            "session_turn": 1,
+            "agentic_round_index": 0,
+            "llm_rounds_completed": 1,
+            "slice_round_limit": 60,
+            "slice_rounds_remaining": 59
+        },
+        "context": {
+            "token_pressure": 1.2,
+            "compaction_tier": "compact_history"
+        },
+        "policy_feedback": { "state": "not_evaluated" },
+        "was_truncated": false
+    }))
+    .expect("valid runtime feedback fixture")
+}
+
 #[test]
 fn build_run_turn_complete_event_preserves_text_and_feedback_after_retry() {
-    let runtime_feedback: astra_turn_core::context_feedback::RuntimeFeedbackFrame =
-        serde_json::from_value(json!({
-            "schema_version": astra_turn_core::context_feedback::RuntimeFeedbackFrame::SCHEMA_VERSION,
-            "identity": {
-                "session_id": "session-1",
-                "run_id": "run-1",
-                "agent_id": "agent-1",
-                "model_id": "deepseek-v4-flash",
-                "topology": "server_only"
-            },
-            "progress": {
-                "session_turn": 1,
-                "agentic_round_index": 0,
-                "llm_rounds_completed": 1,
-                "slice_round_limit": 60,
-                "slice_rounds_remaining": 59
-            },
-            "context": {
-                "token_pressure": 1.2,
-                "compaction_tier": "compact_history"
-            },
-            "policy_feedback": { "state": "not_evaluated" },
-            "was_truncated": false
-        }))
-        .expect("valid runtime feedback fixture");
+    let runtime_feedback = prior_turn_feedback();
     let event = build_run_turn_complete_event_with_interruption(
         0,
         0,
@@ -9600,9 +9604,7 @@ fn terminal_diagnostics_count_provider_requests_independently_of_loop_iterations
         state
             .step_recorder
             .begin_llm_round("model", purpose, "request", attempt);
-        state
-            .step_recorder
-            .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+        state.step_recorder.end_llm_round("model", purpose, None, 1);
     }
     assert_eq!(report(&state), 2);
     assert_eq!(state.llm_rounds_completed, 1);
@@ -10578,35 +10580,29 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
 }
 
 #[test]
-fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
-    let eligible = |request: &ChatRequestData, turn, prior, work| {
+fn memory_index_requires_interactive_admission_and_user_consent() {
+    let eligible = |request: &ChatRequestData, turn, work| {
         let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
-        AgenticRunLifecycleService::should_load_opening_profile(
-            request,
-            &constraints,
-            turn,
-            prior,
-            work,
-        )
+        AgenticRunLifecycleService::admits_memory_index(request, &constraints, turn, work)
     };
     let mut request = test_request("Hello");
     request.interactive_client = true;
     request.interaction_mode = None;
-    assert!(eligible(&request, Some(1), false, false));
-    assert!(!eligible(&request, None, false, false));
-    assert!(!eligible(&request, Some(2), false, false));
-    assert!(!eligible(&request, Some(1), true, false));
-    assert!(!eligible(&request, Some(1), false, true));
+    assert!(eligible(&request, Some(1), false));
+    assert!(!eligible(&request, None, false));
+    assert!(eligible(&request, Some(2), false));
+    assert!(!eligible(&request, Some(0), false));
+    assert!(!eligible(&request, Some(1), true));
     for mode in [
         RequestedTurnInteractionMode::Headless,
         RequestedTurnInteractionMode::NonInteractive,
         RequestedTurnInteractionMode::Deny,
     ] {
         request.interaction_mode = Some(mode);
-        assert!(!eligible(&request, Some(1), false, false));
+        assert!(!eligible(&request, Some(1), false));
     }
     request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
-    assert!(eligible(&request, Some(1), false, false));
+    assert!(eligible(&request, Some(1), false));
     request.run_start_idempotency = Some(
         RunStartIdempotency::new(
             RunStartIdempotencyKind::ContextCompaction,
@@ -10615,13 +10611,13 @@ fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
         )
         .unwrap(),
     );
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
     request.run_start_idempotency = None;
     request.context = Some(serde_json::Map::from_iter([(
         "is_plan_subtask".into(),
         json!(true),
     )]));
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
 
     use astra_turn_core::chat_turn_edge_profile::{
         EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN, RUNTIME_RECONCILIATION_USER_ENVELOPE,
@@ -10631,13 +10627,13 @@ fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
         "edge_profile".into(),
         json!({(EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN):true}),
     )]));
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
     request.message = "Hello".into();
     request.context = Some(serde_json::Map::from_iter([(
         "edge_profile".into(),
         serde_json::json!({"restricted_tool_names": ["memory"]}),
     )]));
-    assert!(!eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, Some(1), false));
 }
 
 #[test]

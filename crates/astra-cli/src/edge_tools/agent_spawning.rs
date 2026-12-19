@@ -13,21 +13,40 @@ pub async fn handle_agent_spawn_action(args: &Value, ctx: Option<&AgentActionCon
     astra_runtime::orchestration::handle_agent_spawn_action(args, ctx).await
 }
 
-/// Handle `agent(action='get_result')` using the shared runtime contract.
-pub async fn handle_agent_get_result_action(
-    args: &Value,
-    ctx: Option<&AgentActionContext>,
-) -> String {
-    astra_runtime::orchestration::handle_agent_get_result_action(args, ctx).await
-}
-
 pub async fn handle_agent_list_action(args: &Value, ctx: Option<&AgentActionContext>) -> String {
     astra_runtime::orchestration::handle_agent_list_action(args, ctx).await
 }
 
-/// Handle `agent_fanout(...)` using the shared runtime contract.
-pub async fn handle_agent_fanout_tool(args: &Value, ctx: Option<&AgentActionContext>) -> String {
-    astra_runtime::orchestration::handle_agent_fanout_tool(args, ctx).await
+pub use astra_runtime::orchestration::agent_tool::{
+    AGENT_DELIVERY_CHALLENGE, AgentDelivery, AgentDeliveryReceipt, prepare_agent_fanout,
+    prepare_agent_get_result,
+};
+
+/// Owned by this turn's executor. Lost callbacks cannot retain unlimited pages;
+/// eviction discards authority and leaves the child readable on a fresh call.
+#[derive(Default)]
+pub(super) struct PendingAgentResults(
+    std::sync::Mutex<std::collections::VecDeque<(AgentDeliveryReceipt, AgentDelivery)>>,
+);
+
+impl PendingAgentResults {
+    pub(super) fn stage(&self, run: &str, output: &str, delivery: AgentDelivery) -> uuid::Uuid {
+        const MAX_PENDING: usize = 32;
+        let challenge = uuid::Uuid::new_v4();
+        let receipt = AgentDeliveryReceipt::new(run, challenge, output);
+        let mut pending = astra_core::sync_poison::recover_mutex_lock(&self.0);
+        if pending.len() == MAX_PENDING {
+            pending.pop_front();
+        }
+        pending.push_back((receipt, delivery));
+        challenge
+    }
+
+    pub(super) fn take(&self, receipt: &AgentDeliveryReceipt) -> Option<AgentDelivery> {
+        let mut pending = astra_core::sync_poison::recover_mutex_lock(&self.0);
+        let index = pending.iter().position(|(key, _)| key == receipt)?;
+        pending.remove(index).map(|(_, delivery)| delivery)
+    }
 }
 
 #[cfg(test)]

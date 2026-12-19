@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use astra_services::{SessionArtifactStore, session_journal::ToolCallDisposition};
+use serde_json::json;
 
 use super::super::agentic::headless_round::HeadlessStderrStyle;
 use super::execute::execution_error_kind;
@@ -71,6 +72,177 @@ fn tool_search_presentation_is_intact(
             && value["status"] == "completed"
             && presented.len() <= astra_tools::tool_search::selection_result_budget(&value)
     }
+}
+
+/// These borrowed facts never cross a governance boundary. In particular, no
+/// raw child body or copy of its identity needs to survive the initial check.
+#[derive(PartialEq)]
+struct FanoutPageFacts<'a> {
+    group_id: &'a str,
+    result_read: Option<&'a Value>,
+    rows: Vec<FanoutPageRowFacts<'a>>,
+}
+
+#[derive(PartialEq)]
+struct FanoutPageRowFacts<'a> {
+    slot_index: u64,
+    identity: [Option<&'a Value>; 6],
+    body: Option<&'a str>,
+    cursor: [Option<&'a Value>; 5],
+}
+
+fn fanout_page_facts(value: &Value) -> Result<Option<FanoutPageFacts<'_>>, ()> {
+    let Some(results) = value.get("results") else {
+        return Ok(None);
+    };
+    let group_id = value.get("group_id").and_then(Value::as_str).ok_or(())?;
+    let results = results.as_array().ok_or(())?;
+    let mut rows = Vec::with_capacity(results.len());
+    for row in results {
+        let slot_index = row.get("slot_index").and_then(Value::as_u64).ok_or(())?;
+        let result = match row.get("result") {
+            Some(Value::Object(result)) => Some(result),
+            None => None,
+            _ => return Err(()),
+        };
+        let body = match result.and_then(|result| result.get("result")) {
+            Some(Value::String(text)) => Some(text.as_str()),
+            None => None,
+            _ => return Err(()),
+        };
+        let cursor = [
+            "result_bytes",
+            "result_start_offset",
+            "result_end_offset",
+            "result_truncated",
+            "next_call",
+        ]
+        .map(|key| row.get(key));
+        // Status-only rows have no cursor. An empty string is a real window,
+        // valid only at EOF (including an entirely empty child result).
+        if let Some(body) = body {
+            let total = cursor[0].and_then(Value::as_u64).ok_or(())?;
+            let start = cursor[1].and_then(Value::as_u64).ok_or(())?;
+            let end = cursor[2].and_then(Value::as_u64).ok_or(())?;
+            let truncated = cursor[3].and_then(Value::as_bool).ok_or(())?;
+            if end > total
+                || end.checked_sub(start) != Some(body.len() as u64)
+                || (body.is_empty() && end < total)
+                || truncated != (start > 0 || end < total)
+                || (end < total) != cursor[4].is_some_and(Value::is_string)
+                || (end == total && cursor[4].is_some())
+            {
+                return Err(());
+            }
+        } else if cursor.iter().any(Option::is_some) {
+            return Err(());
+        }
+        rows.push(FanoutPageRowFacts {
+            slot_index,
+            identity: [
+                row.get("id"),
+                row.get("agent_id"),
+                row.get("run_id"),
+                row.get("result_version"),
+                result.and_then(|result| result.get("agent_id")),
+                result.and_then(|result| result.get("run_id")),
+            ],
+            body,
+            cursor,
+        });
+    }
+    Ok(Some(FanoutPageFacts {
+        group_id,
+        result_read: value.get("result_read"),
+        rows,
+    }))
+}
+
+/// Parse the producer once, including for get_results. Governance can compact
+/// pretty JSON or annotate unrelated metadata; compare only the page contract
+/// in that case. A non-page response must not turn into a page either.
+fn validate_fanout_presentation(source: &str, presented: &str, required: bool) -> Result<bool, ()> {
+    let source_value = serde_json::from_str::<Value>(source).unwrap_or(Value::Null);
+    let facts = fanout_page_facts(&source_value)?;
+    if required && facts.is_none() {
+        return Err(());
+    }
+    if source != presented {
+        let presented_value = serde_json::from_str::<Value>(presented).unwrap_or(Value::Null);
+        if facts != fanout_page_facts(&presented_value)? {
+            return Err(());
+        }
+    }
+    Ok(facts.is_some())
+}
+
+enum FanoutPageGuard {
+    Inactive,
+    NonPage,
+    Page,
+    Rejected,
+}
+
+impl FanoutPageGuard {
+    fn initial(execution: &HeadlessResolvedExecution, is_error: bool, sanitized: &str) -> Self {
+        use astra_tools::agent_tool_contract::{AgentFanoutAction, agent_fanout_action_from_args};
+        if execution.name != "agent_fanout" {
+            return Self::Inactive;
+        }
+        let required = !is_error
+            && matches!(
+                agent_fanout_action_from_args(&execution.args),
+                Ok(AgentFanoutAction::GetResults)
+            );
+        match validate_fanout_presentation(&execution.result_str, sanitized, required) {
+            Ok(true) => Self::Page,
+            Ok(false) => Self::NonPage,
+            Err(()) => Self::Rejected,
+        }
+    }
+
+    fn active(&self) -> bool {
+        matches!(self, Self::Page | Self::NonPage)
+    }
+
+    /// Compare with the last checked output (or the governed cache observation
+    /// across completion). A hook rewrite fails even if sanitizing undoes it.
+    fn rejects(&mut self, source: &str, presented: &str, hook_replaced: bool) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let page = matches!(self, Self::Page);
+        if (page && hook_replaced)
+            || (source != presented
+                && validate_fanout_presentation(source, presented, page).is_err())
+        {
+            *self = Self::Rejected;
+            return true;
+        }
+        false
+    }
+}
+
+fn reject_fanout_page_presentation(execution: &mut HeadlessResolvedExecution, stage: &str) {
+    let mut failure = astra_turn_core::orchestration::agent_result_wire::agent_tool_error_body(
+        None,
+        "The fanout page body or cursor was changed during presentation; no page was delivered. Correct the presentation before reading again; do not restart children.",
+        Some(astra_core::ErrorKind::ContractViolation),
+    );
+    failure["error_code"] = json!("fanout_page_integrity");
+    failure["failure_stage"] = json!(stage);
+    failure["result_delivery_complete"] = json!(false);
+    execution.result_str = failure.to_string();
+    let fields = execution
+        .tool_result_fields
+        .get_or_insert_with(Default::default);
+    fields.insert(
+        "error_kind".into(),
+        json!(astra_core::ErrorKind::ContractViolation.as_str()),
+    );
+    fields.insert("fanout_page_integrity_failure".into(), json!(true));
+    fields.remove("structuredContent");
+    fields.remove("structuredContentTruncated");
 }
 
 /// A catalog page is a complete, revision-bound JSON document. Hooks and
@@ -817,24 +989,26 @@ fn model_tool_result_session_dir(
     }
 }
 
-// A handoff is not an exit. Even without an exit code the script may
-// warrant a caution, but the advisory must never assert execution success.
-fn shell_status_needs_caution(
+// One shell exit cannot establish which parts of a script took effect.
+fn shell_status_caution(
     args: &Value,
     fields: Option<&serde_json::Map<String, Value>>,
-) -> bool {
-    !astra_tools::execution_outcome::outcome_is_unknown(fields)
-        && !fields.is_some_and(|fields| {
-            fields.get("bash_detached").and_then(Value::as_bool) == Some(true)
-                || fields
-                    .get("exit_code")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|code| code != 0)
-        })
-        && args
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+    failed: bool,
+) -> Option<&'static str> {
+    if astra_tools::execution_outcome::outcome_is_unknown(fields)
+        || fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
+        || (failed && astra_tools::exit_semantics::observed_failure_code(fields).is_none())
+        || !astra_turn_core::evaluation::shell_status_may_mask_failure(
+            args.get("command")?.as_str()?,
+        )
+    {
+        return None;
+    }
+    Some(if failed {
+        "Earlier commands may have succeeded. Check their output and effects before retrying only the unresolved steps."
+    } else {
+        "This script can hide individual command failures. Check uncertain results without repeating successful changes."
+    })
 }
 
 fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
@@ -872,7 +1046,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .pending_runtime_completion
             .as_ref()
             .and_then(|pending| pending.dispatch())
-            .map(|timing| timing.started_at_ms);
+            .map(|timing| timing.started_at_ms)
+            .or_else(|| self.edge_dispatch_start(&executed.execution));
         // Preserve the accepted transport fact before presentation/governance
         // can rewrite or fail this tool's displayed result.
         self.observe_execution_terminal_owner(&mut executed.execution);
@@ -898,13 +1073,42 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // failed tool cannot leak the very credential the model could not see.
         let initial_sanitized =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&execution.result_str);
-        let memory_redacted =
-            execution.name == "memory" && initial_sanitized.content != execution.result_str;
+        // Governance may compact JSON without changing any memory evidence.
+        let memory_rewritten = execution.name == "memory"
+            && initial_sanitized.content != execution.result_str
+            && !matches!(
+                (
+                    serde_json::from_str::<Value>(&execution.result_str),
+                    serde_json::from_str::<Value>(&initial_sanitized.content)
+                ),
+                (Ok(source), Ok(presented)) if source == presented
+            );
         let runtime_work_establishment_receipt = if !is_err {
             work_establishment_receipt(&execution.name, &initial_sanitized.content)
         } else {
             None
         };
+        let edge_challenge = execution
+            .tool_result_fields
+            .as_mut()
+            .and_then(|fields| {
+                fields.remove(crate::orchestration::agent_tool::AGENT_DELIVERY_CHALLENGE)
+            })
+            .and_then(|id| uuid::Uuid::parse_str(id.as_str()?).ok());
+        let intact_child = execution.name == "agent"
+            && execution.args["action"] == "get_result"
+            && initial_sanitized.content == execution.result_str;
+        // Keep only the recovery identity, never the child bodies or delivered offsets.
+        if !is_err
+            && execution.name == "agent_fanout"
+            && let Some(start) = crate::turn::agentic_loop::tool_phase::unread_fanout_start(
+                &execution.args,
+                &initial_sanitized.content,
+            )
+        {
+            self.fanout_starts.insert(execution.id.clone(), start);
+        }
+        let mut fanout = FanoutPageGuard::initial(&execution, is_err, &initial_sanitized.content);
         execution.result_str = initial_sanitized.content;
         if let Some(metadata) = execution.tool_result_fields.take() {
             let sanitized =
@@ -912,6 +1116,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     metadata,
                 );
             execution.tool_result_fields = Some(sanitized.metadata);
+        }
+        if matches!(fanout, FanoutPageGuard::Rejected) {
+            reject_fanout_page_presentation(&mut execution, "initial_governance");
+            is_err = true;
         }
         // Host presentation is not executor metadata. In particular a large
         // hook context must not cross the invocation-ledger payload limit
@@ -947,6 +1155,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         execution.result_str =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&execution.result_str)
                 .content;
+        if fanout.rejects(
+            &cache_observation,
+            &execution.result_str,
+            post_tool_modified,
+        ) {
+            reject_fanout_page_presentation(&mut execution, "post_tool_hook_or_governance");
+            is_err = true;
+        }
         let mut selection_presentation_rejected = false;
         if let Some(produced) = tool_search_produced.as_deref()
             && !tool_search_presentation_is_intact(
@@ -979,6 +1195,18 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             execution.tool_result_fields = failure.metadata;
             is_err = true;
             catalog_presentation_rejected = true;
+        }
+        // `govern_runtime_tool_result` applies the same sanitizer once more
+        // immediately before durable completion. Check that exact operation
+        // before it can persist a mismatched page.
+        if fanout.active() {
+            let next = astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(
+                &execution.result_str,
+            );
+            if fanout.rejects(&execution.result_str, &next.content, false) {
+                reject_fanout_page_presentation(&mut execution, "runtime_governance");
+                is_err = true;
+            }
         }
         let exit_semantics = execution
             .tool_result_fields
@@ -1029,6 +1257,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 ).and_then(|edge| edge.work_attribution()).cloned()
             }).flatten())
             .unwrap_or_default();
+        let delivery = execution
+            .pending_runtime_completion
+            .as_mut()
+            .and_then(|p| p.agent_delivery.take());
         let finalized = if let Some(pending) = execution.pending_runtime_completion.take() {
             let executor = self
                 .ctx
@@ -1059,6 +1291,17 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     .and_then(|edge| edge.execution_completion()).cloned()
             }).flatten()
         });
+        // Only a confirmed local ledger outcome, not edge evidence or an
+        // invocation ID alone, can carry a deferred collection across rounds.
+        let delivery_completion = finalized.record.as_ref().and_then(|record| {
+            if !matches!(execution.name.as_str(), "agent" | "agent_fanout")
+                || post_tool_modified
+                || record.outcome.as_ref()?.result().output != cache_observation
+            {
+                return None;
+            }
+            execution_completion.as_ref()?.as_invocation().cloned()
+        });
         let finalized = finalized.result;
         is_err = finalized.is_error;
         execution.result_str =
@@ -1068,6 +1311,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             astra_turn_core::safety_middleware::sanitize_tool_metadata_for_persistence(metadata)
                 .metadata
         });
+        if fanout.rejects(&cache_observation, &execution.result_str, false) {
+            reject_fanout_page_presentation(&mut execution, "finalization");
+            is_err = true;
+        }
         if !selection_presentation_rejected
             && let Some(produced) = tool_search_produced.as_deref()
             && !tool_search_presentation_is_intact(
@@ -1102,7 +1349,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         let mut error_kind =
             execution_error_kind(execution.tool_result_fields.as_ref()).or(source_error_kind);
-        if selection_presentation_rejected || catalog_presentation_rejected {
+        if selection_presentation_rejected
+            || catalog_presentation_rejected
+            || matches!(fanout, FanoutPageGuard::Rejected)
+        {
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
 
@@ -1110,6 +1360,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             &execution.name,
             &mcp_result_for_model(&execution.result_str, execution.tool_result_fields.as_ref()),
         );
+        if fanout.rejects(&execution.result_str, &journal_result_source, false) {
+            reject_fanout_page_presentation(&mut execution, "journal_projection");
+            journal_result_source.clone_from(&execution.result_str);
+            is_err = true;
+            error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        }
         if execution.name == "tool_search" && journal_result_source != execution.result_str {
             let failure = astra_tools::tool_search::selection_presentation_failure();
             execution.result_str = failure.output.clone();
@@ -1146,11 +1402,21 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             String::new()
         };
-        if !is_err
-            && execution.name == "bash"
-            && shell_status_needs_caution(&execution.args, execution.tool_result_fields.as_ref())
+        if fanout.rejects(&journal_result_source, &journal_result_inline, false) {
+            reject_fanout_page_presentation(&mut execution, "model_projection");
+            journal_result_source.clone_from(&execution.result_str);
+            journal_result_inline.clone_from(&execution.result_str);
+            is_err = true;
+            error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        }
+        if execution.name == "bash"
+            && let Some(caution) = shell_status_caution(
+                &execution.args,
+                execution.tool_result_fields.as_ref(),
+                is_err,
+            )
         {
-            runtime_advisories.push("This script can hide individual command failures. Check uncertain results without repeating successful changes.".into());
+            runtime_advisories.push(caution.into());
         }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
@@ -1185,7 +1451,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             })
             .flatten()
         });
-        let (journal_result, guidance_artifact) =
+        let (journal_result, guidance_artifact, persisted_original) =
             match persist_tool_result_for_record_with_authority(
                 self.ctx.current_user_id,
                 self.ctx.current_session_id,
@@ -1213,7 +1479,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         runtime_advisories = vec![guidance.content];
                         guidance.artifact
                     });
-                    (persisted, artifact)
+                    (persisted, artifact, true)
                 }
                 Err(error) => {
                     tracing::error!(
@@ -1261,6 +1527,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             artifact: None,
                         },
                         None,
+                        // Both projections now contain the failure, not the agent result.
+                        false,
                     )
                 }
             };
@@ -1642,14 +1910,17 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             )
         };
 
-        // A bulk reference covers exactly the rows delivered by its producer.
-        // Keep governed output visible, but retire the reference on loss or rewrite.
-        if execution.name == "memory"
-            && (is_err
-                || memory_redacted
+        // Selection and organization must agree on delivery. A governed body
+        // remains visible but cannot prove inspection, duplication or a write.
+        // Keep intact structured errors available for argument correction.
+        let inline = journal_result.artifact.is_none() && !journal_result.delivery_unavailable;
+        let memory_delivery_lost = execution.name == "memory"
+            && (memory_rewritten
+                || post_tool_modified
                 || model_result_str != cache_observation
-                || journal_result.artifact.is_some()
-                || journal_result.delivery_unavailable)
+                || !inline);
+        if execution.name == "memory"
+            && (is_err || memory_delivery_lost)
             && let (Some(session), Some(run)) =
                 (self.ctx.current_session_id, self.ctx.current_run_id)
         {
@@ -1668,8 +1939,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         if let Some(record) = self.ctx.tool_call_records.last_mut() {
             // A delivered rejection is an observation too. Its status stays
             // failed. Never promote a missing delivery or an error preview.
-            let inline = journal_result.artifact.is_none() && !journal_result.delivery_unavailable;
-            let complete = if is_err {
+            let complete = if memory_delivery_lost {
+                false
+            } else if is_err {
                 inline && record.was_executed() && model_result_str == cache_observation
             } else {
                 inline
@@ -1742,6 +2014,26 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         self.ctx.messages.push(tool_msg);
         self.ctx.tool_results.push(tr);
+        let intact = persisted_original
+            && !post_tool_modified
+            && !journal_result.delivery_unavailable
+            && model_result_str == journal_result_inline
+            && (matches!(fanout, FanoutPageGuard::Page)
+                || (intact_child && model_result_str == cache_observation));
+        let delivery = match (intact, delivery_completion, self.ctx.runtime_tool_executor) {
+            (true, Some(completion), Some(executor)) => {
+                executor.stage_agent_delivery(&completion, delivery)
+            }
+            _ => delivery,
+        };
+        // Only the round owner knows whether this message survives the aggregate budget.
+        if intact
+            && let Some(pending) = delivery
+                .map(PendingAgentDelivery::Local)
+                .or_else(|| edge_challenge.map(PendingAgentDelivery::Edge))
+        {
+            self.agent_deliveries.insert(execution.id, pending);
+        }
     }
 }
 
@@ -1752,24 +2044,39 @@ mod tests {
     use astra_services::session_journal::ToolCallDisposition;
 
     #[test]
-    fn shell_caution_skips_handoffs_and_unknown_or_failed_exits() {
-        let args = json!({"command":"false; echo done"});
-        assert!(shell_status_needs_caution(&args, None));
-        assert!(shell_status_needs_caution(
-            &args,
-            json!({"exit_code":0}).as_object()
-        ));
+    fn shell_caution_distinguishes_partial_failure_from_unknown_execution() {
+        let args = json!({"command":"printf evidence; grep absent input"});
+        assert!(shell_status_caution(&args, None, false).is_some());
+        let failed = json!({"exit_code":1});
+        assert!(
+            shell_status_caution(&args, failed.as_object(), true)
+                .unwrap()
+                .contains("Earlier commands")
+        );
+        assert!(
+            shell_status_caution(&json!({"command":"false"}), failed.as_object(), true).is_none()
+        );
         for fields in [
             json!({"bash_detached":true}),
             json!({"bash_detached":true,"exit_code":0}),
-            json!({"exit_code":1}),
-            json!({"exit_code":0,"execution_fact":"unknown"}),
+            json!({"exit_code":1,"execution_fact":"unknown"}),
         ] {
-            assert!(
-                !shell_status_needs_caution(&args, fields.as_object()),
-                "{fields}"
-            );
+            for failed in [true, false] {
+                assert_eq!(
+                    shell_status_caution(&args, fields.as_object(), failed),
+                    None,
+                    "{fields}"
+                );
+            }
         }
+        assert!(
+            shell_status_caution(
+                &args,
+                json!({"exit_code":1,"timed_out":true}).as_object(),
+                true
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1834,13 +2141,14 @@ mod tests {
         let source = mcp_result_for_model(&result.output, Some(&fields));
         let source =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&source).content;
-        assert!(source.starts_with("[tool output safety]"));
-        let projected = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
-        let (note, body) = projected.split_once('\n').unwrap();
+        let document: Value = serde_json::from_str(&source).unwrap();
+        let note = document["_tool_output_safety"].as_str().unwrap();
         assert!(note.starts_with("[tool output safety]"));
+        let projected = mcp_inline_model_projection(&source, Some(&fields)).unwrap();
         assert!(!projected.contains("fake-structured-secret"));
         assert!(!projected.contains("473829"));
-        let value: Value = serde_json::from_str(body).unwrap();
+        let value: Value = serde_json::from_str(&projected).unwrap();
+        assert_eq!(value["_tool_output_safety"], note);
         assert_eq!(value["content"], "invalid request");
         assert_eq!(value["structuredContent"]["field"], "operation");
         assert_eq!(value["structuredContent"]["allowed"][0], "list_issues");

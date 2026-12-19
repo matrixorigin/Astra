@@ -92,12 +92,21 @@ Once delivery is acknowledged, the TUI still displays the event but does not
 send its preview again, even if it was queued before the acknowledgement.
 A missing handle or a wait timeout is not a delivery acknowledgement.
 
+On the first turn, shell and local agent history follow the session identity
+accepted by the active turn. Binding flushes any pending shell history without
+waiting for the assistant to finish. A genuinely unbound, unsettled shell
+still triggers a warning. A later conflicting identity cannot redirect writes.
+
 `task_output` returns a structured observation with separate task status,
 terminal flag, output and available execution facts. An observation can
 succeed even when the task fails. Structured shell output omits the task title,
 which can contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
-terminal event. For interactive shells, `wake_on_output=true` also wakes the
+terminal event. Independent observations may run concurrently. Input,
+cancellation and approval boundaries preserve ordering. Near a normal shell
+wait's deadline, the CLI attempts one bounded snapshot within the remaining
+time. A timeout can include recent output and leaves the task running.
+For interactive shells, `wake_on_output=true` also wakes the
 bounded wait for output. Pass the last live snapshot's `output_revision` as
 `after_output_revision` to wait for subsequent activity; without it, existing
 output returns immediately. The revision is an activity signal, not a byte

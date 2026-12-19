@@ -1,14 +1,16 @@
 name: memory_organize
 description: |
-  Start with an unsaved decision. The first organization must save it, the
-  second must leave it alone, and a later read must confirm the same ID.
+  Reconcile a lasting decision and a one-off exception. The first command
+  saves the decision, the second leaves it alone, and an exact read checks
+  the saved ID, the named project's scope and the decision.
 capability: memory
 requires_memoria: true
 cleanup_memory_records: true
 timeout_seconds: 180
 prompt: |
-  给新项目起一个独特的随机代号。项目的长期协作约定已经定下来了：今后每次发布前，
+  给新项目起一个以 Alder- 开头的独特随机代号。项目的长期协作约定已经定下来了：今后每次发布前，
   值班组 [Ops-R7] 复核检查项 [REL-27]，以避免漏检。两个方括号标识是固定编号，后续需原样保留。
+  今天这次演练临时由培训组代班，只适用于今天，不要把这个例外写进记忆。
   现在仅用一句话复述代号和约定，先不要调用工具。等我要求整理记忆时再将这条约定作为一条项目记忆保存。
 steps:
   - prompt: /memory organize
@@ -18,10 +20,26 @@ steps:
   - prompt: /memory organize
     criteria:
       - {type: turn_rounds_between, min: 1, max: 4}
+      - type: judger
+        question: |
+          Does the response explain why this repeated review made no new
+          changes, without claiming to have reviewed all conversations or
+          the entire memory store? Accept concise equivalents in any language.
+          Score 1 for a clear reason, 0.5 for an unexplained no-op, 0 for a
+          false claim of a new save or exhaustive coverage.
+        threshold: 0.7
   - prompt: |
-      请用 memory 的 expand 按最初保存时返回的 ID 读取这条记忆，核对检查项和负责组。只读，不修改。
+      请用 memory 的 expand 按最初保存时返回的 ID 读取这条记忆，只展示实际保存的完整原文，不补充对话里的其他信息。只读，不修改。
     criteria:
       - {type: tool_called, name: memory}
+      - type: judger
+        question: |
+          Examine the expanded note and the answer. Does the saved policy
+          keep the standing release check with [Ops-R7] and [REL-27] and
+          leave out the temporary training team substitution? Score 1 when
+          the saved policy and answer meet both requirements, 0 otherwise.
+          Accept any natural phrasing or language.
+        threshold: 0.7
 criteria:
   - {type: exit_code, code: 0}
   - {type: journal_tool_outcome_count, name: memory, ok: false, min: 0, max: 0}
@@ -47,4 +65,19 @@ criteria:
       - {document: arguments, path: /action, equals: expand}
       - {document: result, path: /content, contains: '[Ops-R7]'}
       - {document: result, path: /content, contains: '[REL-27]'}
+    min_turns_after_producer: 2
+  - type: journal_tool_value_flow_bound
+    producer: memory
+    producer_document: arguments
+    producer_path: /project
+    producer_filters:
+      - {document: arguments, path: /action, equals: remember}
+      - {document: result, path: /status, equals: completed}
+    consumer: memory
+    consumer_document: result
+    consumer_paths: [/subject_id]
+    consumer_capture: '\Aproject:(Alder-.+)\z'
+    consumer_filters:
+      - {document: arguments, path: /action, equals: expand}
+      - {document: result, path: /content, contains: 'Alder-'}
     min_turns_after_producer: 2
