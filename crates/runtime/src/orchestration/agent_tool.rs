@@ -32,18 +32,19 @@ use astra_tools::agent_tool_contract::{
     has_malformed_tool_args,
 };
 use astra_turn_core::orchestration::agent_result_wire::{
-    CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_normal_result_available,
-    agent_tool_result_needs_recovery, agent_tool_structured_result_class, decode_agent_tool_result,
+    CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_error_body,
+    agent_tool_normal_result_available, agent_tool_result_needs_recovery,
+    agent_tool_structured_result_class, decode_agent_tool_result,
     fanout_slot_status_is_recoverable_issue, project_wait_for_agent_status,
-    render_agent_tool_admission_error, render_agent_tool_admission_error_with_kind,
-    render_agent_tool_error, render_unknown_agent_result, render_wait_for_agent_status,
-    render_wait_timeout_outcome,
+    project_wait_timeout_outcome, render_agent_tool_admission_error,
+    render_agent_tool_admission_error_with_kind, render_agent_tool_error,
+    render_unknown_agent_result,
 };
 use astra_turn_core::orchestration_fanout_group::{
     AgentFanoutGroupProjection, AgentFanoutSlot, AgentFanoutSlotStatus,
 };
 
-use super::spawner::DelegationAuthority;
+use super::spawner::{DelegationAuthority, DirectChildCompletion, PendingCollection};
 use super::{
     AgentStatus, CancellationOrigin, DynamicAgentSpawner, InheritedPermissions, SpawnAgentInput,
     SpawnAgentOutput, SpawnContext, SpawnError, WaitForAgentOutcome,
@@ -62,8 +63,8 @@ const MAX_AGENT_ID_BYTES: usize = 256;
 /// through the owning tool call, so this short grace period only closes races
 /// with detached children that are already finishing.
 const AGENT_RESULT_OBSERVE_GRACE: Duration = Duration::from_secs(1);
-/// Maximum serialized response bytes for live `get_results` and terminal start.
-/// This includes the complete pretty-printed envelope and escaped slot results.
+/// Maximum serialized response bytes for live and historical pages.
+/// This includes the complete envelope and escaped slot results.
 pub(crate) const MAX_FANOUT_AGGREGATE_BYTES: usize = 60_000;
 pub(crate) const MAX_FANOUT_TARGET_COUNT: usize = AGENT_FANOUT_MAX_TARGET_COUNT as usize;
 /// A failed child admission must not turn one fanout slot into an unbounded
@@ -329,7 +330,7 @@ impl FanoutStartTerminalCauses {
 }
 
 fn parsed_agent_output_or_bounded_error(rendered: String) -> Value {
-    let mut value = match serde_json::from_str::<Value>(&rendered) {
+    let value = match serde_json::from_str::<Value>(&rendered) {
         Ok(value) => value,
         Err(_) => {
             // Govern the complete error before truncation: dangerous text can
@@ -346,6 +347,10 @@ fn parsed_agent_output_or_bounded_error(rendered: String) -> Value {
             });
         }
     };
+    govern_fanout_child(value)
+}
+
+fn govern_fanout_child(mut value: Value) -> Value {
     // Window the fully governed child result, never fragments on which prompt
     // injection or credential patterns could be split across pages.
     let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut value);
@@ -981,7 +986,7 @@ pub async fn handle_agent_fanout_tool_with_recovery(
         AgentFanoutAction::Start => handle_agent_fanout_start_action(args, ctx).await,
         AgentFanoutAction::GetResults => {
             let rendered = handle_agent_fanout_get_results_action(args, ctx, recover).await;
-            if ctx.is_some() && rendered.len() > MAX_FANOUT_AGGREGATE_BYTES {
+            if rendered.len() > MAX_FANOUT_AGGREGATE_BYTES {
                 bounded_fanout_error(
                     "Fanout result metadata exceeds its bounded presentation budget",
                 )
@@ -1962,88 +1967,100 @@ impl Default for FanoutResultReadOptions {
 }
 
 impl FanoutResultReadOptions {
-    /// Historical rows carry the child text directly in `result`. Apply the
-    /// live cursor contract to redacted text, never to a serialized envelope.
-    pub fn window_recovered_slots(
-        self,
-        group_id: &str,
-        slots: &[Value],
-    ) -> Result<Vec<Value>, String> {
-        let mut page = Vec::new();
+    /// Window the same governed child projection for live reads and the
+    /// immutable journal cache. The budget covers the entire escaped envelope.
+    pub fn render_page(self, group: &Value) -> Result<String, String> {
         let over_budget = || {
-            render_agent_tool_error(
-                None,
-                "Fanout result metadata exceeds its bounded presentation budget",
-            )
+            bounded_fanout_error("Fanout result metadata exceeds its bounded presentation budget")
         };
-        // Reserve both brackets and all commas, even for an explicit slot. A
-        // raw byte window is not a wire limit: JSON escapes can expand it 6x.
-        let count = self.slot_index.map_or(slots.len().max(1), |_| 1);
-        let budget = (MAX_FANOUT_AGGREGATE_BYTES - 1).saturating_sub(count) / count;
-        if budget < FANOUT_RESULT_MIN_BYTES || group_id.len() > MAX_FANOUT_AGGREGATE_BYTES {
-            return Err(over_budget());
-        }
-        let mut scratch = vec![0_u8; budget];
+        let group_id = group["group_id"]
+            .as_str()
+            .ok_or_else(|| bounded_fanout_error("Missing fanout group identity"))?;
+        let slots = group["results"]
+            .as_array()
+            .ok_or_else(|| bounded_fanout_error("Missing fanout results"))?;
+        let mut wire = vec![0u8; MAX_FANOUT_AGGREGATE_BYTES];
+        // Never clone an unbounded ID, description or body out of the cache.
+        let mut remaining = wire.as_mut_slice();
+        let mut metadata = |source: &Value, except: &str| -> Result<Value, String> {
+            let fields = source
+                .as_object()
+                .ok_or_else(|| bounded_fanout_error("Invalid fanout metadata"))?;
+            let mut copy = json!({});
+            for (key, value) in fields {
+                if key != except {
+                    serde_json::to_writer(&mut remaining, value).map_err(|_| over_budget())?;
+                    copy[key] = value.clone();
+                }
+            }
+            Ok(copy)
+        };
+        let mut response = metadata(group, "results")?;
+        let mut rows = Vec::new();
+        let mut bodies = Vec::new();
         for slot in slots {
-            let Some(index) = slot["slot_index"].as_u64() else {
-                return Err(render_agent_tool_error(
-                    None,
-                    "Missing recovered slot identity",
-                ));
-            };
-            if self
-                .slot_index
-                .is_some_and(|selected| selected as u64 != index)
-            {
+            let index = slot["slot_index"]
+                .as_u64()
+                .ok_or_else(|| bounded_fanout_error("Missing fanout slot identity"))?
+                as usize;
+            if self.slot_index.is_some_and(|selected| selected != index) {
                 continue;
             }
-            if self.slot_index.is_some() && !page.is_empty() {
-                return Err(render_agent_tool_error(
-                    None,
-                    "Duplicate recovered slot identity",
-                ));
+            if rows.iter().any(|row: &Value| row["slot_index"] == index) {
+                return Err(bounded_fanout_error("Duplicate fanout slot identity"));
             }
-            let Some(text) = slot["result"].as_str() else {
-                serde_json::to_writer(&mut scratch[..], slot).map_err(|_| over_budget())?;
-                page.push(slot.clone());
-                continue;
-            };
-            // Check metadata before cloning potentially large journal IDs. Never
-            // copy the full cached body just to return a small window.
-            let mut row = json!({});
-            let mut remaining = &mut scratch[..];
-            for (key, value) in slot.as_object().unwrap() {
-                if key != "result" {
-                    serde_json::to_writer(&mut remaining, &(key, value))
-                        .map_err(|_| over_budget())?;
-                    row[key] = value.clone();
+            let mut row = metadata(slot, "result")?;
+            if let Some(child) = slot.get("result") {
+                row["result"] = metadata(child, "result")?;
+                if let Some(body) = child.get("result").filter(|v| !v.is_null()) {
+                    let text = match body {
+                        Value::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+                        other => std::borrow::Cow::Owned(other.to_string()),
+                    };
+                    row["result"]["normal_result_available"] =
+                        json!(agent_tool_normal_result_available(child));
+                    bodies.push((rows.len(), index, text));
                 }
             }
-            let mut limit = self.max_bytes.min(budget);
-            loop {
-                let window = fanout_text_window(text, group_id, index as usize, self.offset, limit);
-                let shorter = ((window.end - window.start) / 2).max(FANOUT_RESULT_MIN_BYTES);
-                row["result"] = json!(&text[window.start..window.end]);
-                window.insert_into(&mut row);
-                if serde_json::to_writer(&mut scratch[..], &row).is_ok() {
-                    page.push(row);
-                    break;
-                }
-                if shorter >= limit {
-                    return Err(over_budget());
-                }
-                limit = shorter;
-            }
+            rows.push(row);
         }
         if let Some(index) = self.slot_index
-            && page.is_empty()
+            && rows.is_empty()
         {
-            return Err(render_agent_tool_error(
-                None,
-                &format!("Invalid input: slot_index {index} is not recoverable"),
-            ));
+            return Err(bounded_fanout_error(&format!(
+                "Invalid input: slot_index {index} is not recoverable"
+            )));
         }
-        Ok(page)
+        response["results"] = Value::Array(rows);
+        let mut limit = self.max_bytes;
+        loop {
+            let mut largest = 0;
+            let rows = response["results"].as_array_mut().unwrap();
+            for (position, index, text) in &bodies {
+                let window = fanout_text_window(text, group_id, *index, self.offset, limit);
+                largest = largest.max(window.end - window.start);
+                let row = &mut rows[*position];
+                row["result"]["result"] = json!(&text[window.start..window.end]);
+                window.insert_into(row);
+            }
+            let complete = rows.len()
+                == group["target_count"].as_u64().unwrap_or_default() as usize
+                && rows.iter().all(|row| {
+                    row["result_truncated"] == false
+                        && row["result"]["normal_result_available"] == true
+                });
+            response["provenance"]["all_slots_delivered"] = json!(complete);
+            let mut buffer = wire.as_mut_slice();
+            if serde_json::to_writer_pretty(&mut buffer, &response).is_ok() {
+                let used = MAX_FANOUT_AGGREGATE_BYTES - buffer.len();
+                wire.truncate(used);
+                return Ok(String::from_utf8(wire).expect("JSON is UTF-8"));
+            }
+            if largest <= FANOUT_RESULT_MIN_BYTES {
+                return Err(over_budget());
+            }
+            limit = (largest / 2).max(FANOUT_RESULT_MIN_BYTES);
+        }
     }
 
     fn is_default(self) -> bool {
@@ -2119,11 +2136,16 @@ async fn render_agent_fanout_results(
     };
     let owner_run_id = owner.parent_run_id();
     // A historical reader observes the group but cannot collect for its owner.
-    let cacheable = read_options.is_default() && Arc::ptr_eq(&owner, &ctx.fanout_admission);
+    let observer = !Arc::ptr_eq(&owner, &ctx.fanout_admission);
+    let cacheable = read_options.is_default();
     if cacheable
         && let Some(cached) = ctx
             .spawner
-            .cached_terminal_fanout_result(owner_run_id, group_id)
+            .cached_terminal_fanout_result(
+                owner_run_id,
+                group_id,
+                observer.then_some((ctx.run_id.as_str(), initial_group.revision)),
+            )
             .await
         && cached.len() <= MAX_FANOUT_AGGREGATE_BYTES
     {
@@ -2178,18 +2200,16 @@ async fn render_agent_fanout_results(
             }));
             continue;
         };
-        // Group terminality is the lifecycle authority at settlement. A
-        // cancellation owner may have atomically seized the child state and
-        // be waiting on bounded durable control, leaving no queryable agent
-        // record yet. Do not spend the result-observation grace waiting for a
-        // state that is intentionally in handoff; render the typed terminal
-        // slot now and let the detached owner publish the archive afterward.
+        let retained = ctx.spawner.retained_child_result(&ctx.run_id, agent_id);
+        // Cancellation may temporarily own the only child state. Do not wait
+        // for a terminal slot that is already in handoff to the archive.
         if slot.status.is_terminal()
+            && retained.is_none()
             && ctx
                 .spawner
-                .retained_child_result(&ctx.run_id, agent_id)
+                .with_agent_state(agent_id, |_| ())
+                .await
                 .is_none()
-            && ctx.spawner.get_agent_state_any(agent_id).await.is_none()
         {
             results.push(json!({
                 "slot_index": slot.slot_index,
@@ -2207,72 +2227,30 @@ async fn render_agent_fanout_results(
             }));
             continue;
         }
-        let agent_id = agent_id.to_string();
-        let slot_index = slot.slot_index;
-        let slot_id = slot.slot_id.clone();
-        let requested_description = slot.requested_description.clone();
-        let tool_call_id = tool_call_id.clone();
-        let group_id = group_id.to_string();
-        let mut get_args = json!({ "agent_id": agent_id });
-        if let Some(tool_call_id) = tool_call_id {
-            get_args
-                .as_object_mut()
-                .expect("get_result args object")
-                .insert("_tool_call_id".to_string(), Value::String(tool_call_id));
-        }
+        let call = tool_call_id.as_deref();
         futs.push(Box::pin(async move {
-            let rendered = handle_agent_get_result_action_inner(&get_args, Some(ctx), false).await;
-            let mut value = parsed_agent_output_or_bounded_error(rendered);
-            // Keep execution evidence before a byte window can contain no text.
-            let normal_result_available = agent_tool_normal_result_available(&value);
+            let (value, pending) =
+                if agent_id.trim().is_empty() || agent_id.len() > MAX_AGENT_ID_BYTES {
+                    (
+                        agent_tool_error_body(None, "Invalid fanout agent_id", None),
+                        None,
+                    )
+                } else {
+                    observe_child_result(ctx, agent_id, retained, call).await
+                };
+            let value = govern_fanout_child(value);
             let needs_recovery = agent_tool_result_needs_recovery(&value);
-            let usable_partial = fanout_result_has_usable_partial(&value);
-            // Retain the original body so a wire-budget reduction can re-window
-            // from the caller's offset, rather than paging an already cut page.
-            let (window, result_text) = match window_fanout_agent_result(
-                &mut value,
-                &group_id,
-                slot_index,
-                read_options.offset,
-                read_options.max_bytes,
-            ) {
-                Some((window, text)) => (Some(window), Some(text)),
-                None => (None, None),
-            };
-            if window.is_some()
-                && matches!(
-                    decode_agent_tool_result(&value),
-                    Some(DecodedAgentToolResult::ChildResult(_))
-                )
-            {
-                // This is a fact about the complete child result, not the
-                // possibly empty body in this particular presentation window.
-                value["normal_result_available"] = json!(normal_result_available);
-            }
-            // The group envelope below is authoritative for fanout state.
-            // `agent.get_result` also attaches a full fanout summary to every
-            // child, which made a three-slot read repeat the same slot table
-            // three additional times. Besides wasting prompt budget, large
-            // terminal reads crossed the artifact threshold and forced the
-            // parent into several avoidable recovery turns. Preserve the
-            // child result itself and its result window, but carry group state
-            // exactly once.
-            if let Some(object) = value.as_object_mut() {
-                object.remove("fanout");
-            }
             let mut item = json!({
-                "slot_index": slot_index,
-                "id": slot_id,
-                "requested_description": requested_description,
+                "slot_index": slot.slot_index,
+                "id": slot.slot_id,
+                "requested_description": slot.requested_description,
                 "agent_id": agent_id,
-                "run_id": value.get("run_id").cloned().unwrap_or(Value::Null),
-                "result": value,
+                "run_id": value["run_id"].as_str().or(slot.run_id.as_deref()),
             });
-            // Preserve this bounded identity when a large aggregate later
-            // replaces the nested result with a text preview.
-            if let Some(execution) = item["result"].get("prepared_execution").cloned() {
-                item["prepared_execution"] = execution;
+            if let Some(execution) = value.get("prepared_execution") {
+                item["prepared_execution"] = execution.clone();
             }
+            item["result"] = value;
             if needs_recovery {
                 let object = item.as_object_mut().expect("slot result item object");
                 object.insert(
@@ -2283,19 +2261,17 @@ async fn render_agent_fanout_results(
                     }),
                 );
             }
-            if let Some(window) = window {
-                window.insert_into(&mut item);
-            }
-            (
-                item,
-                normal_result_available,
-                needs_recovery,
-                usable_partial,
-                result_text,
-            )
+            (item, pending)
         }));
     }
-
+    let mut collections = Vec::new();
+    for (item, pending) in join_all(futs).await {
+        if let Some(pending) = pending {
+            collections.push(pending);
+        }
+        results.push(item);
+    }
+    results.sort_by_key(|item| item["slot_index"].as_u64());
     let mut incomplete_result_count = results
         .iter()
         .filter(|item| fanout_result_item_has_terminal_incomplete(item))
@@ -2307,20 +2283,13 @@ async fn render_agent_fanout_results(
                 .is_some_and(fanout_result_has_usable_partial)
         })
         .count();
-    let mut normal_results_available = 0;
-    let mut result_sources = Vec::new();
-    for (item, normal, incomplete, partial, text) in join_all(futs).await {
-        incomplete_result_count += usize::from(incomplete);
-        usable_partial_count += usize::from(partial);
-        normal_results_available += usize::from(normal);
-        if let Some(text) = text {
-            let index = item["slot_index"].as_u64().expect("slot index") as usize;
-            result_sources.push((index, text));
-        }
-        results.push(item);
-    }
-    // Restore slot-index order.
-    results.sort_by_key(|v| v.get("slot_index").and_then(Value::as_u64).unwrap_or(0));
+    let mut normal_results_available = results
+        .iter()
+        .filter(|item| {
+            item.get("result")
+                .is_some_and(agent_tool_normal_result_available)
+        })
+        .count();
 
     // A slot page limits delivery, not the group's execution facts. Observe the
     // other slots without collecting them or retaining their full bodies.
@@ -2343,17 +2312,11 @@ async fn render_agent_fanout_results(
         }
     }
 
-    let updated = ctx
-        .spawner
-        .fanout_group_for_parent_run_and_id(owner_run_id, group_id)
-        .await
-        .unwrap_or(group);
+    // Stage collection on this private snapshot only. Publishing the receipt
+    // or a trace before the wire budget succeeds would lose unread results.
+    let mut updated = group;
+    collections.retain(|pending| updated.mark_result_collected(&pending.agent_id, &pending.run_id));
     let summary = updated.summary();
-    // Execution availability precedes paging. Delivery describes the final wire
-    // windows, including previews shortened by the aggregate budget.
-    let all_slots_delivered = normal_results_available == summary.target_count
-        && results.len() == summary.target_count
-        && results.iter().all(|item| item["result_truncated"] == false);
     let slots_without_normal_result = summary
         .target_count
         .saturating_sub(normal_results_available);
@@ -2416,13 +2379,12 @@ async fn render_agent_fanout_results(
             "target_count": summary.target_count,
             "normal_results_available": normal_results_available,
             "slots_without_normal_result": slots_without_normal_result,
-            "all_slots_delivered": all_slots_delivered,
             "observed_terminal_incomplete_results": incomplete_result_count,
             "usable_partial_results": usable_partial_count,
             "attribution_contract": "Attribute a finding to a child only when that child's returned result contains it. If all_slots_delivered is false, disclose the result-availability ratio and label any independent parent analysis as parent synthesis rather than fanout consensus.",
         },
-        "results": results,
     });
+    response["results"] = Value::Array(results);
     let obj = response.as_object_mut().unwrap();
     obj.insert(
         WORK_UNIT_OBSERVATION_FIELD.to_string(),
@@ -2466,49 +2428,19 @@ async fn render_agent_fanout_results(
             ),
         );
     }
-    // Measure the actual wire representation, including escaping, formatting,
-    // group metadata, and array framing. Reductions always start at the caller's
-    // original offset and refer to the complete child result, not a preview.
-    let rendered = loop {
-        let rendered =
-            serde_json::to_string_pretty(&response).unwrap_or_else(|_| response.to_string());
-        if rendered.len() <= MAX_FANOUT_AGGREGATE_BYTES {
-            break rendered;
-        }
-        let mut shortened = false;
-        let items = response["results"].as_array_mut().expect("results array");
-        for (index, text) in &result_sources {
-            let Some(item) = items.iter_mut().find(|item| item["slot_index"] == *index) else {
-                continue;
-            };
-            let start = item["result_start_offset"].as_u64().unwrap_or(0) as usize;
-            let end = item["result_end_offset"].as_u64().unwrap_or(0) as usize;
-            let length = end.saturating_sub(start);
-            if length <= FANOUT_RESULT_MIN_BYTES {
-                continue;
-            }
-            let limit = (length / 2).max(FANOUT_RESULT_MIN_BYTES);
-            let window = fanout_text_window(text, group_id, *index, read_options.offset, limit);
-            if window.end >= end {
-                continue;
-            }
-            item["result"]["result"] = json!(&text[window.start..window.end]);
-            window.insert_into(item);
-            shortened = true;
-        }
-        if !shortened {
-            return render_agent_tool_error(
-                None,
-                "Fanout result metadata exceeds its bounded presentation budget",
-            );
-        }
-        response["provenance"]["all_slots_delivered"] = json!(false);
+    let rendered = match read_options.render_page(&response) {
+        Ok(page) => page,
+        Err(error) => return error,
     };
+    for pending in collections {
+        ctx.spawner.record_agent_result_collected(pending).await;
+    }
     if cacheable && updated.is_terminal() && incomplete_result_count == 0 {
         ctx.spawner
             .cache_terminal_fanout_result(
                 owner_run_id,
                 group_id,
+                observer.then_some((ctx.run_id.as_str(), updated.revision)),
                 result_generation,
                 rendered.clone(),
             )
@@ -3002,25 +2934,19 @@ async fn fanout_unselected_slot_result_facts(
         return (false, true, false);
     }
     let retained = ctx.spawner.retained_child_result(&ctx.run_id, agent_id);
-    let state = if retained.is_none() {
-        ctx.spawner.get_agent_state_any(agent_id).await
-    } else {
-        None
-    };
-    let Some(status) = retained
-        .as_deref()
-        .map(|child| &child.status)
-        .or_else(|| state.as_ref().map(|state| &state.status))
-    else {
-        return (false, true, false);
-    };
-    let body: &str = match status {
-        AgentStatus::Completed { result, .. } => result,
-        AgentStatus::Interrupted { partial_result, .. }
-        | AgentStatus::Failed { partial_result, .. }
-        | AgentStatus::Cancelled { partial_result, .. } => partial_result,
-        _ => "",
-    };
+    if let Some(child) = retained {
+        return child_result_facts(agent_id, &child.status);
+    }
+    ctx.spawner
+        .with_agent_state(agent_id, |state| {
+            child_result_facts(agent_id, &state.status)
+        })
+        .await
+        .unwrap_or((false, true, false))
+}
+
+fn child_result_facts(agent_id: &str, status: &AgentStatus) -> (bool, bool, bool) {
+    let body = status.retained_output().unwrap_or_default();
     // A page needs availability only. Never copy every sibling's full output.
     let visible = astra_turn_core::safety_middleware::first_visible_tool_output_char(body);
     let mut buf = [0; 4];
@@ -3369,15 +3295,7 @@ fn non_empty_string(value: Option<&Value>) -> Option<&str> {
 /// Avoids `byte index N is not a char boundary` panic on multi-byte input.
 /// Returns `s` unchanged if it already fits.
 fn truncate_str_at_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    // Walk char boundaries from the start, take the largest index <= max_bytes.
-    s.char_indices()
-        .take_while(|(i, _)| *i <= max_bytes)
-        .last()
-        .map(|(i, _)| &s[..i])
-        .unwrap_or("")
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 #[derive(Debug, Clone)]
@@ -3403,43 +3321,6 @@ impl FanoutResultWindow {
     }
 }
 
-fn floor_char_boundary(s: &str, mut index: usize) -> usize {
-    if index >= s.len() {
-        return s.len();
-    }
-    while index > 0 && !s.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
-    if index >= s.len() {
-        return s.len();
-    }
-    while index < s.len() && !s.is_char_boundary(index) {
-        index += 1;
-    }
-    index
-}
-
-fn window_fanout_agent_result(
-    value: &mut Value,
-    group_id: &str,
-    slot_index: usize,
-    offset: usize,
-    max_bytes: usize,
-) -> Option<(FanoutResultWindow, String)> {
-    let result = value.get_mut("result")?.take();
-    let result_text = match result {
-        Value::String(text) => text,
-        structured => serde_json::to_string(&structured).ok()?,
-    };
-    let window = fanout_text_window(&result_text, group_id, slot_index, offset, max_bytes);
-    value["result"] = json!(&result_text[window.start..window.end]);
-    Some((window, result_text))
-}
-
 fn fanout_text_window(
     result_text: &str,
     group_id: &str,
@@ -3451,8 +3332,8 @@ fn fanout_text_window(
     // A caller-provided offset inside a UTF-8 scalar advances to the next
     // valid boundary. Rewinding would replay bytes and make the typed cursor
     // non-monotonic.
-    let start = ceil_char_boundary(result_text, offset.min(total_bytes));
-    let end = floor_char_boundary(result_text, (start + max_bytes).min(total_bytes));
+    let start = result_text.ceil_char_boundary(offset);
+    let end = result_text.floor_char_boundary(start.saturating_add(max_bytes));
     debug_assert!(end > start || end == total_bytes);
     let truncated = start > 0 || end < total_bytes;
     let next_call = if end < total_bytes {
@@ -3625,58 +3506,54 @@ fn delegation_reasoning_requirement(
     }
 }
 
-/// Handle `agent(action='get_result')`.
-pub async fn handle_agent_get_result_action(
-    args: &Value,
-    ctx: Option<&AgentToolContext>,
-) -> String {
-    handle_agent_get_result_action_inner(args, ctx, true).await
-}
-
-async fn enrich_collected_agent_result(
-    rendered: String,
+async fn project_child_result(
     ctx: &AgentToolContext,
     agent_id: &str,
-    retained: Option<&crate::orchestration::spawner::DirectChildCompletion>,
-) -> String {
-    let Ok(mut value) = serde_json::from_str::<Value>(&rendered) else {
-        return rendered;
-    };
-    let Some(object) = value.as_object_mut() else {
-        return rendered;
-    };
+    status: &AgentStatus,
+    retained: Option<&DirectChildCompletion>,
+) -> Value {
+    let mut value = project_wait_for_agent_status(agent_id, status, None);
+    let object = value
+        .as_object_mut()
+        .expect("child projection is an object");
+    object.insert(
+        "result_family".into(),
+        json!(AgentToolResultFamily::ChildResult),
+    );
     if let Some(child) = retained {
         object.insert("run_id".into(), json!(child.run_id));
         object.insert(
             "applied_user_intents".into(),
             json!(child.applied_user_intents),
         );
-        let projection = serde_json::to_value(child).expect("direct child must serialize");
         object.insert(
             "status_fingerprint".into(),
-            projection["status_fingerprint"].clone(),
+            json!(child.status_fingerprint()),
         );
     }
-    if let Some(state) = ctx.spawner.get_agent_state_any(agent_id).await
-        && retained.is_none_or(|child| child.run_id == state.run_id)
-    {
-        object.insert("duration_ms".into(), json!(state.duration_ms()));
-        object.insert("run_id".into(), json!(state.run_id));
-        if retained.is_none() {
+    ctx.spawner
+        .with_agent_state(agent_id, |state| {
+            if retained.is_some_and(|child| child.run_id != state.run_id) {
+                return;
+            }
+            object.insert("duration_ms".into(), json!(state.duration_ms()));
+            object.insert("run_id".into(), json!(state.run_id));
+            if retained.is_none() {
+                object.insert(
+                    "applied_user_intents".into(),
+                    json!(state.applied_user_intents),
+                );
+            }
+            object.insert("tool_calls".into(), json!(state.metrics.tool_calls));
             object.insert(
-                "applied_user_intents".into(),
-                json!(state.applied_user_intents),
+                "metrics_completeness".into(),
+                json!(state.metrics.coverage()),
             );
-        }
-        object.insert("tool_calls".into(), json!(state.metrics.tool_calls));
-        object.insert(
-            "metrics_completeness".into(),
-            json!(state.metrics.coverage()),
-        );
-        if let Some(identity) = state.prepared_execution {
-            object.insert("prepared_execution".into(), json!(identity));
-        }
-    }
+            if let Some(identity) = &state.prepared_execution {
+                object.insert("prepared_execution".into(), json!(identity));
+            }
+        })
+        .await;
     if object.get("status").and_then(Value::as_str) == Some("failed")
         && object.get("finish_reason").and_then(Value::as_str) == Some("executor_dropped")
     {
@@ -3701,13 +3578,13 @@ async fn enrich_collected_agent_result(
             "unknown"
         }),
     );
-    serde_json::to_string(&value).unwrap_or(rendered)
+    value
 }
 
-async fn handle_agent_get_result_action_inner(
+/// Handle `agent(action='get_result')`.
+pub async fn handle_agent_get_result_action(
     args: &Value,
     ctx: Option<&AgentToolContext>,
-    reconcile_durable: bool,
 ) -> String {
     let agent_id = match args.get("agent_id").and_then(Value::as_str).map(str::trim) {
         Some(id) if !id.is_empty() => id,
@@ -3743,10 +3620,11 @@ async fn handle_agent_get_result_action_inner(
             Some(child.run_id.clone())
         } else {
             ctx.spawner
-                .get_agent_state_any(agent_id)
+                .with_agent_state(agent_id, |child| {
+                    (child.parent_run_id == ctx.run_id).then(|| child.run_id.clone())
+                })
                 .await
-                .filter(|child| child.parent_run_id == ctx.run_id)
-                .map(|child| child.run_id)
+                .flatten()
         }
     } else {
         None
@@ -3760,39 +3638,37 @@ async fn handle_agent_get_result_action_inner(
                 AgentStatus::Failed { .. } | AgentStatus::Cancelled { .. }
             )
         });
-    if reconcile_durable {
-        let refresh = if needs_terminal_evidence {
-            let child = retained.as_ref().expect("known terminal child");
-            ctx.spawner
-                .reconcile_durable_agent_runs_for(std::slice::from_ref(&child.run_id))
-                .await
-        } else if retained.is_none() && known_inspection_child.is_none() {
-            if args.get("tool_outcomes").is_some() {
-                match agent_id
-                    .rsplit_once('@')
-                    .map(|(_, run)| run)
-                    .filter(|run| uuid::Uuid::parse_str(run).is_ok())
-                {
-                    Some(candidate) => {
-                        ctx.spawner
-                            .reconcile_durable_agent_runs_for(&[candidate.to_string()])
-                            .await
-                    }
-                    None => Ok(0),
+    let refresh = if needs_terminal_evidence {
+        let child = retained.as_ref().expect("known terminal child");
+        ctx.spawner
+            .reconcile_durable_agent_runs_for(std::slice::from_ref(&child.run_id))
+            .await
+    } else if retained.is_none() && known_inspection_child.is_none() {
+        if args.get("tool_outcomes").is_some() {
+            match agent_id
+                .rsplit_once('@')
+                .map(|(_, run)| run)
+                .filter(|run| uuid::Uuid::parse_str(run).is_ok())
+            {
+                Some(candidate) => {
+                    ctx.spawner
+                        .reconcile_durable_agent_runs_for(&[candidate.to_string()])
+                        .await
                 }
-            } else {
-                reconcile_durable_agent_runs_for_tool(ctx.spawner.as_ref()).await
+                None => Ok(0),
             }
         } else {
-            Ok(0)
-        };
-        if let Err(error) = refresh {
-            tracing::warn!(target: "fanout", %agent_id, %error,
-                "durable child reconciliation failed; returning the last confirmed observation");
+            reconcile_durable_agent_runs_for_tool(ctx.spawner.as_ref()).await
         }
+    } else {
+        Ok(0)
+    };
+    if let Err(error) = refresh {
+        tracing::warn!(target: "fanout", %agent_id, %error,
+                "durable child reconciliation failed; returning the last confirmed observation");
     }
 
-    if needs_terminal_evidence && reconcile_durable {
+    if needs_terminal_evidence {
         retained = ctx.spawner.retained_child_result(&ctx.run_id, agent_id);
     }
 
@@ -3859,10 +3735,11 @@ async fn handle_agent_get_result_action_inner(
             Some(child.run_id.clone())
         } else {
             ctx.spawner
-                .get_agent_state_any(agent_id)
+                .with_agent_state(agent_id, |child| {
+                    (child.parent_run_id == ctx.run_id).then(|| child.run_id.clone())
+                })
                 .await
-                .filter(|child| child.parent_run_id == ctx.run_id)
-                .map(|child| child.run_id)
+                .flatten()
         };
         let Some(child_run_id) = child else {
             return render_unknown_agent_result(agent_id, UNKNOWN_AGENT_ID_ERROR);
@@ -3917,77 +3794,88 @@ async fn handle_agent_get_result_action_inner(
             "note":"This inspection does not collect the child result; call get_result without tool_outcomes when needed."}).to_string();
     }
 
+    let (mut value, collection) = observe_child_result(
+        ctx,
+        agent_id,
+        retained,
+        args.get("_tool_call_id").and_then(Value::as_str),
+    )
+    .await;
+    if let Some(collection) = collection {
+        ctx.spawner.record_agent_result_collected(collection).await;
+    }
+    if let Some(group) = ctx.spawner.fanout_group_for_agent(agent_id).await {
+        attach_fanout_to_agent_result(&mut value, agent_id, &group);
+    }
+    value.to_string()
+}
+
+/// Both single reads and fanout use the same observation. Only the caller knows
+/// whether its complete response fits and can commit the collection receipt.
+async fn observe_child_result(
+    ctx: &AgentToolContext,
+    agent_id: &str,
+    retained: Option<Arc<DirectChildCompletion>>,
+    tool_call_id: Option<&str>,
+) -> (Value, Option<PendingCollection>) {
     let timeout = AGENT_RESULT_OBSERVE_GRACE;
-    let outcome = match retained.as_ref() {
-        Some(_) => None,
-        None => Some(ctx.spawner.wait_for_agent_outcome(agent_id, timeout).await),
+    let observed;
+    let status = if let Some(child) = &retained {
+        &child.status
+    } else {
+        observed = ctx.spawner.wait_for_agent_outcome(agent_id, timeout).await;
+        match &observed {
+            WaitForAgentOutcome::Status(status) => status,
+            WaitForAgentOutcome::TimedOut => {
+                let body = ctx
+                    .spawner
+                    .with_agent_state(agent_id, |state| {
+                        project_wait_timeout_outcome(
+                            agent_id,
+                            Some(&state.status),
+                            timeout,
+                            Some(&state.run_id),
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|| project_wait_timeout_outcome(agent_id, None, timeout, None));
+                return (body, None);
+            }
+            WaitForAgentOutcome::Unknown => {
+                return (
+                    agent_tool_error_body(Some(agent_id), UNKNOWN_AGENT_ID_ERROR, None),
+                    None,
+                );
+            }
+        }
     };
-    let status = match outcome.as_ref() {
-        None => {
-            &retained
-                .as_ref()
-                .expect("retained child skips live observation")
-                .status
-        }
-        Some(WaitForAgentOutcome::Status(status)) => status,
-        Some(WaitForAgentOutcome::TimedOut) => {
-            let live_state = ctx.spawner.get_agent_state_any(agent_id).await;
-            let group = ctx.spawner.fanout_group_for_agent(agent_id).await;
-            return attach_fanout_to_agent_result(
-                render_wait_timeout_outcome(
-                    agent_id,
-                    live_state.as_ref().map(|state| &state.status),
-                    timeout,
-                    live_state.as_ref().map(|state| state.run_id.as_str()),
-                ),
-                group,
-            );
-        }
-        Some(WaitForAgentOutcome::Unknown) => {
-            return render_unknown_agent_result(agent_id, UNKNOWN_AGENT_ID_ERROR);
-        }
-    };
-    ctx.spawner
-        .record_agent_result_collected(
+    let value = project_child_result(ctx, agent_id, status, retained.as_deref()).await;
+    let pending = ctx
+        .spawner
+        .prepare_agent_collection(
             &ctx.run_id,
             &ctx.agent_id,
             agent_id,
-            args.get("_tool_call_id").and_then(Value::as_str),
+            tool_call_id,
             status,
             ctx.trace_context.as_ref(),
             retained.as_deref(),
         )
-        .await;
-    let group = ctx.spawner.fanout_group_for_agent(agent_id).await;
-    let rendered = render_wait_for_agent_status(agent_id, status);
-    let rendered =
-        enrich_collected_agent_result(rendered, ctx, agent_id, retained.as_deref()).await;
-    attach_fanout_to_agent_result(rendered, group)
+        .await
+        .filter(|pending| value["run_id"] == pending.run_id);
+    (value, pending)
 }
 
 fn attach_fanout_to_agent_result(
-    rendered: String,
-    group: Option<AgentFanoutGroupProjection>,
-) -> String {
-    let Some(group) = group else {
-        return rendered;
-    };
-    let Ok(mut value) = serde_json::from_str::<Value>(&rendered) else {
-        return rendered;
-    };
-    let Some(object) = value.as_object_mut() else {
-        return rendered;
-    };
-    let agent_id = object
-        .get("agent_id")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let slot = agent_id.as_deref().and_then(|agent_id| {
-        group
-            .slots
-            .iter()
-            .find(|slot| slot.agent_id.as_deref() == Some(agent_id))
-    });
+    value: &mut Value,
+    agent_id: &str,
+    group: &AgentFanoutGroupProjection,
+) {
+    let object = value.as_object_mut().expect("child result object");
+    let slot = group
+        .slots
+        .iter()
+        .find(|slot| slot.agent_id.as_deref() == Some(agent_id));
     let slot_index = slot.map(|slot| slot.slot_index);
     let slot_id = slot.and_then(|slot| slot.slot_id.as_deref());
     let summary = group.summary();
@@ -4015,7 +3903,6 @@ fn attach_fanout_to_agent_result(
             "uncollected": summary.uncollected,
         }),
     );
-    serde_json::to_string(&value).unwrap_or(rendered)
 }
 
 #[cfg(test)]
@@ -4023,6 +3910,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::orchestration::{SpawnAgentExecutor, SpawnRunConfig, SpawnRunResult};
     use crate::server::delegation::engine::DelegationTracker;
+    use astra_turn_core::orchestration::agent_result_wire::render_wait_for_agent_status;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -6443,7 +6331,7 @@ pub(crate) mod tests {
             .set_slot_request(0, Some("correctness".into()), "task", "Review correctness")
             .unwrap();
         group
-            .record_spawn_accepted_with_run(0, "reviewer@one", Some("run-review-one".into()))
+            .record_spawn_accepted(0, "reviewer@one", "run-review-one")
             .unwrap();
 
         let receipt = fanout_start_replay_receipt(&group, AgentTranscriptLocation::LocalJournal);
@@ -7897,27 +7785,29 @@ pub(crate) mod tests {
     #[test]
     fn recovered_slots_bound_escaped_pages_and_resume_by_body_bytes() {
         let text = "🔥\0\0\"\\\n".repeat(10_000);
-        let slots = [
-            json!({"slot_index": 2, "agent_id": "a".repeat(4096), "result": text}),
-            json!({"slot_index": 7, "status": "waiting", "result": null}),
-        ];
+        let group = json!({"group_id":"history", "target_count":8, "results":[
+            {"slot_index": 2, "agent_id": "a".repeat(4096), "result": {"result":text}},
+            {"slot_index": 7, "result":{"status": "waiting"}},
+        ]});
         let mut options = FanoutResultReadOptions {
             max_bytes: FANOUT_RESULT_MAX_BYTES,
             ..Default::default()
         };
         let mut recovered = String::new();
         loop {
-            let page = options.window_recovered_slots("history", &slots).unwrap();
-            assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_FANOUT_AGGREGATE_BYTES);
+            let raw = options.render_page(&group).unwrap();
+            assert!(raw.len() <= MAX_FANOUT_AGGREGATE_BYTES);
+            let page: Value = serde_json::from_str(&raw).unwrap();
+            let page = page["results"].as_array().unwrap();
             if options.slot_index.is_none() {
-                assert_eq!(page[1], slots[1]);
+                assert_eq!(page[1], group["results"][1]);
             } else {
                 assert_eq!(page.len(), 1);
             }
             let row = &page[0];
             assert_eq!(row["result_bytes"], text.len());
             assert_eq!(row["result_start_offset"], recovered.len());
-            let body = row["result"].as_str().unwrap();
+            let body = row["result"]["result"].as_str().unwrap();
             assert!(!body.is_empty());
             recovered.push_str(body);
             assert_eq!(row["result_end_offset"], recovered.len());
@@ -7934,20 +7824,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn recovered_slots_include_array_framing_in_the_wire_budget() {
-        let mut slot = json!({"slot_index": 0, "id": "", "result": null});
+    fn recovered_slots_include_full_envelope_in_the_wire_budget() {
         let options = FanoutResultReadOptions::default();
-        let room = MAX_FANOUT_AGGREGATE_BYTES - slot.to_string().len() - 2;
-        slot["id"] = json!("a".repeat(room));
-        let page = options
-            .window_recovered_slots("history", std::slice::from_ref(&slot))
-            .unwrap();
+        let mut group = json!({"group_id":"history", "title":"", "results":[{"slot_index":0}]});
+        let room = MAX_FANOUT_AGGREGATE_BYTES - options.render_page(&group).unwrap().len();
+        group["title"] = json!("a".repeat(room));
         assert_eq!(
-            serde_json::to_vec(&page).unwrap().len(),
+            options.render_page(&group).unwrap().len(),
             MAX_FANOUT_AGGREGATE_BYTES
         );
-        slot["id"] = json!("a".repeat(room + 1));
-        assert!(options.window_recovered_slots("history", &[slot]).is_err());
+        group["title"] = json!("a".repeat(room + 1));
+        assert!(options.render_page(&group).is_err());
     }
 
     #[test]
@@ -7957,11 +7844,9 @@ pub(crate) mod tests {
                 slot_index,
                 ..Default::default()
             };
-            for result in [Value::Null, json!("short")] {
-                let slot = json!({"slot_index": 0, "id": "\0".repeat(12_000), "result": result});
-                let error = options
-                    .window_recovered_slots("history", &[slot])
-                    .unwrap_err();
+            for result in [json!({}), json!({"result":"short"})] {
+                let group = json!({"group_id":"history","results":[{"slot_index":0,"id":"\0".repeat(12_000),"result":result}]});
+                let error = options.render_page(&group).unwrap_err();
                 assert!(error.contains("bounded presentation budget"));
                 assert!(error.len() < 1024);
             }
@@ -7971,46 +7856,36 @@ pub(crate) mod tests {
     #[test]
     fn structured_fanout_results_receive_typed_byte_windows() {
         let original = json!({"status":"completed","details":{"finding":"value"}});
-        let serialized = serde_json::to_string(&original).unwrap();
-        let mut value = json!({"result": original});
-
-        let (window, _) = window_fanout_agent_result(&mut value, "group-structured", 0, 0, 8)
-            .expect("structured results must use the same bounded byte protocol");
-
-        assert_eq!(window.start, 0);
-        assert_eq!(window.total_bytes, serialized.len());
-        assert_eq!(window.end, 8);
-        assert!(window.truncated);
+        let group =
+            json!({"group_id":"test","results":[{"slot_index":0,"result":{"result":original}}]});
+        let raw = FanoutResultReadOptions {
+            max_bytes: 8,
+            ..Default::default()
+        }
+        .render_page(&group)
+        .unwrap();
+        let page: Value = serde_json::from_str(&raw).unwrap();
+        let row = &page["results"][0];
+        assert_eq!(row["result_bytes"], original.to_string().len());
+        assert_eq!(row["result_start_offset"], 0);
+        assert_eq!(row["result_end_offset"], 8);
+        assert_eq!(row["result_truncated"], true);
         assert!(
-            window
-                .next_call
-                .as_deref()
-                .is_some_and(|call| { call.contains("slot_index=0") && call.contains("offset=8") })
+            row["next_call"]
+                .as_str()
+                .unwrap()
+                .contains("slot_index=0, offset=8")
         );
-        assert_eq!(value["result"], serialized[..8]);
+        assert_eq!(row["result"]["result"], original.to_string()[..8]);
     }
 
     #[test]
     fn fanout_result_windows_advance_across_multibyte_boundaries() {
-        let mut value = json!({"result": "🔥next"});
-
-        let (first, _) = window_fanout_agent_result(&mut value, "group-unicode", 0, 0, 4)
-            .expect("a minimum-sized window must contain one Unicode scalar");
-        assert_eq!(first.start, 0);
-        assert_eq!(first.end, 4);
-        assert_eq!(value["result"], "🔥");
-        assert!(
-            first
-                .next_call
-                .as_deref()
-                .is_some_and(|call| call.contains("offset=4"))
-        );
-
-        let mut value = json!({"result": "🔥next"});
-        let (inside_scalar, _) = window_fanout_agent_result(&mut value, "group-unicode", 0, 1, 4)
-            .expect("an unaligned caller offset must advance, never rewind");
-        assert_eq!(inside_scalar.start, 4);
-        assert!(inside_scalar.end > inside_scalar.start);
+        let first = fanout_text_window("🔥next", "group-unicode", 0, 0, 4);
+        assert_eq!((first.start, first.end), (0, 4));
+        assert!(first.next_call.unwrap().contains("offset=4"));
+        let inside = fanout_text_window("🔥next", "group-unicode", 0, 1, 4);
+        assert_eq!((inside.start, inside.end), (4, 8));
     }
 
     #[tokio::test]
@@ -8801,6 +8676,12 @@ pub(crate) mod tests {
                 serde_json::from_str::<Value>(&start).unwrap()["status"],
                 "started"
             );
+            let receipt: Value = serde_json::from_str(&start).unwrap();
+            let child = receipt["agents"][0]["agent_id"].as_str().unwrap();
+            ctx.spawner
+                .wait_for_agent(child, Duration::from_secs(5))
+                .await
+                .unwrap();
             for slot_index in [None, Some(0)] {
                 let args = if let Some(index) = slot_index {
                     json!({"action":"get_results", "group_id":"metadata-budget", "slot_index":index})
@@ -8808,6 +8689,13 @@ pub(crate) mod tests {
                     json!({"action":"get_results", "group_id":"metadata-budget"})
                 };
                 let raw = handle_agent_fanout_tool(&args, Some(&ctx)).await;
+                let group = ctx.spawner.fanout_group_for_agent(child).await.unwrap();
+                assert_eq!(group.summary().terminal, 1);
+                assert_eq!(
+                    group.summary().collected,
+                    0,
+                    "an error page cannot collect a slot"
+                );
                 assert!(raw.len() < 1024);
                 let error: Value = serde_json::from_str(&raw).unwrap();
                 assert_eq!(error["result_family"], "control_receipt");
@@ -9480,7 +9368,7 @@ pub(crate) mod tests {
         );
 
         let mut failed = AgentFanoutGroupProjection::new("review-2", "Review", 1);
-        failed.record_spawn_accepted(0, "auth@aaa").unwrap();
+        failed.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
         failed
             .record_terminal_by_agent(
                 "auth@aaa",
@@ -9495,7 +9383,7 @@ pub(crate) mod tests {
 
         let mut stopped_by_user = AgentFanoutGroupProjection::new("review-3", "Review", 1);
         stopped_by_user
-            .record_spawn_accepted(0, "auth@aaa")
+            .record_spawn_accepted(0, "auth@aaa", "aaa")
             .unwrap();
         stopped_by_user
             .record_terminal_by_agent(
@@ -9513,8 +9401,8 @@ pub(crate) mod tests {
     #[test]
     fn fanout_group_json_exposes_uncollected_terminal_count() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
-        group.record_spawn_accepted(1, "api@bbb").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group.record_spawn_accepted(1, "api@bbb", "bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -9533,7 +9421,7 @@ pub(crate) mod tests {
     fn fanout_agent_projection_keeps_run_identity_for_recovery() {
         let mut group = AgentFanoutGroupProjection::new("review-identity", "Review", 1);
         group
-            .record_spawn_accepted_with_run(0, "reviewer@run-reviewer", Some("run-reviewer".into()))
+            .record_spawn_accepted(0, "reviewer@run-reviewer", "run-reviewer")
             .unwrap();
 
         let value = fanout_agents_to_json(&group);
@@ -9773,7 +9661,7 @@ pub(crate) mod tests {
         assert_eq!(value["incomplete_results"], 1);
         assert!(
             spawner
-                .cached_terminal_fanout_result(&ctx.run_id, "empty-result")
+                .cached_terminal_fanout_result(&ctx.run_id, "empty-result", None)
                 .await
                 .is_none(),
             "an unavailable result must remain re-readable after durable convergence"
@@ -10064,8 +9952,8 @@ pub(crate) mod tests {
         );
         recovered.parent_run_id = Some(ctx.run_id.clone());
         assert_eq!(spawner.restore_durable_agent_runs(&[recovered]).await, 1);
-        spawner
-            .record_agent_result_collected(
+        let pending = spawner
+            .prepare_agent_collection(
                 &ctx.run_id,
                 &ctx.agent_id,
                 "retained-child",
@@ -10074,7 +9962,9 @@ pub(crate) mod tests {
                 ctx.trace_context.as_ref(),
                 Some(&accepted),
             )
-            .await;
+            .await
+            .unwrap();
+        spawner.record_agent_result_collected(pending).await;
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
             .await
             .unwrap()

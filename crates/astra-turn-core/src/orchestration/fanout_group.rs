@@ -437,24 +437,19 @@ impl AgentFanoutGroupProjection {
         Ok(())
     }
 
+    /// Record an accepted child with its immutable execution identity.
+    /// Runtime callers use this form because an accepted fanout slot is a
+    /// durable conversation address, not merely a display label.
     pub fn record_spawn_accepted(
         &mut self,
         slot_index: usize,
         agent_id: impl Into<String>,
-    ) -> Result<(), String> {
-        self.record_spawn_accepted_with_run(slot_index, agent_id, None)
-    }
-
-    /// Record an accepted child with its immutable execution identity.
-    /// Runtime callers use this form because an accepted fanout slot is a
-    /// durable conversation address, not merely a display label.
-    pub fn record_spawn_accepted_with_run(
-        &mut self,
-        slot_index: usize,
-        agent_id: impl Into<String>,
-        run_id: Option<String>,
+        run_id: &str,
     ) -> Result<(), String> {
         self.ensure_spawn_admission_open()?;
+        if run_id.trim().is_empty() {
+            return Err(format!("fanout slot {slot_index} requires a child run id"));
+        }
         let agent_id = agent_id.into();
         let old_status = {
             let slot = self.slot_mut(slot_index)?;
@@ -471,7 +466,7 @@ impl AgentFanoutGroupProjection {
             }
             let old_status = slot.status;
             slot.agent_id = Some(agent_id.clone());
-            slot.run_id = run_id;
+            slot.run_id = Some(run_id.to_owned());
             slot.status = AgentFanoutSlotStatus::Running;
             slot.terminal_reason = None;
             old_status
@@ -936,8 +931,13 @@ mod tests {
             .set_slot_request(0, None, "reviewer", "Review auth")
             .unwrap();
         assert_eq!(group.revision, 2);
+        assert!(
+            group
+                .record_spawn_accepted(0, "reviewer@run-1", " ")
+                .is_err()
+        );
         group
-            .record_spawn_accepted_with_run(0, "reviewer@run-1", Some("run-1".into()))
+            .record_spawn_accepted(0, "reviewer@run-1", "run-1")
             .unwrap();
         assert_eq!(group.revision, 3);
         group
@@ -959,7 +959,9 @@ mod tests {
         group
             .set_slot_request(0, Some("original".into()), "reviewer", "Review auth")
             .unwrap();
-        group.record_spawn_accepted(0, "reviewer@run-1").unwrap();
+        group
+            .record_spawn_accepted(0, "reviewer@run-1", "run-1")
+            .unwrap();
         let before = group.clone();
 
         let error = group
@@ -992,7 +994,9 @@ mod tests {
             "unattempted planned slots mean the fixed fanout group is still launchable"
         );
 
-        group.record_spawn_accepted(1, "storage@abc").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@abc", "abc")
+            .unwrap();
         let summary = group.summary();
         assert_eq!(summary.target_count, 3);
         assert_eq!(summary.accepted, 1);
@@ -1004,10 +1008,12 @@ mod tests {
     #[test]
     fn accepted_slot_rejects_silent_replacement() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 3);
-        group.record_spawn_accepted(1, "storage@abc").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@abc", "abc")
+            .unwrap();
 
         let err = group
-            .record_spawn_accepted(1, "storage@replacement")
+            .record_spawn_accepted(1, "storage@replacement", "replacement")
             .expect_err("accepted slot must not be silently replaced");
         assert!(err.contains("explicit replacement"), "{err}");
         assert_eq!(group.summary().accepted, 1);
@@ -1026,7 +1032,7 @@ mod tests {
             .unwrap();
 
         let error = group
-            .record_spawn_accepted(1, "late-child")
+            .record_spawn_accepted(1, "late-child", "late-child")
             .expect_err("a cancellation terminal must be absorbing");
         assert!(error.contains("terminal status"), "{error}");
         assert_eq!(
@@ -1044,7 +1050,11 @@ mod tests {
             .record_unassigned_terminal(0, AgentFanoutSlotStatus::CancelledByUser, "cancelled")
             .unwrap();
         assert!(group.is_terminal());
-        assert!(group.record_spawn_accepted(0, "late-live-child").is_err());
+        assert!(
+            group
+                .record_spawn_accepted(0, "late-live-child", "late-live-child")
+                .is_err()
+        );
 
         group
             .restore_spawn_accepted_with_run(
@@ -1080,7 +1090,9 @@ mod tests {
     #[test]
     fn replacing_cancelled_placeholder_keeps_other_child_uncollected() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "completed-child").unwrap();
+        group
+            .record_spawn_accepted(0, "completed-child", "completed-child")
+            .unwrap();
         group
             .record_terminal_by_agent("completed-child", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1114,7 +1126,7 @@ mod tests {
         group.close_spawn_admission();
 
         let error = group
-            .record_spawn_accepted(1, "late-child")
+            .record_spawn_accepted(1, "late-child", "late-child")
             .expect_err("a closed group must reject late retries");
         assert!(error.contains("no longer accepts"), "{error}");
         assert_eq!(group.slots[1].status, AgentFanoutSlotStatus::SpawnRejected);
@@ -1126,7 +1138,7 @@ mod tests {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 1);
 
         group
-            .record_spawn_accepted_with_run(0, "storage@agent-run-1", Some("agent-run-1".into()))
+            .record_spawn_accepted(0, "storage@agent-run-1", "agent-run-1")
             .unwrap();
 
         assert_eq!(
@@ -1139,9 +1151,11 @@ mod tests {
     #[test]
     fn user_cancel_counts_as_intentional_not_missing() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 3);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
-        group.record_spawn_accepted(1, "storage@bbb").unwrap();
-        group.record_spawn_accepted(2, "api@ccc").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@bbb", "bbb")
+            .unwrap();
+        group.record_spawn_accepted(2, "api@ccc", "ccc").unwrap();
 
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
@@ -1171,9 +1185,11 @@ mod tests {
     #[test]
     fn runtime_cancel_is_distinct_from_user_cancel() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 3);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
-        group.record_spawn_accepted(1, "storage@bbb").unwrap();
-        group.record_spawn_accepted(2, "api@ccc").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@bbb", "bbb")
+            .unwrap();
+        group.record_spawn_accepted(2, "api@ccc", "ccc").unwrap();
 
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
@@ -1199,9 +1215,11 @@ mod tests {
     #[test]
     fn summary_sentence_names_runtime_cancellation() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 3);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
-        group.record_spawn_accepted(1, "storage@bbb").unwrap();
-        group.record_spawn_accepted(2, "api@ccc").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@bbb", "bbb")
+            .unwrap();
+        group.record_spawn_accepted(2, "api@ccc", "ccc").unwrap();
 
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
@@ -1230,8 +1248,8 @@ mod tests {
     #[test]
     fn summary_sentence_names_spawn_rejected_start_failure() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 3);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
-        group.record_spawn_accepted(2, "api@ccc").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group.record_spawn_accepted(2, "api@ccc", "ccc").unwrap();
         group
             .record_spawn_rejected(1, "concurrency cap reached")
             .unwrap();
@@ -1257,7 +1275,9 @@ mod tests {
         );
 
         let mut completed = AgentFanoutGroupProjection::new("completed", "Completed", 1);
-        completed.record_spawn_accepted(0, "reviewer").unwrap();
+        completed
+            .record_spawn_accepted(0, "reviewer", "reviewer")
+            .unwrap();
         assert_eq!(completed.work_unit_status(), WorkUnitStatus::Running);
         completed
             .record_terminal_by_agent("reviewer", AgentFanoutSlotStatus::Completed, None)
@@ -1277,7 +1297,7 @@ mod tests {
             let agent_id = format!("reviewer-{index}");
             let mut group =
                 AgentFanoutGroupProjection::new(format!("issue-{index}"), "Terminal issue", 1);
-            group.record_spawn_accepted(0, &agent_id).unwrap();
+            group.record_spawn_accepted(0, &agent_id, "run-1").unwrap();
             group
                 .record_terminal_by_agent(&agent_id, terminal_status, Some("cause".into()))
                 .unwrap();
@@ -1299,9 +1319,11 @@ mod tests {
     #[test]
     fn summary_sentence_names_partial_running_as_incomplete() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 3);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
-        group.record_spawn_accepted(1, "storage@bbb").unwrap();
-        group.record_spawn_accepted(2, "api@ccc").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@bbb", "bbb")
+            .unwrap();
+        group.record_spawn_accepted(2, "api@ccc", "ccc").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1318,7 +1340,7 @@ mod tests {
     #[test]
     fn pending_planned_slots_keep_group_launchable_after_terminal_slot() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1333,7 +1355,9 @@ mod tests {
             "planned slots have not been attempted, so the group must still accept them"
         );
 
-        group.record_spawn_accepted(1, "storage@bbb").unwrap();
+        group
+            .record_spawn_accepted(1, "storage@bbb", "bbb")
+            .unwrap();
         assert_eq!(group.summary().planned, 0);
         assert_eq!(group.summary().active, 1);
     }
@@ -1341,10 +1365,8 @@ mod tests {
     #[test]
     fn result_collection_is_tracked_separately_from_terminal_status() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group
-            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
-            .unwrap();
-        group.record_spawn_accepted(1, "api@bbb").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group.record_spawn_accepted(1, "api@bbb", "bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1363,9 +1385,7 @@ mod tests {
     #[test]
     fn running_slots_cannot_be_marked_result_collected() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group
-            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
-            .unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
 
         assert!(
             !group.mark_result_collected("auth@aaa", "aaa"),
@@ -1380,10 +1400,8 @@ mod tests {
     #[test]
     fn uncollected_terminal_slots_are_first_class_summary_state() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group
-            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
-            .unwrap();
-        group.record_spawn_accepted(1, "api@bbb").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group.record_spawn_accepted(1, "api@bbb", "bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1413,7 +1431,7 @@ mod tests {
     #[test]
     fn spawn_rejected_slots_are_terminal_but_not_uncollected_results() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group.record_spawn_accepted(0, "auth@aaa").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1428,9 +1446,7 @@ mod tests {
     #[test]
     fn durable_terminal_refinement_keeps_slot_and_collection_ownership() {
         let mut group = AgentFanoutGroupProjection::new("review", "Review", 1);
-        group
-            .record_spawn_accepted_with_run(0, "child", Some("run".into()))
-            .unwrap();
+        group.record_spawn_accepted(0, "child", "run").unwrap();
         group
             .record_terminal_by_agent("child", AgentFanoutSlotStatus::Completed, None)
             .unwrap();
@@ -1487,10 +1503,8 @@ mod tests {
     #[test]
     fn repeated_terminal_or_collection_updates_do_not_double_count_summary() {
         let mut group = AgentFanoutGroupProjection::new("review-1", "Review fanout", 2);
-        group
-            .record_spawn_accepted_with_run(0, "auth@aaa", Some("aaa".into()))
-            .unwrap();
-        group.record_spawn_accepted(1, "api@bbb").unwrap();
+        group.record_spawn_accepted(0, "auth@aaa", "aaa").unwrap();
+        group.record_spawn_accepted(1, "api@bbb", "bbb").unwrap();
         group
             .record_terminal_by_agent("auth@aaa", AgentFanoutSlotStatus::Completed, None)
             .unwrap();

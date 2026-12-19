@@ -425,11 +425,29 @@ impl Default for MemoryCircuitBreaker {
     }
 }
 
-/// Shared connection pools and independent failure circuits for one server.
-/// Account headers and memory content stay with the individual request.
+/// Pool by proxy policy. Reqwest separates origins; credentials, owners and
+/// deadlines always belong to a single request. Never redirect an authenticated
+/// request (including its custom owner header) to a different endpoint.
+async fn memoria_client(endpoint: &str) -> Result<&'static reqwest::Client, reqwest::Error> {
+    use tokio::sync::OnceCell;
+    static LOOPBACK: OnceCell<reqwest::Client> = OnceCell::const_new();
+    static REMOTE: OnceCell<reqwest::Client> = OnceCell::const_new();
+    let pool = if astra_core::net::url_is_loopback(endpoint) {
+        &LOOPBACK
+    } else {
+        &REMOTE
+    };
+    pool.get_or_try_init(|| async {
+        astra_core::net::client_builder_for_target(endpoint)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+    })
+    .await
+}
+
+/// Independent failure circuits for one server's optional reads.
 #[derive(Default)]
 pub struct MemoryIndexRuntime {
-    clients: context_index::IndexClients,
     grants: MemoryCircuitBreaker,
     profile: MemoryCircuitBreaker,
     project: MemoryCircuitBreaker,
@@ -447,58 +465,6 @@ pub struct MemoriaToolGateway {
     git_project: Option<String>,
     composition_port_required: bool,
     circuit: MemoryCircuitBreaker,
-}
-
-struct RecallInvocationGuard {
-    session_id: String,
-    user_id: Option<String>,
-    producer_id: String,
-    turn: u32,
-    token: Option<String>,
-    previous_ids: Vec<String>,
-}
-
-impl RecallInvocationGuard {
-    fn begin(
-        session_id: &str,
-        user_id: Option<&str>,
-        producer_id: &str,
-        turn: u32,
-    ) -> Option<Self> {
-        let (token, previous_ids) = astra_memoria::memoria_runtime_state()
-            .begin_recall_with_previous_ids(session_id, user_id)?;
-        Some(Self {
-            previous_ids,
-            session_id: session_id.to_string(),
-            user_id: user_id
-                .map(str::trim)
-                .filter(|user_id| !user_id.is_empty())
-                .map(str::to_string),
-            producer_id: producer_id.to_string(),
-            turn,
-            token: Some(token),
-        })
-    }
-
-    fn complete(&mut self, memory_ids: Vec<String>) {
-        let Some(token) = self.token.take() else {
-            return;
-        };
-        MemoriaToolGateway::complete_recall_for_producer(
-            &self.session_id,
-            self.user_id.as_deref(),
-            &self.producer_id,
-            self.turn,
-            &token,
-            memory_ids,
-        );
-    }
-}
-
-impl Drop for RecallInvocationGuard {
-    fn drop(&mut self) {
-        self.complete(Vec::new());
-    }
 }
 
 pub fn memoria_output_is_error(output: &str) -> bool {
@@ -1074,41 +1040,6 @@ impl MemoriaToolGateway {
         projected
     }
 
-    /// Record a producer-owned selection for a later referential action.
-    pub fn record_recall_for_producer(
-        session_id: &str,
-        user_id: Option<&str>,
-        producer_id: &str,
-        turn: u32,
-        memory_ids: Vec<String>,
-    ) {
-        astra_memoria::memoria_runtime_state().record_recall_for_producer(
-            session_id,
-            user_id,
-            producer_id,
-            turn,
-            memory_ids,
-        );
-    }
-
-    pub fn complete_recall_for_producer(
-        session_id: &str,
-        user_id: Option<&str>,
-        producer_id: &str,
-        turn: u32,
-        invocation_token: &str,
-        memory_ids: Vec<String>,
-    ) {
-        astra_memoria::memoria_runtime_state().complete_recall_for_producer(
-            session_id,
-            user_id,
-            producer_id,
-            turn,
-            invocation_token,
-            memory_ids,
-        );
-    }
-
     /// Latest non-consuming selection receipt for a session.
     pub fn latest_recall(session_id: &str) -> Option<RecallSnapshot> {
         astra_memoria::memoria_runtime_state().latest_recall(session_id)
@@ -1183,49 +1114,8 @@ impl MemoriaToolGateway {
         astra_memoria::memoria_runtime_state().reset_session(session_id);
     }
 
-    /// Post-process an explicit `recall` response for the model.
-    ///
-    /// 1. **Freshness suffix** appended to each memory's `content`
-    ///    (e.g. ` (this week)`, ` (stale — verify first)`) — derived
-    ///    from `observed_at`/`updated_at` and the memory's `trust_tier`.
-    /// 2. **Per-response identity dedup**: duplicate `memory_id` values in
-    ///    one backend response are reduced to the first result. A prior
-    ///    session recall is deliberately not an admission filter: explicit
-    ///    reads must remain repeatable and `[]` must mean a real empty result.
-    ///
-    /// Input `raw_text` is the HTTP body from Memoria's retrieve
-    /// endpoint — expected to be a top-level array or a `{memories: [...]}` /
-    /// `{items: [...]}` / `{results: [...]}` envelope. Unsupported bodies are never evidence.
-    ///
-    /// Pure so the wiring + the decoration logic stay testable in
-    /// isolation. `returned_memory_ids` receives the unique IDs in the
-    /// final (post-dedup) output so the caller can record this invocation's
-    /// selection.
-    pub fn decorate_recall_response(
-        raw_text: &str,
-        returned_memory_ids: &mut Vec<String>,
-    ) -> String {
-        let Ok(parsed) = serde_json::from_str(raw_text) else {
-            return invalid_read("recall").to_string();
-        };
-        Self::decorate_recall_response_with_view(parsed, returned_memory_ids, &Value::Null, None)
-    }
-
-    fn decorate_recall_response_with_view(
-        parsed: Value,
-        returned_memory_ids: &mut Vec<String>,
-        args: &Value,
-        subject: Option<&str>,
-    ) -> String {
-        Self::decorate_recall(
-            parsed,
-            returned_memory_ids,
-            args,
-            subject,
-            RecallHints::default(),
-        )
-    }
-
+    /// Validate and rank the complete response before projecting it. Only IDs
+    /// actually returned to this caller can become its deletion selection.
     fn decorate_recall(
         mut parsed: Value,
         returned_memory_ids: &mut Vec<String>,
@@ -1275,19 +1165,17 @@ impl MemoriaToolGateway {
                     item["previously_recalled_id"] = Value::Bool(true);
                 }
             }
-            let days = item
-                .get("observed_at")
-                .or_else(|| item.get("updated_at"))
-                .and_then(Value::as_str)
-                .and_then(astra_turn_types::rfc3339_days_ago);
-            if let Some(days) = days {
-                let suffix =
-                    astra_turn_types::freshness_suffix_for(days, item["trust_tier"].as_str());
-                if !suffix.is_empty()
-                    && let Value::String(content) = &mut item["content"]
-                {
-                    content.push_str(&suffix);
-                }
+            // This hint is derived locally even in full view. Never append
+            // it to evidence or trust a backend-supplied label.
+            let freshness = astra_memoria::memory_freshness(
+                item["observed_at"].as_str(),
+                item["updated_at"].as_str(),
+                item["trust_tier"].as_str(),
+            );
+            if let Some(label) = freshness {
+                item["freshness"] = Value::String(label.into());
+            } else if let Some(row) = item.as_object_mut() {
+                row.remove("freshness");
             }
         }
         // Some backends include debug data or duplicate the full notes outside
@@ -1402,24 +1290,18 @@ impl MemoriaToolGateway {
         }
 
         let owner = args["user_id"].as_str();
-        let mut recall_lifecycle = if op == "recall" {
-            let session_id = args
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let producer_id = args
-                .get("_attribution_id")
-                .and_then(Value::as_str)
+        let recall_lifecycle = if op == "recall" {
+            let session_id = args["session_id"].as_str().unwrap_or_default();
+            let producer_id = args["_attribution_id"]
+                .as_str()
                 .map(str::trim)
-                .filter(|producer_id| !producer_id.is_empty())
-                .unwrap_or("session")
-                .to_string();
-            let turn = args.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32;
-            RecallInvocationGuard::begin(
-                &session_id,
-                args.get("user_id").and_then(Value::as_str),
-                &producer_id,
+                .filter(|id| !id.is_empty())
+                .unwrap_or("session");
+            let turn = args["turn"].as_u64().unwrap_or(0) as u32;
+            astra_memoria::memoria_runtime_state().begin_recall(
+                session_id,
+                owner,
+                producer_id,
                 turn,
             )
         } else {
@@ -1555,10 +1437,7 @@ impl MemoriaToolGateway {
             }
         }
 
-        let Ok(client) = astra_core::net::client_builder_for_target(&endpoint)
-            .timeout(timeout)
-            .build()
-        else {
+        let Ok(client) = memoria_client(&endpoint).await else {
             return memory_unavailable(op, "Could not initialize the memory client.");
         };
         let req = match method {
@@ -1566,7 +1445,7 @@ impl MemoriaToolGateway {
             HttpMethod::Put => client.put(&endpoint),
             HttpMethod::Post => client.post(&endpoint),
         };
-        let req = req.header("Authorization", &auth_header);
+        let req = req.timeout(timeout).header("Authorization", &auth_header);
         let direct_owner = if let Some(transport) = tool_transport.as_ref() {
             if let Some(payload) = payload.as_object_mut() {
                 payload.remove("user_id");
@@ -1758,7 +1637,7 @@ impl MemoriaToolGateway {
                 git_project: self.git_project.as_deref(),
                 previous_ids: recall_lifecycle
                     .as_ref()
-                    .map(|guard| guard.previous_ids.as_slice())
+                    .map(|guard| guard.previous_ids())
                     .unwrap_or_default(),
             }
         } else {
@@ -1771,7 +1650,7 @@ impl MemoriaToolGateway {
         // Keep the full document for recovery, but never offer a bulk
         // selection for a preview. Dropping the guard settles an empty read.
         let limit = astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
-        if let Some(lifecycle) = recall_lifecycle.as_mut()
+        if let Some(lifecycle) = recall_lifecycle
             && (decorated.len() <= limit || decorated.chars().nth(limit).is_none())
         {
             lifecycle.complete(returned_memory_ids);
@@ -1804,12 +1683,11 @@ impl MemoriaToolGateway {
         let limit = recall_limit(args).min(astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS);
         let limit_text = limit.to_string();
         let url = format!("{}/v1/memories", base_url.trim_end_matches('/'));
-        let client = astra_core::net::client_builder_for_target(&url)
-            .timeout(timeout)
-            .build()
-            .ok()?;
-        let mut request = client
+        let mut request = memoria_client(&url)
+            .await
+            .ok()?
             .get(url)
+            .timeout(timeout)
             .header("Authorization", authorization)
             .header("X-User-Id", &user_id)
             .query(&[
@@ -1910,50 +1788,45 @@ impl MemoriaToolGateway {
         name: &str,
         tool_transport: Option<&astra_memoria::MemoriaToolTransport>,
     ) -> Result<(), String> {
-        if let Some(transport) = tool_transport {
-            let url = format!("{}/v1/snapshots", transport.base_url.trim_end_matches('/'));
-            let client = astra_core::net::client_builder_for_target(&url)
-                .timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|e| format!("build client: {e}"))?;
-            let response = client
-                .post(url)
-                .header("Authorization", transport.authorization_header())
-                .header("X-User-Id", &transport.owner_user_id)
-                .json(&json!({"name": name}))
-                .send()
-                .await
-                .map_err(snapshot_transport_error)?;
-            if response.status().is_success() {
-                return Ok(());
-            }
-            let status = response.status();
-            return Err(format!("memoria snapshot request failed: status={status}"));
-        }
-        let Some((cloud_base, token)) = self.cloud_base.as_deref().zip(self.cloud_token.as_deref())
-        else {
-            // Legacy standalone transports have unstructured diagnostics.
-            // This best-effort pre-op caller logs only a local failure marker.
-            return memoria_snapshot_create(name)
-                .await
-                .map(|_| ())
-                .map_err(|_| "memoria snapshot request failed".to_string());
+        astra_memoria::validate_snapshot_name(name).map_err(str::to_owned)?;
+        let (url, authorization) = if let Some(transport) = tool_transport {
+            (
+                format!("{}/v1/snapshots", transport.base_url.trim_end_matches('/')),
+                transport.authorization_header(),
+            )
+        } else if let Some((base, token)) =
+            self.cloud_base.as_deref().zip(self.cloud_token.as_deref())
+        {
+            (
+                format!("{}/memory/snapshots", base.trim_end_matches('/')),
+                format!("Bearer {token}"),
+            )
+        } else {
+            let mem = astra_core::MemoriaSettings::from_env();
+            let key = mem.master_key.ok_or("Memoria not configured")?;
+            (
+                format!("{}/v1/snapshots", mem.base_url.trim_end_matches('/')),
+                format!("Bearer {key}"),
+            )
         };
-        let client = astra_core::net::client_builder_for_target(cloud_base)
+        let mut request = memoria_client(&url)
+            .await
+            .map_err(snapshot_transport_error)?
+            .post(url)
             .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|e| format!("build client: {e}"))?;
-        let resp = client
-            .post(format!("{cloud_base}/memory/snapshots"))
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&json!({ "name": name }))
+            .header("Authorization", authorization);
+        if let Some(transport) = tool_transport {
+            request = request.header("X-User-Id", &transport.owner_user_id);
+        }
+        let response = request
+            .json(&json!({"name": name}))
             .send()
             .await
             .map_err(snapshot_transport_error)?;
-        if resp.status().is_success() {
+        let status = response.status();
+        if status.is_success() {
             Ok(())
         } else {
-            let status = resp.status();
             Err(format!("memoria snapshot request failed: status={status}"))
         }
     }
@@ -2394,131 +2267,10 @@ fn correction_fields(args: &Value) -> Result<(&str, &str, &str), Value> {
     Ok((id, content, reason))
 }
 
-/// Build a one-shot Memoria HTTP client + auth header.
-pub fn memoria_oneshot_client(timeout_secs: u64) -> Option<(reqwest::Client, String, String)> {
-    let mem = astra_core::MemoriaSettings::from_env();
-    let key = mem.master_key?;
-    let client = astra_core::net::client_builder_for_target(&mem.base_url)
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .ok()?;
-    Some((client, mem.base_url, key))
-}
-
-// ── Cloud memory helpers (shared between CLI and server) ────────────────
-
-/// Generic Memoria API request for cloud management operations.
-pub async fn memoria_cloud_request(
-    method: HttpMethod,
-    path: &str,
-    timeout_secs: u64,
-    body: Option<serde_json::Value>,
-) -> Result<String, String> {
-    let (client, base, key) =
-        memoria_oneshot_client(timeout_secs).ok_or("Memoria not configured")?;
-    let url = format!("{base}{path}");
-    let req = match method {
-        HttpMethod::Get => client.get(&url),
-        HttpMethod::Put => client.put(&url),
-        HttpMethod::Post => client.post(&url),
-    };
-    let req = req.header("Authorization", format!("Bearer {key}"));
-    let req = if let Some(b) = body {
-        req.json(&b)
-    } else {
-        req
-    };
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = resp.status();
-    let resp_body = resp.text().await.unwrap_or_default();
-    if status.is_success() {
-        Ok(resp_body)
-    } else {
-        Err(format!("({status}) {resp_body}"))
-    }
-}
-
 /// Build the deterministic snapshot name used by the auto-snapshot
 /// that brackets `forget` / `update`. Pure; returns `pre_<op>_<ms>`.
-pub fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
+fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
     format!("pre_{op}_{ts_ms}")
-}
-
-pub async fn memoria_snapshot_create(name: &str) -> Result<String, String> {
-    astra_memoria::validate_snapshot_name(name).map_err(str::to_owned)?;
-    memoria_cloud_request(
-        HttpMethod::Post,
-        "/v1/snapshots",
-        5,
-        Some(json!({"name": name})),
-    )
-    .await
-}
-pub async fn memoria_snapshot_rollback(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        &format!("/v1/snapshots/{name}/rollback"),
-        10,
-        None,
-    )
-    .await
-}
-pub async fn memoria_snapshot_diff(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Get,
-        &format!("/v1/snapshots/{name}/diff"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_snapshots_list() -> Result<String, String> {
-    memoria_cloud_request(HttpMethod::Get, "/v1/snapshots", 5, None).await
-}
-pub async fn memoria_branch_create(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        "/v1/branches",
-        5,
-        Some(json!({"name": name})),
-    )
-    .await
-}
-pub async fn memoria_branch_checkout(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        &format!("/v1/branches/{name}/checkout"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_branch_merge(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        &format!("/v1/branches/{name}/merge"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_branch_diff(name: &str) -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Get,
-        &format!("/v1/branches/{name}/diff"),
-        5,
-        None,
-    )
-    .await
-}
-pub async fn memoria_branches_list() -> Result<String, String> {
-    memoria_cloud_request(HttpMethod::Get, "/v1/branches", 5, None).await
-}
-pub async fn memoria_health() -> Result<String, String> {
-    memoria_cloud_request(HttpMethod::Get, "/v1/health/analyze", 5, None).await
 }
 
 #[cfg(test)]
@@ -3025,13 +2777,10 @@ mod tests {
             });
             let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
             let sibling = "before-reflection";
-            MemoriaToolGateway::record_recall_for_producer(
-                sibling,
-                Some(sibling),
-                "test",
-                1,
-                vec!["prior".into()],
-            );
+            astra_memoria::memoria_runtime_state()
+                .begin_recall(sibling, Some(sibling), "test", 1)
+                .unwrap()
+                .complete(vec!["prior".into()]);
             let output = gateway.call("reflect", &json!({"user_id":sibling})).await;
             assert_eq!(
                 MemoriaToolGateway::latest_recall(sibling).is_none(),
@@ -3085,7 +2834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_index_connection_uses_each_grant_and_never_follows_redirects() {
+    async fn pooled_connection_uses_each_grant_and_never_follows_redirects() {
         use tokio::net::{TcpListener, TcpStream};
 
         let server = MockServer::start().await;
@@ -3133,6 +2882,34 @@ mod tests {
                 .unwrap();
             assert!(!opened.reused && opened.notes.is_empty());
         }
+        // Explicit session reads and tool calls reuse the same socket as the
+        // opening index, even across gateway instances and rotated grants.
+        {
+            let _session = Mock::given(method("GET"))
+                .and(path("/v1/memories"))
+                .and(header("authorization", "Bearer test-carol"))
+                .and(header("x-user-id", "carol"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items":[], "next_cursor":null})),
+                )
+                .expect(2)
+                .mount_as_scoped(&server)
+                .await;
+            let direct = gateway("carol", false);
+            assert!(
+                direct
+                    .session_index(session, budget)
+                    .await
+                    .unwrap()
+                    .notes
+                    .is_empty()
+            );
+            let result = direct
+                .call_with_timeout("profile", &json!({}), budget)
+                .await;
+            assert!(!memoria_output_is_error(&result), "{result}");
+        }
         let _redirect = Mock::given(path("/v1/memories"))
             .respond_with(ResponseTemplate::new(307).insert_header("location", "/unexpected"))
             .expect(1)
@@ -3144,8 +2921,8 @@ mod tests {
                 .await,
             Err(IndexError::InvalidPage)
         ));
-        assert_eq!(*admission.lock().unwrap(), [false; 3]);
-        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert_eq!(*admission.lock().unwrap(), [false; 5]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
         relay.abort();
     }
 
@@ -4368,11 +4145,12 @@ mod tests {
         assert_eq!(body["session_scope"], "only");
         let note = json!({"memory_id":"n","memory_type":"semantic","subject_id":"project:North","content":"release"});
         let read = |rows: Value, ids: &mut Vec<String>| {
-            MemoriaToolGateway::decorate_recall_response_with_view(
+            MemoriaToolGateway::decorate_recall(
                 rows,
                 ids,
                 &args,
                 body["subject_id"].as_str(),
+                RecallHints::default(),
             )
         };
         let mut ids = Vec::new();
@@ -4571,13 +4349,10 @@ mod tests {
             uuid::Uuid::new_v4()
         );
         let sibling = "store-may-supersede";
-        MemoriaToolGateway::record_recall_for_producer(
-            sibling,
-            Some("preference-lifecycle-owner"),
-            "old",
-            1,
-            vec!["prior".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(sibling, Some("preference-lifecycle-owner"), "old", 1)
+            .unwrap()
+            .complete(vec!["prior".into()]);
         let saved = call(
             "a",
             "remember",
@@ -4703,13 +4478,10 @@ mod tests {
             .await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         let session = "recall-before-timeout";
-        MemoriaToolGateway::record_recall_for_producer(
-            session,
-            Some("owner-timeout"),
-            "test",
-            1,
-            vec!["old".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session, Some("owner-timeout"), "test", 1)
+            .unwrap()
+            .complete(vec!["old".into()]);
         let result = memory_tool_result(gateway.call_with_timeout("update",&json!({
             "user_id":"owner-timeout","session_id":"writer","memory_id":"old","content":"revised","reason":"correction"
         }),Duration::from_millis(200)).await);
@@ -5149,11 +4921,12 @@ mod tests {
                 .unwrap();
         assert_eq!(body["memory_types"], json!(["procedural"]));
         let mut ids = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response_with_view(
+        let out = MemoriaToolGateway::decorate_recall(
             json!([{"memory_id":"a","memory_type":"working","content":"wrong row"}]),
             &mut ids,
             &args,
             None,
+            RecallHints::default(),
         );
         assert!(memoria_output_is_error(&out));
         assert!(ids.is_empty());
@@ -5219,7 +4992,10 @@ mod tests {
 
     #[tokio::test]
     async fn direct_snapshot_create_rejects_names_memoria_would_rewrite() {
-        let error = memoria_snapshot_create(&"s".repeat(41)).await.unwrap_err();
+        let error = MemoriaToolGateway::new(None, None)
+            .proxy_snapshot_create(&"s".repeat(41), None)
+            .await
+            .unwrap_err();
         assert!(error.contains("40 UTF-8 bytes"), "{error}");
     }
 
@@ -5760,72 +5536,47 @@ mod memoria_http_client_tests {
         ));
     }
 
-    // ── P6: decorate_recall_response (freshness + per-response identity) ──
-
-    fn days_ago_ts(days: i64) -> String {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let total_days = secs / 86_400 - days;
-        // Inverse Howard-Hinnant
-        let z = total_days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = (z - era * 146_097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-        let y = if m <= 2 { y + 1 } else { y };
-        format!("{y:04}-{m:02}-{d:02}T00:00:00Z")
+    fn recall_body(raw: &str, ids: &mut Vec<String>) -> String {
+        match serde_json::from_str(raw) {
+            Ok(page) => MemoriaToolGateway::decorate_recall(
+                page,
+                ids,
+                &Value::Null,
+                None,
+                RecallHints::default(),
+            ),
+            Err(_) => invalid_read("recall").to_string(),
+        }
     }
 
     #[test]
-    fn decorate_recall_appends_freshness_suffix_per_memory() {
-        use super::*;
-        let raw = serde_json::json!([
-            {
-                "memory_id": "m1",
-                "content": "fresh memory",
-                "observed_at": days_ago_ts(0),
-                "trust_tier": "T1",
-            },
-            {
-                "memory_id": "m2",
-                "content": "mid memory",
-                "observed_at": days_ago_ts(10),
-                "trust_tier": "T3",
-            },
-            {
-                "memory_id": "m3",
-                "content": "stale memory",
-                "observed_at": days_ago_ts(200),
-                "trust_tier": "T3",
-            },
-        ])
-        .to_string();
-        let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut newly);
-        let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
-        assert_eq!(arr.len(), 3);
-        assert_eq!(
-            arr[0]["content"].as_str().unwrap(),
-            "fresh memory",
-            "≤1 day → no suffix"
-        );
-        let c2 = arr[1]["content"].as_str().unwrap();
-        assert!(
-            c2.ends_with(" (within the two months)"),
-            "T3 10d bucket mismatch: {c2}"
-        );
-        let c3 = arr[2]["content"].as_str().unwrap();
-        assert!(
-            c3.ends_with(" (stale — verify first)"),
-            "T3 200d → stale, got {c3}"
-        );
-        assert_eq!(newly, vec!["m1", "m2", "m3"]);
+    fn recall_reports_freshness_separately_from_evidence_in_every_view() {
+        let ago = |days| (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let page = json!([
+            {"memory_id":"m1", "content":"fresh memory", "observed_at":ago(0), "updated_at":ago(200), "freshness":"spoofed"},
+            {"memory_id":"m2", "content":"mid memory", "observed_at":ago(10), "trust_tier":"T3"},
+            {"memory_id":"m3", "content":"stale memory", "observed_at":null, "updated_at":ago(200), "trust_tier":"T3"},
+            {"memory_id":"m4", "content":"undated memory", "observed_at":"2023-02-29T00:00:00Z", "freshness":"spoofed"},
+        ]);
+        for view in ["overview", "compact", "full"] {
+            let mut ids = Vec::new();
+            let result = MemoriaToolGateway::decorate_recall(
+                page.clone(),
+                &mut ids,
+                &json!({"view":view}),
+                None,
+                RecallHints::default(),
+            );
+            let rows: Vec<Value> = serde_json::from_str(&result).unwrap();
+            assert_eq!(ids, ["m1", "m2", "m3", "m4"]);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["content"], page[i]["content"]);
+            }
+            assert!(rows[0].get("freshness").is_none());
+            assert_eq!(rows[1]["freshness"], "within the two months");
+            assert_eq!(rows[2]["freshness"], "stale — verify first");
+            assert!(rows[3].get("freshness").is_none());
+        }
     }
 
     #[test]
@@ -5838,7 +5589,7 @@ mod memoria_http_client_tests {
         ])
         .to_string();
         let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut newly);
+        let out = recall_body(&raw, &mut newly);
         let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(
             arr.len(),
@@ -6007,11 +5758,12 @@ mod memoria_http_client_tests {
         ]);
         let read = |args: Value| {
             let mut ids = Vec::new();
-            MemoriaToolGateway::decorate_recall_response_with_view(
+            MemoriaToolGateway::decorate_recall(
                 page.clone(),
                 &mut ids,
                 &args,
                 None,
+                RecallHints::default(),
             );
             ids
         };
@@ -6078,13 +5830,10 @@ mod memoria_http_client_tests {
     fn latest_selection_receipt_resolves_without_model_copying_identities() {
         let session_id = "selection-receipt-resolution";
         MemoriaToolGateway::reset_session_process_state(session_id);
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            Some(session_id),
-            "test",
-            4,
-            vec!["m1".into(), "m2".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session_id, Some(session_id), "test", 4)
+            .unwrap()
+            .complete(vec!["m1".into(), "m2".into()]);
         let selection = MemoriaToolGateway::latest_recall(session_id).unwrap();
 
         let (resolved, _) = MemoriaToolGateway::resolve_selection_reference(
@@ -6134,13 +5883,10 @@ mod memoria_http_client_tests {
             .expect(0)
             .mount(&server)
             .await;
-        state.record_recall_for_producer(
-            session,
-            owner,
-            "test",
-            1,
-            vec!["old".into(), "other".into()],
-        );
+        state
+            .begin_recall(session, owner, "test", 1)
+            .unwrap()
+            .complete(vec!["old".into(), "other".into()]);
         let selection = state.latest_recall(session).unwrap();
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         let output = gateway
@@ -6226,7 +5972,10 @@ mod memoria_http_client_tests {
             (session_id, vec!["m1".into(), "m2".into()]),
             (sibling, vec!["m2".into()]),
         ] {
-            MemoriaToolGateway::record_recall_for_producer(session, Some(owner), "test", 4, ids);
+            astra_memoria::memoria_runtime_state()
+                .begin_recall(session, Some(owner), "test", 4)
+                .unwrap()
+                .complete(ids);
         }
         let selection_id = MemoriaToolGateway::latest_recall(session_id)
             .unwrap()
@@ -6312,23 +6061,17 @@ mod memoria_http_client_tests {
     fn stale_selection_receipt_cannot_target_a_newer_selection() {
         let session_id = "selection-stale-rejection";
         MemoriaToolGateway::reset_session_process_state(session_id);
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            Some(session_id),
-            "test",
-            1,
-            vec!["m1".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session_id, Some(session_id), "test", 1)
+            .unwrap()
+            .complete(vec!["m1".into()]);
         let stale = MemoriaToolGateway::latest_recall(session_id)
             .unwrap()
             .selection_id();
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            Some(session_id),
-            "test",
-            2,
-            vec!["m2".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(session_id, Some(session_id), "test", 2)
+            .unwrap()
+            .complete(vec!["m2".into()]);
 
         let error = MemoriaToolGateway::resolve_selection_reference(
             "forget",
@@ -6376,26 +6119,6 @@ mod memoria_http_client_tests {
     }
 
     #[test]
-    fn dropped_recall_invocation_releases_its_lifecycle_token() {
-        let session_id = "cancelled-recall-guard";
-        MemoriaToolGateway::reset_session_process_state(session_id);
-
-        let guard = RecallInvocationGuard::begin(session_id, None, "run-1", 1).unwrap();
-        assert_eq!(
-            astra_memoria::memoria_runtime_state().in_flight_recall_count(session_id),
-            1
-        );
-
-        drop(guard);
-
-        assert_eq!(
-            astra_memoria::memoria_runtime_state().in_flight_recall_count(session_id),
-            0
-        );
-        MemoriaToolGateway::reset_session_process_state(session_id);
-    }
-
-    #[test]
     fn decorate_recall_preserves_supported_object_envelopes() {
         use super::*;
         for key in ["memories", "items", "results"] {
@@ -6406,7 +6129,7 @@ mod memoria_http_client_tests {
             })
             .to_string();
             let mut returned = Vec::new();
-            let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut returned);
+            let out = recall_body(&raw, &mut returned);
             let parsed: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(parsed[key].as_array().map(Vec::len), Some(1));
             assert_eq!(parsed["total"], 1);
@@ -6415,9 +6138,10 @@ mod memoria_http_client_tests {
         }
         let ambiguous = r#"{"items":[],"results":[{"memory_id":"m"}]}"#;
         let mut returned = Vec::new();
-        assert!(memoria_output_is_error(
-            &MemoriaToolGateway::decorate_recall_response(ambiguous, &mut returned)
-        ));
+        assert!(memoria_output_is_error(&recall_body(
+            ambiguous,
+            &mut returned
+        )));
         assert!(returned.is_empty());
     }
 
@@ -6431,11 +6155,12 @@ mod memoria_http_client_tests {
             (json!({"top_k":1,"view":"compact"}), 96),
         ] {
             let mut selected = Vec::new();
-            let out = MemoriaToolGateway::decorate_recall_response_with_view(
+            let out = MemoriaToolGateway::decorate_recall(
                 raw.clone(),
                 &mut selected,
                 &args,
                 None,
+                RecallHints::default(),
             );
             assert_eq!(selected, ["m1"]);
             assert!(!out.contains("end-of-record"));
@@ -6470,11 +6195,12 @@ mod memoria_http_client_tests {
             serde_json::from_str::<Value>(&detail).unwrap()["content"],
             text
         );
-        let full = MemoriaToolGateway::decorate_recall_response_with_view(
+        let full = MemoriaToolGateway::decorate_recall(
             raw,
             &mut Vec::new(),
             &json!({"view":"full"}),
             None,
+            RecallHints::default(),
         );
         assert_eq!(
             serde_json::from_str::<Value>(&full).unwrap()[0]["content"],
@@ -6508,7 +6234,7 @@ mod memoria_http_client_tests {
             r#"[{"memory_id":"m1","content":"  "}]"#,
         ] {
             let mut returned = Vec::new();
-            let out = MemoriaToolGateway::decorate_recall_response(body, &mut returned);
+            let out = recall_body(body, &mut returned);
             assert!(memoria_output_is_error(&out));
             assert!(!out.contains("private"));
             assert!(returned.is_empty());
@@ -6519,7 +6245,7 @@ mod memoria_http_client_tests {
     fn decorate_recall_empty_array_is_noop() {
         use super::*;
         let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response("[]", &mut newly);
+        let out = recall_body("[]", &mut newly);
         let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         assert!(arr.is_empty());
         assert!(newly.is_empty());

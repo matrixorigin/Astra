@@ -969,6 +969,15 @@ pub struct DirectChildCompletion {
     pub applied_user_intents: Vec<crate::turn::agentic_loop::host::AppliedUserIntent>,
 }
 
+/// Run-qualified evidence. Preparing a page must not mutate collection state.
+pub(super) struct PendingCollection {
+    parent_run_id: String,
+    pub(super) agent_id: String,
+    pub(super) run_id: String,
+    fanout: bool,
+    event: Option<TraceEvent>,
+}
+
 #[derive(Debug)]
 enum DirectChildSlot {
     Pending {
@@ -990,10 +999,7 @@ impl DirectChildSlot {
         };
         let consumed = Self::Consumed {
             run_id: child.run_id.clone(),
-            status_fingerprint: direct_child_result_fingerprint(
-                &child.status,
-                &child.applied_user_intents,
-            ),
+            status_fingerprint: child.status_fingerprint(),
             result: None,
         };
         let Self::Pending { child, .. } = std::mem::replace(self, consumed) else {
@@ -1092,6 +1098,10 @@ fn direct_child_result_fingerprint(
 }
 
 impl DirectChildCompletion {
+    pub(super) fn status_fingerprint(&self) -> String {
+        direct_child_result_fingerprint(&self.status, &self.applied_user_intents)
+    }
+
     fn result_text(&self) -> &str {
         self.status.retained_output().unwrap_or_default()
     }
@@ -1122,7 +1132,7 @@ impl DirectChildCompletion {
             "parent_agent_id": self.parent_agent_id,
             "applied_user_intents": self.applied_user_intents,
             "applied_user_intents_coverage": if self.applied_user_intents.is_empty() { "unknown" } else { "partial" },
-            "status_fingerprint": direct_child_result_fingerprint(&self.status, &self.applied_user_intents),
+            "status_fingerprint": self.status_fingerprint(),
             "result": inline_result,
             "result_sha256": format!("{:x}", Sha256::digest(inline_result.as_bytes())),
             "result_bytes": result.len(),
@@ -1165,8 +1175,16 @@ struct FanoutParentState {
     retired_group: Option<AgentFanoutGroupProjection>,
     /// Stable default result survives projection eviction, but not the last
     /// parent owner. Repeated reads need no durable refresh or collection.
-    terminal_result: Option<String>,
+    terminal_result: Option<CachedFanoutResult>,
     result_generation: u64,
+}
+
+#[derive(Debug)]
+struct CachedFanoutResult {
+    // Owner reads collect. A read-only page is reusable only by that observer
+    // and only while the owner's collection revision is unchanged.
+    observer: Option<(String, u64)>,
+    body: String,
 }
 
 #[derive(Debug)]
@@ -5829,20 +5847,29 @@ impl DynamicAgentSpawner {
         &self,
         parent_run_id: &str,
         group_id: &str,
+        observer: Option<(&str, u64)>,
     ) -> Option<String> {
         let parent = self.fanout_parent(parent_run_id);
         let state = astra_core::sync_poison::recover_mutex_lock(&parent.state);
         state
             .terminal_result
             .as_ref()
-            .filter(|_| state.group_id.as_deref() == Some(group_id))
-            .cloned()
+            .filter(|cached| {
+                state.group_id.as_deref() == Some(group_id)
+                    && cached
+                        .observer
+                        .as_ref()
+                        .map(|(id, revision)| (id.as_str(), *revision))
+                        == observer
+            })
+            .map(|cached| cached.body.clone())
     }
 
     pub async fn cache_terminal_fanout_result(
         &self,
         parent_run_id: &str,
         group_id: &str,
+        observer: Option<(&str, u64)>,
         expected_generation: u64,
         result: String,
     ) {
@@ -5856,7 +5883,10 @@ impl DynamicAgentSpawner {
                 .or(state.retired_group.as_ref())
                 .is_some_and(|group| group.group_id == group_id && group.is_terminal())
         {
-            state.terminal_result = Some(result);
+            state.terminal_result = Some(CachedFanoutResult {
+                observer: observer.map(|(id, revision)| (id.to_owned(), revision)),
+                body: result,
+            });
         }
     }
 
@@ -6253,7 +6283,7 @@ impl DynamicAgentSpawner {
             )
             .map_err(SpawnError::InvalidInput)?;
         group
-            .record_spawn_accepted_with_run(identity.slot_index, agent_id, Some(run_id.to_string()))
+            .record_spawn_accepted(identity.slot_index, agent_id, run_id)
             .map_err(SpawnError::InvalidInput)?;
         group.touch();
         self.invalidate_fanout_result(parent_run_id);
@@ -10116,7 +10146,7 @@ impl DynamicAgentSpawner {
         }
     }
 
-    pub async fn record_agent_result_collected(
+    pub(super) async fn prepare_agent_collection(
         &self,
         parent_run_id: &str,
         parent_agent_id: &str,
@@ -10125,74 +10155,79 @@ impl DynamicAgentSpawner {
         child_status: &AgentStatus,
         parent_trace: Option<&TraceContext>,
         accepted_child: Option<&DirectChildCompletion>,
-    ) {
-        // The caller's parent-run owner qualified the accepted snapshot.
-        // Recovered display-level parent agent IDs are not read authority.
+    ) -> Option<PendingCollection> {
         if accepted_child.is_some_and(|child| child.agent_id != agent_id) {
-            return;
+            return None;
         }
+        // Only an accepted parent-owned snapshot can outlive the archive.
         let state = self
-            .get_agent_state_any(agent_id)
+            .with_agent_state(agent_id, |state| {
+                (
+                    state.run_id.clone(),
+                    state.parent_run_id == parent_run_id,
+                    state.fanout_slot.is_some(),
+                    state.trace_context.clone(),
+                    state.execution_metadata.clone(),
+                )
+            })
             .await
-            .filter(|state| accepted_child.is_none_or(|child| state.run_id == child.run_id));
-        // Historical session reads are observations, not a collection action
-        // by the original parent. Check the run before either updating its
-        // fanout projection or writing a child lifecycle event.
-        if state
-            .as_ref()
-            .is_some_and(|state| parent_run_id != state.parent_run_id)
-        {
-            return;
-        }
-        let child_run_id = accepted_child
-            .map(|child| child.run_id.as_str())
-            .or_else(|| state.as_ref().map(|state| state.run_id.as_str()));
-        let Some(child_run_id) = child_run_id else {
-            return;
+            .filter(|(run, ..)| accepted_child.is_none_or(|child| child.run_id == *run));
+        let (child_run_id, owned, fanout, trace, execution_metadata) = match state {
+            Some(state) => state,
+            None => (accepted_child?.run_id.clone(), true, true, None, None),
         };
-        if accepted_child.is_some()
-            || state
-                .as_ref()
-                .is_some_and(|state| state.fanout_slot.is_some())
-        {
-            self.mark_fanout_result_collected(parent_run_id, agent_id, child_run_id)
-                .await;
+        if !owned {
+            return None;
         }
-        let Some(trace) = state
+        let event = trace
             .as_ref()
-            .and_then(|state| state.trace_context.as_ref())
             .or_else(|| accepted_child.and(parent_trace))
-        else {
-            return;
-        };
-        let tool_key = tool_call_id.unwrap_or("");
-        let mut event = TraceEvent::new(
-            Self::trace_event_id("agent_collect", &[parent_run_id, tool_key, agent_id]),
-            trace.session_id.clone(),
-            trace.user_id.clone(),
-            "agent_result_collected",
-            "agent_lifecycle",
-        )
-        .with_turn_context(trace);
-        event.run_id = Some(parent_run_id.to_string());
-        event.parent_run_id = None;
-        event.agent_id = Some(parent_agent_id.to_string());
-        event.parent_agent_id = None;
-        event.tool_call_id = tool_call_id.map(ToString::to_string);
-        event.parent_event_id = Some(trace.root_event_id.clone());
-        let mut metadata = serde_json::json!({
-            "child_agent_id": agent_id,
-            "child_run_id": child_run_id,
-            "child_status": Self::agent_status_trace_label(child_status),
-        });
-        Self::merge_execution_metadata(
-            &mut metadata,
-            state
-                .as_ref()
-                .and_then(|state| state.execution_metadata.as_ref()),
-        );
-        event.metadata = metadata;
-        self.write_trace_event(event);
+            .map(|trace| {
+                let tool_key = tool_call_id.unwrap_or("");
+                let mut event = TraceEvent::new(
+                    Self::trace_event_id("agent_collect", &[parent_run_id, tool_key, agent_id]),
+                    trace.session_id.clone(),
+                    trace.user_id.clone(),
+                    "agent_result_collected",
+                    "agent_lifecycle",
+                )
+                .with_turn_context(trace);
+                event.run_id = Some(parent_run_id.to_string());
+                event.parent_run_id = None;
+                event.agent_id = Some(parent_agent_id.to_string());
+                event.parent_agent_id = None;
+                event.tool_call_id = tool_call_id.map(ToString::to_string);
+                event.parent_event_id = Some(trace.root_event_id.clone());
+                let mut metadata = serde_json::json!({
+                    "child_agent_id": agent_id,
+                    "child_run_id": child_run_id,
+                    "child_status": Self::agent_status_trace_label(child_status),
+                });
+                Self::merge_execution_metadata(&mut metadata, execution_metadata.as_ref());
+                event.metadata = metadata;
+                event
+            });
+        Some(PendingCollection {
+            parent_run_id: parent_run_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            run_id: child_run_id,
+            fanout: fanout || accepted_child.is_some(),
+            event,
+        })
+    }
+
+    pub(super) async fn record_agent_result_collected(&self, collection: PendingCollection) {
+        if collection.fanout {
+            self.mark_fanout_result_collected(
+                &collection.parent_run_id,
+                &collection.agent_id,
+                &collection.run_id,
+            )
+            .await;
+        }
+        if let Some(event) = collection.event {
+            self.write_trace_event(event);
+        }
     }
 
     /// Wait for a background agent to complete. Returns immediately if
@@ -10212,7 +10247,7 @@ impl DynamicAgentSpawner {
     /// still tracked anywhere we treat it as a timeout; otherwise the caller
     /// gave us an id that was never registered.
     async fn classify_wait_failure(&self, agent_id: &str) -> WaitForAgentOutcome {
-        if self.get_agent_state_any(agent_id).await.is_some() {
+        if self.with_agent_state(agent_id, |_| ()).await.is_some() {
             WaitForAgentOutcome::TimedOut
         } else {
             WaitForAgentOutcome::Unknown
@@ -10744,17 +10779,25 @@ impl DynamicAgentSpawner {
         self.active_agents.read().await.get(agent_id).cloned()
     }
 
-    /// Get state of a specific agent, including archived completed agents.
-    pub async fn get_agent_state_any(&self, agent_id: &str) -> Option<SpawnedAgentState> {
-        if let Some(state) = self.active_agents.read().await.get(agent_id).cloned() {
-            return Some(state);
+    /// Project only what the reader needs, without cloning a completed body.
+    pub(super) async fn with_agent_state<T>(
+        &self,
+        agent_id: &str,
+        project: impl FnOnce(&SpawnedAgentState) -> T,
+    ) -> Option<T> {
+        if let Some(state) = self.active_agents.read().await.get(agent_id) {
+            return Some(project(state));
         }
         self.completed_agents
             .read()
             .await
             .iter()
             .find(|state| state.agent_id == agent_id)
-            .cloned()
+            .map(project)
+    }
+
+    pub async fn get_agent_state_any(&self, agent_id: &str) -> Option<SpawnedAgentState> {
+        self.with_agent_state(agent_id, Clone::clone).await
     }
 
     /// Get history of completed agents (both active and archived).
@@ -14121,13 +14164,14 @@ pub(crate) mod tests {
                     .cache_terminal_fanout_result(
                         "result-parent-0",
                         "result-group-0",
+                        None,
                         old_generation,
                         "stale render".into(),
                     )
                     .await;
                 assert!(
                     ctx.spawner
-                        .cached_terminal_fanout_result("result-parent-0", "result-group-0")
+                        .cached_terminal_fanout_result("result-parent-0", "result-group-0", None)
                         .await
                         .is_none(),
                     "durable correction must discard the previous cached response"
@@ -14211,36 +14255,20 @@ pub(crate) mod tests {
         assert!(futures_util::poll!(&mut query).is_pending());
         let groups = spawner.fanout_groups.write().await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        // The child read has timed out and captured Running. Block its inner
-        // group lookup, then queue the real finalizer behind that lookup.
-        assert!(futures_util::poll!(&mut query).is_pending());
-        let result = SpawnRunResult {
-            agent_id: agent_id.into(),
-            applied_user_intents: Vec::new(),
-            run_id: start["agents"][0]["run_id"].as_str().unwrap().into(),
-            committed_frontier: None,
-            status: "completed".into(),
-            finish_reason: "normal".into(),
-            cancellation_origin: CancellationOrigin::Unverified,
-            output: Some("review complete".into()),
-            error: None,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            tool_calls: 0,
-            turns_completed: 0,
-            permission_summary: None,
-            permission_requests: 0,
-            permission_requests_approved: 0,
-            tools_blocked: 0,
+        // Queue the terminal projection first, without yet publishing the
+        // child archive. FIFO makes the one aggregate lookup see Completed
+        // after the timed-out child observation has already captured Running.
+        let mut completed = spawner.get_agent_state_any(agent_id).await.unwrap();
+        completed.status = AgentStatus::Completed {
+            result: "review complete".into(),
+            finish_reason: Some("normal".into()),
         };
-        let finalize = spawner.finalize_background_agent(agent_id, Ok(&result));
-        tokio::pin!(finalize);
-        assert!(futures_util::poll!(&mut finalize).is_pending());
-        drop(groups);
-        // FIFO locking lets the old child lookup finish, while the renderer's
-        // refreshed summary waits behind the terminal write.
+        let publish = spawner.record_fanout_terminal_state(&completed);
+        tokio::pin!(publish);
+        assert!(futures_util::poll!(&mut publish).is_pending());
         assert!(futures_util::poll!(&mut query).is_pending());
-        assert!(finalize.await);
+        drop(groups);
+        publish.await;
         let rendered: serde_json::Value = serde_json::from_str(&query.await).unwrap();
         assert_eq!(rendered["status"], "completed_with_issues", "{rendered}");
         assert_eq!(rendered["active"], 0);
@@ -20327,13 +20355,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "owner-0",
                 "finished-0",
+                None,
                 spawner.fanout_result_generation("owner-0"),
                 "retired result".into(),
             )
             .await;
         assert_eq!(
             spawner
-                .cached_terminal_fanout_result("owner-0", "finished-0")
+                .cached_terminal_fanout_result("owner-0", "finished-0", None)
                 .await
                 .as_deref(),
             Some("retired result")
@@ -20551,13 +20580,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 planned_generation,
                 "stale planned render".into(),
             )
             .await;
         assert!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .is_none(),
             "settling the final planned slot must reject an in-flight old render"
@@ -20566,20 +20596,21 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 spawner.fanout_result_generation("parent-a"),
                 "parent-a result".into(),
             )
             .await;
         assert_eq!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .as_deref(),
             Some("parent-a result")
         );
         assert!(
             spawner
-                .cached_terminal_fanout_result("parent-b", "cached-group")
+                .cached_terminal_fanout_result("parent-b", "cached-group", None)
                 .await
                 .is_none(),
             "a reused group id under another parent must not receive stale output"
@@ -20597,13 +20628,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 stale_generation,
                 "stale render".into(),
             )
             .await;
         assert!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .is_none(),
             "a late render must not undo cache invalidation even while the group stays terminal"
@@ -20612,13 +20644,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 spawner.fanout_result_generation("parent-a"),
                 "new render".into(),
             )
             .await;
         assert_eq!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .as_deref(),
             Some("new render")
@@ -21952,8 +21985,8 @@ pub(crate) mod tests {
                 .pop()
                 .expect("the parent receives the exact child");
             assert_eq!(accepted.agent_id, agent_id);
-            spawner
-                .record_agent_result_collected(
+            if let Some(pending) = spawner
+                .prepare_agent_collection(
                     &observer.run_id,
                     &observer.agent_id,
                     &agent_id,
@@ -21962,11 +21995,14 @@ pub(crate) mod tests {
                     None,
                     Some(&accepted),
                 )
-                .await;
+                .await
+            {
+                spawner.record_agent_result_collected(pending).await;
+            }
             let mut stale = accepted.as_ref().clone();
             stale.run_id.push_str("-different-run");
-            spawner
-                .record_agent_result_collected(
+            if let Some(pending) = spawner
+                .prepare_agent_collection(
                     &owner.run_id,
                     &owner.agent_id,
                     &agent_id,
@@ -21975,7 +22011,10 @@ pub(crate) mod tests {
                     None,
                     Some(&stale),
                 )
-                .await;
+                .await
+            {
+                spawner.record_agent_result_collected(pending).await;
+            }
             let after_mismatches = spawner
                 .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
                 .await
@@ -22031,9 +22070,11 @@ pub(crate) mod tests {
             .wait_for_agent(&agent_id, std::time::Duration::from_secs(2))
             .await
             .expect("fanout child should complete");
-        spawner
-            .record_agent_result_collected("root", "root", &agent_id, None, &status, None, None)
-            .await;
+        let pending = spawner
+            .prepare_agent_collection("root", "root", &agent_id, None, &status, None, None)
+            .await
+            .unwrap();
+        spawner.record_agent_result_collected(pending).await;
 
         let groups = spawner.list_fanout_groups().await;
         let summary = groups[0].summary();

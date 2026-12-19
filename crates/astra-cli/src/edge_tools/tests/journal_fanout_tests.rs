@@ -194,12 +194,12 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
         let preview = result.output;
         assert!(preview.len() < 65_536 && !preview.contains(secret));
         let preview: Value = serde_json::from_str(&preview).unwrap();
-        let rows = preview["recovered_slots"].as_array().unwrap();
+        let rows = preview["results"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1]["result"], "transcript evidence");
+        assert_eq!(rows[1]["result"]["result"], "transcript evidence");
         assert_eq!(rows[0]["result_bytes"], safe.len());
         assert!(rows[0]["next_call"].is_string());
-        let mut assembled = rows[0]["result"].as_str().unwrap().to_owned();
+        let mut assembled = rows[0]["result"]["result"].as_str().unwrap().to_owned();
         args["slot_index"] = json!(0);
         args["max_bytes"] = json!(16385);
         let first_offset = assembled.len();
@@ -226,10 +226,10 @@ async fn journal_fanout_pages_redacted_results_with_same_named_shell_and_fresh_o
             }
             assert!(!page.contains(secret));
             let page: Value = serde_json::from_str(&page).unwrap();
-            let rows = page["recovered_slots"].as_array().unwrap();
+            let rows = page["results"].as_array().unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["result_start_offset"], start);
-            assembled.push_str(rows[0]["result"].as_str().unwrap());
+            assembled.push_str(rows[0]["result"]["result"].as_str().unwrap());
             assert!(assembled.len() > start);
             assert_eq!(rows[0]["result_end_offset"], assembled.len());
             assert_eq!(
@@ -273,10 +273,10 @@ async fn journal_fanout_governs_complete_history_before_page_windows() {
         assert!(!page.output.contains(&injection));
         assert!(!page.output.contains(&fake_credential));
         let page: Value = serde_json::from_str(&page.output).unwrap();
-        let row = &page["recovered_slots"][0];
+        let row = &page["results"][0];
         assert_eq!(row["result_bytes"], expected.len());
         assert_eq!(row["result_start_offset"], offset);
-        assembled.push_str(row["result"].as_str().unwrap());
+        assembled.push_str(row["result"]["result"].as_str().unwrap());
         assert!(assembled.len() > offset);
         assert_eq!(row["result_end_offset"], assembled.len());
     }
@@ -300,8 +300,11 @@ async fn journal_fanout_keeps_confirmed_slots_after_an_interrupted_write() {
     let group: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(group["status"], "unavailable");
     assert_eq!(group["observed_terminal_slots"], 1);
-    assert_eq!(group["recovered_slots"][0]["result"], "confirmed evidence");
-    assert_eq!(group["recovered_slots"][1]["status"], "unavailable");
+    assert_eq!(
+        group["results"][0]["result"]["result"],
+        "confirmed evidence"
+    );
+    assert_eq!(group["results"][1]["result"]["status"], "unavailable");
     assert!(!output.contains("transcript evidence"));
     let page = executor
         .execute(
@@ -310,7 +313,7 @@ async fn journal_fanout_keeps_confirmed_slots_after_an_interrupted_write() {
         )
         .await;
     let page: Value = serde_json::from_str(&page).unwrap();
-    assert_eq!(page["recovered_slots"][0]["result"], "evidence");
+    assert_eq!(page["results"][0]["result"]["result"], "evidence");
 }
 
 #[tokio::test]
@@ -343,19 +346,22 @@ async fn journal_fanout_resumable_slot_preserves_confirmed_sibling_until_complet
         writer.append(&event).unwrap();
         let output = executor.execute("agent_fanout", &args).await;
         let group: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(group["recovered_slots"][0]["result"], "confirmed evidence");
-        assert_eq!(group["recovered_slots"][1]["status"], status);
+        assert_eq!(
+            group["results"][0]["result"]["result"],
+            "confirmed evidence"
+        );
+        assert_eq!(group["results"][1]["result"]["status"], status);
         if status == "completed" {
             assert_eq!(group["status"], "completed");
             assert_eq!(group["observed_terminal_slots"], 2);
             assert_eq!(
-                group["recovered_slots"][1]["result"],
+                group["results"][1]["result"]["result"],
                 "only after completion"
             );
         } else {
             assert_eq!(group["status"], "unavailable");
             assert_eq!(group["observed_terminal_slots"], 1);
-            assert!(group["recovered_slots"][1]["result"].is_null());
+            assert!(group["results"][1]["result"]["result"].is_null());
             assert!(
                 !output.contains("transcript evidence")
                     && !output.contains("only after completion")
@@ -482,8 +488,8 @@ async fn journal_fanout_incremental_work() {
     let page = async |offset: usize| {
         let output = executor.execute("agent_fanout", &json!({"action":"get_results", "group_id":"review", "slot_index":0, "offset":offset, "max_bytes":10})).await;
         let body: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(body["recovered_slots"][0]["result"], "0123456789");
-        assert_eq!(body["recovered_slots"][0]["result_start_offset"], offset);
+        assert_eq!(body["results"][0]["result"]["result"], "0123456789");
+        assert_eq!(body["results"][0]["result_start_offset"], offset);
     };
     let before = HistoryWorkSnapshot::capture();
     tokio::join!(page(0), page(10), page(20));
@@ -784,7 +790,7 @@ async fn journal_fanout_escapes_recovery_call_group_id() {
             .contains(&expected)
     );
     assert!(
-        body["recovered_slots"][0]["next_call"]
+        body["results"][0]["next_call"]
             .as_str()
             .unwrap()
             .contains(&expected)

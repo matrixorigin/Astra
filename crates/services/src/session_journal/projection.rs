@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio_util::sync::CancellationToken;
 
+// Limit the encoded record *before* deserialization or random-read allocation.
+// A complete oversized event may change ownership; never silently skip it.
+const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
+
 type Version = (JournalFileIdentity, JournalFileVersion);
 type Witness = Mutex<Version>;
 static READERS: OnceLock<Mutex<Vec<Weak<Witness>>>> = OnceLock::new();
@@ -128,46 +132,14 @@ impl LocalJournalSource {
             }
         }
         fs2::FileExt::unlock(&file)?;
-        let start = cursor.offset;
-        let mut count = 0;
-        if start < meta.len() {
-            file.seek(SeekFrom::Start(start))?;
-            let mut reader = BufReader::new((&mut file).take(meta.len() - start));
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                // Check between bounded reads even for a single huge JSONL record.
-                loop {
-                    if cancel.is_cancelled() {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    let n = (&mut reader).take(64 * 1024).read_until(b'\n', &mut line)?;
-                    if n == 0 || line.ends_with(b"\n") {
-                        break;
-                    }
-                }
-                let len = line.len() as u64;
-                if !line.ends_with(b"\n") {
-                    break;
-                }
-                let position = RecordPosition {
-                    start: cursor.offset,
-                    len,
-                };
-                cursor.offset += len;
-                let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
-                if peek_event_type(text).is_some_and(interested) {
-                    let event = serde_json::from_str(text).map_err(io::Error::other)?;
-                    visit(index, position, event);
-                    count += 1;
-                }
-            }
-            record_journal_read(
-                astra_core::history_work::HistoryWorkSite::SessionJournalAppendDeltaRead,
-                (meta.len() - start) as usize,
-                count,
-            );
-        }
+        cursor.offset = scan_records(
+            &mut file,
+            cursor.offset,
+            meta.len(),
+            cancel,
+            interested,
+            |position, event| visit(index, position, event),
+        )?;
         cursor.file = Some(file);
         self.validate(cursor)
     }
@@ -194,8 +166,90 @@ impl LocalJournalSource {
     }
 }
 
+fn scan_records(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    cancel: &CancellationToken,
+    interested: fn(JournalEventType) -> bool,
+    mut visit: impl FnMut(RecordPosition, JournalEvent),
+) -> io::Result<u64> {
+    if start == end {
+        return Ok(start);
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end - start));
+    let mut offset = start;
+    let mut count = 0;
+    let mut line = Vec::new();
+    let mut len = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if offset + len != end {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let n = newline.map_or(chunk.len(), |i| i + 1);
+        len += n as u64;
+        // An arbitrarily long torn tail is not committed. Drain it in bounded
+        // chunks without allocating more memory or advancing the cursor.
+        if len <= MAX_RECORD_BYTES as u64 {
+            line.extend_from_slice(&chunk[..n]);
+        }
+        reader.consume(n);
+        if newline.is_none() {
+            continue;
+        }
+        if len > MAX_RECORD_BYTES as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let text = std::str::from_utf8(&line).map_err(io::Error::other)?;
+        if peek_event_type(text).is_some_and(interested) {
+            let event = serde_json::from_str(text).map_err(io::Error::other)?;
+            visit(RecordPosition { start: offset, len }, event);
+            count += 1;
+        }
+        offset += len;
+        line.clear();
+        len = 0;
+    }
+    record_journal_read(
+        astra_core::history_work::HistoryWorkSite::SessionJournalAppendDeltaRead,
+        (end - start) as usize,
+        count,
+    );
+    Ok(offset)
+}
+
 impl ProjectionCursor {
+    /// Revisit only the committed prefix of this same open snapshot. As for
+    /// random reads, the caller must validate the generation before publication.
+    pub fn replay(
+        &mut self,
+        cancel: &CancellationToken,
+        interested: fn(JournalEventType) -> bool,
+        visit: impl FnMut(RecordPosition, JournalEvent),
+    ) -> io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no journal snapshot"))?;
+        if scan_records(file, 0, self.offset, cancel, interested, visit)? != self.offset {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(())
+    }
+
     pub fn read_record(&mut self, position: RecordPosition) -> io::Result<JournalEvent> {
+        if position.len > MAX_RECORD_BYTES as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let file = self
             .file
             .as_mut()
@@ -209,5 +263,62 @@ impl ProjectionCursor {
             1,
         );
         serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn journal_fanout_oversized_tail_only_fails_once_committed() {
+        let mut journal = tempfile::NamedTempFile::new().unwrap();
+        let event = JournalEvent::session_start(Some("bounded"), None);
+        writeln!(journal, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        let committed = journal.as_file().metadata().unwrap().len();
+        // Sparse tail: much larger than the scan buffer, without allocating it.
+        journal
+            .as_file()
+            .set_len(committed + 3 * MAX_RECORD_BYTES as u64)
+            .unwrap();
+        let source = LocalJournalSource(journal.path().to_owned());
+        let mut cursor = ProjectionCursor::default();
+        let mut seen = 0;
+        let cancel = CancellationToken::new();
+        let refresh = |cursor: &mut ProjectionCursor, seen: &mut usize| {
+            source.refresh(cursor, seen, &cancel, |_| true, |n, _, _| *n += 1)
+        };
+        refresh(&mut cursor, &mut seen).unwrap();
+        assert_eq!(cursor.offset, committed);
+        assert_eq!(seen, 1);
+        journal.seek(SeekFrom::End(0)).unwrap();
+        journal.write_all(b"\n").unwrap();
+        assert_eq!(
+            refresh(&mut cursor, &mut seen).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn journal_fanout_replay_is_cancellable_and_excludes_later_appends() {
+        let mut journal = tempfile::NamedTempFile::new().unwrap();
+        let event = JournalEvent::session_start(Some("bounded"), None);
+        let line = serde_json::to_string(&event).unwrap();
+        writeln!(journal, "{line}\n{line}").unwrap();
+        let source = LocalJournalSource(journal.path().to_owned());
+        let mut cursor = ProjectionCursor::default();
+        let cancel = CancellationToken::new();
+        source
+            .refresh(&mut cursor, &mut (), &cancel, |_| true, |_, _, _| {})
+            .unwrap();
+        writeln!(journal, "{line}").unwrap();
+        let mut seen = 0;
+        cursor.replay(&cancel, |_| true, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, 2);
+        let error = cursor
+            .replay(&cancel, |_| true, |_, _| cancel.cancel())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 }

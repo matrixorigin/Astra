@@ -1,9 +1,8 @@
 //! Small, owner-bound lists for context assembly. Parallel page reads share
 //! one authorization decision and deadline, never a credential cache.
 use super::{
-    MEMORY_COMPACT_VIEW_MAX_CHARS, MEMORY_OVERVIEW_VIEW_MAX_CHARS, MemoriaToolGateway,
-    MemoryCircuitBreaker, MemoryIndexRuntime, PROFILE_INDEX_LIMIT,
-    contains_sensitive_memory_content, list_page,
+    MEMORY_OVERVIEW_VIEW_MAX_CHARS, MemoriaToolGateway, MemoryCircuitBreaker, MemoryIndexRuntime,
+    PROFILE_INDEX_LIMIT, contains_sensitive_memory_content, list_page, memoria_client,
 };
 use astra_memoria::{ContextIndex, ContextNote, MemoriaToolTransport, memoria_runtime_state};
 use serde_json::{Value, json};
@@ -119,7 +118,7 @@ impl MemoriaToolGateway {
         let partial = if reused {
             None
         } else {
-            let reader = runtime.clients.reader(transport, deadline).await?;
+            let reader = IndexReader::new(transport, deadline).await?;
             // Coalesce by page. An unavailable project service must not
             // force a healthy profile page to be read again, or vice versa.
             let profiles = reader.fill(&index.profiles, reader.profiles(runtime));
@@ -155,7 +154,6 @@ impl MemoriaToolGateway {
             .collect::<Vec<_>>();
         // Keep the detailed project notes ahead of the preference directory.
         notes.sort_by_key(|note| note.is_topic);
-        fit_opening_notes(&mut notes);
         Ok(OpeningIndex {
             notes,
             index,
@@ -175,9 +173,7 @@ impl MemoriaToolGateway {
             return Err(IndexError::Unavailable);
         }
         let deadline = Instant::now() + budget;
-        let reader = IndexClients::default()
-            .reader(self.index_transport(deadline).await?, deadline)
-            .await?;
+        let reader = IndexReader::new(self.index_transport(deadline).await?, deadline).await?;
         let (rows, next) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
@@ -209,51 +205,27 @@ impl MemoriaToolGateway {
     }
 }
 
-/// Pool connections only within the same proxy policy. The HTTP client
-/// separates origins, and receives no default credentials or cookies.
-#[derive(Default)]
-pub(super) struct IndexClients {
-    loopback: tokio::sync::OnceCell<reqwest::Client>,
-    remote: tokio::sync::OnceCell<reqwest::Client>,
-}
-
-impl IndexClients {
-    async fn reader(
-        &self,
-        transport: MemoriaToolTransport,
-        deadline: Instant,
-    ) -> Result<IndexReader, IndexError> {
-        let endpoint = format!("{}/v1/memories", transport.base_url.trim_end_matches('/'));
-        let pool = if astra_core::net::url_is_loopback(&endpoint) {
-            &self.loopback
-        } else {
-            &self.remote
-        };
-        let client = pool
-            .get_or_try_init(|| async {
-                astra_core::net::client_builder_for_target(&endpoint)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|_| IndexError::Unavailable)
-            })
-            .await?;
-        Ok(IndexReader {
-            client: client.clone(),
-            endpoint,
-            transport,
-            deadline,
-        })
-    }
-}
-
 struct IndexReader {
-    client: reqwest::Client,
+    client: &'static reqwest::Client,
     endpoint: String,
     transport: MemoriaToolTransport,
     deadline: Instant,
 }
 
 impl IndexReader {
+    async fn new(transport: MemoriaToolTransport, deadline: Instant) -> Result<Self, IndexError> {
+        let endpoint = format!("{}/v1/memories", transport.base_url.trim_end_matches('/'));
+        let client = memoria_client(&endpoint)
+            .await
+            .map_err(|_| IndexError::Unavailable)?;
+        Ok(Self {
+            client,
+            endpoint,
+            transport,
+            deadline,
+        })
+    }
+
     // A concurrent initializer may have started with a later deadline.
     // Waiting on its result must stay inside this caller's own budget.
     async fn fill(
@@ -315,7 +287,7 @@ impl IndexReader {
         }
         let result = timeout_at(
             self.deadline,
-            read_page(&self.client, &self.endpoint, &self.transport, query),
+            read_page(self.client, &self.endpoint, &self.transport, query),
         )
         .await
         .unwrap_or(Err(IndexError::Timeout));
@@ -388,42 +360,6 @@ async fn read_page(
         }
     }
     Ok(page)
-}
-
-/// Pay for directory entries from the original source window. Leave the
-/// ordinary excerpt width unchanged when there is room, then finish short notes.
-fn fit_opening_notes(notes: &mut [ContextNote]) {
-    let mut spare = (PROFILE_INDEX_LIMIT + PROJECT_INDEX_LIMIT) * MEMORY_COMPACT_VIEW_MAX_CHARS;
-    let mut primary = 0;
-    for note in notes.iter() {
-        if note.is_topic {
-            spare -= note.content.chars().count();
-        } else {
-            primary += 1;
-        }
-    }
-    let width = MEMORY_COMPACT_VIEW_MAX_CHARS.min(spare / primary.max(1));
-    let mut tails = Vec::new();
-    for note in notes.iter_mut().filter(|n| !n.is_topic) {
-        let mut chars = note.content.char_indices();
-        let Some((cut, _)) = chars.nth(width) else {
-            spare -= note.content.chars().count();
-            continue;
-        };
-        spare -= width;
-        tails.push((1 + chars.count(), cut, note));
-    }
-    // Stable ties favor earlier notes. Partial records cannot be completed.
-    tails.sort_by_key(|(extra, _, _)| *extra);
-    for (extra, cut, note) in tails {
-        if !note.truncated && extra <= spare {
-            spare -= extra;
-        } else {
-            note.content.truncate(cut);
-            note.content.push('…');
-            note.truncated = true;
-        }
-    }
 }
 
 // Validate the entire page first so conflicting copies cannot hide behind
@@ -548,18 +484,17 @@ mod tests {
             Vec::new()
         }));
         assert!(initializer.as_mut().now_or_never().is_none());
-        let reader = IndexClients::default()
-            .reader(
-                MemoriaToolTransport {
-                    base_url: "http://localhost".into(),
-                    credential: "test".into(),
-                    owner_user_id: "user".into(),
-                    owner_scoped_master: false,
-                },
-                Instant::now() + Duration::from_millis(10),
-            )
-            .await
-            .unwrap();
+        let reader = IndexReader::new(
+            MemoriaToolTransport {
+                base_url: "http://localhost".into(),
+                credential: "test".into(),
+                owner_user_id: "user".into(),
+                owner_scoped_master: false,
+            },
+            Instant::now() + Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             reader.fill(&cell, async { panic!("duplicate read") }).await,
             Err(IndexError::Timeout)
@@ -611,8 +546,7 @@ mod tests {
         rows[6]["extra_metadata"] = json!({"tags":["another"], "importance":0.7});
         rows[8]["extra_metadata"]["tags"] = json!(["distinct"]);
         rows[9]["extra_metadata"]["importance"] = json!(1.0);
-        let mut notes = opening_previews(rows.iter(), PROFILE_INDEX_LIMIT, true);
-        fit_opening_notes(&mut notes);
+        let notes = opening_previews(rows.iter(), PROFILE_INDEX_LIMIT, true);
         assert_eq!(notes.len(), 10);
         assert_eq!(notes.iter().filter(|n| n.profile_cursor).count(), 1);
         assert!(notes[0].profile_cursor);
@@ -623,53 +557,21 @@ mod tests {
         assert_eq!(notes[4].memory_id, rows[8]["memory_id"]);
         assert_eq!(notes[5].memory_id, rows[0]["memory_id"]);
         assert!(notes.iter().skip(5).all(|n| n.is_topic && n.truncated));
-        assert!(
-            notes
-                .iter()
-                .map(|n| n.content.chars().count())
-                .sum::<usize>()
-                <= 768
-        );
+        for note in &notes[..PROFILE_INDEX_LIMIT] {
+            assert!(!note.truncated);
+            assert_eq!(note.content.chars().count(), 178);
+        }
     }
 
     #[test]
-    fn opening_budget_finishes_notes_without_crowding_out_other_topics() {
-        let note = |size, partial| {
-            preview(&json!({
-                "memory_id": "m", "memory_type": "profile",
-                "content": "文".repeat(size), "truncated": partial
+    fn source_preview_bounds_large_records_without_a_second_page_budget() {
+        for size in [280, 281, 4096] {
+            let note = preview(&json!({
+                "memory_id":"m", "memory_type":"profile", "content":"文".repeat(size)
             }))
-            .unwrap()
-        };
-        // Even with space left, keep incomplete records as lookup hints.
-        let mut sparse = [note(280, false), note(281, false), note(120, true)];
-        fit_opening_notes(&mut sparse);
-        assert_eq!(sparse[0].content, "文".repeat(280));
-        assert!(!sparse[0].truncated);
-        for clipped in &sparse[1..] {
-            assert_eq!(clipped.content, format!("{}…", "文".repeat(96)));
-            assert!(clipped.truncated);
+            .unwrap();
+            assert_eq!(note.truncated, size > 280);
+            assert_eq!(note.content.trim_end_matches('…'), "文".repeat(280));
         }
-
-        // 84 spare characters can finish the first record alone, or both
-        // smaller ones. Equal costs favor page order; do not move the cursor.
-        let mut notes = [
-            note(180, false),
-            note(138, false),
-            note(138, false),
-            note(138, false),
-            note(96, false),
-            note(96, false),
-            note(12, false),
-            note(96, false),
-        ];
-        notes[3].profile_cursor = true;
-        fit_opening_notes(&mut notes);
-        assert_eq!(notes[0].content, format!("{}…", "文".repeat(96)));
-        assert_eq!(notes[1].content, "文".repeat(138));
-        assert_eq!(notes[2].content, "文".repeat(138));
-        assert!(notes[0].truncated && notes[3].truncated);
-        assert!(notes[3].profile_cursor);
-        assert!(notes[4..].iter().all(|n| !n.truncated));
     }
 }

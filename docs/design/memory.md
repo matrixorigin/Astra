@@ -253,10 +253,11 @@ A late result can join a compaction pass or the next tool round. The process
 admits at most 16 concurrent optional checks without queuing excess requests.
 Explicit operations have their own path.
 
-Cold index reads share HTTP connections within the server. Loopback and
-remote targets use separate clients to preserve proxy policy. Each request
-uses the current owner's credentials, rejects redirects and validates the
-owner and queried scope of every returned row.
+The tool gateway, safety snapshots, session lists and cold index reads share
+HTTP connections within the process. Loopback and remote targets use separate
+clients to preserve proxy policy. Clients reject redirects and store no owner
+or credentials. Each request supplies its own authorization and deadline.
+Index reads validate the owner and queried scope of every returned row.
 
 Each eligible new human input needs a current read grant before any reuse.
 On a database-backed server, the grant check can still issue an authorization
@@ -278,6 +279,12 @@ then only on diagnostic demand. Neither operation reads a user's index.
 
 Local write dispatch invalidates all indexes for the owner before sending the
 mutation, including updates, deletion and writes with uncertain outcomes.
+The bounded index and recall registries track sessions by owner, including
+pending reads. Under one lock, dispatch checks any supplied selection, retires
+that owner's indexes and pending selections, and clears completed selections
+that overlap the targets (all when the targets are unknown). It does not scan
+other accounts. Reads racing a write cannot publish a new selection or index;
+the fence stays up until the last overlapping write finishes or is cancelled.
 Disconnect and credential replacement also retire the owner's local indexes
 and recall selections. The session reserves its slot before authorization.
 A late grant or page cannot restore a retired slot. Other instances check
@@ -323,10 +330,10 @@ After 30 seconds one new check can probe the failed step.
 When every requested page is cooling down, the server skips grant lookup.
 Account-specific denials and rate limits do not trip the shared circuits.
 
-Topic hints take at most 32 source characters each from the same 768-character
-window. Detailed entries share the remainder, up to 96 characters each
-before using spare room to finish short records up to 280 characters.
-The binder reserves space for identities before sharing the remaining budget
+The index retains at most 32 source characters per topic and 280 per detailed
+entry. These limits bound cache size, not the page's display budget. Only the
+binder budgets the page, after any working-note omission notice. It reserves
+space for identities before sharing the remaining budget
 across bodies, so long multilingual notes can coexist. The rendered index is capped
 at 768 estimated tokens including heading, IDs, labels, separators, ellipses
 and cursor guidance. The outer section budget can reduce it further.
@@ -440,11 +447,14 @@ Only returned IDs enter the selection. Strict session recall keeps its original
 request limit and order so unranked additions never displace ranked hits.
 The default overview includes up to 280 characters of each note. Compact uses 96. Longer
 notes carry `truncated: true`. Use `expand` with the returned ID for the
-current record or request `view: full` explicitly. Previews are excerpts,
-not generated summaries. They are derived on read, so a correction cannot
-leave a separate summary behind. No per-user directory or memory content is
-inserted into the stable prompt prefix. Tool results enter the conversation
-only when requested.
+current record or request `view: full` explicitly. Recall never adds an age
+label to `content`. The optional `freshness` field and compaction labels use
+elapsed 24-hour days from the RFC 3339 `observed_at` (otherwise `updated_at`),
+including its UTC offset. Invalid or future timestamps and ages under two days
+have no label. Previews are excerpts, not generated summaries. They are derived
+on read, so a correction cannot leave a separate summary behind. No per-user
+directory or memory content is inserted into the stable prompt prefix. Tool
+results enter the conversation only when requested.
 
 Remember stores tags and importance in Memoria's `extra_metadata`. These
 annotations do not set confidence or affect ranking. Update corrects content

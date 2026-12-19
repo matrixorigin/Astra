@@ -1962,13 +1962,10 @@ mod tests {
             ),
         ] {
             let session = format!("server-purge-projection-{status}");
-            MemoriaToolGateway::record_recall_for_producer(
-                &session,
-                None,
-                "test",
-                1,
-                ids.map(str::to_owned).to_vec(),
-            );
+            astra_memoria::memoria_runtime_state()
+                .begin_recall(&session, None, "test", 1)
+                .unwrap()
+                .complete(ids.map(str::to_owned).to_vec());
             let result = gateway
                 .call(
                     "forget",

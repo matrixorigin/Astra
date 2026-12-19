@@ -18474,10 +18474,10 @@ impl ServerAgenticLoopHost {
 
     /// Assemble the final provider wire and perform bounded pure history
     /// recomposition if the complete payload (including late runtime context
-    /// and tool schemas) exceeds the hard input budget. Runtime
-    /// authority is leased once and committed only for the selected final
-    /// projection, so a retry cannot duplicate or consume volatile context.
-    fn assemble_llm_messages_with_final_budget(
+    /// and tool schemas) exceeds the hard input budget. Runtime authority is
+    /// staged only for the selected final projection, so a retry cannot
+    /// duplicate or consume volatile context.
+    async fn assemble_llm_messages_with_final_budget(
         &mut self,
         system_messages: Vec<Value>,
         mut volatile_preamble: Vec<Value>,
@@ -18496,7 +18496,7 @@ impl ServerAgenticLoopHost {
         ),
         astra_core::ClassifiedError,
     > {
-        let drained = crate::turn::llm::context::lease_wire_runtime_context(state)?;
+        let mut drained = crate::turn::llm::context::lease_wire_runtime_context(state)?;
         let thinking = state.thinking.clone();
         let protocol = llm_cfg
             .inference_protocol
@@ -18596,15 +18596,24 @@ impl ServerAgenticLoopHost {
             } else {
                 None
             };
-            if boundary.is_some()
-                || (!projected_results
-                    && self.project_large_tool_results(
-                        &mut history,
+            let projection = if boundary.is_none() && !projected_results {
+                // This is the only suspension point while assembling the wire.
+                // Leave no lease behind if the request is cancelled or dropped.
+                state.restore_volatile_attempt_lease();
+                let projected = self
+                    .project_large_tool_results(
+                        std::mem::take(&mut history),
                         state,
                         artifact_recovery_route,
                         candidate_status.model_limit,
-                    ))
-            {
+                    )
+                    .await?;
+                drained = crate::turn::llm::context::lease_wire_runtime_context(state)?;
+                projected
+            } else {
+                None
+            };
+            if boundary.is_some() || projection.is_some() {
                 let fallback_output = requested_output_tokens.min(available_output_tokens);
                 if fallback_output > 0
                     && fallback
@@ -18617,12 +18626,14 @@ impl ServerAgenticLoopHost {
                         final_wire_compaction_boundary.clone(),
                     ));
                 }
-                let Some(boundary) = boundary else {
+                if let Some(projected) = projection {
+                    history = projected;
                     // Request-only result substitution is not a history rewrite.
                     // Reassemble the recovery guidance without a continuation note.
                     projected_results = true;
                     continue;
-                };
+                }
+                let boundary = boundary.expect("history pass produced a boundary");
                 // The emergency recomposition is a real compaction boundary,
                 // not just a byte trim. Rebuild the history-dependent runtime
                 // contract and continuation note before measuring the second
@@ -21300,7 +21311,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 &cache_cfg,
                 &final_tools,
                 max_output_tokens,
-            ) {
+            ).await {
             Ok(assembled) => assembled,
             Err(error) => {
                 if let Some(node_id) = context_assembly_node_id.as_deref() {
@@ -24893,7 +24904,8 @@ mod tests {
                 match index {
                     0..=2 => "complete",
                     3 => "not_attempted",
-                    4 | 5 => "unavailable",
+                    4 => "unavailable",
+                    5 => "pending",
                     _ => "partial",
                 }
             );
@@ -24991,7 +25003,7 @@ mod tests {
         assert_eq!(attempts[1].body["tools"], attempts[0].body["tools"]);
         let last = result.accum.system_prompt_breakdown.as_ref().unwrap();
         assert_eq!(last["repository_memories"], json!([]));
-        assert_eq!(last["memory_index"]["outcome"], "unavailable");
+        assert_eq!(last["memory_index"]["outcome"], "invalidated");
         assert_eq!(port.grants.load(Ordering::Relaxed), 7);
         drop(requests);
         assert_eq!(
@@ -26586,8 +26598,8 @@ mod tests {
         assert_eq!(state.messages, canonical);
     }
 
-    #[test]
-    fn final_wire_keeps_sealed_history_and_reuses_the_selected_responses_view() {
+    #[tokio::test]
+    async fn final_wire_keeps_sealed_history_and_reuses_the_selected_responses_view() {
         use astra_core::model_wire::responses::{CONTINUATION_KEY, ReasoningHistory};
 
         for policy in [None, Some(ReasoningHistory::CurrentTurn)] {
@@ -26628,6 +26640,7 @@ mod tests {
                     &[],
                     256,
                 )
+                .await
                 .unwrap();
             let saved = canonical
                 .iter()
@@ -26674,6 +26687,7 @@ mod tests {
                         &[],
                         256,
                     )
+                    .await
                     .unwrap_err();
                 assert_eq!(error.kind, astra_core::ErrorKind::InvalidRequest);
                 assert_eq!(state.messages, before);
@@ -26681,8 +26695,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn final_wire_budget_includes_deadline_authority_once_for_append_only_provider() {
+    #[tokio::test]
+    async fn final_wire_budget_includes_deadline_authority_once_for_append_only_provider() {
         let capability = append_only_test_cache_capability();
         let mut host = test_host_builder("u-budget-wire", "s-budget-wire")
             .with_execution_time_budget(Some(ExecutionTimeBudget {
@@ -26714,6 +26728,7 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .expect("final wire fits the bounded test window");
 
         assert!(output_tokens > 0);
@@ -26742,8 +26757,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn final_wire_budget_reinjects_invoked_skill_after_non_destructive_budget_rejection() {
+    #[tokio::test]
+    async fn final_wire_budget_reinjects_invoked_skill_after_non_destructive_budget_rejection() {
         let mut host = test_host_builder("u-skill-boundary", "s-skill-boundary").build();
         let mut state = create_test_state();
         state.skills.execution.invoked.insert(
@@ -26781,6 +26796,7 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .unwrap_err();
         assert_eq!(error.kind, astra_core::ErrorKind::ContextWindow);
         assert_eq!(state.messages, original_history);
@@ -26796,6 +26812,7 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .expect("an explicitly selected larger context preserves the same history");
 
         assert!(
@@ -26817,8 +26834,8 @@ mod tests {
         assert!(message_text(skill_attachments[0]).contains("review instructions"));
     }
 
-    #[test]
-    fn final_wire_large_active_result_requires_exact_recovery_under_window_pressure() {
+    #[tokio::test]
+    async fn final_wire_large_active_result_requires_exact_recovery_under_window_pressure() {
         use astra_turn_core::tool::result::advisory;
         use astra_turn_core::tool_result_storage as storage;
 
@@ -26882,16 +26899,45 @@ mod tests {
             let mut cfg = summary_test_config(String::new());
             cfg.context_window = Some(window);
             cfg.max_completion_tokens = Some(256);
-            let assembled = host.assemble_llm_messages_with_final_budget(
-                vec![json!({"role":"system", "content":"stable"})],
-                Vec::new(),
-                state.messages.clone(),
-                &mut state,
-                &cfg,
-                &PromptCacheConfig::default(),
-                &tools,
-                256,
-            );
+            if window == 4_096 && reader && !conflict {
+                let cancel = Arc::new(CancellationToken::new());
+                cancel.cancel();
+                state.cancellation.inference_token = Some(cancel);
+                state.push_volatile(
+                    crate::turn::agentic_loop::host::VolatileKind::PolicyAdvisory,
+                    "retry me",
+                );
+                let error = host
+                    .assemble_llm_messages_with_final_budget(
+                        vec![json!({"role":"system", "content":"stable"})],
+                        Vec::new(),
+                        state.messages.clone(),
+                        &mut state,
+                        &cfg,
+                        &PromptCacheConfig::default(),
+                        &tools,
+                        256,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind, astra_core::ErrorKind::Cancelled);
+                assert_eq!(state.messages[2], result);
+                assert!(!storage::tool_results_dir(&dir).exists());
+                assert!(!state.volatile_pending[0].attempt_leased);
+                state.cancellation.inference_token = None;
+            }
+            let assembled = host
+                .assemble_llm_messages_with_final_budget(
+                    vec![json!({"role":"system", "content":"stable"})],
+                    Vec::new(),
+                    state.messages.clone(),
+                    &mut state,
+                    &cfg,
+                    &PromptCacheConfig::default(),
+                    &tools,
+                    256,
+                )
+                .await;
             assert_eq!(state.messages[2], result);
             if !reader || conflict {
                 assert_eq!(
@@ -26960,8 +27006,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn final_wire_retains_long_active_turn_without_losing_required_context() {
+    #[tokio::test]
+    async fn final_wire_retains_long_active_turn_without_losing_required_context() {
         use crate::turn::wire_assembly::{
             RuntimeAuthorityKind, required_append_only_runtime_authority_message,
         };
@@ -27011,6 +27057,7 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .unwrap_err();
         assert_eq!(error.kind, astra_core::ErrorKind::ContextWindow);
         assert_eq!(state.messages, original_history);
@@ -27026,6 +27073,7 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .expect("an explicitly selected larger context preserves the same history");
 
         assert!(boundary.is_none());
@@ -27048,14 +27096,14 @@ mod tests {
         astra_turn_types::validate_canonical_tool_pairing(&wire).unwrap();
     }
 
-    #[test]
-    fn final_wire_drops_optional_memory_before_history_or_output_capacity() {
+    #[tokio::test]
+    async fn final_wire_drops_optional_memory_before_history_or_output_capacity() {
         use crate::turn::wire_assembly::{memory_context_message, memory_context_text};
         let mut append_only = append_only_test_cache_capability();
         append_only.volatile_delivery =
             astra_turn_core::cache_placement::VolatileDeliveryPolicy::All;
         for capability in [None, Some(append_only)] {
-            let assemble = |window, note| {
+            let assemble = async |window, note: &str| {
                 let mut host = test_host_builder("owner", "budget").build();
                 let mut state = create_test_state();
                 state.messages = vec![
@@ -27080,14 +27128,15 @@ mod tests {
                         &[],
                         256,
                     )
+                    .await
                     .unwrap();
                 assert_eq!(output, 256);
                 assert!(boundary.is_none());
                 wire
             };
-            let baseline = assemble(32_000, "");
+            let baseline = assemble(32_000, "").await;
             let note = "optional ".repeat(250);
-            let mut retry = assemble(32_000, &note);
+            let mut retry = assemble(32_000, &note).await;
             assert!(retry.iter().any(|m| memory_context_text(m).is_some()));
             let sent = crate::turn::llm::client::consolidate_system_messages_for_provider(
                 &baseline, "openai", capability,
@@ -27102,7 +27151,7 @@ mod tests {
                 None,
             );
             let tight = budget.estimated_input_tokens + budget.reserved_protocol_tokens + 256 + 16;
-            assert_eq!(assemble(tight as u32, &note), baseline);
+            assert_eq!(assemble(tight as u32, &note).await, baseline);
 
             // A physical retry reuses the assembled messages. It must give
             // up the same optional projection before shrinking evidence.
@@ -27125,8 +27174,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn final_wire_replaces_large_superseded_snapshot_under_pressure() {
+    #[tokio::test]
+    async fn final_wire_replaces_large_superseded_snapshot_under_pressure() {
         use crate::turn::wire_assembly::{
             RuntimeAuthorityKind, required_append_only_runtime_authority_message,
             runtime_system_context_message,
@@ -27167,6 +27216,7 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .expect("a superseded snapshot should not exhaust the request budget");
 
         assert!(boundary.is_some());
@@ -27190,8 +27240,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn final_wire_budget_failure_does_not_commit_staged_snapshot() {
+    #[tokio::test]
+    async fn final_wire_budget_failure_does_not_commit_staged_snapshot() {
         use crate::turn::wire_assembly::runtime_system_context_message;
         use astra_turn_core::cache_placement::{CacheProtocol, VolatileDeliveryPolicy};
 
@@ -27219,14 +27269,15 @@ mod tests {
                 &[],
                 256,
             )
+            .await
             .unwrap_err();
 
         assert_eq!(error.kind, astra_core::ErrorKind::ContextWindow);
         assert_eq!(state.messages, original);
     }
 
-    #[test]
-    fn final_wire_recovers_output_reserve_before_tightening_it() {
+    #[tokio::test]
+    async fn final_wire_recovers_output_reserve_before_tightening_it() {
         use crate::turn::wire_assembly::{
             RuntimeAuthorityKind, required_append_only_runtime_authority_message,
             runtime_system_context_message,
@@ -27265,6 +27316,7 @@ mod tests {
                 &[],
                 2_000,
             )
+            .await
             .unwrap();
         assert!(boundary.is_some());
         assert!(!wire.contains(&old));
@@ -27284,6 +27336,7 @@ mod tests {
                 &[],
                 2_000,
             )
+            .await
             .unwrap();
         assert!(boundary.is_none());
         assert!(output > 0 && output < 2_000);

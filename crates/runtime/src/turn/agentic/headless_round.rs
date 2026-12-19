@@ -1146,13 +1146,10 @@ mod tests {
         use crate::server::tool_local_execution::memory_producer_id;
         let session = uuid::Uuid::new_v4().to_string();
         let state = astra_memoria::memoria_runtime_state();
-        state.record_recall_for_producer(
-            &session,
-            None,
-            &memory_producer_id("run", "current"),
-            1,
-            vec!["m".into()],
-        );
+        state
+            .begin_recall(&session, None, &memory_producer_id("run", "current"), 1)
+            .unwrap()
+            .complete(vec!["m".into()]);
         let record = ToolCallRecord {
             name: "memory".into(),
             ok: true,

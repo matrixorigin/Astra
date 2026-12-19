@@ -10,7 +10,11 @@ use astra_services::session_journal::{
 use astra_text_utils::credential_redaction::{
     SafeOutputProjection, redact_credentials_for_display,
 };
-use astra_turn_core::orchestration::agent_result_wire::agent_tool_error_body;
+use astra_tools::agent_tool_contract::AgentToolResultFamily;
+use astra_turn_core::orchestration::agent_result_wire::{
+    agent_tool_error_body, agent_tool_normal_result_available,
+};
+use astra_turn_core::orchestration::types::agent_completion_is_interrupted;
 use astra_turn_core::orchestration_fanout_group::AgentFanoutSlotIdentity;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -43,8 +47,26 @@ impl ReadError {
 
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+#[path = "journal_fanout_limits.rs"]
+mod limits;
+
 const MAX_SLOTS: usize = astra_tools::agent_tool_contract::AGENT_FANOUT_MAX_TARGET_COUNT as usize;
 const MAX_CACHED_GROUP_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CACHED_ENTRIES: usize = 8192;
+// Allow transient headroom for one-pass reads, not an unbounded cold index.
+const MAX_SCAN_ENTRIES: usize = 2 * MAX_CACHED_ENTRIES;
+const MAX_INDEX_KEY_BYTES: usize = 512;
+const MAX_FOCUSED_KEY_BYTES: usize = 16 * 1024;
+
+fn fanout_event(ty: JournalEventType) -> bool {
+    matches!(
+        ty,
+        JournalEventType::AgentSpawned
+            | JournalEventType::AgentTerminated
+            | JournalEventType::TranscriptItem
+    )
+}
 
 type Child = (String, String);
 type Latest = HashMap<Child, (String, RecordPosition)>;
@@ -57,6 +79,8 @@ struct Index {
     transcripts: Latest,
     // A focused index is complete only for its retained group.
     focused: bool,
+    // After overflow only the requested alias is still authoritative.
+    overflow: bool,
     oversized_key: bool,
     spawns: usize,
     last: Option<Group>,
@@ -99,20 +123,71 @@ impl Index {
         *self = small;
     }
 
-    fn insert(&mut self, position: RecordPosition, event: JournalEvent) {
-        let latest = |map: &mut Latest, key: Child| {
-            self.oversized_key |= key.0.len() + key.1.len() + event.ts.len() > 512;
+    fn entries(&self) -> usize {
+        self.spawns + self.aliases.len() + self.terminal.len() + self.transcripts.len()
+    }
+
+    fn admit(&mut self, task: &str, bytes: usize, entries: usize) -> bool {
+        if self.overflow {
+            return false;
+        }
+        self.oversized_key |= bytes > MAX_INDEX_KEY_BYTES;
+        if self.focused {
+            self.overflow = bytes > MAX_FOCUSED_KEY_BYTES;
+        } else if self.oversized_key || self.entries() + entries > MAX_SCAN_ENTRIES {
+            // Drop the partial maps (including capacity) immediately. Keep
+            // only the alias we still have to resolve across the whole scan.
+            let owner = self.aliases.remove_entry(task);
+            *self = Self {
+                overflow: true,
+                ..Self::default()
+            };
+            self.aliases.extend(owner);
+        }
+        !self.overflow
+    }
+
+    fn record_alias(&mut self, alias: &str, id: &str) {
+        let known = self
+            .aliases
+            .entry(alias.to_owned())
+            .or_insert_with(|| Some(id.into()));
+        if known.as_deref() != Some(id) {
+            *known = None;
+        }
+    }
+
+    fn insert(&mut self, position: RecordPosition, event: JournalEvent, task: &str) {
+        let transcript = event.event_type == JournalEventType::TranscriptItem;
+        let latest = |index: &mut Self, key: Child| {
+            if index.focused
+                && !index
+                    .groups
+                    .values()
+                    .flatten()
+                    .any(|(child, _)| child == &key)
+            {
+                return;
+            }
+            if !index.admit(task, key.0.len() + key.1.len() + event.ts.len(), 1) {
+                return;
+            }
+            let map = if transcript {
+                &mut index.transcripts
+            } else {
+                &mut index.terminal
+            };
             // Match the stable chronological ordering of read_journal, even
             // when transcript and completion batches arrive out of order.
             if map.get(&key).is_none_or(|(ts, _)| ts <= &event.ts) {
                 map.insert(key, (event.ts, position));
             }
         };
-        if event.event_type == JournalEventType::TranscriptItem {
+        if transcript {
             if let Some(item) = event.transcript_item
                 && item.message["role"] == "assistant"
             {
-                latest(&mut self.transcripts, (item.run_id, item.agent_id));
+                latest(self, (item.run_id, item.agent_id));
             }
             return;
         }
@@ -120,9 +195,8 @@ impl Index {
         let (Some(run), Some(agent)) = (meta["run_id"].as_str(), meta["agent_id"].as_str()) else {
             return;
         };
-        let child = (run.to_owned(), agent.to_owned());
         if event.event_type == JournalEventType::AgentTerminated {
-            latest(&mut self.terminal, child);
+            latest(self, (run.to_owned(), agent.to_owned()));
         } else if let Some(id) = meta["fanout_slot"]["group_id"].as_str() {
             // Unrelated membership cannot affect a focused group except through
             // a collision with one of its retained identities. Never index a
@@ -135,23 +209,98 @@ impl Index {
                 }
                 return;
             }
-            self.oversized_key |= run.len() + agent.len() + id.len() > 512;
-            for alias in [run, agent, id] {
-                let known = self
-                    .aliases
-                    .entry(alias.to_owned())
-                    .or_insert_with(|| Some(id.into()));
-                if known.as_deref() != Some(id) {
-                    *known = None;
+            // The requested alias may first appear after overflow. No other
+            // part of a truncated index is ever used for lookup.
+            if !self.admit(task, run.len() + agent.len() + id.len(), 4) {
+                if !self.focused && [run, agent, id].contains(&task) {
+                    self.record_alias(task, id);
                 }
+                return;
+            }
+            // Once a focused group is overfull it is invalid. Do not let
+            // more spawns grow its aliases after the slot vector is capped.
+            if self.focused && self.spawns > MAX_SLOTS {
+                return;
+            }
+            for alias in [run, agent, id] {
+                self.record_alias(alias, id);
             }
             // One extra entry permanently marks an overfull group as invalid.
             let slots = self.groups.entry(id.into()).or_default();
             if slots.len() <= MAX_SLOTS {
-                slots.push((child, position));
+                slots.push(((run.to_owned(), agent.to_owned()), position));
                 self.spawns += 1;
             }
         }
+    }
+
+    // Recover against the exact prefix just scanned, not a reopened path or
+    // an unbounded retry loop. First establish complete membership (an alias
+    // need not name the first slot), then join even pre-spawn receipts and
+    // collisions. New members on a warm focused index need only the join.
+    fn recover_focus(
+        &mut self,
+        cursor: &mut ProjectionCursor,
+        session: &str,
+        task: &str,
+        alias: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), ReadError> {
+        if !self.focused {
+            let owner = self.aliases.remove(task);
+            *self = Self {
+                focused: true,
+                ..Self::default()
+            };
+            let id = if alias {
+                match owner {
+                    Some(Some(id)) => id,
+                    Some(None) => return Err(ReadError::Identity),
+                    None => return Ok(()),
+                }
+            } else {
+                task.to_owned()
+            };
+            self.groups.insert(id, Vec::new());
+            cursor.replay(
+                cancel,
+                |ty| ty == JournalEventType::AgentSpawned,
+                |pos, event| {
+                    if event.session_id.as_deref() == Some(session) {
+                        self.insert(pos, event, task);
+                    }
+                },
+            )?;
+        }
+        if self.overflow {
+            return Err(ReadError::Read(io::ErrorKind::InvalidData));
+        }
+        if self.spawns > MAX_SLOTS {
+            return Err(ReadError::Identity);
+        }
+        if self.spawns == 0 {
+            self.groups.clear();
+            return Ok(());
+        }
+        cursor.replay(cancel, fanout_event, |pos, event| {
+            if event.session_id.as_deref() != Some(session) {
+                return;
+            }
+            if event.event_type == JournalEventType::AgentSpawned
+                && event
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m["fanout_slot"]["group_id"].as_str())
+                    .is_some_and(|id| self.groups.contains_key(id))
+            {
+                return;
+            }
+            self.insert(pos, event, task);
+        })?;
+        if self.overflow {
+            return Err(ReadError::Read(io::ErrorKind::InvalidData));
+        }
+        Ok(())
     }
 
     fn lookup(
@@ -257,7 +406,8 @@ impl Index {
                 recovered.push(json!({
                     "slot_index": slot.slot_index, "id": slot.slot_id,
                     "agent_id": agent_id, "run_id": run_id,
-                    "status": status, "result": null,
+                    "result": {"result_family": AgentToolResultFamily::ChildResult,
+                        "status": status, "agent_id": agent_id, "run_id": run_id},
                 }));
                 continue;
             }
@@ -279,16 +429,26 @@ impl Index {
             } else {
                 None
             };
-            recovered.push(json!({
-                "slot_index": slot.slot_index,
-                "id": slot.slot_id,
-                "agent_id": agent_id,
-                "run_id": run_id,
-                "status": status,
-                "terminal_reason": terminal["finish_reason"].as_str(),
-                "metrics_completeness": terminal["metrics_completeness"].as_str().unwrap_or("recorded"),
-                "result": result,
-            }));
+            let reason = terminal["finish_reason"].as_str();
+            let status = if status == "completed" && agent_completion_is_interrupted(reason) {
+                "interrupted"
+            } else {
+                status
+            };
+            let mut row = json!({
+                "slot_index": slot.slot_index, "id": slot.slot_id,
+                "agent_id": agent_id, "run_id": run_id,
+                "result": {
+                    "result_family": AgentToolResultFamily::ChildResult,
+                    "agent_id": agent_id, "run_id": run_id,
+                    "status": status, "finish_reason": reason,
+                    "metrics_completeness": terminal["metrics_completeness"].as_str().unwrap_or("recorded"),
+                },
+            });
+            if let Some(body) = result {
+                row["result"]["result"] = json!(body);
+            }
+            recovered.push(row);
         }
         let (_, target_count) = owner.ok_or(ReadError::Identity)?;
         recovered.sort_by_key(|slot| slot["slot_index"].as_u64());
@@ -300,7 +460,6 @@ impl Index {
             "group_id": group_id,
             "title": group_id,
             "target_count": target_count,
-            "recovered_slots": recovered,
             "recovery": {
                 "source": "session_journal",
                 "runtime_binding_required": false,
@@ -310,25 +469,20 @@ impl Index {
             "observed_terminal_slots": observed,
             "hint": "Read-only session history, not a live control handle. Unavailable slots have no confirmed terminal result.",
         });
+        output["results"] = Value::Array(recovered);
         // Govern the complete historical group before any result or task-output
         // window. Both routes share the same safety owner as live fanout.
         let _ = astra_turn_core::safety_middleware::sanitize_tool_json_for_llm(&mut output);
         // Count governed bodies before paging. A terminal event can outlive
         // its text (for example when journal privacy is enabled).
-        let delivered = output["recovered_slots"]
+        let delivered = output["results"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|slot| {
-                slot["status"] == "completed"
-                    && !astra_turn_core::orchestration::types::agent_completion_is_interrupted(
-                        slot["terminal_reason"].as_str(),
-                    )
-                    && slot["result"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
-            })
+            .filter(|row| agent_tool_normal_result_available(&row["result"]))
             .count();
+        output["provenance"] = json!({"source": "session_journal", "target_count": target_count,
+            "normal_results_available": delivered, "slots_without_normal_result": target_count - delivered});
         let status = if observed < target_count {
             WorkUnitStatus::Unavailable
         } else if delivered == target_count {
@@ -442,53 +596,44 @@ impl ToolExecutor {
             if state.index.focused && !covered {
                 state = SessionIndex::default();
             }
-            loop {
-                let previous_spawns = state.index.spawns;
-                let scan = source.refresh(
-                    &mut state.cursor,
-                    &mut state.index,
-                    &cancel,
-                    |ty| {
-                        matches!(
-                            ty,
-                            JournalEventType::AgentSpawned
-                                | JournalEventType::AgentTerminated
-                                | JournalEventType::TranscriptItem
-                        )
-                    },
-                    |index, pos, event| {
-                        #[cfg(test)]
-                        if let Some(hook) = on_record.get() {
-                            hook();
-                        }
-                        if event.session_id.as_deref() == Some(&session) {
-                            index.insert(pos, event);
-                        }
-                    },
-                );
-                match scan {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound && !had_snapshot => {
-                        return Ok((Ok(None), None));
+            let previous_spawns = state.index.spawns;
+            let scan = source.refresh(
+                &mut state.cursor,
+                &mut state.index,
+                &cancel,
+                fanout_event,
+                |index, pos, event| {
+                    #[cfg(test)]
+                    if let Some(hook) = on_record.get() {
+                        hook();
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        return Ok((
-                            Err(ReadError::Read(io::ErrorKind::WouldBlock)),
-                            Some((source, state)),
-                        ));
+                    if event.session_id.as_deref() == Some(&session) {
+                        index.insert(pos, event, &task);
                     }
-                    other => other?,
+                },
+            );
+            match scan {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !had_snapshot => {
+                    return Ok((Ok(None), None));
                 }
-                if !state.index.focused || state.index.spawns == previous_spawns {
-                    break;
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok((
+                        Err(ReadError::Read(io::ErrorKind::WouldBlock)),
+                        Some((source, state)),
+                    ));
                 }
-                // New membership requires checking discarded aliases and earlier receipts.
-                state = SessionIndex::default();
+                other => other?,
             }
             if cancel.is_cancelled() {
                 return Err(ReadError::Read(io::ErrorKind::Interrupted));
             }
             let index = &mut state.index;
-            let group = index.lookup(&mut state.cursor, &task, alias);
+            let recovery = if index.overflow || (index.focused && index.spawns != previous_spawns) {
+                index.recover_focus(&mut state.cursor, &session, &task, alias, &cancel)
+            } else {
+                Ok(())
+            };
+            let group = recovery.and_then(|()| index.lookup(&mut state.cursor, &task, alias));
             if let Err(error) = source.validate(&state.cursor) {
                 // Keep only the fact that this session previously had a journal;
                 // never reuse the invalid snapshot after a failed validation.
@@ -503,9 +648,7 @@ impl ToolExecutor {
             if index.oversized_key {
                 return Ok((Ok(result), Some((source, SessionIndex::default()))));
             }
-            if index.spawns + index.aliases.len() + index.terminal.len() + index.transcripts.len()
-                > 8192
-            {
+            if index.entries() > MAX_CACHED_ENTRIES {
                 let Some(id) = index.last.as_ref().map(|g| g.id.clone()) else {
                     return Ok((Ok(result), Some((source, SessionIndex::default()))));
                 };
@@ -533,28 +676,9 @@ impl ToolExecutor {
         options: FanoutResultReadOptions,
     ) -> Option<String> {
         self.read_journal_group(id, false, move |group| {
-            let rows = group.output["recovered_slots"].as_array().unwrap();
-            let slots = match options.window_recovered_slots(&group.id, rows) {
-                Ok(slots) => slots,
-                Err(error) => return error,
-            };
-            let mut out = json!({});
-            for (key, value) in group.output.as_object().unwrap() {
-                if key != "recovered_slots" {
-                    out[key] = value.clone();
-                }
-            }
-            out["recovered_slots"] = Value::Array(slots);
-            let page = out.to_string();
-            if page.len() > 65_536 {
-                return agent_tool_error_body(
-                    None,
-                    "Fanout page metadata exceeds the delivery limit",
-                    Some(ErrorKind::ResourceLimit),
-                )
-                .to_string();
-            }
-            page
+            options
+                .render_page(&group.output)
+                .unwrap_or_else(|error| error)
         })
         .await
         .unwrap_or_else(|error| Some(error.render()))

@@ -4768,6 +4768,7 @@ async fn fanout_parent_receipts_are_isolated_by_user_and_session() {
         .cache_terminal_fanout_result(
             "parent",
             "review",
+            None,
             first.spawner.fanout_result_generation("parent"),
             "private result".into(),
         )
@@ -4780,7 +4781,7 @@ async fn fanout_parent_receipts_are_isolated_by_user_and_session() {
         assert!(
             other
                 .spawner
-                .cached_terminal_fanout_result("parent", "review")
+                .cached_terminal_fanout_result("parent", "review", None)
                 .await
                 .is_none()
         );
@@ -4800,7 +4801,7 @@ async fn fanout_parent_receipts_are_isolated_by_user_and_session() {
     }
     assert_eq!(
         same.spawner
-            .cached_terminal_fanout_result("parent", "review")
+            .cached_terminal_fanout_result("parent", "review", None)
             .await
             .as_deref(),
         Some("private result")

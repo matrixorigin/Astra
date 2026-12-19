@@ -14,6 +14,7 @@ use astra_turn_core::tool::deferred_activation::{
     DEFERRED_TOOL_INVOCATION_CARRIER, parse_deferred_tool_invocation,
 };
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 const EXCLUDED_ACTIONS: &[&str] = &["forget", "feedback", "reflect"];
 
@@ -365,21 +366,25 @@ impl Input {
         admission: &mut ToolCallAdmission,
     ) {
         // Parallel calls cannot depend on results from their own batch.
-        let reading = admission.admitted.iter().any(|invocation| {
-            let args = tool_call_arguments_value(invocation.logical_target_call());
+        let arguments: Vec<_> = admission
+            .admitted
+            .iter()
+            .map(|invocation| tool_call_arguments_value(invocation.logical_target_call()))
+            .collect();
+        let reading = arguments.iter().any(|args| {
             matches!(
                 args["action"].as_str(),
                 Some("recall" | "profile" | "expand")
             )
         });
-        let uncertain = incomplete(records);
+        // Read-only and mixed batches need no receipt replay at all.
+        let view = std::cell::LazyCell::new(|| self.batch_view(records));
         // Only prior batches have receipts. Keep reads parallel, but wait
         // for each write's outcome before admitting another change.
         let mut write_admitted = false;
         let mut accepted = Vec::with_capacity(admission.admitted.len());
-        for invocation in admission.admitted.drain(..) {
+        for (invocation, args) in admission.admitted.drain(..).zip(arguments) {
             let call = invocation.logical_target_call();
-            let args = tool_call_arguments_value(call);
             let action = args["action"].as_str();
             let reason = if tool_call_name(invocation.physical_provider_call()) != Some("memory")
                 || tool_call_name(call) != Some("memory")
@@ -390,7 +395,7 @@ impl Input {
                 None
             } else if reading {
                 Some("Wait for the memory reads in this batch before deciding what to change.")
-            } else if uncertain {
+            } else if view.uncertain {
                 Some(
                     "An earlier memory check or write is unconfirmed. Stop changing memories and report what remains uncertain.",
                 )
@@ -398,11 +403,11 @@ impl Input {
                 Some(
                     "This change was not sent. Check the first write's receipt before making another change.",
                 )
-            } else if action == Some("remember") && self.already_saved(records, &args) {
+            } else if action == Some("remember") && view.already_saved(&args) {
                 Some(
                     "This note is already saved. No write was sent. Reuse the matching note or write receipt.",
                 )
-            } else if action == Some("update") && !self.inspected(records, &args["memory_id"]) {
+            } else if action == Some("update") && !view.inspected(&args["memory_id"]) {
                 Some("Read the complete current note with expand before updating its exact ID.")
             } else {
                 write_admitted = true;
@@ -420,110 +425,146 @@ impl Input {
         admission.admitted = accepted;
     }
 
-    // Optional labels do not turn the same fact into a new one. Require
-    // exact text, kind and scope. Leave semantic similarity to the model.
-    fn already_saved(&self, records: &[ToolCallRecord], args: &Value) -> bool {
-        fn scope(args: &Value) -> (&str, Option<&str>) {
-            (
-                args["memory_type"].as_str().unwrap_or("semantic"),
-                args["project"].as_str().map(str::trim),
-            )
-        }
-        let Some(content) = args["content"].as_str() else {
-            return false;
-        };
-        let current = |id: &str, later: &[ToolCallRecord]| {
-            latest_observation(later, id).is_none_or(|row| {
-                row["memory_id"] == id && row["content"] == content && complete_note(&row)
-            })
-        };
-        if self.notes.iter().any(|note| {
-            !note.truncated
-                && !note.different_project_scope
-                && (note.memory_type.as_str(), note.project.as_deref()) == scope(args)
-                && note.content == content
-                && current(&note.memory_id, records)
-        }) {
-            return true;
-        }
-        // Corrections inherit the original scope, even when the backend
-        // replaces the ID. Only confirmed writes can advance that identity.
-        let mut ids: std::collections::HashSet<String> = self
+    // Only this admission batch uses the derived indexes. No cursor or
+    // authority survives a change to the underlying run records.
+    fn batch_view(&self, records: &[ToolCallRecord]) -> BatchView {
+        let mut notes = HashMap::new();
+        for note in self
             .notes
             .iter()
-            .filter(|note| {
-                !note.different_project_scope
-                    && (note.memory_type.as_str(), note.project.as_deref()) == scope(args)
-            })
-            .map(|note| note.memory_id.clone())
-            .collect();
-        for (i, record) in records.iter().enumerate() {
-            if record.name != "memory" || !record.ok || !record.execution_succeeded() {
-                continue;
-            }
-            let (Some(prior), Some(receipt)) = (arguments(record), observation(record)) else {
-                continue;
-            };
-            let Some(id) = written_id(&receipt) else {
-                continue;
-            };
-            match prior["action"].as_str() {
-                Some("remember") if scope(&prior) == scope(args) => {}
-                Some("update") => {
-                    let Some(old) = prior["memory_id"].as_str() else {
-                        continue;
+            .filter(|note| !note.different_project_scope)
+        {
+            notes.insert(
+                note.memory_id.clone(),
+                NoteState {
+                    scope: Some(Scope {
+                        kind: note.memory_type.clone(),
+                        project: note.project.clone(),
+                    }),
+                    content: (!note.truncated).then(|| note.content.clone()),
+                    current: !note.truncated,
+                    inspected: !note.truncated,
+                },
+            );
+        }
+        for record in records {
+            match receipt(record) {
+                Receipt::Ignored => continue,
+                Receipt::Uncertain => {
+                    return BatchView {
+                        uncertain: true,
+                        ..Default::default()
                     };
-                    if (old != id && receipt["replaces_memory_id"] != old) || !ids.remove(old) {
-                        continue;
-                    }
                 }
-                _ => continue,
+                Receipt::Read(value) => {
+                    if let Some(old) = value["replaces_memory_id"].as_str() {
+                        notes.remove(old);
+                    }
+                    if let Ok(rows) = astra_memoria::strict_recall_entries(&value) {
+                        // Preserve the first ranked hit for duplicate IDs.
+                        for row in rows.iter().rev() {
+                            NoteState::observe(&mut notes, row);
+                        }
+                    }
+                    NoteState::observe(&mut notes, &value);
+                }
+                Receipt::Write { id, args } => {
+                    // Corrections inherit scope across ID replacements. A write
+                    // confirms its text but does not constitute a fresh read.
+                    let scope = if args["action"] == "update" {
+                        args["memory_id"]
+                            .as_str()
+                            .and_then(|old| notes.remove(old))
+                            .and_then(|note| note.scope)
+                    } else {
+                        Some(Scope::from_args(&args))
+                    };
+                    notes.insert(
+                        id,
+                        NoteState {
+                            scope,
+                            content: args["content"].as_str().map(str::to_owned),
+                            current: true,
+                            inspected: false,
+                        },
+                    );
+                }
             }
-            if prior["content"] == content && current(id, &records[i + 1..]) {
-                return true;
-            }
-            ids.insert(id.to_owned());
         }
-        false
+        let mut view = BatchView::default();
+        for (id, note) in notes {
+            if note.inspected {
+                view.inspected.insert(id);
+            }
+            if note.current
+                && let (Some(scope), Some(content)) = (note.scope, note.content)
+            {
+                view.saved.insert((scope, content));
+            }
+        }
+        view
     }
+}
 
-    fn inspected(&self, records: &[ToolCallRecord], id: &Value) -> bool {
-        let Some(id) = id.as_str() else {
-            return false;
+#[derive(Hash, PartialEq, Eq)]
+struct Scope {
+    kind: String,
+    project: Option<String>,
+}
+
+impl Scope {
+    fn from_args(args: &Value) -> Self {
+        Self {
+            kind: args["memory_type"]
+                .as_str()
+                .unwrap_or("semantic")
+                .to_owned(),
+            project: args["project"].as_str().map(|name| name.trim().to_owned()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct NoteState {
+    // Only the session index and confirmed writes establish scoped facts.
+    scope: Option<Scope>,
+    content: Option<String>,
+    current: bool,
+    inspected: bool,
+}
+
+impl NoteState {
+    fn observe(notes: &mut HashMap<String, Self>, row: &Value) {
+        let Some(id) = row["memory_id"].as_str() else {
+            return;
         };
-        if let Some(row) = latest_observation(records, id) {
-            return row["memory_id"] == id && complete_note(&row);
-        }
-        self.notes
-            .iter()
-            .any(|note| note.memory_id == id && !note.truncated && !note.different_project_scope)
+        let note = notes.entry(id.to_owned()).or_default();
+        note.inspected = row.get("truncated").is_none_or(|flag| flag == false)
+            && row["content"].is_string()
+            && astra_memoria::usable_read(row);
+        note.current = note.inspected && note.content.as_deref() == row["content"].as_str();
     }
 }
 
-fn complete_note(row: &Value) -> bool {
-    row.get("truncated").is_none_or(|flag| flag == false)
-        && row["content"].is_string()
-        && astra_memoria::usable_read(row)
+#[derive(Default)]
+struct BatchView {
+    uncertain: bool,
+    inspected: HashSet<String>,
+    saved: HashSet<(Scope, String)>,
 }
 
-// The latest observation of this ID supersedes the opening snapshot, even
-// when it is a preview, an edit receipt or the replacement of the old ID.
-fn latest_observation(records: &[ToolCallRecord], id: &str) -> Option<Value> {
-    records
-        .iter()
-        .rev()
-        .filter(|record| record.name == "memory" && record.ok && record.was_executed())
-        .filter_map(observation)
-        .find_map(|value| {
-            if value["memory_id"] == id || value["replaces_memory_id"] == id {
-                return Some(value);
-            }
-            astra_memoria::strict_recall_entries(&value)
-                .ok()?
-                .iter()
-                .find(|row| row["memory_id"] == id)
-                .cloned()
+impl BatchView {
+    // Optional labels do not turn the same fact into a new one.
+    fn already_saved(&self, args: &Value) -> bool {
+        args["content"].as_str().is_some_and(|content| {
+            self.saved
+                .contains(&(Scope::from_args(args), content.to_owned()))
         })
+    }
+
+    fn inspected(&self, id: &Value) -> bool {
+        id.as_str().is_some_and(|id| self.inspected.contains(id))
+    }
 }
 
 fn observation(record: &ToolCallRecord) -> Option<Value> {
@@ -541,36 +582,76 @@ fn written_id(value: &Value) -> Option<&str> {
     astra_memoria::memory_result_id(value).filter(|_| value.get("memory_id").is_some())
 }
 
+enum Receipt {
+    Ignored,
+    Uncertain,
+    Read(Value),
+    Write { id: String, args: Value },
+}
+
+// Admission and the final warning use the same confirmation rules. Parse
+// the authoritative arguments and model-visible result at most once each.
+fn receipt(record: &ToolCallRecord) -> Receipt {
+    if record.name != "memory" {
+        return Receipt::Ignored;
+    }
+    if record.outcome_is_unknown() {
+        return Receipt::Uncertain;
+    }
+    if !record.was_executed() {
+        return Receipt::Ignored;
+    }
+    let Some(value) = observation(record) else {
+        return Receipt::Uncertain;
+    };
+    let args = arguments(record);
+    if !record.ok {
+        // A rejected argument can be corrected only when the action agrees
+        // with the gateway's structured error and execution did not succeed.
+        return if !record.execution_succeeded()
+            && args.is_some_and(|args| {
+                astra_tools::memoria::memory_write_arguments_rejected(&args, &value)
+            }) {
+            Receipt::Ignored
+        } else {
+            Receipt::Uncertain
+        };
+    }
+    if !record.execution_succeeded() {
+        return Receipt::Uncertain;
+    }
+    if let Some(args) = args
+        && matches!(args["action"].as_str(), Some("remember" | "update"))
+    {
+        let Some(id) = written_id(&value) else {
+            return Receipt::Uncertain;
+        };
+        let previous = value.get("replaces_memory_id");
+        if args["action"] == "update" {
+            let Some(old) = args["memory_id"].as_str() else {
+                return Receipt::Uncertain;
+            };
+            if previous.map_or(old != id, |replaced| replaced != old) {
+                return Receipt::Uncertain;
+            }
+        } else if previous.is_some() {
+            return Receipt::Uncertain;
+        }
+        return Receipt::Write {
+            id: id.to_owned(),
+            args,
+        };
+    }
+    if !astra_memoria::usable_read(&value) || astra_memoria::working_recall_incomplete(&value) {
+        return Receipt::Uncertain;
+    }
+    Receipt::Read(value)
+}
+
 pub(super) fn incomplete(records: &[ToolCallRecord]) -> bool {
     records
         .iter()
-        .filter(|record| record.name == "memory")
-        .any(|record| {
-            if record.outcome_is_unknown() {
-                return true;
-            }
-            if !record.was_executed() {
-                return false;
-            }
-            let Some(value) = observation(record) else {
-                return true;
-            };
-            let args = arguments(record);
-            if !record.ok {
-                // The exact failed action and the gateway's structured error
-                // must agree. A failed read or a lost result still blocks writes.
-                return record.execution_succeeded()
-                    || args.is_none_or(|args| {
-                        !astra_tools::memoria::memory_write_arguments_rejected(&args, &value)
-                    });
-            }
-            if args
-                .is_some_and(|args| matches!(args["action"].as_str(), Some("remember" | "update")))
-            {
-                return !record.execution_succeeded() || written_id(&value).is_none();
-            }
-            !astra_memoria::usable_read(&value) || astra_memoria::working_recall_incomplete(&value)
-        })
+        .any(|record| matches!(receipt(record), Receipt::Uncertain))
 }
 
 #[cfg(test)]
@@ -652,13 +733,23 @@ mod tests {
             edit("old", "new", "intermediate"),
             edit("new", "next", "edited"),
         ];
-        assert!(input.already_saved(&edits, &remember));
-        assert!(input.already_saved(&[edit("old", "old", "edited")], &remember));
-        assert!(!input.already_saved(
-            &edits,
-            &json!({"content":"edited","memory_type":"semantic"})
-        ));
-        assert!(!input.already_saved(&[edit("unknown", "new", "edited")], &remember));
+        let view = input.batch_view(&edits);
+        assert!(view.already_saved(&remember));
+        assert!(!view.already_saved(&json!({"content":"edited","memory_type":"semantic"})));
+        assert!(!view.already_saved(&json!({"content":"intermediate","memory_type":"profile"})));
+        for id in ["old", "new", "next"] {
+            assert!(!view.inspected(&json!(id)));
+        }
+        assert!(
+            input
+                .batch_view(&[edit("old", "old", "edited")])
+                .already_saved(&remember)
+        );
+        assert!(
+            !input
+                .batch_view(&[edit("unknown", "new", "edited")])
+                .already_saved(&remember)
+        );
     }
 
     #[test]
@@ -671,43 +762,86 @@ mod tests {
             runtime_model_result_full: Some(data.to_string()),
             ..Default::default()
         };
-        assert!(input.already_saved(&[], &args));
-        let current = row(json!({"memory_id":"old","content":"saved notes"}));
-        assert!(input.already_saved(std::slice::from_ref(&current), &args));
+        let snapshot = input.batch_view(&[]);
+        assert!(snapshot.already_saved(&args));
+        let current = row(json!({"memory_id":"old","content":"saved notes","freshness":"older"}));
+        assert!(
+            input
+                .batch_view(std::slice::from_ref(&current))
+                .already_saved(&args)
+        );
         for change in [
             json!({"memory_id":"old","content":"saved notes","truncated":true}),
             json!({"memory_id":"old","content":"corrected"}),
             json!({"memory_id":"new","replaces_memory_id":"old","status":"completed"}),
         ] {
-            assert!(!input.already_saved(&[row(change)], &args));
+            assert!(!input.batch_view(&[row(change)]).already_saved(&args));
         }
         let mut labeled = args.clone();
         labeled["tags"] = json!(["release"]);
         labeled["importance"] = json!(0.8);
-        assert!(input.already_saved(&[], &labeled));
+        assert!(snapshot.already_saved(&labeled));
         for (key, value) in [
             ("memory_type", json!("semantic")),
             ("project", json!("release")),
         ] {
             let mut different = args.clone();
             different[key] = value;
-            assert!(!input.already_saved(&[], &different));
+            assert!(!snapshot.already_saved(&different));
         }
         input.notes[0].different_project_scope = true;
-        assert!(!input.already_saved(&[], &args));
-        assert!(!input.inspected(&[], &json!("old")));
-        assert!(input.inspected(&[current], &json!("old")));
+        let other = input.batch_view(&[]);
+        assert!(!other.already_saved(&args));
+        assert!(!other.inspected(&json!("old")));
+        let expanded = input.batch_view(&[current]);
+        assert!(expanded.inspected(&json!("old")));
+        assert!(!expanded.already_saved(&args));
         input.notes[0].different_project_scope = false;
         input.notes[0].truncated = true;
-        assert!(!input.already_saved(&[], &args));
+        assert!(!input.batch_view(&[]).already_saved(&args));
         let written = ToolCallRecord {
             runtime_args_full: Some(labeled.to_string()),
             ..row(json!({"status":"completed","memory_id":"saved"}))
         };
-        assert!(input.already_saved(std::slice::from_ref(&written), &args));
+        assert!(
+            input
+                .batch_view(std::slice::from_ref(&written))
+                .already_saved(&args)
+        );
         let updated =
             row(json!({"status":"completed","memory_id":"new","replaces_memory_id":"saved"}));
-        assert!(!input.already_saved(&[written, updated], &args));
+        assert!(!input.batch_view(&[written, updated]).already_saved(&args));
+    }
+
+    #[test]
+    fn matching_notes_are_superseded_per_id_not_per_fact() {
+        let mut input = saved_note_fixture();
+        let mut second = input.notes[0].clone();
+        second.memory_id = "second".into();
+        input.notes.push(second);
+        let args = json!({"memory_type":"profile","content":"saved notes"});
+        let read = |data: Value| ToolCallRecord {
+            name: "memory".into(),
+            ok: true,
+            runtime_model_result_full: Some(data.to_string()),
+            ..Default::default()
+        };
+        let records = [
+            read(json!({"memory_id":"old","content":"corrected"})),
+            read(
+                json!({"items":[{"memory_id":"second","content":"saved notes","truncated":true}]}),
+            ),
+            read(json!({"memory_id":"second","content":"saved notes"})),
+        ];
+        let one_match = input.batch_view(&records[..1]);
+        assert!(one_match.inspected(&json!("old")));
+        assert!(one_match.already_saved(&args));
+        let preview = input.batch_view(&records[..2]);
+        assert!(!preview.inspected(&json!("second")));
+        assert!(!preview.already_saved(&args));
+        let full = input.batch_view(&records);
+        assert!(full.inspected(&json!("second")));
+        assert!(full.already_saved(&args));
     }
 
     #[test]
@@ -866,8 +1000,11 @@ mod tests {
         let preview = record(json!([{"memory_id":"m","content":"preview…","truncated":true}]));
         let other = record(json!({"memory_id":"other","content":"unrelated"}));
         let id = json!("m");
-        assert!(!command.inspected(&[record(full.clone()), preview.clone(), other.clone()], &id));
-        assert!(command.inspected(&[preview, record(json!([full])), other], &id));
+        let partial = command.batch_view(&[record(full.clone()), preview.clone(), other.clone()]);
+        assert!(!partial.inspected(&id));
+        assert!(partial.inspected(&json!("other")));
+        let complete = command.batch_view(&[preview, record(json!([full])), other]);
+        assert!(complete.inspected(&id));
         assert!(!check(
             "update",
             record(json!({"memory_id":"other","content":"a different record"}))
@@ -891,6 +1028,16 @@ mod tests {
             rejected("remember", 403),
             rejected("recall", 422),
             ToolCallRecord {
+                runtime_args_full: Some(json!({"action":"update","memory_id":"m"}).to_string()),
+                ..record(
+                    json!({"status":"completed","memory_id":"new","replaces_memory_id":"other"}),
+                )
+            },
+            ToolCallRecord {
+                execution_ok: Some(false),
+                ..record(full.clone())
+            },
+            ToolCallRecord {
                 execution_ok: Some(true),
                 ..rejected("remember", 422)
             },
@@ -905,6 +1052,13 @@ mod tests {
                 ..record(full.clone())
             },
         ] {
+            let records = [
+                record(full.clone()),
+                uncertain.clone(),
+                record(full.clone()),
+            ];
+            assert!(incomplete(&records));
+            assert!(command.batch_view(&records).uncertain);
             assert!(!check("remember", uncertain.clone()));
             assert!(!check("update", uncertain.clone()));
             assert!(check("recall", uncertain));

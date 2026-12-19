@@ -2318,7 +2318,9 @@ mod tests {
         group
             .set_slot_request(0, Some("auth".to_string()), "auth", "review auth flow")
             .unwrap();
-        group.record_spawn_accepted(0, "auth@run-1").unwrap();
+        group
+            .record_spawn_accepted(0, "auth@run-1", "run-1")
+            .unwrap();
         group
             .set_slot_request(1, Some("storage".to_string()), "storage", "review storage")
             .unwrap();
@@ -2342,7 +2344,9 @@ mod tests {
         group
             .set_slot_request(0, Some("auth".to_string()), "auth", "review auth flow")
             .unwrap();
-        group.record_spawn_accepted(0, "auth@run-1").unwrap();
+        group
+            .record_spawn_accepted(0, "auth@run-1", "run-1")
+            .unwrap();
         group
             .record_terminal_by_agent(
                 "auth@run-1",

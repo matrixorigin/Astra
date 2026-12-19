@@ -590,7 +590,18 @@ async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_wri
             axum::Json(json!({"memory_id":id}))
         }
     };
-    let db = axum::Router::new().route("/v1/memories", axum::routing::get(index).post(store));
+    let db = axum::Router::new()
+        .route("/v1/memories", axum::routing::get(index).post(store))
+        .route(
+            "/v1/memories/retrieve",
+            axum::routing::post(move || async move {
+                axum::Json(json!([{
+                    "memory_id":"first", "user_id":"provider-fixture-user",
+                    "subject_id":"project:Cedar", "memory_type":"semantic", "content":content,
+                    "updated_at":"2020-01-01T00:00:00Z"
+                }]))
+            }),
+        );
     let remember = |id, project| {
         tool(
             id,
@@ -607,7 +618,22 @@ async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_wri
             remember("duplicate", "Cedar"),
             answer("Already covered."),
             answer("Agreed."),
-            remember("different", "Birch"),
+            tool(
+                "refresh",
+                json!({"action":"recall","query":"Cedar rollout","view":"full"}),
+            ),
+            calls(&[
+                (
+                    "same",
+                    "memory",
+                    json!({"action":"remember","project":"Cedar","content":content}),
+                ),
+                (
+                    "different",
+                    "memory",
+                    json!({"action":"remember","project":"Birch","content":content}),
+                ),
+            ]),
             answer("Saved for Birch."),
         ],
     )
@@ -648,7 +674,11 @@ async fn memory_organization_e2e_rechecks_the_current_note_before_a_repeated_wri
             .contains("No new conversation")
     );
     assert!(tool_output(&requests[4].body, "duplicate").contains("already saved"));
-    assert!(tool_output(&requests[7].body, "different").contains("other"));
+    let fresh: Value = serde_json::from_str(tool_output(&requests[7].body, "refresh")).unwrap();
+    assert_eq!(fresh[0]["content"], content);
+    assert!(fresh[0]["freshness"].is_string());
+    assert!(tool_output(&requests[8].body, "same").contains("already saved"));
+    assert!(tool_output(&requests[8].body, "different").contains("other"));
 }
 
 #[tokio::test]

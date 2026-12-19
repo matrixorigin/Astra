@@ -8375,13 +8375,10 @@ pub(crate) mod tests {
     async fn unrelated_tool_success_keeps_selection_without_automatic_feedback() {
         let server = wiremock::MockServer::start().await;
         let session_id = format!("memory-feedback-{}", uuid::Uuid::new_v4());
-        astra_tools::memoria::MemoriaToolGateway::record_recall_for_producer(
-            &session_id,
-            None,
-            "run-1",
-            1,
-            vec!["memory-1".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(&session_id, None, "run-1", 1)
+            .unwrap()
+            .complete(vec!["memory-1".into()]);
         let selection_id = astra_tools::memoria::MemoriaToolGateway::latest_recall(&session_id)
             .unwrap()
             .selection_id();

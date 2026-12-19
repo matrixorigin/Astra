@@ -911,7 +911,6 @@ name = "astra-turn-types"
 version = "0.2.19"
 dependencies = [
  "astra-core",
- "astra-prompts",
  "regex",
  "serde",
  "serde_json",

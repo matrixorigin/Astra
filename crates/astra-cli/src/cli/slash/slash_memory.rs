@@ -191,7 +191,7 @@ pub(crate) use astra_memoria::memory_result_id;
 fn memory_title(m: &serde_json::Value, limit: usize) -> (String, Option<String>) {
     let content = m["content"].as_str().unwrap_or("?");
     let entry = prompts::memory_proto::MemoryEntry::parse(content);
-    let body = entry.as_ref().map_or(content, |e| e.full_view()).trim();
+    let body = entry.as_ref().map_or_else(|| content.trim(), |e| e.body);
     let line = body.lines().next().unwrap_or("—").trim_end();
     let mut title: String = line.chars().take(limit).collect();
     if title.len() < body.len() {

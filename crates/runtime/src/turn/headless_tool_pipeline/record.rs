@@ -74,48 +74,41 @@ fn tool_search_presentation_is_intact(
     }
 }
 
-/// A fanout cursor describes bytes of one particular, ordered page. Retain
-/// only hashes of the bodies while checking its typed identity and cursor
-/// facts across every governance and presentation boundary.
-#[derive(Debug, PartialEq, Eq)]
-struct FanoutPageFacts {
-    recovered: bool,
-    group_id: Value,
-    result_read: Option<Value>,
-    rows: Vec<FanoutPageRowFacts>,
+/// These borrowed facts never cross a governance boundary. In particular, no
+/// raw child body or copy of its identity needs to survive the initial check.
+#[derive(PartialEq)]
+struct FanoutPageFacts<'a> {
+    group_id: &'a str,
+    result_read: Option<&'a Value>,
+    rows: Vec<FanoutPageRowFacts<'a>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct FanoutPageRowFacts {
-    identity: Vec<Option<Value>>,
-    body_sha256: Option<[u8; 32]>,
-    cursor: Vec<Option<Value>>,
+#[derive(PartialEq)]
+struct FanoutPageRowFacts<'a> {
+    slot_index: u64,
+    identity: [Option<&'a Value>; 5],
+    body: Option<&'a str>,
+    cursor: [Option<&'a Value>; 5],
 }
 
-fn fanout_page_facts(content: &str) -> Result<Option<FanoutPageFacts>, ()> {
-    use sha2::{Digest, Sha256};
-
-    let Ok(value) = serde_json::from_str::<Value>(content) else {
+fn fanout_page_facts(value: &Value) -> Result<Option<FanoutPageFacts<'_>>, ()> {
+    let Some(results) = value.get("results") else {
         return Ok(None);
     };
-    let (recovered, rows) = match (value.get("results"), value.get("recovered_slots")) {
-        (None, None) => return Ok(None),
-        (Some(rows), None) => (false, rows),
-        (None, Some(rows)) => (true, rows),
-        _ => return Err(()),
-    };
-    let group_id = value.get("group_id").filter(|v| v.is_string()).ok_or(())?;
-    let mut facts = Vec::new();
-    for row in rows.as_array().ok_or(())? {
-        let object = row.as_object().ok_or(())?;
-        if object.get("slot_index").and_then(Value::as_u64).is_none() {
-            return Err(());
-        }
-        let result = object.get("result");
-        let body = if recovered {
-            result.and_then(Value::as_str)
-        } else {
-            result.and_then(|v| v.get("result")).and_then(Value::as_str)
+    let group_id = value.get("group_id").and_then(Value::as_str).ok_or(())?;
+    let results = results.as_array().ok_or(())?;
+    let mut rows = Vec::with_capacity(results.len());
+    for row in results {
+        let slot_index = row.get("slot_index").and_then(Value::as_u64).ok_or(())?;
+        let result = match row.get("result") {
+            Some(Value::Object(result)) => Some(result),
+            None => None,
+            _ => return Err(()),
+        };
+        let body = match result.and_then(|result| result.get("result")) {
+            Some(Value::String(text)) => Some(text.as_str()),
+            None => None,
+            _ => return Err(()),
         };
         let cursor = [
             "result_bytes",
@@ -124,49 +117,109 @@ fn fanout_page_facts(content: &str) -> Result<Option<FanoutPageFacts>, ()> {
             "result_truncated",
             "next_call",
         ]
-        .map(|key| object.get(key).cloned())
-        .to_vec();
-        if cursor.iter().any(Option::is_some) || body.is_some() {
-            let (total, start, end, truncated, body) = (
-                cursor[0].as_ref().and_then(Value::as_u64),
-                cursor[1].as_ref().and_then(Value::as_u64),
-                cursor[2].as_ref().and_then(Value::as_u64),
-                cursor[3].as_ref().and_then(Value::as_bool),
-                body,
-            );
-            let (Some(total), Some(start), Some(end), Some(truncated), Some(body)) =
-                (total, start, end, truncated, body)
-            else {
-                return Err(());
-            };
+        .map(|key| row.get(key));
+        // Status-only rows have no cursor. An empty string is a real window,
+        // valid only at EOF (including an entirely empty child result).
+        if let Some(body) = body {
+            let total = cursor[0].and_then(Value::as_u64).ok_or(())?;
+            let start = cursor[1].and_then(Value::as_u64).ok_or(())?;
+            let end = cursor[2].and_then(Value::as_u64).ok_or(())?;
+            let truncated = cursor[3].and_then(Value::as_bool).ok_or(())?;
             if end > total
                 || end.checked_sub(start) != Some(body.len() as u64)
+                || (body.is_empty() && end < total)
                 || truncated != (start > 0 || end < total)
-                || (end < total) != cursor[4].as_ref().is_some_and(Value::is_string)
+                || (end < total) != cursor[4].is_some_and(Value::is_string)
                 || (end == total && cursor[4].is_some())
             {
                 return Err(());
             }
+        } else if cursor.iter().any(Option::is_some) {
+            return Err(());
         }
-        let mut identity = ["slot_index", "id", "agent_id", "run_id"]
-            .map(|key| object.get(key).cloned())
-            .to_vec();
-        if !recovered {
-            identity.push(result.and_then(|v| v.get("agent_id")).cloned());
-            identity.push(result.and_then(|v| v.get("run_id")).cloned());
-        }
-        facts.push(FanoutPageRowFacts {
-            identity,
-            body_sha256: body.map(|text| Sha256::digest(text.as_bytes()).into()),
+        rows.push(FanoutPageRowFacts {
+            slot_index,
+            identity: [
+                row.get("id"),
+                row.get("agent_id"),
+                row.get("run_id"),
+                result.and_then(|result| result.get("agent_id")),
+                result.and_then(|result| result.get("run_id")),
+            ],
+            body,
             cursor,
         });
     }
     Ok(Some(FanoutPageFacts {
-        recovered,
-        group_id: group_id.clone(),
-        result_read: value.get("result_read").cloned(),
-        rows: facts,
+        group_id,
+        result_read: value.get("result_read"),
+        rows,
     }))
+}
+
+/// Parse the producer once, including for get_results. Governance can compact
+/// pretty JSON or annotate unrelated metadata; compare only the page contract
+/// in that case. A non-page response must not turn into a page either.
+fn validate_fanout_presentation(source: &str, presented: &str, required: bool) -> Result<bool, ()> {
+    let source_value = serde_json::from_str::<Value>(source).unwrap_or(Value::Null);
+    let facts = fanout_page_facts(&source_value)?;
+    if required && facts.is_none() {
+        return Err(());
+    }
+    if source != presented {
+        let presented_value = serde_json::from_str::<Value>(presented).unwrap_or(Value::Null);
+        if facts != fanout_page_facts(&presented_value)? {
+            return Err(());
+        }
+    }
+    Ok(facts.is_some())
+}
+
+enum FanoutPageGuard {
+    Inactive,
+    NonPage,
+    Page,
+    Rejected,
+}
+
+impl FanoutPageGuard {
+    fn initial(execution: &HeadlessResolvedExecution, is_error: bool, sanitized: &str) -> Self {
+        use astra_tools::agent_tool_contract::{AgentFanoutAction, agent_fanout_action_from_args};
+        if execution.name != "agent_fanout" {
+            return Self::Inactive;
+        }
+        let required = !is_error
+            && matches!(
+                agent_fanout_action_from_args(&execution.args),
+                Ok(AgentFanoutAction::GetResults)
+            );
+        match validate_fanout_presentation(&execution.result_str, sanitized, required) {
+            Ok(true) => Self::Page,
+            Ok(false) => Self::NonPage,
+            Err(()) => Self::Rejected,
+        }
+    }
+
+    fn active(&self) -> bool {
+        matches!(self, Self::Page | Self::NonPage)
+    }
+
+    /// Compare with the last checked output (or the governed cache observation
+    /// across completion). A hook rewrite fails even if sanitizing undoes it.
+    fn rejects(&mut self, source: &str, presented: &str, hook_replaced: bool) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let page = matches!(self, Self::Page);
+        if (page && hook_replaced)
+            || (source != presented
+                && validate_fanout_presentation(source, presented, page).is_err())
+        {
+            *self = Self::Rejected;
+            return true;
+        }
+        false
+    }
 }
 
 fn reject_fanout_page_presentation(execution: &mut HeadlessResolvedExecution, stage: &str) {
@@ -1012,23 +1065,6 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             (execution.name == "tool_search").then(|| execution.result_str.clone());
         let model_catalog_produced =
             (execution.name == "model_catalog" && !is_err).then(|| execution.result_str.clone());
-        let fanout_page_produced = (execution.name == "agent_fanout").then(|| {
-            let facts = fanout_page_facts(&execution.result_str);
-            if !is_err
-                && matches!(
-                    astra_tools::agent_tool_contract::agent_fanout_action_from_args(
-                        &execution.args
-                    ),
-                    Ok(astra_tools::agent_tool_contract::AgentFanoutAction::GetResults)
-                )
-                && serde_json::from_str::<Value>(&execution.result_str).is_err()
-            {
-                Err(())
-            } else {
-                facts
-            }
-        });
-        let mut fanout_page_rejected = false;
         // The executor may briefly hold a raw result, but no downstream
         // ledger, hook, event, journal, step recorder, or model message may.
         // Redact before any persistence or presentation so a failed edit or
@@ -1042,6 +1078,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             None
         };
+        let mut fanout = FanoutPageGuard::initial(&execution, is_err, &initial_sanitized.content);
         execution.result_str = initial_sanitized.content;
         if let Some(metadata) = execution.tool_result_fields.take() {
             let sanitized =
@@ -1050,11 +1087,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 );
             execution.tool_result_fields = Some(sanitized.metadata);
         }
-        if let Some(produced) = fanout_page_produced.as_ref()
-            && (produced.is_err() || *produced != fanout_page_facts(&execution.result_str))
-        {
+        if matches!(fanout, FanoutPageGuard::Rejected) {
             reject_fanout_page_presentation(&mut execution, "initial_governance");
-            fanout_page_rejected = true;
             is_err = true;
         }
         // Host presentation is not executor metadata. In particular a large
@@ -1073,7 +1107,6 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             runtime_advisories.push(format!("[Hook context]: {context}"));
         }
         let mut post_tool_modified = false;
-        let mut fanout_hook_rewrote_page = false;
         if !self.ctx.tool_event_hooks.is_empty() && !is_err {
             if let Some(modified) = crate::skills::hooks::evaluate_post_tool_hooks(
                 self.ctx.tool_event_hooks,
@@ -1083,13 +1116,6 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             )
             .await
             {
-                // Compare structured values, not display text or a trust marker.
-                // The hook output is still governed below before any rejection.
-                if matches!(fanout_page_produced.as_ref(), Some(Ok(Some(_)))) {
-                    fanout_hook_rewrote_page = serde_json::from_str::<Value>(&execution.result_str)
-                        .ok()
-                        != serde_json::from_str::<Value>(&modified).ok();
-                }
                 execution.result_str = modified;
                 post_tool_modified = true;
             }
@@ -1099,12 +1125,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         execution.result_str =
             astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(&execution.result_str)
                 .content;
-        if !fanout_page_rejected
-            && let Some(produced) = fanout_page_produced.as_ref()
-            && (fanout_hook_rewrote_page || *produced != fanout_page_facts(&execution.result_str))
-        {
+        if fanout.rejects(
+            &cache_observation,
+            &execution.result_str,
+            post_tool_modified,
+        ) {
             reject_fanout_page_presentation(&mut execution, "post_tool_hook_or_governance");
-            fanout_page_rejected = true;
             is_err = true;
         }
         let mut selection_presentation_rejected = false;
@@ -1143,13 +1169,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // `govern_runtime_tool_result` applies the same sanitizer once more
         // immediately before durable completion. Check that exact operation
         // before it can persist a mismatched page.
-        if !fanout_page_rejected && let Some(produced) = fanout_page_produced.as_ref() {
+        if fanout.active() {
             let next = astra_turn_core::safety_middleware::sanitize_tool_output_for_llm(
                 &execution.result_str,
             );
-            if *produced != fanout_page_facts(&next.content) {
+            if fanout.rejects(&execution.result_str, &next.content, false) {
                 reject_fanout_page_presentation(&mut execution, "runtime_governance");
-                fanout_page_rejected = true;
                 is_err = true;
             }
         }
@@ -1241,12 +1266,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             astra_turn_core::safety_middleware::sanitize_tool_metadata_for_persistence(metadata)
                 .metadata
         });
-        if !fanout_page_rejected
-            && let Some(produced) = fanout_page_produced.as_ref()
-            && *produced != fanout_page_facts(&execution.result_str)
-        {
+        if fanout.rejects(&cache_observation, &execution.result_str, false) {
             reject_fanout_page_presentation(&mut execution, "finalization");
-            fanout_page_rejected = true;
             is_err = true;
         }
         if !selection_presentation_rejected
@@ -1283,7 +1304,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         let mut error_kind =
             execution_error_kind(execution.tool_result_fields.as_ref()).or(source_error_kind);
-        if selection_presentation_rejected || catalog_presentation_rejected || fanout_page_rejected
+        if selection_presentation_rejected
+            || catalog_presentation_rejected
+            || matches!(fanout, FanoutPageGuard::Rejected)
         {
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
@@ -1292,13 +1315,9 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             &execution.name,
             &mcp_result_for_model(&execution.result_str, execution.tool_result_fields.as_ref()),
         );
-        if !fanout_page_rejected
-            && let Some(produced) = fanout_page_produced.as_ref()
-            && *produced != fanout_page_facts(&journal_result_source)
-        {
+        if fanout.rejects(&execution.result_str, &journal_result_source, false) {
             reject_fanout_page_presentation(&mut execution, "journal_projection");
             journal_result_source.clone_from(&execution.result_str);
-            fanout_page_rejected = true;
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
@@ -1338,10 +1357,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             String::new()
         };
-        if !fanout_page_rejected
-            && let Some(produced) = fanout_page_produced.as_ref()
-            && *produced != fanout_page_facts(&journal_result_inline)
-        {
+        if fanout.rejects(&journal_result_source, &journal_result_inline, false) {
             reject_fanout_page_presentation(&mut execution, "model_projection");
             journal_result_source.clone_from(&execution.result_str);
             journal_result_inline.clone_from(&execution.result_str);
