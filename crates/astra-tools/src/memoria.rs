@@ -2273,12 +2273,20 @@ fn pre_op_snapshot_name(op: &str, ts_ms: u128) -> String {
     format!("pre_{op}_{ts_ms}")
 }
 
+// Wiremock's default pool can reassign an origin to a different test while
+// the shared HTTP client still has a connection driven by the old Tokio runtime.
+// Give each fixture its own listener. Calls within it still share connections.
+#[cfg(test)]
+async fn memory_server() -> wiremock::MockServer {
+    wiremock::MockServer::builder().start().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
     use wiremock::matchers::{header, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, ResponseTemplate};
 
     struct ToolTransportPort {
         transport: astra_memoria::MemoriaToolTransport,
@@ -2349,7 +2357,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         for operation in ["forget", "update"] {
             for outcome in ["revoked", "changed scope", "rotated key"] {
-                let server = MockServer::start().await;
+                let server = memory_server().await;
                 let snapshot_completed = Arc::new(AtomicBool::new(false));
                 let received_snapshot = snapshot_completed.clone();
                 Mock::given(method("POST"))
@@ -2426,7 +2434,7 @@ mod tests {
     #[tokio::test]
     async fn write_tools_expose_only_receipts_without_requiring_read_access() {
         for denied in [Some(false), None] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/v1/snapshots"))
                 .respond_with(ResponseTemplate::new(201))
@@ -2521,7 +2529,7 @@ mod tests {
             (429, "PRIVATE-EXISTING-FACT", true),
             (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#, true),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             let (operation, verb, endpoint, args) = if body.starts_with("Blocked:") {
                 Mock::given(method("POST"))
                     .and(path("/memory/snapshots"))
@@ -2591,7 +2599,7 @@ mod tests {
     async fn snapshot_errors_omit_upstream_content_before_logging() {
         for mode in ["proxy", "direct", "legacy"] {
             let direct = mode == "direct";
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path(if direct || mode == "legacy" {
                     "/v1/snapshots"
@@ -2650,7 +2658,7 @@ mod tests {
                 json!({"status":"completed","memory_id":"new-id","replaces_memory_id":"old-id"}),
             ),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/snapshots"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({"name":"fixture"})))
@@ -2694,7 +2702,7 @@ mod tests {
                 unknown_write("remember"),
             ),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(backend))
@@ -2712,7 +2720,7 @@ mod tests {
 
     #[tokio::test]
     async fn reflection_requires_confirmed_candidates_or_a_pending_receipt() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         for (body, expected_error) in [
             (
                 json!({"status":"failed","success":false,"candidates":[]}),
@@ -2743,7 +2751,7 @@ mod tests {
 
     #[tokio::test]
     async fn reflection_requires_read_and_write_before_revealing_candidates() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/reflect"))
             .and(wiremock::matchers::body_partial_json(
@@ -2805,7 +2813,7 @@ mod tests {
     }
 
     fn index_gateway(
-        server: &MockServer,
+        server: &wiremock::MockServer,
         admission: &Arc<std::sync::Mutex<Vec<bool>>>,
     ) -> MemoriaToolGateway {
         index_gateway_for(
@@ -2837,7 +2845,7 @@ mod tests {
     async fn pooled_connection_uses_each_grant_and_never_follows_redirects() {
         use tokio::net::{TcpListener, TcpStream};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         // Accept exactly one connection so rebuilding a client per reader
         // fails this test even when the request headers are otherwise right.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2928,7 +2936,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_index_hits_skip_http_and_a_write_retires_all_sibling_hints() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let gateway = index_gateway(&server, &admission);
         let health = MemoryIndexRuntime::default();
@@ -3010,7 +3018,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_recovery_reads_only_the_missing_index_page() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let subject = "git:0123456789abcdef0123456789abcdef:Juniper";
         let gateway = index_gateway(&server, &admission).with_git_project(Some(subject));
@@ -3075,7 +3083,7 @@ mod tests {
     #[tokio::test]
     async fn denied_page_retires_even_a_previously_authorized_sibling() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let subject = "git:0123456789abcdef0123456789abcdef:Juniper";
         let gateway = index_gateway(&server, &Arc::default()).with_git_project(Some(subject));
         let health = MemoryIndexRuntime::default();
@@ -3111,7 +3119,7 @@ mod tests {
     #[tokio::test]
     async fn git_project_binds_the_actual_write_opening_and_recall_to_one_subject() {
         use wiremock::matchers::{body_partial_json, query_param};
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let other = "git:00000000000000000000000000000000:Juniper";
@@ -3221,7 +3229,7 @@ mod tests {
 
     #[tokio::test]
     async fn opening_index_filters_before_limiting_without_another_read() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let gateway = index_gateway(&server, &admission).with_git_project(Some(git));
@@ -3295,7 +3303,7 @@ mod tests {
     #[tokio::test]
     async fn opening_index_spends_each_scope_on_distinct_complete_notes() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let gateway = index_gateway(&server, &Arc::default()).with_git_project(Some(git));
         for (key, filter, subject, count) in [
@@ -3347,7 +3355,7 @@ mod tests {
     #[tokio::test]
     async fn opening_index_backs_off_across_gateways_and_recovers_with_a_fresh_grant() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
         let health = MemoryIndexRuntime::default();
         let budget = Duration::from_secs(2);
@@ -3447,7 +3455,7 @@ mod tests {
         }
         assert_eq!(resolver.0.load(Ordering::Relaxed), 4);
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("GET"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
@@ -3488,7 +3496,7 @@ mod tests {
     #[tokio::test]
     async fn context_index_distinguishes_empty_from_failed_or_out_of_scope_memoria_pages() {
         use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
         let gateway = index_gateway(&server, &admission);
         let page = |items: Value| {
@@ -3553,7 +3561,7 @@ mod tests {
 
     #[tokio::test]
     async fn composition_owned_port_supplies_scoped_tool_transport() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .and(header("authorization", "Bearer scoped-key"))
@@ -3607,7 +3615,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_recall_surfaces_current_listed_memory_through_tool() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
@@ -3663,7 +3671,7 @@ mod tests {
 
     #[tokio::test]
     async fn strict_recall_retains_ranked_result_when_working_list_is_malformed() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
@@ -3742,7 +3750,7 @@ mod tests {
     #[tokio::test]
     async fn strict_recall_preserves_scope_and_limit_and_reports_degraded_reads() {
         use wiremock::matchers::{body_partial_json, query_param};
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let ranked: Vec<_> = (0..80).map(|n| json!({
             "memory_id": format!("m{n}"), "memory_type": "working", "content": format!("item {n}"),
             "user_id": "u", "session_id": "large", "retrieval_score": 0.9
@@ -3889,7 +3897,7 @@ mod tests {
 
     #[tokio::test]
     async fn composition_owned_master_transport_uses_owner_only_authentication() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .and(header("authorization", "Memoria-Owner master-key"))
@@ -3930,7 +3938,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn required_composition_port_never_falls_back_to_master_key_environment() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let _env = MemoriaEnvGuard::set(&server.uri(), "must-not-be-used");
         let gateway = MemoriaToolGateway::new(None, None).require_composition_port();
 
@@ -4214,7 +4222,7 @@ mod tests {
 
     #[tokio::test]
     async fn profile_uses_one_scoped_page_and_exposes_only_expandable_previews() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let args = json!({"session_id":"current","user_id":"local"});
         let (url, params, verb) =
             MemoriaToolGateway::build_direct_request("http://mem", "profile", &args);
@@ -4271,7 +4279,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_sessions_browse_expand_correct_and_forget_the_same_preference() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let note = std::sync::Mutex::new(None::<Value>);
         let reads = Arc::default();
         let reader = index_gateway_for(
@@ -4423,7 +4431,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_and_unavailable_profiles_do_not_look_empty_or_poison_later_reads() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         for (status, body, code) in [
             (
@@ -4460,7 +4468,7 @@ mod tests {
 
     #[tokio::test]
     async fn lost_update_response_retires_other_session_selection_and_marks_unknown_execution() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/memory/snapshots"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -4500,7 +4508,7 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_memory_reads_back_off_without_leaking_transport_details() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("GET"))
             .and(path("/memory/list"))
             .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
@@ -4648,9 +4656,9 @@ mod tests {
     #[tokio::test]
     async fn explicit_feedback_still_reaches_the_memory_service() {
         use wiremock::matchers::{body_partial_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/memory/feedback/memory-1"))
             .and(header("authorization", "Bearer token"))
@@ -4738,7 +4746,7 @@ mod tests {
     #[tokio::test]
     async fn strict_recall_checks_each_page_before_limiting_results_or_listing_omitted_ids() {
         use wiremock::matchers::{body_partial_json, query_param};
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let admission = Arc::default();
         let gateway = index_gateway(&server, &admission);
         let args = json!({"query":"release","scope":"session","session_id":"s",
@@ -5001,7 +5009,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_memory_requests_never_reach_the_backend_or_create_snapshots() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
         for tier in ["T1", "user-explicit"] {
             let args =
@@ -5126,7 +5134,7 @@ mod tests {
                 "unknown",
             ),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
                 .respond_with(ResponseTemplate::new(status).set_body_string(body))
@@ -5271,7 +5279,7 @@ mod tests {
     #[tokio::test]
     async fn remember_requires_a_confirmed_http_write_receipt() {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
         for body in [
             "",
             "{}",
@@ -5285,7 +5293,7 @@ mod tests {
             r#"{"memory_id":"mem-ok","session_id":"current","created_at":"2026-01-01","retrieval_score":null}"#,
             r#"{"memory_id":"mem-ok","session_id":"current","created_in_session":true}"#,
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/memory/store"))
                 .respond_with(ResponseTemplate::new(201).set_body_string(body))
@@ -5322,9 +5330,9 @@ mod tests {
     #[serial]
     async fn direct_remember_writes_once_without_retrieve_preflight() {
         use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         // A high, intentionally unbounded ranking score must not redirect a
         // write: retrieval is not a duplicate-probability oracle and should
         // not be contacted by the direct remember path at all.
@@ -5376,13 +5384,13 @@ mod tests {
     #[serial]
     async fn direct_remember_preserves_accepted_with_or_without_an_id() {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
         for body in [
             json!({}),
             json!({"memory_id": "mem-new", "status": "completed"}),
         ] {
-            let server = MockServer::start().await;
+            let server = memory_server().await;
             Mock::given(method("POST"))
                 .and(path("/v1/memories"))
                 .respond_with(ResponseTemplate::new(202).set_body_json(&body))
@@ -5458,7 +5466,7 @@ mod tests {
 mod memoria_http_client_tests {
     use super::*;
     use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, ResponseTemplate};
 
     #[test]
     fn runtime_context_replaces_prompt_owned_identity_fields() {
@@ -5603,7 +5611,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn broad_recall_prefers_exact_git_and_global_preferences_without_filtering() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let other = "git:00000000000000000000000000000000:Juniper";
         let session = "broad-recall-project";
@@ -5660,7 +5668,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn broad_recall_marks_previous_ids_without_suppressing_corrections() {
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         for (turn, text) in [(1, "ask before publishing"), (2, "never publish")] {
             let _read = Mock::given(method("POST"))
@@ -5688,8 +5696,8 @@ mod memoria_http_client_tests {
     #[tokio::test]
     async fn recall_diversifies_before_limiting_and_selects_only_visible_ids() {
         use wiremock::matchers::{body_partial_json, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
+        use wiremock::{Mock, ResponseTemplate};
+        let server = memory_server().await;
         let git = "git:0123456789abcdef0123456789abcdef:Juniper";
         let other = "git:00000000000000000000000000000000:Juniper";
         let session = "recall-diversity";
@@ -5797,7 +5805,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn incomplete_and_conflicting_reads_never_create_a_selection() {
-        let server = wiremock::MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
         let session = "unconfirmed-read";
         let row = json!({"memory_id":"a","content":"first"});
@@ -5863,9 +5871,9 @@ mod memoria_http_client_tests {
     #[tokio::test]
     async fn selection_must_still_match_after_the_safety_snapshot() {
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let session = "forget-during-correction";
         let owner = Some("snapshot-race-owner");
         let state = astra_memoria::memoria_runtime_state();
@@ -5904,7 +5912,7 @@ mod memoria_http_client_tests {
 
     #[tokio::test]
     async fn invalid_deletion_targets_never_reach_the_snapshot_or_backend() {
-        let server = wiremock::MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
         for mut args in [
             json!({}),
@@ -5937,9 +5945,9 @@ mod memoria_http_client_tests {
     #[tokio::test]
     async fn selection_receipt_executes_one_confirmed_bulk_mutation() {
         use wiremock::matchers::{body_json, header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         Mock::given(method("POST"))
             .and(path("/memory/snapshots"))
             .and(header("authorization", "Bearer token"))
@@ -6013,9 +6021,9 @@ mod memoria_http_client_tests {
     async fn recall_only_issues_a_selection_for_the_entire_visible_set() {
         use astra_memoria::MAX_EXACT_PURGE_IDS as LIMIT;
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let server = memory_server().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
         let session = "selection-size-boundary";
         for (count, content, selectable) in [
