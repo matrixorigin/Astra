@@ -1,14 +1,15 @@
 'use client';
 
 import { Folder, Plus } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { ListItem } from '@/components/ui/list-item';
 import { Modal } from '@/components/ui/modal';
 import { SearchField } from '@/components/ui/search-field';
 import { listProjects } from '@/lib/api/projects';
 import { updateChatProject } from '@/lib/api/chats';
-import type { ProjectSummary } from '@/lib/api/types';
+import type { ChatDetail, ProjectSummary } from '@/lib/api/types';
+import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 
 export function MoveChatModal({
@@ -22,11 +23,19 @@ export function MoveChatModal({
   chatId: string;
   currentProjectId: string | null;
   onOpenChange: (open: boolean) => void;
-  onMoved: () => void;
+  onMoved: (chat: ChatDetail) => void;
 }) {
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const pending = useRef(false);
+  const [moveState, setMoveState] = useState<'idle' | 'moving' | 'failed'>('idle');
+
+  useEffect(() => () => { pending.current = false; }, []);
+
+  useEffect(() => {
+    if (open && !pending.current) setMoveState('idle');
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -36,14 +45,28 @@ export function MoveChatModal({
   }, [debounced, open]);
 
   async function move(projectId: string | null) {
-    await updateChatProject(chatId, projectId);
-    onMoved();
+    if (pending.current) return;
+    pending.current = true;
+    setMoveState('moving');
+    const sourcePath = window.location.pathname;
+    const updated = await updateChatProject(chatId, projectId).catch(() => null);
+    // Recents still needs the new link if the user left while the move was pending.
+    if (updated) emitChatLifecycleChange({ action: 'move', chatId: updated.chat.id });
+    if (!pending.current) return;
+    pending.current = false;
+    if (!updated) {
+      setMoveState('failed');
+      return;
+    }
+    setMoveState('idle');
+    if (window.location.pathname === sourcePath) onMoved(updated);
     onOpenChange(false);
   }
 
   return (
     <Modal open={open} onOpenChange={onOpenChange} title="Move chat" width={480}>
-      <div className="p-4">
+      <fieldset className="min-w-0 p-4" disabled={moveState === 'moving'} aria-busy={moveState === 'moving'}>
+        {moveState === 'failed' ? <p role="alert" className="mb-3 text-sm text-danger">Could not move this chat. Try again.</p> : null}
         <SearchField value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search projects..." />
         <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
           {projects.map((project) => (
@@ -63,7 +86,7 @@ export function MoveChatModal({
             <Button variant="ghost" onClick={() => move(null)}>Remove from current project</Button>
           ) : null}
         </div>
-      </div>
+      </fieldset>
     </Modal>
   );
 }
