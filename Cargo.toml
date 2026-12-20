@@ -33,7 +33,7 @@ exclude = ["vendor/crossterm"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.19"
+version = "0.2.20"
 edition = "2024"
 license = "Apache-2.0"
 
