@@ -1232,7 +1232,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(capability_guidance_has
     test(working_notes_never_) | test(final_wire_large_active_result) | test(cross_turn_result_rejects_reused_group_id) | \
     test(next_turn_reads_session_fanout) | test(pipeline_session_receives_feedback_on_successful_turn) | test(explicit_model_change_) | \
     test(compaction_notice_survives_a_tighter_prompt_budget) | test(auto_entrypoint_reuses_builtin_judge) | test(volatile_output_cap_retry_) | \
-    test(context_overflow_archives_completed_history) | test(task_output_terminal_controls_) | test(saturated_projection_) | \
+    test(context_overflow_archives_completed_history) | test(task_output_) | test(short_observation_) | test(saturated_projection_) | \
     test(pre_turn_summary_continuity_) | test(inline_summary_bedrock_wire_) | test(edge_long_session_default_timeout_) | \
     test(context_pressure_reaches_provider_) | test(policy_feedback_is_observation_) | test(converged_policy_reaches_provider) | \
     test(edge_profile_full_deferred_contract_reaches_) | test(client_cannot_self_assert_pipeline_) | \
@@ -1243,7 +1243,7 @@ test-agent-continuity: CONTINUITY_CLI_FILTER := test(startup_registration_recove
     test(turn_usage_without_explain_) | test(large_preview_keeps_) | test(primary_input_coverage_is_) | test(complete_input_cache_rate_) | \
     test(task_output_) | test(output_search_) | test(read_file_missing_in_existing_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
     test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
-    test(detached_shell_finishes) | test(task_observation_cancellation) | test(shell_wait_retires) | \
+    test(detached_shell_finishes) | test(task_observation_) | test(independent_task_waits_) | test(expired_server_deadline_) | test(shell_wait_retires) | \
     test(shell_admission_reclaims_delivered_output)
 test-agent-continuity: export RUST_MIN_STACK ?= 16777216
 test-agent-continuity:

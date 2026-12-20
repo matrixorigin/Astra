@@ -16116,9 +16116,8 @@ impl ServerAgenticLoopHost {
                         break;
                     }
                 }
-                let command_timeout_cap_ms = self.edge_execution_timeout_ms(&tool_name, &args);
-                let Some(execution_timeout_ms) =
-                    self.clamped_edge_execution_timeout_ms(&tool_name, &args)
+                let Some((command_timeout_cap_ms, execution_timeout_ms)) =
+                    self.edge_timeouts_ms(&tool_name, &args)
                 else {
                     stopped = Some((
                         AdmittedToolCallControl::FailedClosed,
@@ -16811,7 +16810,8 @@ impl ServerAgenticLoopHost {
         // Mirror the executor's command default. Only an actual policy limit
         // may shorten it. Run admission separately reserves settlement time.
         const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-        let registry = astra_runtime_env::ToolRegistry::builtins();
+        let registry =
+            BUILTIN_TOOL_CONTRACTS.get_or_init(astra_runtime_env::ToolRegistry::builtins);
         let request = ToolExecutionRequest {
             user_id: self.user_id.clone(),
             run_id: String::new(),
@@ -16833,7 +16833,7 @@ impl ServerAgenticLoopHost {
             provider_stage_dispatch: None,
         };
         let policy_cap_ms = request
-            .runtime_environment_binding(&registry)
+            .runtime_environment_binding(registry)
             .policy
             .resources
             .max_execution_secs
@@ -16861,7 +16861,8 @@ impl ServerAgenticLoopHost {
 
     const EDGE_EXECUTION_WINDOW_REJECTION: &str = "The run no longer has enough time to safely execute and settle the next tool action. This and the other pending calls in this dispatch were not executed. Continue only with work that fits the remaining run budget; if a tool supports `timeout` and the work is safely bounded, set it explicitly, or synthesize from retained evidence.";
 
-    fn clamped_edge_execution_timeout_ms(&self, tool_name: &str, args: &Value) -> Option<u64> {
+    /// Return the executor cap and the outer delivery window, both in milliseconds.
+    fn edge_timeouts_ms(&self, tool_name: &str, args: &Value) -> Option<(u64, u64)> {
         // Only process-backed Edge calls need the long grace window: a
         // timed-out process must be terminated, reaped, and have its partial
         // receipt published. Direct structured callbacks (for example
@@ -16883,28 +16884,28 @@ impl ServerAgenticLoopHost {
             // publication interval.
             None => PROCESS_ACTION_SETTLEMENT_GRACE,
         };
-        let command_timeout =
-            Duration::from_millis(self.edge_execution_timeout_ms(tool_name, args));
-        let deadline = command_timeout.saturating_add(settlement_grace);
-        // Do not silently shorten the inner command budget when a run is
-        // nearly out of wall time. That reintroduces the timeout-vs-callback
-        // race and can interrupt a side-effecting process mid-transaction.
-        // Refuse admission before execution instead; the caller receives the
-        // existing typed `execution_time_budget_exhausted` result.
-        if self.execution_time_budget.is_some_and(|budget| {
-            command_timeout
-                > astra_turn_core::chat_turn_heuristics::action_command_window(
-                    budget
-                        .remaining_at(tokio::time::Instant::now().into_std())
-                        .work_remaining,
-                    settlement_grace,
-                )
-        }) {
+        let cap_ms = self.edge_execution_timeout_ms(tool_name, args);
+        let required = Duration::from_millis(cap_ms).saturating_add(settlement_grace);
+        let remaining = self.execution_time_budget.map_or(Duration::MAX, |budget| {
+            budget
+                .remaining_at(tokio::time::Instant::now().into_std())
+                .work_remaining
+        });
+        // Never shorten the command or spend the final-answer reserve.
+        if required > remaining {
             return None;
         }
-        u64::try_from(deadline.as_millis())
-            .ok()
-            .filter(|milliseconds| *milliseconds > 0)
+        // The deadline already runs during durable dispatch and transport. Give
+        // read-only observations up to one direct exchange to reach the CLI.
+        // Its wait is still capped by cap_ms and ends before receipt settlement.
+        let delivery = if tool_name == "task_output" {
+            required
+                .saturating_add(DIRECT_ACTION_SETTLEMENT_GRACE)
+                .min(remaining)
+        } else {
+            required
+        };
+        Some((cap_ms, u64::try_from(delivery.as_millis()).ok()?))
     }
 
     /// Wait on local callback custody without recurring database observation.
@@ -27737,11 +27738,35 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                host.edge_execution_timeout_ms("task_output", &args),
-                expected,
-                "the observation and its dispatch must share one wait budget"
+                host.edge_timeouts_ms("task_output", &args),
+                Some((expected, expected + 10_000)),
+                "dispatch and receipt time must not change the observation cap"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_observation_keeps_the_wait_cap_inside_the_original_run_deadline() {
+        let args = json!({"task_id":"task","block":true,"timeout_ms":1_000});
+        let host = test_host_builder("owner", "session")
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .with_execution_time_budget(Some(ExecutionTimeBudget {
+                remaining_seconds: 16,
+            }))
+            .build();
+        // Only half of a short run is available for tools. In 8s of work
+        // time a 1s wait and 5s receipt fit, plus at most 2s for dispatch.
+        assert_eq!(
+            host.edge_timeouts_ms("task_output", &args),
+            Some((1_000, 8_000))
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            host.edge_timeouts_ms("task_output", &args),
+            Some((1_000, 6_000))
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(host.edge_timeouts_ms("task_output", &args), None);
     }
 
     #[test]
@@ -27752,10 +27777,7 @@ mod tests {
         // This test runtime caps Bash at 30 seconds. The Edge deadline must
         // nevertheless leave the executor a further 30 seconds to report its
         // timeout receipt rather than cancelling it at the same instant.
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &args),
-            Some(60_000)
-        );
+        assert_eq!(host.edge_timeouts_ms("bash", &args), Some((30_000, 60_000)));
     }
 
     #[test]
@@ -27785,20 +27807,17 @@ mod tests {
         );
         let make = json!({"command":"make check"});
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &make),
-            Some(630_000)
+            host.edge_timeouts_ms("bash", &make),
+            Some((600_000, 630_000))
         );
         assert_eq!(
             host.edge_execution_timeout_ms("bash", &json!({"command":"make check","timeout":120})),
             120_000
         );
+        assert_eq!(host.edge_timeouts_ms("bash", &bash), Some((15_000, 45_000)));
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &bash),
-            Some(45_000)
-        );
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("write_file", &write_file),
-            Some(125_000)
+            host.edge_timeouts_ms("write_file", &write_file),
+            Some((120_000, 125_000))
         );
     }
 
@@ -27814,14 +27833,11 @@ mod tests {
             "command": "cd /tmp && echo review && git show HEAD:README.md"
         });
 
-        // The workspace Edge resolver gives this unrecognized first command
-        // the existing 30-second fallback. Admission adds 30 seconds for
+        // The workspace Edge resolver gives this compound command a
+        // 15-second budget. Admission adds 30 seconds for
         // process settlement while preserving the final-response reserve.
         assert_eq!(host.edge_execution_timeout_ms("bash", &args), 15_000);
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &args),
-            Some(45_000)
-        );
+        assert_eq!(host.edge_timeouts_ms("bash", &args), Some((15_000, 45_000)));
 
         let below_safe_budget = test_host_builder(
             "u-compound-shell-timeout-too-late",
@@ -27833,7 +27849,7 @@ mod tests {
         }))
         .build();
         assert_eq!(
-            below_safe_budget.clamped_edge_execution_timeout_ms("bash", &args),
+            below_safe_budget.edge_timeouts_ms("bash", &args),
             None,
             "admission still rejects when command plus settlement cannot fit"
         );
@@ -27854,7 +27870,7 @@ mod tests {
         // The effective command allowance is 30 seconds under this test
         // policy, plus 30 seconds of settlement. Starting it with only 59
         // seconds left would recreate the cancellation race.
-        assert_eq!(host.clamped_edge_execution_timeout_ms("bash", &args), None);
+        assert_eq!(host.edge_timeouts_ms("bash", &args), None);
     }
 
     #[test]
@@ -27874,13 +27890,10 @@ mod tests {
         // plus process settlement and also fits without consuming the model
         // convergence reserve.
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("write_file", &write_file),
-            Some(125_000)
+            host.edge_timeouts_ms("write_file", &write_file),
+            Some((120_000, 125_000))
         );
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &bash),
-            Some(45_000)
-        );
+        assert_eq!(host.edge_timeouts_ms("bash", &bash), Some((15_000, 45_000)));
     }
 
     #[tokio::test]
@@ -27922,13 +27935,13 @@ mod tests {
         }))
         .build();
         assert_eq!(
-            insufficient.clamped_edge_execution_timeout_ms("bash", &bash_args),
+            insufficient.edge_timeouts_ms("bash", &bash_args),
             None,
             "a completion action cannot consume the time needed for its following answer"
         );
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &bash_args),
-            Some(45_000),
+            host.edge_timeouts_ms("bash", &bash_args),
+            Some((15_000, 45_000)),
             "a matched completion action still preserves time for the following answer"
         );
         let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(

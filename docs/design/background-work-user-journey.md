@@ -117,6 +117,12 @@ shells or explicit tail requests, the CLI can also sample recent output
 within the remaining wait budget. A separate snapshot can still read
 progress without consuming it.
 
+Short observation waits can be shorter than the time needed to deliver a
+request to the CLI. The Server allows up to five seconds for dispatch when
+the run has room, keeping the requested wait and receipt reserve separate.
+The CLI still applies the original wait cap and absolute cutoff. Queueing,
+replay and cancellation cannot extend the run deadline or restart the task.
+
 An execution timeout ends the command's budget. Omitting Bash `timeout`
 uses the same command-class default at admission and execution, subject to
 resource limits. An explicit timeout overrides that default. Yielding and

@@ -14937,12 +14937,20 @@ mod tests {
                     },
                 )
                 .unwrap();
-            requests.push(parallel_batch_request(
+            let wait_ms = if id == "ready" { 1_000 } else { 30_000 };
+            let mut request = parallel_batch_request(
                 "wait",
                 id,
                 "task_output",
-                serde_json::json!({"task_id":task.id, "block":true, "timeout_ms":30000}),
-            ));
+                serde_json::json!({"task_id":task.id, "block":true, "timeout_ms":wait_ms}),
+            );
+            // Two seconds in transit exceed the short wait. The original
+            // delivery deadline still leaves time to observe and acknowledge it.
+            request.command_timeout_cap_ms = Some(wait_ms);
+            request.execution_timeout_ms = wait_ms + 10_000;
+            request.execution_deadline_at = tokio::time::Instant::now()
+                + std::time::Duration::from_millis(request.execution_timeout_ms - 2_000);
+            requests.push(request);
         }
         let mut host = fixture.host(workspace.path(), None);
         host.executor = std::sync::Arc::new(
