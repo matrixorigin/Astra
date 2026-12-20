@@ -462,7 +462,8 @@ export class SSEClient {
     const parser = new SseDataParser(
       (data) => { if (!signal.aborted) this.processSSEData(data); },
       (line) => {
-        if (!this.closed && !this.sawStreamCompletion && !this.options.signal?.aborted) {
+        // A callback can reopen this client while the old parser still has buffered lines.
+        if (!signal.aborted && !this.closed && !this.sawStreamCompletion) {
           this.options.onRawLine?.(line);
         }
       },

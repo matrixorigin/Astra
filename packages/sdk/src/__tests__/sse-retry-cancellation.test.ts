@@ -126,6 +126,7 @@ test('close from the connecting callback prevents the fetch', async () => {
 
 test.each([false, true])('close/reopen keeps old buffered events cancelled (immediate=%s)', async (immediate) => {
   const received: unknown[] = [];
+  const lines: string[] = [];
   const states: ConnectionState[] = [];
   const transport = vi.fn()
     .mockResolvedValueOnce(new Response(
@@ -141,6 +142,7 @@ test.each([false, true])('close/reopen keeps old buffered events cancelled (imme
   const client = new SSEClient({
     url: 'https://example.test/stream', transport, maxRetries: 0,
     requireTerminalEvent: true,
+    onRawLine: (line) => lines.push(line),
     onStateChange: (state) => states.push(state),
     onEvent: (event) => {
       received.push(event);
@@ -157,6 +159,12 @@ test.each([false, true])('close/reopen keeps old buffered events cancelled (imme
     { type: 'text_delta', content: 'first' },
     { type: 'text_delta', content: 'fresh' },
     { owner_generation: 4, status: "completed", type: 'run_finished', run_id: 'new' },
+  ]);
+  expect(lines.filter(Boolean)).toEqual([
+    'data: {"type":"text_delta","content":"first"}',
+    'data: {"type":"text_delta","content":"fresh"}',
+    'data: {"type":"run_finished","owner_generation":4,"status":"completed","run_id":"new"}',
+    'data: [DONE]',
   ]);
   expect(transport).toHaveBeenCalledTimes(2);
   expect(states).toEqual(['connecting', 'connected', 'disconnected',
