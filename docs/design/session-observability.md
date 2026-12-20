@@ -110,9 +110,10 @@ The harness accepts an explicit null with zero observed reads, including a
 completed retry after an unmetered attempt. A missing hit field or a hit
 that contradicts the observed count still invalidates the terminal.
 
-When the provider gives inclusive input without a full billing split, the
-qualified receipt keeps it in `measured_input_tokens`. The CLI uses that measurement
-for `prompt_tokens` and the turn cache percentage. Numeric lane counters are
+When the provider gives inclusive input without a full billing split, both
+the qualified receipt and `LlmRoundCompleted` keep it in `measured_input_tokens`.
+This total already includes cache reads. The CLI uses the measurement for
+`prompt_tokens` and the turn cache percentage. Numeric lane counters are
 observed subtotals. Missing counts remain unknown for billing. A gap on any
 physical attempt prevents reporting an exact aggregate for that measure.
 Session totals from raw lanes are lower bounds.

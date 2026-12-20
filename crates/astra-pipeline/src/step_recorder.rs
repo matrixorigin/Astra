@@ -849,6 +849,12 @@ impl StepRecorder {
                 ("output_tokens", usage.output_tokens()),
                 ("cache_read_tokens", usage.cached_input_tokens()),
                 ("cache_creation_tokens", usage.cache_creation_tokens()),
+                (
+                    "measured_input_tokens",
+                    usage
+                        .measured_input_tokens()
+                        .filter(|_| usage.input_column().is_none()),
+                ),
             ] {
                 if let Some(count) = count {
                     payload[key] = count.into();
@@ -2182,14 +2188,18 @@ mod tests {
     }
 
     #[test]
-    fn llm_round_events_preserve_inference_purpose() {
+    fn llm_round_events_preserve_purpose_and_partial_input_measurements() {
         let mut rec = StepRecorder::new(TEST_USER_ID, "sess-purpose", "task-1");
         rec.begin_llm_round("model-a", InferencePurpose::SubAgent, "invocation-a", 0);
-        let usage =
-            astra_turn_types::CanonicalTokenUsage::new(None, Some(3), None, Some(0)).unwrap();
+        let usage = astra_turn_types::CanonicalTokenUsage::from_json(&serde_json::json!({
+            "measured_input_tokens": 12, "cached_input_tokens": 3, "output_tokens": 0
+        }))
+        .unwrap();
         rec.end_llm_round("model-a", InferencePurpose::SubAgent, Some(usage), 25);
         let completed = rec.events().last().unwrap().payload.as_ref().unwrap();
         assert!(completed.get("input_tokens").is_none());
+        assert!(completed.get("cache_creation_tokens").is_none());
+        assert_eq!(completed["measured_input_tokens"], 12);
         assert_eq!(completed["cache_read_tokens"], 3);
         assert_eq!(completed["output_tokens"], 0);
 
