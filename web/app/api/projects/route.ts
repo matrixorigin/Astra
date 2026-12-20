@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
+import { parseListPagination } from '@/lib/api/list-pagination';
 import { createProject, listProjects } from '@/lib/api/web-store';
 import type { CreateProjectRequest } from '@/lib/api/types';
 
@@ -9,12 +10,15 @@ export async function GET(request: NextRequest) {
     return auth.response;
   }
   const params = request.nextUrl.searchParams;
+  const page = parseListPagination(params);
+  if ('error' in page) {
+    return NextResponse.json(page, { status: 400 });
+  }
   return NextResponse.json(
     listProjects(auth.user.user_id, {
       q: params.get('q'),
       sort: (params.get('sort') as 'activity' | 'created' | 'name' | null) ?? 'activity',
-      cursor: params.get('cursor'),
-      limit: Number(params.get('limit') ?? 24),
+      ...page,
     }),
   );
 }
