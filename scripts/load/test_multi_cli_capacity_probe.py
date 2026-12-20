@@ -402,14 +402,33 @@ class CapacityProbeTests(unittest.TestCase):
             None,
         )
 
+    def test_http_errors_with_prefixed_metrics_cannot_satisfy_require_metrics(self) -> None:
+        metrics = probe.parse_prometheus_metrics("astra_capacity_run_slots_total 1\n")
+        self.assertTrue(metrics)
+        samples = [
+            {"unix_ms": 1_000, "http_status": 403, "metrics": metrics},
+            {"unix_ms": 2_000, "http_status": 503, "metrics": metrics},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in samples), encoding="utf-8")
+            summary = probe.summarize_metrics_file(path)
+
+        self.assertEqual(summary["sample_count"], 2)
+        self.assertEqual(summary["http_status"], {"403": 1, "503": 1})
+        self.assertEqual(summary["samples_with_metrics"], 0)
+        self.assertEqual(summary["last_metric_count"], 0)
+
     def test_failed_scrapes_cannot_dilute_capacity_contracts(self) -> None:
         polls = 'astra_run_control_poll_attempts_total{operation="status",outcome="ok"}'
         misses = "astra_edge_dispatch_deliver_misses_total"
         samples = [
             {"unix_ms": 1_000, "http_status": None, "error": "timeout", "metrics": {}},
+            {"unix_ms": 1_500, "http_status": 200, "error": "timeout", "metrics": {polls: 10}},
             {"unix_ms": 2_000, "http_status": 200, "metrics": {polls: 10, misses: 2}},
             {"unix_ms": 2_500, "http_status": 503, "metrics": {}},
             {"unix_ms": 3_000, "http_status": 200, "metrics": {polls: 22, misses: 4}},
+            {"unix_ms": 3_500, "http_status": 503, "metrics": {polls: 22, misses: 4}},
             {"unix_ms": 4_000, "http_status": 200, "metrics": {}},
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -420,8 +439,8 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(summary["first_unix_ms"], 1_000)
         self.assertEqual(summary["last_unix_ms"], 4_000)
         self.assertEqual(summary["samples_with_metrics"], 2)
-        self.assertEqual(summary["sample_count"], 5)
-        self.assertEqual(summary["errors"], 1)
+        self.assertEqual(summary["sample_count"], 7)
+        self.assertEqual(summary["errors"], 2)
         summary["control_plane"] = probe.summarize_control_plane_metrics(summary, worker_count=1)
         args = probe.build_parser().parse_args(["--max-edge-dispatch-errors-per-sec", "1.5"])
         self.assertEqual(

@@ -1178,9 +1178,15 @@ def summarize_metrics_file(path: Path) -> dict[str, Any]:
             if isinstance(unix_ms, int):
                 first_unix_ms = unix_ms if first_unix_ms is None else min(first_unix_ms, unix_ms)
                 last_unix_ms = unix_ms if last_unix_ms is None else max(last_unix_ms, unix_ms)
-            statuses.append(str(sample.get("http_status", "none")))
+            status = sample.get("http_status", "none")
+            statuses.append(str(status))
             if sample.get("error"):
                 errors += 1
+                continue
+            # Error responses can contain parseable metrics. Keep the HTTP
+            # diagnostics above, but only use successful scrapes as evidence.
+            if type(status) is not int or not 200 <= status < 300:
+                continue
             metrics = sample.get("metrics")
             if isinstance(metrics, dict) and metrics:
                 samples_with_metrics += 1
