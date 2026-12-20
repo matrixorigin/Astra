@@ -1166,17 +1166,25 @@ pub fn criterion_severity(c: &Criterion) -> CriterionSeverity {
     }
 }
 
+pub(crate) fn journal_verification_unavailable(result: &CriterionResult) -> bool {
+    !result.passed
+        && criterion_requires_session_capture(&result.criterion)
+        && result.full_detail.as_deref().is_some_and(|detail| {
+            serde_json::from_str::<serde_json::Value>(detail)
+                .is_ok_and(|proof| proof == serde_json::json!({"kind":"unavailable"}))
+        })
+}
+
 /// Share the same structured proof with classification, including composites.
 pub(crate) fn execution_verification_unavailable(result: &CriterionResult) -> bool {
+    if journal_verification_unavailable(result) {
+        return true;
+    }
     match &result.criterion {
         Criterion::ExecutionToolCount { .. }
         | Criterion::ExecutionToolSequence { .. }
         | Criterion::ExecutionChildCount { .. }
-        | Criterion::ExecutionChildResultsAdopted { .. }
-        | Criterion::JournalToolValueFlowBound {
-            all_consumers: true,
-            ..
-        } => result
+        | Criterion::ExecutionChildResultsAdopted { .. } => result
             .full_detail
             .as_deref()
             .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
@@ -1189,12 +1197,11 @@ pub(crate) fn execution_verification_unavailable(result: &CriterionResult) -> bo
             .as_deref()
             .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
             .is_some_and(|proof| {
-                proof["kind"] == "unavailable"
-                    || serde_json::from_value::<Vec<CriterionResult>>(proof).is_ok_and(|nested| {
-                        nested.iter().any(|evaluated| {
-                            !evaluated.passed && execution_verification_unavailable(evaluated)
-                        })
+                serde_json::from_value::<Vec<CriterionResult>>(proof).is_ok_and(|nested| {
+                    nested.iter().any(|evaluated| {
+                        !evaluated.passed && execution_verification_unavailable(evaluated)
                     })
+                })
             }),
         _ => false,
     }
@@ -1923,6 +1930,7 @@ fn criterion_requires_session_capture(c: &Criterion) -> bool {
         | Criterion::SessionChildResultAdopted { .. }
         | Criterion::SessionSubsystemHealthy { .. }
         | Criterion::JournalToolCalled { .. }
+        | Criterion::JournalChildToolCallCount { .. }
         | Criterion::JournalTurnToolHidden { .. }
         | Criterion::JournalToolCallCount { .. }
         | Criterion::JournalToolOutcomeCount { .. }
@@ -1977,19 +1985,6 @@ pub(crate) fn requires_execution_capture(criteria: &[Criterion]) -> bool {
     })
 }
 
-fn requires_complete_journal_value_flow(criterion: &Criterion) -> bool {
-    match criterion {
-        Criterion::JournalToolValueFlowBound {
-            all_consumers: true,
-            ..
-        } => true,
-        Criterion::AnyOf { criteria } | Criterion::AllOf { criteria } => {
-            criteria.iter().any(requires_complete_journal_value_flow)
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn requires_execution_transcript(criteria: &[Criterion]) -> bool {
     criteria.iter().any(|criterion| match criterion {
         Criterion::ExecutionChildResultsAdopted { .. } => true,
@@ -2012,15 +2007,20 @@ pub(crate) fn requires_execution_run_events(criteria: &[Criterion]) -> bool {
     })
 }
 
-fn missing_required_session(c: &Criterion, label: &str) -> CriterionResult {
+fn missing_session(c: &Criterion, label: &str) -> CriterionResult {
+    let optional = criterion_allows_incomplete_capture(c);
     CriterionResult {
         criterion: c.clone(),
         severity: criterion_severity(c),
-        passed: false,
-        detail: format!(
-            "{label} FAILED: no session loaded (enable debug_log: true / --capture-session)"
-        ),
-        full_detail: None,
+        passed: optional,
+        detail: if optional {
+            format!("{label} skipped (optional + no session capture)")
+        } else {
+            format!(
+                "{label} FAILED: no session loaded (check the shared CLI and Server journal root)"
+            )
+        },
+        full_detail: (!optional).then(|| serde_json::json!({"kind":"unavailable"}).to_string()),
         score: None,
     }
 }
@@ -2969,8 +2969,7 @@ fn evaluate_one_with_primary_cache(
             severity: criterion_severity(c),
             passed: false,
             detail: incomplete,
-            full_detail: requires_complete_journal_value_flow(c)
-                .then(|| serde_json::json!({"kind":"unavailable"}).to_string()),
+            full_detail: Some(serde_json::json!({"kind":"unavailable"}).to_string()),
             score: Some(0.0),
         };
     }
@@ -3329,34 +3328,10 @@ fn evaluate_one_with_primary_cache(
             min,
             max,
             json_match,
-            optional,
+            ..
         } => {
             let Some(sess) = session else {
-                // Session unavailable. Default (strict): FAIL with
-                // an actionable detail so the reviewer knows the
-                // criterion was requested but couldn't run. Setting
-                // `optional: true` opts into skip-pass.
-                let passed = *optional;
-                let detail = if *optional {
-                    format!(
-                        "session_event_count {event_type} skipped (optional + no session capture)"
-                    )
-                } else {
-                    format!(
-                        "session_event_count {event_type} FAILED: no session \
-                         loaded (enable debug_log: true in the case or \
-                         --capture-session on the CLI; set optional: true on \
-                         the criterion to skip-pass instead)"
-                    )
-                };
-                return CriterionResult {
-                    criterion: c.clone(),
-                    severity: criterion_severity(c),
-                    passed,
-                    detail,
-                    full_detail: None,
-                    score: if passed { Some(1.0) } else { Some(0.0) },
-                };
+                return missing_session(c, &format!("session_event_count {event_type}"));
             };
             let matching_events = sess
                 .events
@@ -3480,7 +3455,7 @@ fn evaluate_one_with_primary_cache(
             allow_get_result,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "session_child_result_adopted");
+                return missing_session(c, "session_child_result_adopted");
             };
             let passed = child_result_adoption_proven(
                 session,
@@ -3526,7 +3501,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::SessionSubsystemHealthy { settled_subsystem } => {
             let Some(capture) = session else {
-                return missing_required_session(c, "session_subsystem_healthy");
+                return missing_session(c, "session_subsystem_healthy");
             };
             if capture.skipped_lines > 0
                 || capture.dropped_lines > 0
@@ -3610,26 +3585,9 @@ fn evaluate_one_with_primary_cache(
                 score: None,
             }
         }
-        Criterion::JournalToolCalled { name, optional } => {
+        Criterion::JournalToolCalled { name, .. } => {
             let Some(sess) = session else {
-                let passed = *optional;
-                let detail = if *optional {
-                    format!("journal_tool_called {name} skipped (optional + no session capture)")
-                } else {
-                    format!(
-                        "journal_tool_called {name} FAILED: no session loaded \
-                         (enable debug_log: true / --capture-session; or set \
-                         optional: true on the criterion to skip-pass)"
-                    )
-                };
-                return CriterionResult {
-                    criterion: c.clone(),
-                    severity: criterion_severity(c),
-                    passed,
-                    detail,
-                    full_detail: None,
-                    score: if passed { Some(1.0) } else { Some(0.0) },
-                };
+                return missing_session(c, &format!("journal_tool_called {name}"));
             };
             let tools = sess.tools_invoked();
             let hit = tools.iter().any(|t| t == name);
@@ -3654,7 +3612,7 @@ fn evaluate_one_with_primary_cache(
             min_distinct_child_runs,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_child_tool_call_count");
+                return missing_session(c, "journal_child_tool_call_count");
             };
             let calls_by_run = session.causal_child_tool_calls_by_run(parent, child);
             let count = calls_by_run.values().sum::<usize>() as u32;
@@ -3674,7 +3632,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalTurnToolHidden { name } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_turn_tool_hidden");
+                return missing_session(c, "journal_turn_tool_hidden");
             };
             let (turns, exposed) = session.canonical_turn_tool_surface_count(name);
             let passed = turns > 0 && exposed == 0;
@@ -3704,7 +3662,7 @@ fn evaluate_one_with_primary_cache(
             ok,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_call_count");
+                return missing_session(c, "journal_tool_call_count");
             };
             if *root_only && outcome.run_id.is_none() {
                 return CriterionResult {
@@ -3804,7 +3762,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalToolOutcomeCount { name, ok, min, max } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_outcome_count");
+                return missing_session(c, "journal_tool_outcome_count");
             };
             let count = session.journal_tool_outcome_count(name, *ok) as u32;
             let passed = count >= *min && count <= *max;
@@ -3825,7 +3783,7 @@ fn evaluate_one_with_primary_cache(
             allowed_failures,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_success_ratio");
+                return missing_session(c, "journal_tool_success_ratio");
             };
             let calls = session.journal_tool_calls();
             let terminal = calls.iter().filter(|call| call.ok.is_some()).count() as u32;
@@ -3879,7 +3837,7 @@ fn evaluate_one_with_primary_cache(
             allow_missing,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_json");
+                return missing_session(c, "journal_tool_json");
             };
             let calls = session.journal_tool_calls();
             let passed = calls.iter().filter(|call| call.name == *name).any(|call| {
@@ -3927,7 +3885,7 @@ fn evaluate_one_with_primary_cache(
             ok,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_json_contains");
+                return missing_session(c, "journal_tool_json_contains");
             };
             let calls = session.journal_tool_calls();
             let passed = calls.iter().filter(|call| call.name == *name).any(|call| {
@@ -3959,7 +3917,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalToolSequence { tools } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_sequence");
+                return missing_session(c, "journal_tool_sequence");
             };
             let calls = session.journal_tool_calls();
             let mut calls = calls.iter();
@@ -3996,7 +3954,7 @@ fn evaluate_one_with_primary_cache(
             successor,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_precedence");
+                return missing_session(c, "journal_tool_precedence");
             };
             let calls = session.journal_tool_calls();
             let mut saw_predecessor = false;
@@ -4039,7 +3997,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalWorkItemExecutionFromStart { min_distinct_items } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_work_item_execution_from_start");
+                return missing_session(c, "journal_work_item_execution_from_start");
             };
 
             let mut runnable_items = std::collections::HashSet::new();
@@ -4363,7 +4321,7 @@ fn evaluate_one_with_primary_cache(
             require_board_before_execution,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_work_replacement_lifecycle");
+                return missing_session(c, "journal_work_replacement_lifecycle");
             };
             let result = work_replacement::verify(
                 session,
@@ -4400,7 +4358,7 @@ fn evaluate_one_with_primary_cache(
             require_atomic_retire_and_add,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_work_graph_patch");
+                return missing_session(c, "journal_work_graph_patch");
             };
 
             let mut work_established = false;
@@ -4716,7 +4674,7 @@ fn evaluate_one_with_primary_cache(
             allow_extra,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_argument_set");
+                return missing_session(c, "journal_tool_argument_set");
             };
             let calls = session.journal_tool_calls();
             let mut seen = BTreeSet::new();
@@ -4760,7 +4718,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalDistinctArtifactReads { consumer } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_distinct_artifact_reads");
+                return missing_session(c, "journal_distinct_artifact_reads");
             };
             let calls = session.journal_tool_calls();
             let mut positions = std::collections::HashSet::new();
@@ -4813,7 +4771,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalArtifactConsumed { producer, consumer } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_artifact_consumed");
+                return missing_session(c, "journal_artifact_consumed");
             };
             let calls = session.journal_tool_calls();
             let mut advertised = std::collections::HashSet::new();
@@ -4875,7 +4833,7 @@ fn evaluate_one_with_primary_cache(
             consumer_filter,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_value_flow");
+                return missing_session(c, "journal_tool_value_flow");
             };
             let mut produced = Vec::<serde_json::Value>::new();
             let mut matched = None;
@@ -4943,12 +4901,7 @@ fn evaluate_one_with_primary_cache(
             ..
         } => {
             let Some(session) = session else {
-                let mut result = missing_required_session(c, "journal_tool_value_flow_bound");
-                if *all_consumers {
-                    result.full_detail =
-                        Some(serde_json::json!({"kind":"unavailable"}).to_string());
-                }
-                return result;
+                return missing_session(c, "journal_tool_value_flow_bound");
             };
             let capture = producer_capture
                 .as_deref()
@@ -5462,7 +5415,7 @@ fn evaluate_one_with_primary_cache(
             min_pairs,
             max_identity_transitions_per_run,
         } => match session {
-            None => missing_required_session(c, "provider cache-read nonregression"),
+            None => missing_session(c, "provider cache-read nonregression"),
             Some(capture) => match assess_cache_read_nonregression(capture) {
                 Err(detail) => CriterionResult {
                     criterion: c.clone(),
@@ -5508,7 +5461,7 @@ fn evaluate_one_with_primary_cache(
             min,
             min_observations,
         } => match session {
-            None => missing_required_session(c, "provider stable-prefix cache coverage"),
+            None => missing_session(c, "provider stable-prefix cache coverage"),
             Some(capture) => {
                 let report = analyze_pipeline_health(capture, &[]);
                 let enough_observations =
@@ -5546,22 +5499,7 @@ fn evaluate_one_with_primary_cache(
             max,
             optional,
         } => match session {
-            None if *optional => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: true,
-                detail: "session unavailable — skipped pipeline alert check".into(),
-                full_detail: None,
-                score: None,
-            },
-            None => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: false,
-                detail: "session unavailable — cannot inspect pipeline alerts".into(),
-                full_detail: None,
-                score: None,
-            },
+            None => missing_session(c, "pipeline_alert_count"),
             Some(capture) => {
                 let report = analyze_pipeline_health(capture, &[]);
                 if report.invalid_events > 0 {
@@ -5606,22 +5544,7 @@ fn evaluate_one_with_primary_cache(
             }
         },
         Criterion::PipelineAvgCacheHitRatio { min, optional } => match session {
-            None if *optional => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: true,
-                detail: "session unavailable — skipped pipeline cache ratio check".into(),
-                full_detail: None,
-                score: None,
-            },
-            None => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: false,
-                detail: "session unavailable — cannot inspect pipeline cache ratio".into(),
-                full_detail: None,
-                score: None,
-            },
+            None => missing_session(c, "pipeline_avg_cache_hit_ratio"),
             Some(capture) => {
                 let report = analyze_pipeline_health(capture, executions);
                 if report.invalid_events > 0 {
@@ -10656,9 +10579,6 @@ all_consumers: true
 
     #[test]
     fn session_event_count_fails_by_default_when_no_capture() {
-        // Pre-fix semantics: this used to skip-pass, which masked
-        // genuine session-capture failures. New default: FAIL with
-        // an actionable hint. `optional: true` opts back into skip.
         let out = outcome_with_tools(&[]);
         let r = evaluate_deterministic(
             &[Criterion::SessionEventCount {
@@ -10672,7 +10592,8 @@ all_consumers: true
         );
         assert!(!r[0].passed, "default must FAIL, not skip");
         assert!(r[0].detail.contains("FAILED"));
-        assert!(r[0].detail.contains("optional: true"));
+        assert!(r[0].detail.contains("journal root"));
+        assert!(execution_verification_unavailable(&r[0]));
     }
 
     #[test]

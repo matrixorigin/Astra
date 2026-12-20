@@ -1,8 +1,8 @@
 //! Session journal capture.
 //!
-//! After a case runs, the RunOutcome carries a `session_id` pointing
-//! at the local journal at `~/.astra/sessions/<session_id>.jsonl`.
-//! This module loads + lightly shapes that file so criteria
+//! Harness sessions span the local profile and server account. Merge the
+//! authorized journals before checking a turn against its tool records.
+//! This module loads and shapes those events so criteria
 //! evaluators can reason over it ("verify the delegation tree has
 //! exactly 2 children", "did a tool call named `spawn_agent` happen
 //! at turn 3?") without each evaluator hand-rolling its own parser.
@@ -133,11 +133,16 @@ impl SessionCapture {
             .count()
     }
 
-    /// Whether this capture contains any evidence conflict. The dynamic
-    /// nested-call check also covers in-memory test seams and deserialized
-    /// reports created before the explicit counter was introduced.
+    /// Recheck in-memory captures and invocation-scoped projections too.
     pub fn has_integrity_errors(&self) -> bool {
-        self.integrity_errors > 0 || nested_tool_identity_conflict(&self.events)
+        self.integrity_errors > 0 || incomplete_tool_evidence(&self.events)
+    }
+
+    fn verify_tool_records(mut self) -> Self {
+        if incomplete_tool_evidence(&self.events) {
+            self.integrity_errors = self.integrity_errors.saturating_add(1);
+        }
+        self
     }
 
     /// Latest canonical conversation turn represented in durable journal
@@ -1307,13 +1312,30 @@ fn tool_occurrence(
     ))
 }
 
-fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
+fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
+    // A CLI turn can survive without the server journal. A terminal count
+    // is a lower bound, never a substitute for the individual call records.
+    let mut coverage = std::collections::HashMap::<&str, (u64, u64)>::new();
     let mut seen =
         std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 8])>::new();
     let mut occurrences = std::collections::HashMap::<_, (Option<String>, Option<bool>)>::new();
     for event in events {
-        if event.event_type != "turn" && event.event_type != "llm_round" {
-            continue;
+        match event.event_type.as_str() {
+            "turn" | "turn_error" => {
+                if let Some(run) = event_run_id(&event.raw) {
+                    let (expected, _) = coverage.entry(run).or_default();
+                    for count in [
+                        event.raw.get("tool_count"),
+                        event.raw.pointer("/tool_outcomes/requested"),
+                    ] {
+                        if let Some(n) = count.and_then(serde_json::Value::as_u64) {
+                            *expected = (*expected).max(n);
+                        }
+                    }
+                }
+            }
+            "llm_round" => {}
+            _ => continue,
         }
         let Some(records) = event
             .raw
@@ -1391,12 +1413,17 @@ fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
                 }
                 std::array::from_fn(|index| descriptors[index].or(previous[index]))
             } else {
+                if let Some(run) = event_run_id(&event.raw) {
+                    coverage.entry(run).or_default().1 += 1;
+                }
                 descriptors
             };
             seen.insert(identity, (fingerprint, retained));
         }
     }
-    false
+    coverage
+        .values()
+        .any(|(expected, observed)| expected > observed)
 }
 
 fn nested_tool_identity(event: &JournalEvent, call_id: &str) -> String {
@@ -1753,7 +1780,14 @@ pub fn load_session_for_owners(
     let mut captures = session_artifact_paths_for_owners(session_id, owner_scopes)
         .into_iter()
         .filter(|path| path.is_file())
-        .filter_map(|path| load_session_from_path(session_id, &path))
+        .filter_map(|path| {
+            read_journal(
+                session_id,
+                &path,
+                DEFAULT_MAX_JOURNAL_BYTES,
+                DEFAULT_MAX_EVENTS,
+            )
+        })
         .collect::<Vec<_>>();
     let primary_index = captures
         .iter()
@@ -1802,10 +1836,7 @@ pub fn load_session_for_owners(
             .integrity_errors
             .saturating_add(additional.integrity_errors);
     }
-    capture.integrity_errors = capture
-        .integrity_errors
-        .saturating_add(u32::from(nested_tool_identity_conflict(&capture.events)));
-    Some(capture)
+    Some(capture.verify_tool_records())
 }
 
 /// Maximum journal file size the loader will read. Long-running
@@ -1843,6 +1874,17 @@ pub fn load_session_from_path(session_id: &str, path: &Path) -> Option<SessionCa
 /// for tests that want to exercise the truncation paths without
 /// materializing 64 MiB of jsonl.
 pub fn load_session_from_path_with_caps(
+    session_id: &str,
+    path: &Path,
+    max_bytes: u64,
+    max_events: usize,
+) -> Option<SessionCapture> {
+    read_journal(session_id, path, max_bytes, max_events).map(SessionCapture::verify_tool_records)
+}
+
+// One file may supply the terminal count while a different authorized
+// owner supplies the records. Only verify coverage after combining them.
+fn read_journal(
     session_id: &str,
     path: &Path,
     max_bytes: u64,
@@ -1954,8 +1996,6 @@ pub fn load_session_from_path_with_caps(
         &mut events,
         artifact_dir.as_deref(),
     ));
-    integrity_errors =
-        integrity_errors.saturating_add(u32::from(nested_tool_identity_conflict(&events)));
     Some(SessionCapture {
         session_id: session_id.to_string(),
         journal_path: path.to_path_buf(),

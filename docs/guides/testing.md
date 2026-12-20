@@ -1051,6 +1051,11 @@ checks that the saved text excludes the temporary exception.
 The workflow uses `--fresh-owner` to register one isolated
 account on its disposable Server before running the suite. Follow-up steps
 reuse the original session.
+Keep the CLI, harness and Server on a shared disposable journal root, with
+separate credentials for seeding and testing. The harness merges only the
+authorized profile and account journals. If a terminal receipt reports more
+tool requests than the distinct records for that run, the trace is incomplete.
+It cannot prove a tool was absent. Check journal access before retrying.
 These cases do not measure cross-session recall or semantic ranking.
 
 ### Cross-session preference check with a live model
