@@ -1712,6 +1712,7 @@ export function searchData(ownerUserId: string, query: string): SearchResponse {
           .toLowerCase()
           .includes(q),
     )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 8)
     .map((project) => ({
       id: project.id,
@@ -1727,6 +1728,7 @@ export function searchData(ownerUserId: string, query: string): SearchResponse {
           .toLowerCase()
           .includes(q),
     )
+    .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt))
     .slice(0, 12)
     .map((chat) => ({
       id: chat.id,
