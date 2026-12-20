@@ -1546,22 +1546,28 @@ export async function deleteArchivedChats(
 ): Promise<number> {
   await syncBackendSessions(ownerUserId, client);
   const store = getStore(ownerUserId);
-  const archivedChats = store.chats.filter((chat) => chat.archivedAt);
-  for (const chat of archivedChats) {
-    await deleteBackendSession(chat, client);
+  const archivedChats = store.chats
+    .filter((chat) => chat.archivedAt)
+    .map((chat) => ({ id: chat.id, sessionId: backendSessionIdForChat(chat) }));
+  const deleted = new Map<string, string>();
+  for (const { id, sessionId } of archivedChats) {
+    // A previous delete may have yielded to a restore or a new session binding.
+    const current = store.chats.find((chat) => chat.id === id);
+    if (!current?.archivedAt || backendSessionIdForChat(current) !== sessionId) continue;
+    await deleteBackendSession(current, client);
+    deleted.set(id, sessionId);
   }
-  for (const chat of archivedChats) discardChatStreamProjection(chat);
-  const archivedIds = new Set(archivedChats.map((chat) => chat.id));
-  store.chats = store.chats.filter((chat) => !archivedIds.has(chat.id));
-  const touchedProjectIds = new Set(
-    archivedChats
-      .map((chat) => chat.projectId)
-      .filter((projectId): projectId is string => Boolean(projectId)),
-  );
+  const touchedProjectIds = new Set<string>();
+  store.chats = store.chats.filter((chat) => {
+    if (deleted.get(chat.id) !== backendSessionIdForChat(chat)) return true;
+    discardChatStreamProjection(chat);
+    if (chat.projectId) touchedProjectIds.add(chat.projectId);
+    return false;
+  });
   for (const projectId of touchedProjectIds) {
     touchProjectInStore(store, projectId);
   }
-  return archivedChats.length;
+  return deleted.size;
 }
 
 export async function getSidebar(
