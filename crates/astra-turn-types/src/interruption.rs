@@ -206,6 +206,7 @@ pub enum InterruptionReason {
     ExecutionSliceEnded,
     VerificationIncomplete,
     RequiredActionIncomplete,
+    ToolNotSelected,
     EvidenceUnavailable,
 }
 
@@ -216,6 +217,7 @@ impl InterruptionReason {
             Self::ExecutionSliceEnded => "execution_slice_ended",
             Self::VerificationIncomplete => "verification_incomplete",
             Self::RequiredActionIncomplete => "required_action_incomplete",
+            Self::ToolNotSelected => "tool_not_selected",
             Self::EvidenceUnavailable => "evidence_unavailable",
         }
     }
@@ -226,6 +228,9 @@ impl InterruptionReason {
             Self::ExecutionSliceEnded => "The execution slice ended before the work completed.",
             Self::VerificationIncomplete => "A required verification did not complete.",
             Self::RequiredActionIncomplete => "A required action or result remains incomplete.",
+            Self::ToolNotSelected => {
+                "The model repeatedly requested an unselected tool. The tool did not run."
+            }
             Self::EvidenceUnavailable => "The execution evidence could not be confirmed.",
         }
     }
@@ -1421,6 +1426,11 @@ mod tests {
                 InterruptionReason::RequiredActionIncomplete,
                 "required_action_incomplete",
                 "required action",
+            ),
+            (
+                InterruptionReason::ToolNotSelected,
+                "tool_not_selected",
+                "unselected tool",
             ),
             (
                 InterruptionReason::EvidenceUnavailable,

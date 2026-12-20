@@ -3258,6 +3258,7 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         // new value. Otherwise ReadOnly/MustMutate can leak across user
         // steering and make tool admission contradict the current request.
         state.canonical_turn_chain_id = Some(last_guidance.intent_id.clone());
+        state.error_recovery.unselected_carrier = None;
         state.turn_intent = None;
         state.task_profile.mutates_workspace = false;
         state.task_profile.verification_required = false;

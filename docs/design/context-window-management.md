@@ -375,7 +375,11 @@ call name, arguments, plain-text output and result metadata match. Provider and
 canonical invocation IDs identify separate calls, not different observations.
 When results carry artifact descriptors, both descriptors must be bound to their
 own call and run, identify identical bytes, and the retained full result must
-match those bytes. Request-local projection retains the first full result and
+match those bytes. Final request assembly projects both plain-text and
+artifact-backed duplicates at every pressure tier. The over-budget pass uses
+the same projection before sizing a summary. Crossing the budget therefore
+does not switch earlier observations between full text and references.
+Request-local projection retains the first full result and
 derives reference identity and savings from the existing prefix, including for
 anchorless restored histories. This projection does not rewrite earlier results
 on retries or later messages. Canonical rewrites still require their authority

@@ -19,7 +19,8 @@ use super::super::agentic::headless_round::{
     run_agentic_headless_tool_round,
 };
 use super::super::agentic::tool_interception::{
-    PreparedToolRound, skill_only_dispatch, try_prepare_intercepted_tool_round,
+    PreparedToolRound, bound_unselected_carrier_retries, skill_only_dispatch,
+    try_prepare_intercepted_tool_round,
 };
 use super::super::headless_tool_pipeline::CANONICAL_WORK_TASK_BOARD_UPDATE_FIELD;
 use super::execution_phase::{
@@ -1636,6 +1637,10 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         )
         .map_err(|error| format!("tool admission contract violation: {error}"))?;
 
+        // Set the terminal receipt before recording the rejection. Finish the
+        // normal round so the ledger and model history contain every pair.
+        let selection_exhausted =
+            bound_unselected_carrier_retries(&mut state.error_recovery, &mut admission);
         let host_generated = admission.is_host_generated();
         let mut admitted_tool_calls = admission.admitted;
         let skill_dispatch =
@@ -2538,6 +2543,31 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         };
         if let Some(policy_feedback) = policy_update {
             state.stall.active_policy_feedback = policy_feedback;
+        }
+
+        if selection_exhausted {
+            use astra_turn_core::interruption::{
+                InterruptionKind, InterruptionReason, InterruptionRecord, ResumeAction,
+            };
+            super::lifecycle::cancel_unfinished_child_agents(
+                host,
+                state,
+                "Repeated requests for an unselected tool",
+                astra_turn_core::orchestration_types::CancellationOrigin::Runtime,
+            )
+            .await;
+            if state.interruption.is_none() {
+                state.interruption = Some(
+                    InterruptionRecord::new(
+                        InterruptionKind::ExecutionIncomplete,
+                        ResumeAction::ContinueImmediately,
+                        super::lifecycle::interruption_state_summary(state, None),
+                    )
+                    .with_reason(InterruptionReason::ToolNotSelected),
+                );
+            }
+            try_write_heavy_checkpoint(state);
+            return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
         }
 
         // Message sending is asynchronous. Only an explicit observation asks
