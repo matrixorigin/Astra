@@ -802,7 +802,16 @@ mod tests {
                 JournalEvent {
                     event_type: "ToolCallCompleted".into(),
                     raw: json!({
-                        "event_type":"ToolCallCompleted", "run_id":"child", "created_at":220
+                        "event_type":"ToolCallCompleted", "run_id":"child", "created_at":220,
+                        "payload":{"call_id":"read","tool_name":"read_file","is_error":false}
+                    }),
+                },
+                JournalEvent {
+                    event_type: "llm_round".into(),
+                    raw: json!({
+                        "type":"llm_round", "ts":"1970-01-01T00:00:00.221Z",
+                        "producer_scope":{"run_id":"child"},
+                        "tool_calls":[{"tool_call_id":"read","name":"read_file","ok":true}]
                     }),
                 },
                 JournalEvent {
@@ -1138,14 +1147,18 @@ mod tests {
             "type":"turn","ts":"2026-08-09T00:00:02Z","metadata":{"run_id":"parent"},
             "tool_outcomes":counts,"tool_count":1,"tool_calls":[call("one")]
         });
-        std::fs::write(&local, turn.to_string()).unwrap();
+        let child_step = json!({
+            "event_id":"event","run_id":"child","step_id":"child-step",
+            "event_type":"ToolCallCompleted","caused_by":[],"created_at":1,
+            "payload":{"call_id":"two","tool_name":"read_file","cached":false,"is_error":false}
+        });
+        std::fs::write(&local, format!("{turn}\n{child_step}")).unwrap();
         let round = |run: &str, calls: Value| {
             json!({
                 "type":"llm_round","ts":"2026-08-09T00:00:01Z","producer_scope":{"run_id":run},
                 "round":1,"turn":1,"tool_calls":calls
             })
         };
-        let child = round("child", json!([call("two")]));
         let outcome = RunOutcome::new("model");
         let absent = Criterion::JournalToolOutcomeCount {
             name: "write_file".into(),
@@ -1153,10 +1166,13 @@ mod tests {
             min: 0,
             max: 0,
         };
-        // Neither the mirror nor a separate child can cover the missing parent call.
-        for complete in [false, true] {
+        // The two runs reuse an ID. Neither a parent mirror nor an unrelated
+        // child call can cover a gap, even if the child has no terminal turn.
+        for (parent_complete, child_id) in [(false, "two"), (true, "other"), (true, "two")] {
+            let complete = parent_complete && child_id == "two";
+            let child = round("child", json!([call(child_id)]));
             let mut records = vec![call("one")];
-            if complete {
+            if parent_complete {
                 records.push(
                     json!({"tool_call_id":"two","name":"bash","ok":false,"ms":0,"disposition":"rejected"}),
                 );

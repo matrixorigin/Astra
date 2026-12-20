@@ -474,13 +474,6 @@ impl SessionCapture {
             push_unique(&call.name, &mut out);
         }
         for e in &self.events {
-            // Shape 1: legacy llm_round with nested tool_calls array.
-            if e.event_type == "llm_round" || e.event_type == "turn" {
-                // Nested records were already projected above with identity
-                // conflict detection; do not re-read them as an unchecked
-                // alternate path.
-                continue;
-            }
             // Shape 2: step-events ToolCallCompleted.
             if e.event_type == "ToolCallCompleted" {
                 let name = e
@@ -745,13 +738,14 @@ impl SessionCapture {
             return Vec::new();
         }
         let mut calls: Vec<JournalToolCall> = Vec::new();
-        let mut seen_ids = std::collections::HashMap::<String, usize>::new();
+        let mut seen_ids = std::collections::HashMap::<_, usize>::new();
         let mut occurrences =
             std::collections::HashMap::<_, std::collections::BTreeMap<_, _>>::new();
         let mut turns = std::collections::HashMap::<_, std::collections::BTreeSet<u32>>::new();
         for event in &self.events {
             if event.event_type != "llm_round"
-                && !(include_turn_summaries && event.event_type == "turn")
+                && !(include_turn_summaries
+                    && matches!(event.event_type.as_str(), "turn" | "turn_error"))
             {
                 continue;
             }
@@ -769,8 +763,7 @@ impl SessionCapture {
                 let call_id = record
                     .get("tool_call_id")
                     .or_else(|| record.get("call_id"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
+                    .and_then(|value| value.as_str());
                 let arguments =
                     embedded_json(record.get("args_full").or_else(|| record.get("args")));
                 let result =
@@ -779,19 +772,19 @@ impl SessionCapture {
                     .get("result_artifact")
                     .cloned()
                     .and_then(|value| serde_json::from_value(value).ok());
-                if let Some(call_id) = &call_id {
-                    let identity = nested_tool_identity(event, call_id);
+                if let Some(call_id) = call_id {
+                    let identity = (event_run_id(&event.raw), call_id);
                     if let Some(turn) = event
                         .raw
                         .get("turn")
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|turn| u32::try_from(turn).ok())
                     {
-                        turns.entry(identity.clone()).or_default().insert(turn);
+                        turns.entry(identity).or_default().insert(turn);
                     }
                     if let Some((turn, round, batch, parallel)) = tool_occurrence(event, record) {
                         let occurrence = occurrences
-                            .entry(identity.clone())
+                            .entry(identity)
                             .or_default()
                             .entry((turn, round))
                             .or_insert_with(|| (None, None, std::collections::BTreeSet::new()));
@@ -859,7 +852,7 @@ impl SessionCapture {
                         "skill_locked_out": record.get("skill_locked_out"),
                         "result_class": record.get("result_class"),
                     }),
-                    call_id,
+                    call_id: call_id.map(str::to_owned),
                     name: name.to_string(),
                     turn: event
                         .raw
@@ -965,7 +958,7 @@ impl SessionCapture {
         for event in self
             .events
             .iter()
-            .filter(|event| event.event_type == "turn")
+            .filter(|event| matches!(event.event_type.as_str(), "turn" | "turn_error"))
         {
             for record in event.raw["tool_calls"]
                 .as_array()
@@ -1317,7 +1310,7 @@ fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
     // is a lower bound, never a substitute for the individual call records.
     let mut coverage = std::collections::HashMap::<&str, (u64, u64)>::new();
     let mut seen =
-        std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 8])>::new();
+        std::collections::HashMap::<_, (&str, String, [Option<&serde_json::Value>; 8])>::new();
     let mut occurrences = std::collections::HashMap::<_, (Option<String>, Option<bool>)>::new();
     for event in events {
         match event.event_type.as_str() {
@@ -1365,17 +1358,16 @@ fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
                 == Some(false)
                 && result.as_ref().is_some_and(|result| !result.is_null());
             let fingerprint = serde_json::to_string(&serde_json::json!({
-                "name": name,
                 "ok": record.get("ok"),
                 "arguments": embedded_json(record.get("args_full").or_else(|| record.get("args"))),
                 "result": result,
                 "error": (!complete_failure).then(|| record.get("error")).flatten(),
             }))
             .unwrap_or_default();
-            let identity = nested_tool_identity(event, call_id);
+            let identity = (event_run_id(&event.raw), call_id);
             if let Some((turn, round, batch, parallel)) = tool_occurrence(event, record) {
                 let previous = occurrences
-                    .entry((identity.clone(), turn, round))
+                    .entry((identity, turn, round))
                     .or_insert((None, None));
                 if matches!((&previous.0, &batch), (Some(a), Some(b)) if a != b)
                     || matches!((previous.1, parallel), (Some(a), Some(b)) if a != b)
@@ -1402,8 +1394,9 @@ fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
                 "result_class",
             ]
             .map(|field| record.get(field).filter(|value| !value.is_null()));
-            let retained = if let Some((existing, previous)) = seen.get(&identity) {
-                if existing != &fingerprint
+            let retained = if let Some((tool, existing, previous)) = seen.get(&identity) {
+                if *tool != name
+                    || existing != &fingerprint
                     || previous
                         .iter()
                         .zip(descriptors.iter())
@@ -1413,21 +1406,37 @@ fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
                 }
                 std::array::from_fn(|index| descriptors[index].or(previous[index]))
             } else {
-                if let Some(run) = event_run_id(&event.raw) {
+                if let Some(run) = identity.0 {
                     coverage.entry(run).or_default().1 += 1;
                 }
                 descriptors
             };
-            seen.insert(identity, (fingerprint, retained));
+            seen.insert(identity, (name, fingerprint, retained));
         }
     }
-    coverage
+    if coverage
         .values()
         .any(|(expected, observed)| expected > observed)
-}
-
-fn nested_tool_identity(event: &JournalEvent, call_id: &str) -> String {
-    format!("{}:{call_id}", nested_tool_run_id(event))
+    {
+        return true;
+    }
+    // Child and interrupted runs can have step events without a terminal
+    // turn. Check their identities after joining all owners, in either order.
+    events.iter().any(|event| {
+        if !matches!(
+            event.event_type.as_str(),
+            "ToolCallStarted" | "ToolCallCompleted" | "ToolCallFailed" | "ToolCallSkipped"
+        ) {
+            return false;
+        }
+        let payload = &logical_event(&event.raw)["payload"];
+        let Some(call_id) = payload["call_id"].as_str() else {
+            return true;
+        };
+        let key = (event_run_id(&event.raw), call_id);
+        seen.get(&key)
+            .is_none_or(|(name, _, _)| payload["tool_name"] != *name)
+    })
 }
 
 fn nested_tool_run_id(event: &JournalEvent) -> &str {
@@ -3168,11 +3177,17 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
-        std::fs::write(
-            &journal,
-            r#"{"type":"llm_round","ts":"2026-08-09T00:00:01Z","session_id":"merge-test","turn":1,"tool_calls":[{"name":"read_file","ok":true,"ms":5}]}"#,
-        )
-        .unwrap();
+        let round = serde_json::json!({
+            "type":"llm_round","ts":"2026-08-09T00:00:01Z","session_id":sid,"turn":1,
+            "producer_scope":{"run_id":"run-1"},
+            "tool_calls":[{"tool_call_id":"read","name":"read_file","ok":true,"ms":5}]
+        });
+        let interrupted = serde_json::json!({
+            "type":"turn_error","ts":"2026-08-09T00:00:02Z","session_id":sid,"turn":1,
+            "metadata":{"run_id":"run-1"},"tool_count":2,
+            "tool_calls":[{"tool_call_id":"call-merge","name":"list_dir","ok":true,"ms":3}]
+        });
+        std::fs::write(&journal, format!("{round}\n{interrupted}")).unwrap();
         let step_dir = journal.parent().unwrap().join(sid);
         std::fs::create_dir_all(&step_dir).unwrap();
         std::fs::write(
@@ -3182,16 +3197,13 @@ mod tests {
         .unwrap();
 
         let cap = load_session(sid).expect("both layouts must load");
-        let tools = cap.tools_invoked();
-
-        assert!(
-            tools.contains(&"read_file".to_string()),
-            "journal tool must survive merge: {tools:?}"
-        );
-        assert!(
-            tools.contains(&"list_dir".to_string()),
-            "step-events tool must survive merge: {tools:?}"
-        );
+        assert!(!cap.has_integrity_errors());
+        assert_eq!(cap.count_events("ToolCallCompleted"), 1);
+        // A terminal error can retain a receipt when its final round was lost.
+        // It belongs in journal totals, but cannot replace round provenance.
+        assert_eq!(cap.tools_invoked(), ["read_file", "list_dir"]);
+        assert_eq!(cap.journal_tool_calls().len(), 2);
+        assert_eq!(cap.collect_tool_calls(false).len(), 1);
     }
 
     // ── Caps (R3 #6) ──

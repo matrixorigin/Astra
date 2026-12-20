@@ -9484,6 +9484,48 @@ all_consumers: true
         );
     }
 
+    fn fanout_capture(tool: &str, children: &[(&str, bool, Option<bool>)]) -> SessionCapture {
+        use serde_json::json;
+        let round = |run: &str, id: &str, name: &str, error: Option<bool>| {
+            (
+                "llm_round",
+                json!({
+                    "producer_scope":{"run_id":run},
+                    "tool_calls":[{"tool_call_id":id, "name":name, "ok":error.map(|e| !e)}]
+                }),
+            )
+        };
+        let mut events = vec![
+            (
+                "ToolCallStarted",
+                json!({
+                    "event_type":"ToolCallStarted", "event_id":"fanout", "run_id":"root",
+                    "payload":{"call_id":"dispatch","tool_name":"agent_fanout"}
+                }),
+            ),
+            round("root", "dispatch", "agent_fanout", Some(false)),
+        ];
+        for (index, &(run, linked, is_error)) in children.iter().enumerate() {
+            let id = format!("call-{index}");
+            let step = format!("step-{index}");
+            events.push((
+                "StepCreated",
+                json!({
+                    "event_type":"StepCreated", "event_id":step, "run_id":run,
+                    "caused_by":if linked { vec!["fanout"] } else { vec![] }
+                }),
+            ));
+            events.push(("ToolCallCompleted", json!({
+                "event_type":"ToolCallCompleted", "event_id":id, "run_id":run, "caused_by":[step],
+                "payload":{"call_id":id, "tool_name":tool, "is_error":is_error}
+            })));
+            events.push(round(run, &id, tool, is_error));
+        }
+        let capture = mk_session(&events);
+        assert!(!capture.has_integrity_errors());
+        capture
+    }
+
     #[test]
     fn child_tool_count_requires_distinct_successful_child_runs() {
         let criterion = Criterion::JournalChildToolCallCount {
@@ -9493,61 +9535,17 @@ all_consumers: true
             max: 10,
             min_distinct_child_runs: 2,
         };
-        let events = [
-            (
-                "ToolCallStarted",
-                "fanout",
-                "root",
-                vec![],
-                "agent_fanout",
-                None,
-            ),
-            ("StepCreated", "child-a", "a", vec!["fanout"], "", None),
-            ("StepCreated", "child-b", "b", vec!["fanout"], "", None),
-            (
-                "ToolCallCompleted",
-                "a-bash-1",
-                "a",
-                vec!["child-a"],
+        let capture = |second_failed| {
+            fanout_capture(
                 "bash",
-                Some(false),
-            ),
-            (
-                "ToolCallCompleted",
-                "a-bash-2",
-                "a",
-                vec!["child-a"],
-                "bash",
-                Some(false),
-            ),
-            (
-                "ToolCallCompleted",
-                "b-bash",
-                "b",
-                vec!["child-b"],
-                "bash",
-                Some(true),
-            ),
-        ];
-        let to_capture = |events: &[_]| {
-            let records: Vec<_> = events
-                .iter()
-                .map(|(kind, id, run, causes, tool, is_error)| {
-                    (
-                        *kind,
-                        serde_json::json!({
-                            "event_id": id,
-                            "run_id": run,
-                            "event_type": kind,
-                            "caused_by": causes,
-                            "payload": {"tool_name": tool, "is_error": is_error},
-                        }),
-                    )
-                })
-                .collect();
-            mk_session(&records)
+                &[
+                    ("a", true, Some(false)),
+                    ("a", true, Some(false)),
+                    ("b", true, Some(second_failed)),
+                ],
+            )
         };
-        let denied = to_capture(&events);
+        let denied = capture(true);
         let outcome = outcome_with_tools(&[]);
         let result = evaluate_one(&criterion, &outcome, Some(&denied));
         assert!(
@@ -9556,9 +9554,7 @@ all_consumers: true
         );
         assert!(result.detail.contains("distinct child runs=1"));
 
-        let mut successful = events;
-        successful[5].5 = Some(false);
-        let result = evaluate_one(&criterion, &outcome, Some(&to_capture(&successful)));
+        let result = evaluate_one(&criterion, &outcome, Some(&capture(false)));
         assert!(result.passed, "two productive child runs satisfy coverage");
         assert!(validate_criterion(&criterion).is_ok());
         assert!(
@@ -9589,23 +9585,7 @@ all_consumers: true
             (Some(false), "root", true, false),
             (Some(false), "child", false, false),
         ] {
-            let capture = mk_session(&[
-                (
-                    "ToolCallStarted",
-                    serde_json::json!({
-                        "event_type": "ToolCallStarted", "event_id": "fanout",
-                        "run_id": "root", "payload": {"tool_name": "agent_fanout"},
-                    }),
-                ),
-                (
-                    "ToolCallCompleted",
-                    serde_json::json!({
-                        "event_type": "ToolCallCompleted", "event_id": "read",
-                        "run_id": run, "caused_by": if linked { vec!["fanout"] } else { vec![] },
-                        "payload": {"tool_name": "read_file", "is_error": is_error},
-                    }),
-                ),
-            ]);
+            let capture = fanout_capture("read_file", &[(run, linked, is_error)]);
             let results = evaluate_deterministic_with_session(
                 std::slice::from_ref(&criterion),
                 &outcome_with_tools(&[]),
@@ -10853,8 +10833,11 @@ all_consumers: true
             // A child may legitimately use the attempt-owned tool; this is
             // not evidence that the coordinator surface leaked it.
             (
-                "ToolCallCompleted",
-                serde_json::json!({"payload": {"tool_name": "settle_work_item"}}),
+                "llm_round",
+                serde_json::json!({
+                    "producer_scope":{"run_id":"child"},
+                    "tool_calls":[{"name":"settle_work_item","tool_call_id":"settlement","ok":true}]
+                }),
             ),
         ]);
         let leaked = mk_session(&[(
