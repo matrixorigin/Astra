@@ -1,7 +1,7 @@
 'use client';
 
 import { SendHorizontal, Square } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
 import { IconButton } from '@/components/ui/icon-button';
 import {
   ComposerEnvironmentChip,
@@ -24,9 +24,13 @@ import { filterSlashCommands, skillToSlashCommand, type SlashCommandItem } from 
 import { useSkillCatalog } from '@/hooks/use-skill-catalog';
 import { cn } from '@/lib/utils/cn';
 
+export type ComposerHandle = {
+  applyStartingPoint: (prompt: string) => void;
+};
+
 type ComposerProps = {
+  ref?: Ref<ComposerHandle>;
   placeholder?: string;
-  initialValue?: string;
   onSubmit: (payload: {
     text: string;
     attachments: AttachmentRef[];
@@ -210,8 +214,8 @@ function findSlashQueryAtSelection(editor: HTMLElement): SlashDomQuery | null {
 }
 
 export function Composer({
+  ref,
   placeholder = 'How can I help you today?',
-  initialValue = '',
   onSubmit,
   projectContext,
   maxLength = 100_000,
@@ -231,7 +235,8 @@ export function Composer({
   onWorkspaceSelectionChange,
   onRefreshEdgeWorkspaces,
 }: ComposerProps) {
-  const [text, setText] = useState(initialValue);
+  const [text, setText] = useState('');
+  const lastStartingPoint = useRef('');
   const [webSearch, setWebSearch] = useState(false);
   const [runtimeCapabilities, setRuntimeCapabilities] =
     useState<RuntimeCapabilitiesResponse | null>(null);
@@ -351,15 +356,6 @@ export function Composer({
   }
 
   useEffect(() => {
-    const editor = editorRef.current;
-    if (!editor || editor.textContent || editor.querySelector(SKILL_TOKEN_SELECTOR)) {
-      return;
-    }
-    editor.textContent = initialValue;
-    setText(initialValue);
-  }, [initialValue]);
-
-  useEffect(() => {
     const wasDisabled = wasDisabledRef.current;
     wasDisabledRef.current = Boolean(disabled);
     if (wasDisabled && !disabled && !submitting) {
@@ -475,17 +471,35 @@ export function Composer({
     }
   }
 
-  function clearEditor() {
+  function resetEditor(value = '') {
     const editor = editorRef.current;
     if (editor) {
-      editor.replaceChildren();
+      editor.textContent = value;
     }
-    setText('');
+    setText(value);
     setActiveSkills([]);
     slashRangeRef.current = null;
     lastRangeRef.current = null;
     setSlashQuery(null);
   }
+
+  useImperativeHandle(ref, () => ({
+    applyStartingPoint(prompt) {
+      const editor = editorRef.current;
+      if (!editor || disabled || submitting) return;
+
+      const draft = readEditor(editor);
+      const edited = draft.activeSkills.length > 0 ||
+        (draft.text.trim().length > 0 && draft.text !== lastStartingPoint.current);
+      if (edited && !window.confirm('Replace your draft and any selected skills with this starting point?')) {
+        return;
+      }
+      lastStartingPoint.current = prompt;
+      editor.focus();
+      resetEditor(prompt);
+      if (editor.lastChild) placeCaretAfter(editor.lastChild);
+    },
+  }), [disabled, submitting]);
 
   function restoreEditor(snapshot: EditorSnapshot) {
     const editor = editorRef.current;
@@ -532,7 +546,7 @@ export function Composer({
       ]),
     ];
     setSubmitting(true);
-    clearEditor();
+    resetEditor();
     try {
       await onSubmit({
         text: trimmed,
