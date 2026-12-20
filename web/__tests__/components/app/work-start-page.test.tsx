@@ -17,7 +17,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   Object.defineProperty(globalThis.crypto, "randomUUID", {
     configurable: true,
-    value: vi.fn(() => "00000000-0000-4000-8000-000000000021"),
+    value: vi.fn()
+      .mockReturnValueOnce("00000000-0000-4000-8000-000000000021")
+      .mockReturnValue("00000000-0000-4000-8000-000000000022"),
   });
 });
 
@@ -60,4 +62,29 @@ test("retries an uncertain Start Work response with the same action identity", a
   expect(startWork.mock.calls[0]?.[0].requestId).toBe(
     startWork.mock.calls[1]?.[0].requestId,
   );
+});
+
+test.each(["button", "shortcut"])("ignores a repeated %s submission while navigating to the new Work", async (via) => {
+  startWork.mockResolvedValue({ ok: true, workId: "work-1", branchId: "branch-1" });
+  render(<WorkStartPage />);
+  const goal = screen.getByRole("textbox", { name: "Work goal" });
+  const submit = screen.getByRole("button", { name: "Start Work" });
+  fireEvent.change(goal, { target: { value: "Ship a reliable change" } });
+  fireEvent.click(submit);
+
+  // The router has accepted the navigation, but this page is still mounted.
+  await waitFor(() => {
+    expect(push).toHaveBeenCalledWith("/works/work-1");
+    expect(goal).toBeEnabled();
+  });
+  if (via === "button") {
+    fireEvent.click(submit);
+  } else {
+    fireEvent.keyDown(goal, { key: "Enter", ctrlKey: true });
+  }
+
+  expect(startWork).toHaveBeenCalledTimes(1);
+  expect(goal).toBeEnabled();
+  expect(goal).toHaveValue("");
+  expect(submit).toBeDisabled();
 });

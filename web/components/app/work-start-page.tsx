@@ -40,8 +40,10 @@ export function WorkStartPage() {
         );
         return;
       }
-      pending.current = null;
       router.push(`/works/${encodeURIComponent(result.workId)}`);
+      // Navigation may leave this page interactive after the Work is created.
+      pending.current = null;
+      setGoal("");
     } catch {
       setError("Work was not created. You can safely try again.");
     } finally {
