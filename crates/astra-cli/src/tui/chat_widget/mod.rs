@@ -1925,6 +1925,8 @@ pub(crate) struct ChatWidget {
     /// uncertain rows remain reconcilable when their authoritative terminal
     /// receipt arrives late; successful/failed terminals stay idempotent.
     settled_tool_cell_ids: std::collections::HashMap<String, u64>,
+    // Display hints for the current session, evicted with the same settled calls.
+    local_rtk_runs: std::collections::HashMap<String, String>,
     next_cell_id: u64,
     /// Live parallel TaskCells, keyed by their `tool_use_id`.
     /// Mutating directly (no `Arc`) so each parent can finalize independently.
@@ -1994,6 +1996,7 @@ impl ChatWidget {
             settled_tool_use_ids: std::collections::HashSet::new(),
             settled_tool_use_order: VecDeque::new(),
             settled_tool_cell_ids: std::collections::HashMap::new(),
+            local_rtk_runs: std::collections::HashMap::new(),
             next_cell_id: 1,
             live_tasks: std::collections::HashMap::new(),
             live_task_order: Vec::new(),
@@ -3066,8 +3069,13 @@ impl ChatWidget {
         let sid = sid.into();
         if self.session_id != sid {
             self.active_root_run_id = None;
+            self.local_rtk_runs.clear();
             self.session_id = sid;
         }
+    }
+
+    pub(crate) fn local_rtk_runs(&self) -> &std::collections::HashMap<String, String> {
+        &self.local_rtk_runs
     }
 
     pub(crate) fn active_root_binding(&self) -> Option<(&str, &str)> {
@@ -4502,6 +4510,16 @@ impl ChatWidget {
         if parent_tool_use_id.is_some() {
             return;
         }
+        if name == "bash"
+            && !tool_use_id.is_empty()
+            && !self.settled_tool_use_ids.contains(&tool_use_id)
+            && description
+                .starts_with(crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX)
+            && let Some(run_id) = &self.active_root_run_id
+        {
+            self.local_rtk_runs
+                .insert(tool_use_id.clone(), run_id.clone());
+        }
         if name == "agent_fanout"
             && let Some(output) = output.as_deref()
         {
@@ -4931,6 +4949,7 @@ impl ChatWidget {
             if let Some(expired) = self.settled_tool_use_order.pop_front() {
                 self.settled_tool_use_ids.remove(&expired);
                 self.settled_tool_cell_ids.remove(&expired);
+                self.local_rtk_runs.remove(&expired);
             }
         }
     }

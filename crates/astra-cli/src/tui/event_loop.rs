@@ -7404,6 +7404,15 @@ fn drain_agent_workbench_outcomes(
                 }
             }
             AgentWorkbenchOutcome::RootTranscriptUpdate(update) => {
+                use bottom_pane::root_transcript_view::RootTranscriptUpdate;
+                if let RootTranscriptUpdate::Loaded { session_id, .. } = &update
+                    && session_id == chat_widget.session_id()
+                {
+                    bottom_pane.refresh_root_transcript(RootTranscriptUpdate::LocalRtk {
+                        session_id: session_id.clone(),
+                        runs: chat_widget.local_rtk_runs().clone(),
+                    });
+                }
                 if !bottom_pane.refresh_root_transcript(update) {
                     tracing::debug!("root transcript update arrived after its view closed");
                 }

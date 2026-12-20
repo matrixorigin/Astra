@@ -4330,10 +4330,16 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
+        // A positive yield is a bounded foreground wait. Only zero asks to
+        // start in the background. Never relaunch on promotion or timeout.
+        #[cfg(not(unix))]
+        let rtk_used = false;
         #[cfg(unix)]
-        if !nested_in_run_script
+        let rtk_used = if !nested_in_run_script
             && args.get("stdin").and_then(Value::as_bool) != Some(true)
-            && args.get("yield_time_ms").is_none()
+            && args
+                .get("yield_time_ms")
+                .is_none_or(|wait| wait.as_u64().is_some_and(|ms| ms > 0))
             && args
                 .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
                 .is_none()
@@ -4345,7 +4351,10 @@ impl ToolExecutor {
                 .await
         {
             config.command = launch;
-        }
+            true
+        } else {
+            false
+        };
         config.workdir = Some(workdir.clone());
         let output_limit = self.scaled_output_limit_for("bash");
         // Captured streams belong to the executor, not the user's source tree.
@@ -4403,6 +4412,7 @@ impl ToolExecutor {
         let retain_for_task = self.background_tasks_shared && capture.is_some();
         let owned = OwnedShellInvocation {
             config,
+            rtk_used,
             workspace: std::sync::Arc::new(workspace_guard),
             capture,
             renderer: BashOutputRenderer {

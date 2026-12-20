@@ -5,20 +5,78 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     use std::os::unix::fs::PermissionsExt;
     if let Some(root) = std::env::var_os("ASTRA_TEST_RTK_ROOT") {
         let dir = std::path::PathBuf::from(root);
-        let executor = test_executor_in(&dir);
-        let run = |command: &'static str| {
-            let executor = &executor;
-            async move {
-                executor
-                    .execute_with_metadata("bash", &serde_json::json!({"command": command}))
-                    .await
-                    .output
+        let tasks = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            dir.parent().unwrap().join("captures"),
+        );
+        let executor = test_executor_in(&dir).with_background_tasks(tasks);
+        for command in ["cargo test", "cargo check"] {
+            for args in [
+                serde_json::json!({"command": command, "yield_time_ms": 30_000}),
+                serde_json::json!({"command": command}),
+            ] {
+                let result = executor.execute_with_metadata("bash", &args).await;
+                assert!(
+                    !result.is_error && result.output.contains(&format!("filtered {command}")),
+                    "{result:?}"
+                );
+                let fields = result.tool_result_fields.unwrap();
+                assert_eq!(fields["rtk_used"], true);
+                assert_eq!(fields["exit_code"], 0);
             }
-        };
-        for command in ["cargo check", "cargo test"] {
-            let output = run(command).await;
-            assert!(output.contains(&format!("filtered {command}")), "{output}");
         }
+        let foreground_only = test_executor_in(&dir);
+        let result = foreground_only
+            .execute_with_metadata("bash", &serde_json::json!({"command":"cargo test"}))
+            .await;
+        assert!(result.output.contains("filtered cargo test"), "{result:?}");
+        assert_eq!(result.tool_result_fields.unwrap()["rtk_used"], true);
+
+        // A short wait can either finish inline or hand off to the task owner.
+        // A failed wrapper must never fall back to running Cargo again.
+        std::fs::write(dir.join("fail-rtk"), "").unwrap();
+        for (args, expected, code) in [
+            (
+                serde_json::json!({"command":"cargo test","yield_time_ms":1}),
+                "filtered failure",
+                17,
+            ),
+            (
+                serde_json::json!({"command":"cargo test","yield_time_ms":0}),
+                "raw test",
+                0,
+            ),
+            (
+                serde_json::json!({"command":"cargo test","yield_time_ms":30_000,"stdin":true}),
+                "raw test",
+                0,
+            ),
+        ] {
+            let result = executor.execute_with_metadata("bash", &args).await;
+            let terminal = if let Some(id) = result
+                .tool_result_fields
+                .as_ref()
+                .and_then(|fields| fields.get("background_task_id"))
+                .and_then(serde_json::Value::as_str)
+            {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    executor.background_tasks.subscription(id).unwrap().wait(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            } else {
+                std::sync::Arc::new(result)
+            };
+            assert!(terminal.output.contains(expected), "{terminal:?}");
+            let fields = terminal.tool_result_fields.as_ref().unwrap();
+            assert_eq!(fields["exit_code"], code);
+            assert_eq!(
+                fields.get("rtk_used"),
+                (code == 17).then_some(&serde_json::Value::Bool(true))
+            );
+        }
+        std::fs::remove_file(dir.join("fail-rtk")).unwrap();
         for (command, expected) in [
             ("git status", "raw status"),
             ("go test ./...", "raw test ./..."),
@@ -26,8 +84,11 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             ("cargo test --lib", "raw test --lib"),
             ("cargo check | cat", "raw check"),
         ] {
-            let output = run(command).await;
-            assert!(output.contains(expected), "{command}: {output}");
+            let result = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":command}))
+                .await;
+            assert!(result.output.contains(expected), "{command}: {result:?}");
+            assert!(!result.tool_result_fields.unwrap().contains_key("rtk_used"));
         }
         return;
     }
@@ -46,7 +107,8 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             r#"case "$1" in
 --version) echo "rtk 1.3.0" ;;
 rewrite) echo "rtk $3"; exit 3 ;;
-*) echo filtered "$@" ;;
+*) if [ -f fail-rtk ]; then echo filtered failure; exit 17; fi
+   echo filtered "$@" ;;
 esac"#,
         ),
     ] {

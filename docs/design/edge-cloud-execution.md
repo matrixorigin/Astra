@@ -156,6 +156,16 @@ Restart after installing or upgrading RTK. Shared server executors, file
 tools and search tools are unchanged.
 
 Only the exact foreground commands `cargo check` and `cargo test` qualify.
+The CLI can filter a noninteractive command with a positive `yield_time_ms`.
+If the wait ends first, the same task continues with filtered output and its
+original deadline. Immediate background starts (`yield_time_ms: 0`), managed
+services and open stdin keep raw output. The CLI marks a foreground completion
+with `[RTK]` when execution starts through the wrapper. The command submitted
+for approval and the output returned to the model do not include this label.
+In Ctrl+O the CLI can also label recent root calls from this session while
+it still has local execution evidence. Historical results alone do not
+identify the wrapper.
+
 Astra runs `git status` directly because RTK can invoke Git twice and lose
 the first failure. It runs `go test ./...` directly because RTK adds `-json`, which
 changes `testing.Verbose()` and can change which tests run.

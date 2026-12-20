@@ -28,8 +28,8 @@ use std::time::Instant;
 
 use super::HistoryCell;
 use super::truncate_by_width;
-use crate::cli::cli_config::cli_formatting::extract_cli_diff_block;
 use crate::cli::cli_config::cli_formatting::friendly_tool_display_name;
+use crate::cli::cli_config::cli_formatting::{RTK_DESCRIPTION_PREFIX, extract_cli_diff_block};
 use crate::cli::tool_result_status::tool_result_status_is_success;
 use crate::tui::render::line_utils::sanitize_terminal_text;
 use crate::tui::turn_event::{ToolStatus as PersistStatus, TurnEvent};
@@ -653,6 +653,12 @@ impl ToolCell {
             for dl in description.lines().take(description_limit) {
                 let mut spans = vec![Span::styled(desc_prefix, dim)];
                 if self.name == "bash" {
+                    let dl = if let Some(command) = dl.strip_prefix(RTK_DESCRIPTION_PREFIX) {
+                        spans.push(Span::styled(RTK_DESCRIPTION_PREFIX, dim));
+                        command
+                    } else {
+                        dl
+                    };
                     if let Some(cmd) = dl.strip_prefix("$ ") {
                         spans.push(Span::styled("$ ".to_string(), dim));
                         // Split command name (bold + colour) from arguments (dim).
@@ -1490,6 +1496,26 @@ mod tests {
         assert_eq!(
             desc.spans[2].style.fg,
             Some(crate::tui::theme::current().command)
+        );
+    }
+
+    #[test]
+    fn bash_rtk_badge_preserves_command_highlighting() {
+        let mut t = ToolCell::new_running("bash", "$ cargo test");
+        t.complete("completed", 42, "[RTK] $ cargo test".into(), None, None);
+        let lines = t.display_lines(80);
+        assert!(lines[1].to_string().contains("[RTK] $ cargo test"));
+        let cargo = lines[1]
+            .spans
+            .iter()
+            .find(|span| span.content == "cargo")
+            .unwrap();
+        assert_eq!(cargo.style.fg, Some(crate::tui::theme::current().command));
+        assert!(
+            cargo
+                .style
+                .add_modifier
+                .contains(ratatui::style::Modifier::BOLD)
         );
     }
 
