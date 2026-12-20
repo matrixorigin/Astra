@@ -146,6 +146,38 @@ CLI execution and Server admission use the shared compound-aware Bash timeout
 resolver. A `cd ... && make ...` command receives the same build allowance as
 direct `make`; explicit command timeouts remain bounded by run/policy limits.
 
+### Optional local Bash output filtering
+
+On Unix the CLI and standalone Edge automatically use a compatible
+[RTK (Rust Token Killer)](https://github.com/rtk-ai/rtk) installed on the
+machine running Bash. No hook setup, download or server configuration is
+required. Set `RTK_DISABLED=1` when starting that process to keep raw output.
+Restart after installing or upgrading RTK. Shared server executors, file
+tools and search tools are unchanged.
+
+Only the exact foreground commands `cargo check` and `cargo test` qualify.
+Astra runs `git status` directly because RTK can invoke Git twice and lose
+the first failure. It runs `go test ./...` directly because RTK adds `-json`, which
+changes `testing.Verbose()` and can change which tests run.
+Astra leaves `git diff` alone because a shortened patch can omit changed lines.
+Scripts, pipes, flags, interactive commands and explicit RTK calls retain
+their existing behavior.
+
+Astra checks the first `rtk` on PATH against system, Homebrew and user
+installation directories (`$HOME/.local/bin` and `$HOME/.cargo/bin`).
+It skips workspace binaries. Version and exact rewrite probes check
+compatibility with the locally trusted install. They do not authenticate
+the publisher. Missing, incompatible or unresponsive tools leave the
+original command intact. Debug logs from `astra_tools::rtk` describe
+discovery and filtering decisions without recording the command output.
+
+The original request remains the approval and audit input. The proposed
+launch must pass Bash preflight too. Astra constructs it from the resolved
+executable and a fixed command, never from the text printed by a probe.
+RTK runs under the existing shell owner with output archiving and telemetry
+disabled for this invocation. Once launched, its exit status and diagnostics
+are final. A failure never triggers a second execution.
+
 ## Offline and degraded behavior
 
 CLI SSE consumption executes only typed, admitted Server tool requests.

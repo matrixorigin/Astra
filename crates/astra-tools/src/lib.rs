@@ -41,6 +41,8 @@ pub mod relevance_score;
 #[cfg(unix)]
 pub mod rpc_bridge;
 #[cfg(unix)]
+pub mod rtk;
+#[cfg(unix)]
 pub mod run_script;
 pub mod shell_ops;
 pub mod shell_output_capture;
