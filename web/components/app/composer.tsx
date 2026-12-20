@@ -498,7 +498,7 @@ export function Composer({
 
   function insertPlainTextAtSelection(value: string) {
     const editor = editorRef.current;
-    if (!editor) {
+    if (!editor || !value) {
       return;
     }
     const selection = window.getSelection();
