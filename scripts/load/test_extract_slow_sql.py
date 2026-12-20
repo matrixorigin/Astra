@@ -8,7 +8,9 @@ import json
 import sys
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("extract_slow_sql.py")
@@ -20,6 +22,35 @@ SPEC.loader.exec_module(extractor)
 
 
 class ExtractSlowSqlTests(unittest.TestCase):
+    def test_reads_only_one_record_before_yielding(self) -> None:
+        first = '{"timestamp":"2026-07-03T05:53:00Z"}\n'
+        stream = StringIO(first + "{}\n")
+        with patch.object(Path, "open", return_value=stream):
+            records = extractor.iter_json_log_records(Path("api_server.log"))
+            self.assertEqual(next(records), {"timestamp": "2026-07-03T05:53:00Z"})
+            self.assertEqual(stream.tell(), len(first))
+            self.assertEqual(list(records), [{}])
+
+    def test_counts_lines_outside_the_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "api_server.log"
+            old = {"timestamp": "2026-07-03T05:53:00Z"}
+            log_path.write_text(
+                json.dumps(old) + "\n  \ninvalid\n[]\n{}\n", encoding="utf-8"
+            )
+
+            report = extractor.build_report(
+                log_path,
+                extractor.parse_timestamp("2026-07-03T05:54:00Z"),
+                end=None,
+                min_elapsed_secs=0.0,
+            )
+
+        self.assertEqual(report.json_records, 2)
+        self.assertEqual(report.skipped_lines, 2)
+        self.assertEqual(report.slow_sql_rows, [])
+        self.assertEqual(report.pool_wait_rows, [])
+
     def test_build_report_extracts_slow_sql_and_pool_waits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "api_server.log"

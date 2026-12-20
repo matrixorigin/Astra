@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 SLOW_SQL_MESSAGE = "slow statement: execution time exceeded alert threshold"
@@ -133,9 +133,8 @@ def as_int(value: Any) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def iter_json_log_records(path: Path) -> tuple[list[dict[str, Any]], int]:
-    records: list[dict[str, Any]] = []
-    skipped = 0
+def iter_json_log_records(path: Path) -> Iterator[dict[str, Any] | None]:
+    """Yield each JSON object, or None for a rejected nonblank line."""
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.strip()
@@ -144,13 +143,8 @@ def iter_json_log_records(path: Path) -> tuple[list[dict[str, Any]], int]:
             try:
                 parsed = json.loads(line)
             except json.JSONDecodeError:
-                skipped += 1
-                continue
-            if isinstance(parsed, dict):
-                records.append(parsed)
-            else:
-                skipped += 1
-    return records, skipped
+                parsed = None
+            yield parsed if isinstance(parsed, dict) else None
 
 
 def build_report(
@@ -159,10 +153,15 @@ def build_report(
     end: datetime | None,
     min_elapsed_secs: float,
 ) -> SlowSqlReport:
-    records, skipped = iter_json_log_records(log_path)
+    json_records = 0
+    skipped = 0
     slow_rows: list[SlowSqlRow] = []
     pool_rows: list[PoolWaitRow] = []
-    for record in records:
+    for record in iter_json_log_records(log_path):
+        if record is None:
+            skipped += 1
+            continue
+        json_records += 1
         timestamp = record.get("timestamp")
         if not isinstance(timestamp, str):
             continue
@@ -215,7 +214,7 @@ def build_report(
     return SlowSqlReport(
         slow_sql_rows=slow_rows,
         pool_wait_rows=pool_rows,
-        json_records=len(records),
+        json_records=json_records,
         skipped_lines=skipped,
         start=start.isoformat().replace("+00:00", "Z") if start else None,
         end=end.isoformat().replace("+00:00", "Z") if end else None,
