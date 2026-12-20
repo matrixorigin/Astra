@@ -3570,6 +3570,119 @@ mod context_cache_contract_tests {
     }
 
     #[test]
+    fn turn_clock_crosses_local_midnight_without_rewriting_the_cached_prefix() {
+        use crate::server::run::lifecycle::AgenticRunLifecycleService;
+        use astra_turn_core::cache_placement::{
+            CacheCapability, CacheProtocol, CacheReuseScope, VolatileDeliveryPolicy,
+            VolatilePlacement,
+        };
+        use astra_turn_core::pipeline_config::PipelineConfig;
+        use astra_turn_core::pipeline_session::PipelineSession;
+
+        let capability = CacheCapability {
+            protocol: CacheProtocol::OpenAiAutoPrefix,
+            volatile_placement: VolatilePlacement::AppendOnlyUserTail,
+            volatile_delivery: VolatileDeliveryPolicy::RequiredOnly,
+            reuse_scope: Some(CacheReuseScope::ConversationTurns),
+        };
+        let cfg = PromptCacheConfig::latch("openai");
+        let question = "What date was yesterday?";
+        let assemble = |state: &mut AgenticLoopState, instant: &str| {
+            let mut profile = serde_json::Map::new();
+            AgenticRunLifecycleService::install_turn_clock(
+                &mut profile,
+                instant.parse().unwrap(),
+                Some("Asia/Shanghai"),
+            );
+            let tools = vec![tool("bash")];
+            let restricted = HashSet::new();
+            let output = assemble_context_pipeline(LlmContextAssemblyInput {
+                planning_messages: None,
+                state,
+                session_id: "turn-clock",
+                tool_surface: ToolSurfacePlan::from_visible_tools(&tools, &restricted),
+                runtime_signals: RuntimeSignals::new(&profile, None),
+                cache_cfg: &cfg,
+                provider: "openai",
+                model_name: "deepseek-v4-flash",
+                context_window: Some(100_000),
+                max_completion_tokens: Some(4096),
+                cache_capability: Some(capability),
+                responses_reasoning_history: None,
+                user_content: question,
+                query_source: "test",
+            })
+            .unwrap();
+            let stable = output.system_messages.clone();
+            let wire = assemble_wire_messages(LlmWireAssemblyInput {
+                artifact_recovery_route:
+                    crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+                system_messages: output.system_messages,
+                volatile_preamble: output.volatile_preamble,
+                compacted_messages: output.messages,
+                state,
+                thinking: &astra_turn_core::thinking_config::ThinkingConfig::Off,
+                session_id: "turn-clock",
+                provider: "openai",
+                model_name: "deepseek-v4-flash",
+                cache_capability: Some(capability),
+                cache_cfg: &cfg,
+            })
+            .unwrap();
+            (stable, wire)
+        };
+        for restore in [false, true] {
+            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+            state.pipeline_session = Some(PipelineSession::new_with_current_date(
+                PipelineConfig::default(),
+                "2026-11-26",
+            ));
+            state.messages = vec![json!({"role": "user", "content": question})];
+            let (first_prefix, first) = assemble(&mut state, "2026-11-26T15:59:00Z");
+            state.commit_volatile_attempt_lease();
+            assert!(!json!(first_prefix).to_string().contains("2026-11-26"));
+            assert!(
+                json!(first)
+                    .to_string()
+                    .contains("2026-11-26T23:59:00+08:00")
+            );
+            if restore {
+                let snapshot = state
+                    .pipeline_session
+                    .as_ref()
+                    .unwrap()
+                    .snapshot_full_state();
+                state.pipeline_session = Some(PipelineSession::from_snapshot(
+                    PipelineConfig::default(),
+                    snapshot,
+                    "2026-11-27",
+                ));
+            }
+            state
+                .messages
+                .push(json!({"role": "assistant", "content": "November 25"}));
+            state
+                .messages
+                .push(json!({"role": "user", "content": question}));
+            state.session_turn += 1;
+            let history = state.messages.clone();
+            let (second_prefix, second) = assemble(&mut state, "2026-11-26T16:01:00Z");
+            assert_eq!(first_prefix, second_prefix);
+            assert!(state.messages.starts_with(&history));
+            assert!(second.starts_with(&first));
+            assert!(
+                json!(&second[first.len()..])
+                    .to_string()
+                    .contains("2026-11-27T00:01:00+08:00")
+            );
+            state.restore_volatile_attempt_lease();
+            let (_, retry) = assemble(&mut state, "2026-11-26T16:01:00Z");
+            state.commit_volatile_attempt_lease();
+            assert_eq!(second, retry);
+        }
+    }
+
+    #[test]
     fn assemble_context_pipeline_keeps_required_runtime_system_context_for_strict_history() {
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         state.session_turn = 1;

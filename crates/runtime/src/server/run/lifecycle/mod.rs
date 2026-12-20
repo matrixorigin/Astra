@@ -12239,6 +12239,27 @@ impl AgenticRunLifecycleService {
         }
     }
 
+    /// A fresh execution owns the clock. The required runtime lane is retained
+    /// on handoff and projected with the provider's current-user-turn policy.
+    pub(crate) fn install_turn_clock(
+        edge_profile: &mut Map<String, Value>,
+        received: jiff::Timestamp,
+        timezone: Option<&str>,
+    ) {
+        // Only render a validated zone. UTC identifies the clock basis when
+        // the caller did not supply a known zone, not the user's location.
+        let zone = timezone
+            .and_then(|name| jiff::tz::TimeZone::get(name).ok())
+            .unwrap_or(jiff::tz::TimeZone::UTC);
+        let time = received.to_zoned(zone);
+        Self::append_runtime_required_prompt_text(
+            edge_profile,
+            format!(
+                "Turn received: {time:.0}. For relative dates use the caller's turn timestamp when supplied, otherwise this instant. Apply the requested or known user timezone before calculating calendar dates."
+            ),
+        );
+    }
+
     fn append_runtime_required_prompt_text(edge_profile: &mut Map<String, Value>, text: String) {
         Self::append_runtime_prompt_text(
             edge_profile,
@@ -16447,6 +16468,7 @@ impl AgenticRunLifecycleService {
         streaming: bool,
         create_session: Option<astra_services::runs::ChatSessionCreation<'_>>,
     ) -> Result<NewRunPreparation, (StatusCode, Json<ErrorResponse>)> {
+        let received = jiff::Timestamp::now();
         self.require_invocation_composition()?;
         if !streaming {
             self.authorize_fork_session_request(&user_id, &mut request)
@@ -16558,6 +16580,15 @@ impl AgenticRunLifecycleService {
             request.runtime_system_prompt.as_deref(),
             request.context.as_ref(),
         )?;
+        Self::install_turn_clock(
+            &mut edge_profile,
+            received,
+            request
+                .context
+                .as_ref()
+                .and_then(|context| context.get("timezone"))
+                .and_then(Value::as_str),
+        );
         if let Some(binding) = work_runtime_binding.as_ref() {
             crate::server::work_context::install_canonical_work_context(
                 &mut edge_profile,

@@ -548,6 +548,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indexmap",
+ "jiff",
  "jsonwebtoken",
  "nix 0.31.3",
  "notify",
@@ -3761,6 +3762,7 @@ checksum = "ccfe6121cbe750cf81efa362d85c0bde7ea298ec43092d3a193baca59cdbd634"
 dependencies = [
  "defmt",
  "jiff-static",
+ "jiff-tzdb",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",

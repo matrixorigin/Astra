@@ -523,7 +523,7 @@ fn bind_runtime_identity(sources: &ContextSources<'_>) -> String {
     // Put the caller-composed stable guidance before session-specific identity
     // facts. OpenAI-compatible providers with automatic prefix caching can
     // reuse a common prefix across sessions only until the first differing
-    // byte. CWD, branch, date, and user are intentionally session-specific;
+    // byte. CWD, branch, and user are intentionally session-specific;
     // emitting them before the large capability/deferred guidance block used
     // to cap that reusable prefix at roughly 2.3K tokens. The guidance still
     // remains in the same RuntimeIdentity section and therefore keeps the
@@ -533,10 +533,6 @@ fn bind_runtime_identity(sources: &ContextSources<'_>) -> String {
             parts.push(section.text.clone());
         }
     }
-
-    // Current date (session-stable: computed once at session creation)
-    let current_date = &sources.session.current_date;
-    parts.push(format!("Date: {current_date}"));
 
     // Authenticated user (session-stable: set once at session creation)
     if let Some(ref uid) = sources.session.user_id {
@@ -903,15 +899,16 @@ mod tests {
         let guidance = content
             .find("## Tool Availability Protocol")
             .expect("stable guidance should be emitted");
-        let date = content
-            .find("Date: 2026-09-08")
-            .expect("date should be emitted");
+        assert!(
+            !content.contains("2026-09-08"),
+            "session creation must not set today's date"
+        );
         let cwd = content
             .find("CWD: /workspace/session-a")
             .expect("cwd should be emitted");
 
         assert!(
-            guidance < date && date < cwd,
+            guidance < cwd,
             "shared stable guidance must precede session-specific facts for prefix reuse: {content}"
         );
     }

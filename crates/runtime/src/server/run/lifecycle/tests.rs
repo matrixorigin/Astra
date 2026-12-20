@@ -33563,6 +33563,23 @@ fn build_initial_state_rejects_zero_execution_budget_cap() {
 }
 
 #[test]
+fn turn_clock_labels_utc_and_only_renders_validated_zone_names() {
+    for zone in [None, Some("invalid zone")] {
+        let mut profile = Map::new();
+        AgenticRunLifecycleService::install_turn_clock(
+            &mut profile,
+            "2026-11-26T16:01:00Z".parse().unwrap(),
+            zone,
+        );
+        let texts = edge_profile_texts(&profile, EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS);
+        let text = texts.join("\n");
+        assert!(text.contains("2026-11-26T16:01:00"));
+        assert!(text.contains("UTC"));
+        assert!(!text.contains("invalid zone"));
+    }
+}
+
+#[test]
 fn agent_binding_prompt_context_does_not_modify_agent_override() {
     let context = test_prepared_agent_binding_context();
     let mut edge_profile = serde_json::Map::from_iter([(
