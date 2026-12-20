@@ -356,7 +356,7 @@ async def body_chunks(
                 raise ProbeError("timed out while reading body")
             chunk = await asyncio.wait_for(reader.read(min(65536, remaining_bytes)), timeout=remaining)
             if not chunk:
-                break
+                raise ProbeError(f"connection closed before Content-Length ({remaining_bytes} bytes missing)")
             remaining_bytes -= len(chunk)
             yield chunk
         return

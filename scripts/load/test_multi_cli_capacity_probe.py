@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("multi_cli_capacity_probe.py")
@@ -87,6 +88,43 @@ class CapacityProbeTests(unittest.TestCase):
         events = probe.parse_sse_events_from_text("data: not-json\n\n")
         self.assertEqual(events[0]["type"], "malformed")
         self.assertEqual(events[0]["raw"], "not-json")
+
+    def test_require_metrics_rejects_truncated_content_length(self) -> None:
+        async def connect(url, timeout_secs):
+            reader = asyncio.StreamReader()
+            if url.target == "/metrics":
+                body = b"astra_capacity_run_slots_total 1\n"
+                length = len(body) + missing
+            else:
+                body = b'data: {"type":"run_finished","status":"completed"}\n\n'
+                length = len(body)
+            reader.feed_data(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
+            reader.feed_eof()
+            return reader, mock.Mock(spec=asyncio.StreamWriter)
+
+        for missing in (0, 100):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                with (
+                    mock.patch.object(probe, "open_http_connection", connect),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    code = probe.main([
+                        "--base-url", "http://probe.test", "--auth-token", "test-token",
+                        "--total", "1", "--concurrency", "1", "--model", "capacity-mock",
+                        "--require-metrics", "--output-dir", tmp,
+                    ])
+                summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["completed"], 1)
+                self.assertEqual(code, 2 if missing else 0)
+                self.assertEqual(
+                    summary["contract_violations"],
+                    ["metrics_required_but_no_prefixed_metrics_sampled"] if missing else [],
+                )
+                metrics = summary["metrics"]
+                self.assertGreater(metrics["sample_count"], 0)
+                self.assertEqual(metrics["errors"], metrics["sample_count"] if missing else 0)
+                self.assertEqual(metrics["samples_with_metrics"], 0 if missing else metrics["sample_count"])
 
     def test_prometheus_parser_filters_capacity_metrics(self) -> None:
         metrics = probe.parse_prometheus_metrics(
