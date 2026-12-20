@@ -55,6 +55,75 @@ class CapacityProbeTests(unittest.TestCase):
                     {"type": "run_finished"},
                 ])
 
+    def test_stream_request_waits_for_root_terminal_after_attempt_error(self) -> None:
+        async def request(*chunks: bytes):
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                await reader.readuntil(b"\r\n\r\n")
+                await reader.readexactly(2)
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+                for chunk in chunks:
+                    writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                return await probe.stream_sse_request(
+                    request_id=1, user_index=1, token_index=None,
+                    url_text=f"http://127.0.0.1:{port}/chat/stream",
+                    headers={}, body=b"{}", connect_timeout_secs=1, request_timeout_secs=1,
+                )
+
+        session = b'data: {"type":"session_info","run_id":"root"}\n\n'
+        error = b'data: {"type":"error","run_id":"root","code":"attempt","message":"retry","retryable":true}\n\n'
+        completed = b'data: {"type":"run_finished","run_id":"root","status":"completed"}\n\n'
+        failed = (
+            b'data: {"type":"run_finished","run_id":"root","status":"failed",'
+            b'"error_code":"final","error":"stopped","retryable":false}\n\n'
+        )
+        for terminal in (completed, failed):
+            for chunks in ((session + error + terminal,), (session + error, terminal)):
+                with self.subTest(terminal=terminal, chunk_count=len(chunks)):
+                    result = asyncio.run(request(*chunks))
+                    self.assertEqual(result.event_count, 3)
+                    if terminal == completed:
+                        self.assertEqual(result.outcome, "completed")
+                        self.assertEqual(result.terminal_status, "completed")
+                        self.assertIsNone(result.error_code)
+                        self.assertIsNone(result.error_message)
+                        self.assertIsNone(result.retryable)
+                    else:
+                        self.assertEqual(result.outcome, "terminal_non_success")
+                        self.assertEqual(result.terminal_status, "failed")
+                        self.assertEqual(result.error_code, "final")
+                        self.assertEqual(result.error_message, "stopped")
+                        self.assertFalse(result.retryable)
+
+        result = asyncio.run(request(error, b"data: [DONE]\n\n"))
+        self.assertEqual(result.outcome, "sse_error")
+        self.assertEqual(result.error_code, "attempt")
+        self.assertTrue(result.retryable)
+        self.assertIsNone(result.terminal_status)
+
+        child_error = b'data: {"type":"run_error","run_id":"child","code":"child_error"}\n\n'
+        child_done = b'data: {"type":"run_finished","run_id":"child","status":"completed"}\n\n'
+        root_failed = b'data: {"type":"run_finished","run_id":"root","status":"failed"}\n\n'
+        result = asyncio.run(request(session + child_error + child_done, root_failed))
+        self.assertEqual(result.run_id, "root")
+        self.assertEqual(result.outcome, "terminal_non_success")
+        self.assertEqual(result.terminal_status, "failed")
+        self.assertIsNone(result.error_code)
+
+        run_error = b'data: {"type":"run_error","run_id":"root","code":"run_failed"}\n\n'
+        result = asyncio.run(request(session + run_error, root_failed))
+        self.assertEqual(result.outcome, "terminal_non_success")
+        self.assertEqual(result.error_code, "run_failed")
+
     def test_stream_request_recognizes_crlf_terminal_event(self) -> None:
         async def run() -> None:
             async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

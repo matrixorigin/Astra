@@ -479,6 +479,8 @@ async def stream_sse_request(
                 if first_event_ms is None:
                     first_event_ms = (time.perf_counter() - started) * 1000.0
                 event_type = event.get("type")
+                if run_id is not None and event.get("run_id") not in (None, run_id):
+                    continue
                 if event_type == "session_info":
                     session_id = string_or_none(event.get("session_id")) or session_id
                     run_id = string_or_none(event.get("run_id")) or run_id
@@ -490,14 +492,18 @@ async def stream_sse_request(
                         outcome = "sse_error"
                 elif event_type == "run_finished":
                     terminal_status = string_or_none(event.get("status"))
-                    error_code = error_code or error_code_from_event(event)
-                    error_message = error_message or error_message_from_event(event)
                     if terminal_status in ("completed", "succeeded", "success", "ok"):
                         outcome = "completed"
+                        error_code = error_message = retryable = None
                     else:
                         outcome = "terminal_non_success"
+                        error_code = error_code_from_event(event) or error_code
+                        error_message = error_message_from_event(event) or error_message
+                        if "retryable" in event:
+                            retryable = bool(event["retryable"])
                     break
-            if terminal_status is not None or outcome == "sse_error":
+            # An attempt error can recover. Keep it as a fallback only at EOF.
+            if terminal_status is not None:
                 break
         if outcome == "transport_error":
             if http_status and 200 <= http_status < 300:
