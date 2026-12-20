@@ -1683,6 +1683,39 @@ describe("AstraClient — Skills", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  test.each([
+    { next: false },
+    { next: 0 },
+    { next: "" },
+    { next: {} },
+    { next: { skill_name: "alpha", version: "1" } },
+    { next: { skill_name: "alpha", version: null, skill_id: "a" } },
+    { next: { skill_name: 1, version: "1", skill_id: "a" } },
+    { next: { skill_name: "alpha", version: " ", skill_id: "a" } },
+  ])("listSkills rejects malformed continuation $next before another GET", async ({ next }) => {
+    const skill = { skill_id: "a", skill_name: "alpha", version: "1" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, { skills: [skill], next_cursor: next })())
+      .mockResolvedValueOnce(mockFetch(200, { skills: [skill], next_cursor: null })());
+    globalThis.fetch = fetchMock;
+
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("listSkills detects a repeated cursor after server whitespace normalization", async () => {
+    const a = { skill_id: "a", skill_name: "alpha", version: "1" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, { skills: [a], next_cursor: a })())
+      .mockResolvedValueOnce(mockFetch(200, {
+        skills: [a], next_cursor: { ...a, version: " 1 " },
+      })());
+    globalThis.fetch = fetchMock;
+
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   test("listSkills rejects an empty page with a continuation cursor", async () => {
     globalThis.fetch = mockFetch(200, {
       skills: [],

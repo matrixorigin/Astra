@@ -2583,12 +2583,19 @@ export class AstraClient {
     let page = await this.listRuntimeSkills();
     const skills = [...(page.skills ?? [])];
     const seenCursors = new Set<string>();
-    while (page.next_cursor) {
+    while (page.next_cursor != null) {
       const cursor = page.next_cursor;
       if (!page.skills?.length) {
         throw new Error("Skill catalog returned a cursor without skills");
       }
-      const key = JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
+      // Match the three fields normalized by validate_skill_list_cursor.
+      const parts = [cursor.skill_name, cursor.version, cursor.skill_id].map(
+        (value) => typeof value === "string" ? value.trim() : "",
+      );
+      if (parts.includes("")) {
+        throw new Error("Invalid skill catalog cursor");
+      }
+      const key = JSON.stringify(parts);
       if (seenCursors.has(key)) {
         throw new Error("Skill catalog cycled its continuation cursor");
       }
