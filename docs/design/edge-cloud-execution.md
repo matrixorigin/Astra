@@ -81,16 +81,15 @@ guarantee. Both modes validate public destinations and every redirect locally;
 proxy-only DNS names are not supported. A failed proxy request never silently
 falls back to direct or Server execution. Cache identity includes transport mode.
 
-Fake-IP DNS (a local VPN answering from `198.18.0.0/15`) is blocked like any
-reserved address. The user may relax the private-network boundary for the local
-transport through the user-level `[web_fetch]` configuration: a fetch whose
-answers all lie in the IPv4 fake range goes to the fake address, and the VPN
-picks the real destination. A DNS-over-HTTPS screen blocks hosts whose public
-answer is private, but it cannot bind the VPN's destination, so the opt-in is an
-explicit relaxation rather than a verified boundary. IPv6 fake-IP answers and
-answers mixing fake and real addresses are rejected as unsupported. Only the
-local transport can carry this opt-in; Server transports are constructed without
-it. See the
+Only local CLI DangerFullAccess can use synthetic IPv4 DNS answers
+(`198.18.0.0/15`) without a configured screen. This applies to HTTPS on port
+443 for multi-label hostnames on writable invocations. The executor scopes
+the decision to each invocation and skips the shared response cache while
+this trust is active. Other CLI modes and standalone Edge block by default.
+The user can explicitly require blocking or DNS-over-HTTPS screening in all
+local modes. The VPN selects the real destination in either routing mode.
+Mixed answers and IPv6 fake-IP addresses remain blocked. Server transports
+never consult local settings. See the
 [configuration reference](../reference/configuration.md#local-web_fetch-behind-fake-ip-dns).
 
 One total fetch deadline covers DNS, redirects and body reads. Network, timeout,
