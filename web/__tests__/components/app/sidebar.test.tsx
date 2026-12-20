@@ -16,35 +16,12 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/chats",
 }));
 
-vi.mock("lucide-react", () => {
-  const Icon = () => null;
-  return {
-    Box: Icon,
-    ChevronLeft: Icon,
-    ChevronRight: Icon,
-    Info: Icon,
-    MessageSquare: Icon,
-    MoreHorizontal: Icon,
-    Trash2: Icon,
-  };
-});
-
 vi.mock("@/components/app/chat-actions-menu", () => ({
   ChatActionsMenu: () => null,
 }));
 
-vi.mock("@/components/app/tui-entity-mark", () => ({
-  TuiEntityMark: () => null,
-}));
-
 vi.mock("@/components/app/user-badge", () => ({
   UserBadge: () => null,
-}));
-
-vi.mock("@/components/ui/icon-button", () => ({
-  IconButton: ({ label, onClick }: { label: string; onClick: () => void }) => (
-    <button type="button" aria-label={label} onClick={onClick} />
-  ),
 }));
 
 vi.mock("@/components/ui/modal", () => ({
@@ -62,10 +39,6 @@ vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-sidebar", () => ({
-  useSidebar: () => ({ collapsed: false, toggle: vi.fn() }),
-}));
-
 vi.mock("@/lib/api/sidebar", () => ({
   getSidebarData: vi.fn().mockResolvedValue({
     recentProjectGroups: [],
@@ -80,13 +53,30 @@ vi.mock("@/lib/api/chats", () => ({
   getChat: vi.fn(),
 }));
 
-test("keeps Chat and Work as separate desktop entrypoints", () => {
-  render(<Sidebar onSearch={vi.fn()} />);
+test("keeps desktop actions and navigation accessible when the sidebar collapses", async () => {
+  const onSearch = vi.fn();
+  render(<Sidebar onSearch={onSearch} />);
+  await screen.findByText("No recent chats");
 
-  expect(screen.getByRole("link", { name: "New Work" })).toHaveAttribute("href", "/works");
-  expect(screen.getByRole("link", { name: "New chat" })).toHaveAttribute("href", "/");
-  expect(screen.getByRole("link", { name: "Chats" })).toHaveAttribute("href", "/chats");
-  expect(screen.getByRole("link", { name: "Work" })).toHaveAttribute("href", "/works");
+  function checkLinks() {
+    expect(screen.getByRole("link", { name: "New Work" })).toHaveAttribute("href", "/works");
+    expect(screen.getByRole("link", { name: "New chat" })).toHaveAttribute("href", "/");
+    expect(screen.getByRole("link", { name: "Now" })).toHaveAttribute("href", "/now");
+    expect(screen.getByRole("link", { name: "Work" })).toHaveAttribute("href", "/works");
+    expect(screen.getByRole("link", { name: "Chats" })).toHaveAttribute("href", "/chats");
+    expect(screen.getByRole("link", { name: "Projects" })).toHaveAttribute("href", "/projects");
+  }
+
+  try {
+    checkLinks();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeInTheDocument();
+    checkLinks();
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(onSearch).toHaveBeenCalledTimes(1);
+  } finally {
+    window.localStorage.removeItem("astra.sidebar.collapsed");
+  }
 });
 
 test("idle sidebars do not poll and visible invalidations share one refresh", async () => {

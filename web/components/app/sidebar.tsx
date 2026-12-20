@@ -91,11 +91,11 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
       <div className="mt-4 space-y-2">
         <Link href="/works" className={cn('astra-sidebar-command flex h-10 items-center justify-center gap-2 rounded-control text-sm font-medium', collapsed && 'px-0')}>
           <TuiEntityMark kind="new" className="astra-sidebar-command-mark" />
-          {collapsed ? null : <span>New Work</span>}
+          <span className={collapsed ? 'sr-only' : undefined}>New Work</span>
         </Link>
         <Link href="/" className={cn('flex h-9 items-center justify-center gap-2 rounded-control border border-border text-sm font-medium text-text-secondary transition hover:bg-surface-muted hover:text-text', collapsed && 'px-0')}>
           <MessageSquare className="size-4" />
-          {collapsed ? null : <span>New chat</span>}
+          <span className={collapsed ? 'sr-only' : undefined}>New chat</span>
         </Link>
       </div>
 
@@ -114,7 +114,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
                 )}
               >
                 <TuiEntityMark kind={item.mark} className="astra-sidebar-mark" />
-                {collapsed ? null : <span className="truncate">{item.label}</span>}
+                <span className={collapsed ? 'sr-only' : 'truncate'}>{item.label}</span>
                 {!collapsed && item.badge ? <span className="ml-auto rounded-full bg-surface px-2 py-0.5 text-xs text-text-muted">{item.badge}</span> : null}
               </button>
             );
@@ -131,7 +131,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
               aria-current={activeFor(pathname, item.href) ? 'page' : undefined}
             >
               <TuiEntityMark kind={item.mark} className="astra-sidebar-mark" />
-              {collapsed ? null : <span className="truncate">{item.label}</span>}
+              <span className={collapsed ? 'sr-only' : 'truncate'}>{item.label}</span>
             </Link>
           );
         })}
