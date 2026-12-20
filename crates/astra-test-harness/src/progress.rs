@@ -159,9 +159,10 @@ fn execution_diagnostic(
         let mut counts = BTreeMap::<&str, u64>::new();
         let mut last_event = None;
         let mut last_provider_failure = None::<(chrono::DateTime<chrono::Utc>, Value)>;
+        let integrity_errors = session.integrity_error_count();
         let mut failure_order_unknown = session.skipped_lines > 0
             || session.dropped_lines > 0
-            || session.has_integrity_errors();
+            || integrity_errors > 0;
         let mut latest_failure_conflicts = false;
         let mut loop_reasons = BTreeMap::<&str, BTreeMap<&str, u64>>::new();
         let mut child_boundaries = BTreeMap::<&str, BTreeMap<&str, u64>>::new();
@@ -262,7 +263,7 @@ fn execution_diagnostic(
             (!failure_order_unknown && !latest_failure_conflicts).then_some(failure)
         });
         json!({"skipped_lines":session.skipped_lines, "dropped_lines":session.dropped_lines,
-            "integrity_errors":session.integrity_errors,
+            "integrity_errors":integrity_errors,
             "last_event":last_event, "event_counts":counts,
             "last_provider_failure":last_provider_failure,
             "loop_boundaries":{"llm_round":loop_reasons, "child_barrier":child_boundaries}})
@@ -1181,7 +1182,7 @@ mod tests {
             std::fs::write(&server, format!("{child}\n{parent}")).unwrap();
             let capture = load_session_for_owners(session, &owners).unwrap();
             assert_eq!(capture.skipped_lines, 0);
-            assert_eq!(capture.integrity_errors, u32::from(!complete));
+            assert_eq!(capture.integrity_error_count(), u32::from(!complete));
             let execution = crate::pipeline_analysis::analyze_execution_trace(&capture);
             assert_eq!(execution.evidence_complete, complete);
             let checks = crate::criteria::evaluate_deterministic_with_session(

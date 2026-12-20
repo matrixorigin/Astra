@@ -116,9 +116,8 @@ pub struct SessionCapture {
     /// not drive destructive, session-scoped cleanup.
     #[serde(default)]
     pub dropped_lines: u32,
-    /// Count of integrity conflicts detected after parsing (for example a
-    /// reused nested tool-call identity with divergent payloads). Such a
-    /// capture is incomplete even when every JSON line parsed successfully.
+    /// Errors retained from decoding, joining owners or narrowing a capture.
+    /// Use `has_integrity_errors` to include gaps in the current event set.
     #[serde(default)]
     pub integrity_errors: u32,
 }
@@ -133,16 +132,20 @@ impl SessionCapture {
             .count()
     }
 
-    /// Recheck in-memory captures and invocation-scoped projections too.
+    /// Validate the assembled evidence, including in-memory and scoped captures.
     pub fn has_integrity_errors(&self) -> bool {
-        self.integrity_errors > 0 || incomplete_tool_evidence(&self.events)
+        self.integrity_errors > 0 || invalid_tool_records(&self.events, true)
     }
 
-    fn verify_tool_records(mut self) -> Self {
-        if incomplete_tool_evidence(&self.events) {
-            self.integrity_errors = self.integrity_errors.saturating_add(1);
-        }
-        self
+    pub(crate) fn integrity_error_count(&self) -> u32 {
+        self.integrity_errors
+            .max(u32::from(self.has_integrity_errors()))
+    }
+
+    /// An observed event can establish a lower bound even without all receipts.
+    /// Conflicting identities invalidate the observation itself.
+    pub(crate) fn has_conflicting_records(&self) -> bool {
+        self.integrity_errors > 0 || invalid_tool_records(&self.events, false)
     }
 
     /// Latest canonical conversation turn represented in durable journal
@@ -210,7 +213,11 @@ impl SessionCapture {
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let invocation_run_ids = self.invocation_run_ids_with_descendants(run_ids, started_at);
-        let mut integrity_errors = self.integrity_errors;
+        // Corruption survives projection. Receipt coverage belongs to the
+        // selected invocation, so an unrelated run cannot poison this one.
+        let mut integrity_errors = self
+            .integrity_errors
+            .max(u32::from(self.has_conflicting_records()));
         let events = self
             .events
             .iter()
@@ -440,53 +447,35 @@ impl SessionCapture {
         })
     }
 
-    /// Distinct tool names seen in the journal. Journal is the
-    /// source of truth — `RunOutcome.tools_used` (from the CLI
-    /// envelope) can miss tools emitted inside sub-agent runs.
-    ///
-    /// Names are returned in first-seen order and de-duplicated. The
-    /// loader supports all four shapes we've seen in real
-    /// `~/.astra/sessions/` files:
-    ///
-    /// 1. **Legacy `llm_round`** events with a nested
-    ///    `tool_calls: [{name, ok, ms, ...}]` array. This is the
-    ///    dominant shape on `~/.astra/sessions/<id>.jsonl` — most
-    ///    sessions on disk use it.
-    /// 2. Step-events `ToolCallCompleted` with `payload.tool_name`
-    ///    (live under `<id>/step_events.jsonl`).
-    ///
-    /// Until we verified against real journals (R4 review), the
-    /// method silently missed shape #1 and returned empty lists on
-    /// every real session. That was the root cause of
-    /// `JournalToolCalled` never matching in practice.
+    /// Distinct names observed in first-seen order. A step preview identifies
+    /// a tool but cannot replace a receipt for outcome or absence checks.
     pub fn tools_invoked(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let push_unique = |name: &str, out: &mut Vec<String>| {
-            if !name.is_empty() && !out.iter().any(|x: &String| x == name) {
-                out.push(name.to_string());
-            }
-        };
-        // Nested turn records are the authoritative legacy tool surface. Use
-        // the same identity/conflict gate as the richer call projections so a
-        // reused call id with divergent arguments/results cannot still make a
-        // JournalToolCalled criterion pass through this simpler view.
-        for call in self.journal_tool_calls() {
-            push_unique(&call.name, &mut out);
+        let mut names = Vec::new();
+        if self.has_conflicting_records() {
+            return names;
         }
-        for e in &self.events {
-            // Shape 2: step-events ToolCallCompleted.
-            if e.event_type == "ToolCallCompleted" {
-                let name = e
-                    .raw
-                    .get("payload")
-                    .and_then(|p| p.get("tool_name"))
-                    .and_then(|n| n.as_str());
-                if let Some(name) = name {
-                    push_unique(name, &mut out);
+        let mut seen = std::collections::HashSet::new();
+        for event in &self.events {
+            let (calls, field) = match event.event_type.as_str() {
+                "turn" | "turn_error" | "llm_round" => {
+                    let Some(calls) = event.raw["tool_calls"].as_array() else {
+                        continue;
+                    };
+                    (calls.as_slice(), "name")
+                }
+                "ToolCallCompleted" => (
+                    std::slice::from_ref(&logical_event(&event.raw)["payload"]),
+                    "tool_name",
+                ),
+                _ => continue,
+            };
+            for name in calls.iter().filter_map(|call| call[field].as_str()) {
+                if !name.is_empty() && seen.insert(name) {
+                    names.push(name.to_owned());
                 }
             }
         }
-        out
+        names
     }
 
     /// Count successful typed child tool completions causally descended from
@@ -1305,7 +1294,7 @@ fn tool_occurrence(
     ))
 }
 
-fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
+fn invalid_tool_records(events: &[JournalEvent], require_receipts: bool) -> bool {
     // A CLI turn can survive without the server journal. A terminal count
     // is a lower bound, never a substitute for the individual call records.
     let mut coverage = std::collections::HashMap::<&str, (u64, u64)>::new();
@@ -1414,14 +1403,16 @@ fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
             seen.insert(identity, (name, fingerprint, retained));
         }
     }
-    if coverage
-        .values()
-        .any(|(expected, observed)| expected > observed)
+    if require_receipts
+        && coverage
+            .values()
+            .any(|(expected, observed)| expected > observed)
     {
         return true;
     }
     // Child and interrupted runs can have step events without a terminal
     // turn. Check their identities after joining all owners, in either order.
+    let mut previews = std::collections::HashMap::new();
     events.iter().any(|event| {
         if !matches!(
             event.event_type.as_str(),
@@ -1430,12 +1421,27 @@ fn incomplete_tool_evidence(events: &[JournalEvent]) -> bool {
             return false;
         }
         let payload = &logical_event(&event.raw)["payload"];
-        let Some(call_id) = payload["call_id"].as_str() else {
+        let (Some(call_id), Some(name)) =
+            (payload["call_id"].as_str(), payload["tool_name"].as_str())
+        else {
             return true;
         };
         let key = (event_run_id(&event.raw), call_id);
-        seen.get(&key)
-            .is_none_or(|(name, _, _)| payload["tool_name"] != *name)
+        if call_id.trim().is_empty()
+            || name.trim().is_empty()
+            || (require_receipts && key.0.is_none_or(|run| run.trim().is_empty()))
+        {
+            return true;
+        }
+        match seen.get(&key) {
+            Some((recorded, _, _)) => name != *recorded,
+            None => {
+                require_receipts
+                    || previews
+                        .insert(key, name)
+                        .is_some_and(|previous| previous != name)
+            }
+        }
     })
 }
 
@@ -1782,6 +1788,8 @@ pub fn load_session(session_id: &str) -> Option<SessionCapture> {
 /// Local CLI journals are profile-scoped while server-produced step events are
 /// account-scoped. Callers that cross that process boundary must supply both
 /// identities rather than scanning every owner directory for a matching id.
+/// A terminal count and its receipts can come from different owners. Check
+/// coverage on the assembled capture, never on the input files separately.
 pub fn load_session_for_owners(
     session_id: &str,
     owner_scopes: &[astra_services::OwnerScope],
@@ -1789,14 +1797,7 @@ pub fn load_session_for_owners(
     let mut captures = session_artifact_paths_for_owners(session_id, owner_scopes)
         .into_iter()
         .filter(|path| path.is_file())
-        .filter_map(|path| {
-            read_journal(
-                session_id,
-                &path,
-                DEFAULT_MAX_JOURNAL_BYTES,
-                DEFAULT_MAX_EVENTS,
-            )
-        })
+        .filter_map(|path| load_session_from_path(session_id, &path))
         .collect::<Vec<_>>();
     let primary_index = captures
         .iter()
@@ -1845,7 +1846,7 @@ pub fn load_session_for_owners(
             .integrity_errors
             .saturating_add(additional.integrity_errors);
     }
-    Some(capture.verify_tool_records())
+    Some(capture)
 }
 
 /// Maximum journal file size the loader will read. Long-running
@@ -1883,17 +1884,6 @@ pub fn load_session_from_path(session_id: &str, path: &Path) -> Option<SessionCa
 /// for tests that want to exercise the truncation paths without
 /// materializing 64 MiB of jsonl.
 pub fn load_session_from_path_with_caps(
-    session_id: &str,
-    path: &Path,
-    max_bytes: u64,
-    max_events: usize,
-) -> Option<SessionCapture> {
-    read_journal(session_id, path, max_bytes, max_events).map(SessionCapture::verify_tool_records)
-}
-
-// One file may supply the terminal count while a different authorized
-// owner supplies the records. Only verify coverage after combining them.
-fn read_journal(
     session_id: &str,
     path: &Path,
     max_bytes: u64,
@@ -2434,7 +2424,11 @@ mod tests {
             dropped_lines: 0,
             integrity_errors: 0,
         };
+        // The old run has a preview without its receipt. It cannot prove
+        // execution, but it also cannot disqualify the current invocation.
+        assert!(capture.has_integrity_errors());
         let scoped = capture.scoped_to_invocation(&["current-run".into()], started_at);
+        assert!(!scoped.has_integrity_errors());
         assert_eq!(scoped.count_events("ToolCallCompleted"), 0);
         assert_eq!(scoped.count_events("StepCompleted"), 1);
         assert_eq!(scoped.count_events("pipeline_feedback"), 1);
@@ -2539,6 +2533,7 @@ mod tests {
         assert_eq!(scoped.count_events("ToolCallStarted"), 1);
         assert_eq!(scoped.count_events("StepCreated"), 1);
         assert_eq!(scoped.count_events("ToolCallCompleted"), 2);
+        assert!(scoped.has_integrity_errors());
         assert_eq!(scoped.tools_invoked(), vec!["read_file"]);
         assert_eq!(
             scoped.causal_child_tool_call_count("agent_fanout", "read_file"),

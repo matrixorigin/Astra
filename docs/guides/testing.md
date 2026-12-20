@@ -1069,8 +1069,10 @@ separate credentials for seeding and testing. The harness merges only the
 authorized profile and account journals. If a terminal receipt reports more
 tool requests than the distinct records for that run, the trace is incomplete.
 Child and interrupted runs may lack a terminal receipt. Each observed tool
-step must also match a record by run, call ID and tool name. A gap prevents
-the trace from proving a tool was absent. A failed turn can retain individual
+step must also match a record by run, call ID and tool name. A missing receipt
+still allows reporting observed names and a lower bound on raw events. It
+blocks exact counts, absence claims and execution proofs. Conflicting
+identities invalidate even the observation. A failed turn can retain individual
 receipts for reporting. Execution checks still require the producer round.
 Check journal access before retrying.
 These cases do not measure cross-session recall or semantic ranking.

@@ -2944,15 +2944,27 @@ fn evaluate_one_with_primary_cache(
     primary_cache: Option<astra_turn_types::NormalizedPromptCacheUsage>,
     executions: &[&RunOutcome],
 ) -> CriterionResult {
-    if let Some(capture) = session
+    if criterion_requires_session_capture(c)
+        && let Some(capture) = session
         && (capture.skipped_lines > 0
             || capture.dropped_lines > 0
-            || capture.has_integrity_errors())
-        && criterion_requires_session_capture(c)
+            || match c {
+                // A lower bound on raw events does not need a complete set of
+                // tool receipts. Upper bounds, filtered proofs and tool outcomes do.
+                Criterion::SessionEventCount {
+                    min: 1..,
+                    max: None,
+                    json_match: None,
+                    ..
+                } => capture.has_conflicting_records(),
+                _ => capture.has_integrity_errors(),
+            })
     {
         let incomplete = format!(
             "session evidence incomplete (malformed={}, dropped={}, integrity_errors={})",
-            capture.skipped_lines, capture.dropped_lines, capture.integrity_errors
+            capture.skipped_lines,
+            capture.dropped_lines,
+            capture.integrity_error_count()
         );
         if criterion_allows_incomplete_capture(c) {
             return CriterionResult {
@@ -3420,10 +3432,11 @@ fn evaluate_one_with_primary_cache(
                 severity: criterion_severity(c),
                 passed: pass,
                 detail: format!(
-                    "session events type={event_type}{predicate} count={n} (expected {min}..={})",
+                    "observed session events type={event_type}{predicate} count={n} (expected {min}..={})",
                     max.map_or("unbounded".to_string(), |max| max.to_string())
                 ),
-                full_detail: None,
+                full_detail: (!pass && sess.has_integrity_errors())
+                    .then(|| serde_json::json!({"kind":"unavailable"}).to_string()),
                 score: if pass { Some(1.0) } else { Some(0.0) },
             }
         }
@@ -3503,22 +3516,6 @@ fn evaluate_one_with_primary_cache(
             let Some(capture) = session else {
                 return missing_session(c, "session_subsystem_healthy");
             };
-            if capture.skipped_lines > 0
-                || capture.dropped_lines > 0
-                || capture.has_integrity_errors()
-            {
-                return CriterionResult {
-                    criterion: c.clone(),
-                    severity: criterion_severity(c),
-                    passed: false,
-                    detail: format!(
-                        "session health evidence incomplete (malformed={}, dropped={}, integrity_errors={})",
-                        capture.skipped_lines, capture.dropped_lines, capture.integrity_errors
-                    ),
-                    full_detail: None,
-                    score: None,
-                };
-            }
             let Some(latest_turn) = capture.latest_canonical_turn() else {
                 return CriterionResult {
                     criterion: c.clone(),

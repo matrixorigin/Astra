@@ -350,11 +350,11 @@ pub fn analyze_pipeline_health(
 /// carries the actionable contract code (for example
 /// `work_settlement_evidence_required`) rather than a broad journal category.
 pub fn analyze_execution_trace(capture: &SessionCapture) -> ExecutionTraceReport {
-    let has_integrity_errors = capture.has_integrity_errors();
+    let integrity_errors = capture.integrity_error_count();
     if capture.events.is_empty()
         && capture.skipped_lines == 0
         && capture.dropped_lines == 0
-        && !has_integrity_errors
+        && integrity_errors == 0
     {
         return ExecutionTraceReport::default();
     }
@@ -364,12 +364,10 @@ pub fn analyze_execution_trace(capture: &SessionCapture) -> ExecutionTraceReport
         captured_capture_count: 1,
         evidence_complete: capture.skipped_lines == 0
             && capture.dropped_lines == 0
-            && !has_integrity_errors,
+            && integrity_errors == 0,
         skipped_lines: capture.skipped_lines,
         dropped_lines: capture.dropped_lines,
-        integrity_errors: capture.integrity_errors.max(u32::from(
-            has_integrity_errors && capture.integrity_errors == 0,
-        )),
+        integrity_errors,
         ..ExecutionTraceReport::default()
     };
     for call in capture.journal_tool_calls() {
