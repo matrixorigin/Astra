@@ -207,6 +207,7 @@ import { modelSelectionToWire } from "./wire";
 import {
   decodeWorkObservationReportV1,
   decodeWorkArchivedBranchPageV1,
+  isOlderArchivedBranch,
   decodeWorkCatalogPageV1,
   decodeWorkBranchAttachmentV1,
   decodeWorkBranchControlOperationV2,
@@ -1142,34 +1143,42 @@ export class AstraClient {
     workId: string,
     params: WorkArchivedBranchListParamsV1 = {},
   ): Promise<WorkArchivedBranchPageV1> {
+    const { limit } = params;
+    const before = params.before === undefined ? undefined : { ...params.before };
     if (
-      params.limit !== undefined &&
-      (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     ) {
       throw new TypeError("limit must be a positive safe integer at most 100");
     }
-    if (params.before !== undefined) {
-      workBranchActionsPath(workId, params.before.branch_id);
+    if (before !== undefined) {
+      workBranchActionsPath(workId, before.branch_id);
       if (
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(
-          params.before.archived_at,
+          before.archived_at,
         ) ||
-        !Number.isFinite(Date.parse(params.before.archived_at))
+        !Number.isFinite(Date.parse(before.archived_at))
       ) {
         throw new TypeError("before.archived_at must be an RFC 3339 UTC timestamp");
       }
     }
     const raw = await this.fetch<unknown>(
       `${workArchivedBranchesPath(workId)}${buildQueryString({
-        before_archived_at: params.before?.archived_at,
-        before_branch_id: params.before?.branch_id,
-        limit: params.limit,
+        before_archived_at: before?.archived_at,
+        before_branch_id: before?.branch_id,
+        limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
     );
     const page = decodeWorkArchivedBranchPageV1(raw);
     if (page.work_id !== workId) {
       throw new TypeError("Archived Work branch page identity disagrees with the request");
+    }
+    if (limit !== undefined && page.branches.length > limit) {
+      throw new TypeError("Archived Work branch page exceeds the requested limit");
+    }
+    if (before && page.branches.length && !isOlderArchivedBranch(page.branches[0]!, before)) {
+      throw new TypeError("Archived Work branch page does not follow the requested cursor");
     }
     return page;
   }

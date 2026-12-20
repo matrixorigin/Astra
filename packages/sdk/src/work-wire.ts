@@ -1,6 +1,7 @@
 import type {
   WorkBranchOverviewV1,
   WorkDeliverySummaryV1,
+  WorkArchivedBranchCursorV1,
   WorkArchivedBranchPageV1,
   WorkContentHash,
   WorkGraphSummaryV1,
@@ -1835,6 +1836,20 @@ export function decodeWorkBranchCatalogV1(value: unknown): WorkBranchCatalogV1 {
   };
 }
 
+/** The archive keyset descends by archive time, then by branch ID. */
+export function isOlderArchivedBranch(
+  entry: WorkArchivedBranchCursorV1,
+  before: WorkArchivedBranchCursorV1,
+): boolean {
+  const time = utcTimestampSortKey(entry.archived_at);
+  const boundary = utcTimestampSortKey(before.archived_at);
+  // Client cursors may include more fractional digits than server timestamps.
+  const width = Math.max(time.length, boundary.length);
+  const left = time.padEnd(width, "0");
+  const right = boundary.padEnd(width, "0");
+  return left < right || (left === right && entry.branch_id < before.branch_id);
+}
+
 /** Strict archive-time cursor page; archived history is never returned unbounded. */
 export function decodeWorkArchivedBranchPageV1(
   value: unknown,
@@ -1879,14 +1894,7 @@ export function decodeWorkArchivedBranchPageV1(
     };
   });
   for (let index = 1; index < branches.length; index += 1) {
-    const previous = branches[index - 1]!;
-    const current = branches[index]!;
-    const previousTime = utcTimestampSortKey(previous.archived_at);
-    const currentTime = utcTimestampSortKey(current.archived_at);
-    if (
-      previousTime < currentTime ||
-      (previousTime === currentTime && previous.branch_id <= current.branch_id)
-    ) {
+    if (!isOlderArchivedBranch(branches[index]!, branches[index - 1]!)) {
       throw new TypeError(`${path}.branches are not in canonical archive order`);
     }
   }

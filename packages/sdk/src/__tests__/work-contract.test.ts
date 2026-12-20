@@ -1084,32 +1084,34 @@ test("branch retention uses a branch-scoped pinned command and seals transition 
   ).toThrow("unsupported field set");
 });
 
-test("archived branch history is cursor-bounded and canonically ordered", async () => {
-  const page = {
-    schema_version: 1,
-    work_id: "work-1",
-    work_revision: 9,
-    branches: [
-      {
-        branch_id: "branch-2",
-        branch_revision: 3,
-        origin_branch_id: "branch-1",
-        archived_at: "2026-08-02T02:00:00.000000Z",
-        created_at: "2026-08-01T02:00:00.000000Z",
-      },
-      {
-        branch_id: "branch-1",
-        branch_revision: 4,
-        origin_branch_id: null,
-        archived_at: "2026-08-02T01:00:00.000000Z",
-        created_at: "2026-07-31T02:00:00.000000Z",
-      },
-    ],
-    next_cursor: {
-      archived_at: "2026-08-02T01:00:00.000000Z",
-      branch_id: "branch-1",
+const archivePage = {
+  schema_version: 1,
+  work_id: "work-1",
+  work_revision: 9,
+  branches: [
+    {
+      branch_id: "branch-2",
+      branch_revision: 3,
+      origin_branch_id: "branch-1",
+      archived_at: "2026-08-02T02:00:00.000000Z",
+      created_at: "2026-08-01T02:00:00.000000Z",
     },
-  } as const;
+    {
+      branch_id: "branch-1",
+      branch_revision: 4,
+      origin_branch_id: null,
+      archived_at: "2026-08-02T01:00:00.000000Z",
+      created_at: "2026-07-31T02:00:00.000000Z",
+    },
+  ],
+  next_cursor: {
+    archived_at: "2026-08-02T01:00:00.000000Z",
+    branch_id: "branch-1",
+  },
+} as const;
+
+test("archived branch history is cursor-bounded and canonically ordered", async () => {
+  const page = archivePage;
   const fetchMock = vi.fn().mockResolvedValue(response(200, page));
   globalThis.fetch = fetchMock;
   const client = new AstraClient({ baseUrl: "https://astra.example" });
@@ -1142,6 +1144,58 @@ test("archived branch history is cursor-bounded and canonically ordered", async 
       next_cursor: { ...page.next_cursor, branch_id: "branch-2" },
     }),
   ).toThrow("does not seal the last branch");
+});
+
+test("archived history rejects a replay even if the response has no next cursor", async () => {
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(response(200, archivePage))
+    .mockResolvedValueOnce(response(200, { ...archivePage, next_cursor: null }));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const first = await client.listArchivedWorkBranches("work-1");
+  await expect(
+    client.listArchivedWorkBranches("work-1", { before: first.next_cursor! }),
+  ).rejects.toThrow("requested cursor");
+});
+
+test("archived history enforces the original limit across an asynchronous request", async () => {
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, archivePage));
+  const params = { limit: 1 };
+  const pending = new AstraClient({ baseUrl: "https://astra.example" })
+    .listArchivedWorkBranches("work-1", params);
+  params.limit = 2;
+  await expect(pending).rejects.toThrow("requested limit");
+});
+
+test.each([
+  ["2026-08-02T01:00:00Z", "branch-2", false],
+  ["2026-08-02T01:00:00Z", "branch-1", true],
+  ["2026-08-02T01:00:00.000001Z", "branch-0", false],
+  ["2026-08-02T00:59:59.999999Z", "branch-9", true],
+] as const)("archived history checks %s and %s against the sent cursor", async (archived_at, branch_id, valid) => {
+  const page = {
+    ...archivePage,
+    branches: [{ ...archivePage.branches[1], archived_at, branch_id }],
+    next_cursor: null,
+  };
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, page));
+  const before = { archived_at: "2026-08-02T01:00:00.000000Z", branch_id: "branch-2" };
+  const pending = new AstraClient({ baseUrl: "https://astra.example" })
+    .listArchivedWorkBranches("work-1", { before, limit: 1 });
+  before.archived_at = "2026-08-03T00:00:00Z";
+  if (valid) await expect(pending).resolves.toEqual(page);
+  else await expect(pending).rejects.toThrow("requested cursor");
+});
+
+test("archived history treats redundant fractional zeros as the same instant", async () => {
+  const last = archivePage.branches[1];
+  const before = { ...archivePage.next_cursor, archived_at: "2026-08-02T01:00:00.0000000000Z" };
+  const empty = { ...archivePage, branches: [], next_cursor: null };
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(response(200, { ...empty, branches: [last] }))
+    .mockResolvedValueOnce(response(200, empty));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  await expect(client.listArchivedWorkBranches("work-1", { before })).rejects.toThrow("requested cursor");
+  await expect(client.listArchivedWorkBranches("work-1", { before })).resolves.toEqual(empty);
 });
 
 const transcriptHead = {
