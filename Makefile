@@ -1151,7 +1151,9 @@ test-server-only:
 .PHONY: test-server-edge
 test-server-edge:
 	@echo "Running focused server+edge provider tests..."
-	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-edge
+	# Edge tests override the credentials directory process-wide. Isolate cases as in CI.
+	@CARGO_INCREMENTAL=0 $(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-edge $(NEXTEST_OFFLINE_FLAGS)
+	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-edge --doc
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib server::run::binding_resolution::tests::request_bindings_without_server_workspace_require_typed_binding
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib server::run::lifecycle::tests::edge_profile_does_not_infer_execution_bindings
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib server::server_loop_host::tests::turn_start_lifecycle_summary_reports_edge_provider_binding
