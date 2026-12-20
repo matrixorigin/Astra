@@ -38,6 +38,27 @@ test("starts Work from a user goal and navigates by canonical work_id", async ()
   expect(push).toHaveBeenCalledWith("/works/work-1");
 });
 
+test.each([
+  ["Ctrl", { ctrlKey: true }, { isComposing: true, keyCode: 13 }],
+  ["Meta", { metaKey: true }, { isComposing: false, keyCode: 229 }],
+] as const)("starts Work with %s+Enter only after IME confirmation", async (_, modifier, ime) => {
+  startWork.mockResolvedValue({ ok: true, workId: "work-1", branchId: "branch-1" });
+  render(<WorkStartPage />);
+  const field = screen.getByRole("textbox", { name: "Work goal" });
+  fireEvent.change(field, { target: { value: "更新" } });
+
+  const accepted = fireEvent.keyDown(field, { key: "Enter", ...modifier, ...ime });
+  expect(startWork).not.toHaveBeenCalled();
+  expect(accepted).toBe(true);
+  expect(field).toHaveValue("更新");
+
+  fireEvent.change(field, { target: { value: "更新文档" } });
+  expect(fireEvent.keyDown(field, { key: "Enter", ...modifier, keyCode: 13 })).toBe(false);
+  expect(startWork).toHaveBeenCalledTimes(1);
+  expect(startWork).toHaveBeenCalledWith(expect.objectContaining({ goal: "更新文档" }));
+  await waitFor(() => expect(push).toHaveBeenCalledWith("/works/work-1"));
+});
+
 test("retries an uncertain Start Work response with the same action identity", async () => {
   startWork
     .mockResolvedValueOnce({

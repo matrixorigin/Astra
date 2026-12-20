@@ -75,6 +75,8 @@ export function WorkStartPage() {
             onChange={(event) => setGoal(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                // Some IMEs clear isComposing before the confirmation keydown.
+                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
                 event.preventDefault();
                 void start();
               }
