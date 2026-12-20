@@ -1397,6 +1397,34 @@ describe("AstraClient — Models", () => {
     );
   });
 
+  for (const endpoint of ["listModels", "getModelAccess"] as const) {
+    const first = { provider: "p", model_name: "same", model_id: "a" };
+    const second = { ...first, model_id: "b" };
+    test.each([
+      { kind: "reordered", cursors: [first, { model_id: "a", model_name: "same", provider: "p" }] },
+      { kind: "extra metadata", cursors: [first, second, { ...first, extra: "ignored" }] },
+    ])(`${endpoint} rejects a repeated seek tuple with $kind`, async ({ cursors }) => {
+      const fetchMock = mockFetch(503);
+      for (const cursor of cursors) {
+        const offering = { offering_id: cursor.model_id, name: "same", provider: "p" };
+        fetchMock.mockResolvedValueOnce(
+          mockFetch(200, {
+            ...(endpoint === "listModels"
+              ? { items: [offering] }
+              : { offerings: [offering], accesses: [] }),
+            next_cursor: cursor,
+            limit: 1,
+            total: 4,
+            catalog_revision: "sha256:catalog",
+          })(),
+        );
+      }
+      globalThis.fetch = fetchMock;
+      await expect(createClient()[endpoint]()).rejects.toThrow(/continuation cursor/i);
+      expect(fetchMock).toHaveBeenCalledTimes(cursors.length);
+    });
+  }
+
   test("getModelAccess preserves product source and execution placement", async () => {
     globalThis.fetch = mockFetch(200, {
       accesses: [

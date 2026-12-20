@@ -334,6 +334,11 @@ function completedMemoryId(value: unknown): string | undefined {
   return key;
 }
 
+// Only these three fields are sent on the next model catalog request.
+function modelCatalogCursorKey(cursor: RuntimeModelCatalogCursor): string {
+  return JSON.stringify([cursor.provider, cursor.model_name, cursor.model_id]);
+}
+
 function normalizeSession(w: SessionWire): SessionInfo {
   return {
     sessionId: w.session_id,
@@ -2417,7 +2422,7 @@ export class AstraClient {
     const seenCursors = new Set<string>();
     do {
       if (cursor) {
-        const key = JSON.stringify(cursor);
+        const key = modelCatalogCursorKey(cursor);
         if (seenCursors.has(key)) {
           throw new Error("Model catalog cycled its continuation cursor");
         }
@@ -2449,7 +2454,7 @@ export class AstraClient {
       if (next && page.items.length === 0) {
         throw new Error("Model catalog returned a cursor without items");
       }
-      if (next && cursor && JSON.stringify(next) === JSON.stringify(cursor)) {
+      if (next && cursor && modelCatalogCursorKey(next) === modelCatalogCursorKey(cursor)) {
         throw new Error("Model catalog repeated its continuation cursor");
       }
       cursor = next;
@@ -2468,7 +2473,7 @@ export class AstraClient {
     const seenCursors = new Set<string>();
     do {
       if (cursor) {
-        const key = JSON.stringify(cursor);
+        const key = modelCatalogCursorKey(cursor);
         if (seenCursors.has(key)) {
           throw new Error("Model Access cycled its continuation cursor");
         }
@@ -2512,7 +2517,7 @@ export class AstraClient {
       if (next && page.offerings.length === 0) {
         throw new Error("Model Access returned a cursor without offerings");
       }
-      if (next && cursor && JSON.stringify(next) === JSON.stringify(cursor)) {
+      if (next && cursor && modelCatalogCursorKey(next) === modelCatalogCursorKey(cursor)) {
         throw new Error("Model Access repeated its continuation cursor");
       }
       cursor = next;
