@@ -539,6 +539,31 @@ def check_lines(items, prefix):
         yield f"{location}: {reason}"
 
 
+def observed_events(row):
+    # The case journal already covers the steps. Adding scoped counters would
+    # count the same call again. Provider diagnostics are per invocation.
+    diagnostic = row["execution_diagnostic"]
+    journal = diagnostic["journal"]
+    notes = []
+    if journal is None:
+        notes.append("journal unavailable")
+    else:
+        if any(journal[k] for k in ("skipped_lines", "dropped_lines", "integrity_errors")):
+            notes.append("partial journal")
+        counts = journal["event_counts"]
+        for key, label in (("tool_call_failed", "failed tool call"),
+                           ("tool_call_skipped", "skipped tool call"),
+                           ("llm_round_failed", "failed model request")):
+            if count := counts.get(key):
+                notes.append(f"{count} {label}{'s' if count > 1 else ''}")
+    errors = set(diagnostic["observed_provider_errors"])
+    for step in row["steps"]:
+        errors.update(step["execution_diagnostic"]["observed_provider_errors"])
+    if errors:
+        notes.append("provider errors " + ", ".join(sorted(errors)))
+    return " · ".join(notes)
+
+
 def row_checks(row):
     lines = list(check_lines(row["criteria"], "root"))
     if row["status"] != "passed":
@@ -713,6 +738,8 @@ class Replay:
                   f" · exit={row['exit_code']} · error={row['failure_class'] or 'none'}"
                   f" · counts: {counts['passed']} passed, {counts['failed']} failed,"
                   f" {counts['cancelled']} cancelled, {counts['unavailable']} unavailable", flush=True)
+            if observed := observed_events(row):
+                print("  Observed events · " + observed, flush=True)
             for line in row_checks(row):
                 print("  " + json.dumps(line, ensure_ascii=False), flush=True)
         elif kind in ("suite_started", "case_started", "suite_completed") or (
@@ -862,13 +889,16 @@ def publish(root):
         if summary["incomplete_reason"]:
             out.write("Observation: " + cell(summary["incomplete_reason"]) + ".\n\n")
         out.write("Counts: `" + json.dumps(summary["counts"]) + "`\n\n")
-        out.write("| Case / model / repetition | Result | Case elapsed | Error class |\n|---|---|---:|---|\n")
+        out.write("Captured events include intentional failures and recoveries. "
+                  "A dash means no event was reported in that category.\n\n")
+        out.write("| Case / model / repetition | Result | Case elapsed | Error class | Observed events |\n"
+                  "|---|---|---:|---|---|\n")
         for row in summary["runs"]:
             elapsed = "—" if row["case_elapsed_ms"] is None else f"{row['case_elapsed_ms']/1000:.2f}s"
-            out.write(f"| {cell(row['case'])} / {cell(row['model'])} / {row['run_index']+1} | {display_status(row)} | {elapsed} | {cell(row['failure_class'] or '—')} |\n")
+            out.write(f"| {cell(row['case'])} / {cell(row['model'])} / {row['run_index']+1} | {display_status(row)} | {elapsed} | {cell(row['failure_class'] or '—')} | {cell(observed_events(row) or '—')} |\n")
         for group in ("running", "waiting"):
             for item in summary[group]:
-                out.write(f"| {cell(item['case'])} / {cell(item['model'])} / {item['run_index']+1} | {group} (not completed) | {item.get('elapsed_ms',0)/1000:.2f}s last observed | — |\n")
+                out.write(f"| {cell(item['case'])} / {cell(item['model'])} / {item['run_index']+1} | {group} (not completed) | {item.get('elapsed_ms',0)/1000:.2f}s last observed | — | — |\n")
         out.write("\n### Check evidence and LLM judgments\n\n"
                   "Observed facts, not inferred root causes. Predicate numbers follow YAML order; raw prompts, tool results and judge/provider payloads remain private.\n\n")
         for row in summary["runs"]:

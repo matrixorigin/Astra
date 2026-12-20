@@ -7452,6 +7452,36 @@ consumer_filters:
         };
         let accepted = evaluate(&events);
         assert!(accepted.iter().all(|result| result.passed), "{accepted:?}");
+        // Extra successful reads are fine. A later success must not hide
+        // an earlier rejected read or a failed write to the same task.
+        for (index, disposition) in [(1, "rejected"), (2, "executed")] {
+            let mut replay = events.clone();
+            let mut prior = events[index].clone();
+            let call = &mut prior.1["tool_calls"][0];
+            call["tool_call_id"] = "prior-attempt".into();
+            call["result_full"] = "waiting".into();
+            replay.insert(index, prior);
+            if index == 1 {
+                assert!(evaluate(&replay).iter().all(|result| result.passed));
+            }
+            let call = &mut replay[index].1["tool_calls"][0];
+            call["ok"] = false.into();
+            call["disposition"] = disposition.into();
+            call["result_full"] = "failed".into();
+            let results = evaluate(&replay);
+            let mut failures = results.iter().filter(|result| !result.passed);
+            assert!(
+                matches!(
+                    failures.next().map(|result| &result.criterion),
+                    Some(Criterion::ExecutionToolCount {
+                        ok: Some(false),
+                        ..
+                    })
+                ),
+                "{results:?}"
+            );
+            assert!(failures.next().is_none(), "{results:?}");
+        }
         let sequence_failed = |results: &[CriterionResult]| {
             results.iter().any(|result| {
                 matches!(result.criterion, Criterion::ExecutionToolSequence { .. })

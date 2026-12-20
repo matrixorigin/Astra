@@ -98,6 +98,37 @@ class ManualHarnessProgressTests(unittest.TestCase):
             self.assertIn("passed (warnings)", published)
             self.assertIn("duration_between (soft)", published)
 
+    def test_pass_keeps_intermediate_failures_and_partial_evidence_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = events(("passed",))
+            result = next(e["row"] for e in data if e["type"] == "case_completed")
+            journal = {"skipped_lines":0, "dropped_lines":0, "integrity_errors":0,
+                       "last_event":"step_completed", "last_provider_failure":None,
+                       "event_counts":{"tool_call_failed":1, "tool_call_skipped":2,
+                                       "tool_call_completed":4, "llm_round_failed":1},
+                       "loop_boundaries":{"llm_round":{}, "child_barrier":{}}}
+            result["execution_diagnostic"]["journal"] = journal
+            step = result["steps"][0]["execution_diagnostic"]
+            step["journal"] = journal
+            step["observed_provider_errors"] = ["rate_limit"]
+            write_events(root, data)
+            (root / "execution.json").write_text(json.dumps({"exit_code":0, "termination":"finished"}))
+            with patch("builtins.print") as printed:
+                h.Replay(SHA).read(root / "progress.jsonl", emit=True)
+            code, summary = self.publish(root)
+            self.assertEqual(code, 0)
+            self.assertTrue(summary["success"])
+            for text in (str(printed.call_args_list), (root / "job-summary").read_text()):
+                self.assertIn("1 failed tool call", text)
+                self.assertIn("2 skipped tool calls", text)
+                self.assertIn("1 failed model request", text)
+                self.assertIn("provider errors rate_limit", text)
+            journal["integrity_errors"] = 1
+            self.assertIn("partial journal", h.observed_events(result))
+            result["execution_diagnostic"]["journal"] = None
+            self.assertIn("journal unavailable", h.observed_events(result))
+
     def test_execution_diagnostics_survive_failed_summary_without_regrading(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

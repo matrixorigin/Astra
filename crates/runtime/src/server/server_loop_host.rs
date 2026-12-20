@@ -27896,8 +27896,7 @@ mod tests {
         assert_eq!(host.edge_timeouts_ms("bash", &bash), Some((15_000, 45_000)));
     }
 
-    #[tokio::test]
-    async fn matched_completion_action_keeps_final_answer_budget_after_edge_call() {
+    async fn committed_edge_request(name: &str, args: &Value) -> Value {
         let mut host = test_host_builder("u-completion-edge-budget", "s-completion-edge-budget")
             .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
             .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
@@ -27909,8 +27908,8 @@ mod tests {
             vec![json!({
                 "type": "function",
                 "function": {
-                    "name": "bash",
-                    "description": "Run a shell command",
+                    "name": name,
+                    "description": name,
                     "parameters": {"type": "object", "properties": {}}
                 }
             })],
@@ -27921,29 +27920,10 @@ mod tests {
             "id": "completion-verify",
             "type": "function",
             "function": {
-                "name": "bash",
-                "arguments": r#"{"command":"echo verified","timeout":15}"#
+                "name": name,
+                "arguments": args.to_string()
             }
         });
-        let bash_args = json!({"command": "echo verified", "timeout": 15});
-        let insufficient = test_host_builder(
-            "u-completion-edge-insufficient",
-            "s-completion-edge-insufficient",
-        )
-        .with_execution_time_budget(Some(ExecutionTimeBudget {
-            remaining_seconds: 46,
-        }))
-        .build();
-        assert_eq!(
-            insufficient.edge_timeouts_ms("bash", &bash_args),
-            None,
-            "a completion action cannot consume the time needed for its following answer"
-        );
-        assert_eq!(
-            host.edge_timeouts_ms("bash", &bash_args),
-            Some((15_000, 45_000)),
-            "a matched completion action still preserves time for the following answer"
-        );
         let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
             "u-completion-edge-budget",
             "s-completion-edge-budget",
@@ -27981,10 +27961,50 @@ mod tests {
         assert_eq!(outcome.results.len(), 1);
         assert_eq!(outcome.results[0].status, "ok");
         let committed = sink.committed.lock().expect("committed interactions");
-        let request = committed
+        committed
             .iter()
             .find(|event| event["type"] == "tool_request")
-            .expect("typed completion action reaches actual Edge admission");
+            .expect("admitted tool request was not delivered")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn short_observation_survives_dispatch_on_the_committed_wire() {
+        let args = json!({"task_id":"task","block":true,"timeout_ms":1_000});
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let request = committed_edge_request("task_output", &args).await;
+        assert_eq!(request["args"], args);
+        assert_eq!(request["command_timeout_cap_ms"], 1_000);
+        // The CLI takes the earlier cutoff, then reserves time to settle.
+        // Two seconds in transit used to consume the entire one-second wait.
+        let cutoff = request["execution_deadline_unix_ms"]
+            .as_u64()
+            .unwrap()
+            .min(start + request["execution_timeout_ms"].as_u64().unwrap());
+        let receipt = astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE;
+        assert!(cutoff >= start + 2_000 + 1_000 + receipt.as_millis() as u64);
+    }
+
+    #[tokio::test]
+    async fn matched_completion_action_keeps_final_answer_budget_after_edge_call() {
+        let bash_args = json!({"command": "echo verified", "timeout": 15});
+        let insufficient = test_host_builder(
+            "u-completion-edge-insufficient",
+            "s-completion-edge-insufficient",
+        )
+        .with_execution_time_budget(Some(ExecutionTimeBudget {
+            remaining_seconds: 46,
+        }))
+        .build();
+        assert_eq!(
+            insufficient.edge_timeouts_ms("bash", &bash_args),
+            None,
+            "a completion action cannot consume the time needed for its following answer"
+        );
+        let request = committed_edge_request("bash", &bash_args).await;
         assert_eq!(request["execution_timeout_ms"], 45_000);
         assert_eq!(request["command_timeout_cap_ms"], 15_000);
         assert_eq!(request["args"], bash_args);

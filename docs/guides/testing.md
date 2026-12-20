@@ -51,6 +51,19 @@ costs only its delta. Rotation and interrupted tails are tested separately.
 The offline profile needs no live Memoria, database or model service. It
 measures work, not production latency or model quality.
 
+Read the CI summary's observed events alongside the verdict. Session journal
+counts include child runs and later steps. The report shows failures, skips,
+missing evidence and provider errors even when recovery succeeded. Negative
+tests can require these events. Check the case contract before attributing
+them to a regression.
+
+For interactive shells, a successful sequence can coexist with a rejected
+observation or input. The live case checks both outcomes and allows extra
+successful progress reads. `make test-agent-continuity` also tests a one-second
+wait delivered after two seconds, the actual Server request, two independent
+CLI observations, cancellation and an exhausted run deadline. This transport
+check is deterministic and does not depend on a live model selecting a timeout.
+
 For a live check of ranged source delivery, run the following with a configured
 tool-capable model and a matching CLI and server build. Use a fresh directory
 for each run. The case creates a synthetic source file with exclusive create.
