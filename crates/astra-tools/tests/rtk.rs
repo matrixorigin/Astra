@@ -42,13 +42,13 @@ async fn exercise(case: &str) {
     } else {
         vec![]
     };
+    let command = if case == "go-test" {
+        "go test ./..."
+    } else {
+        "git status"
+    };
     let result = executor
-        .execute_bash_with_environment(
-            &json!({"command":"git status"}),
-            &environment,
-            &cancel,
-            None,
-        )
+        .execute_bash_with_environment(&json!({"command":command}), &environment, &cancel, None)
         .await;
     let calls = std::fs::read_to_string(root.join("calls")).unwrap_or_default();
     let probed = root.join("probed").exists();
@@ -61,6 +61,15 @@ async fn exercise(case: &str) {
                 "version probe ran: {probed}"
             );
             assert_eq!(calls, "rtk git status\n");
+        }
+        "go-test" => {
+            assert!(
+                result.is_error && result.output.contains("raw test ./..."),
+                "{result:?}"
+            );
+            assert_eq!(result.metadata.unwrap()["exit_code"], 1);
+            assert_eq!(calls, "go test ./...\n");
+            assert!(!probed);
         }
         "failure" => {
             assert!(
@@ -97,10 +106,17 @@ async fn edge_bash_rtk() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().canonicalize().unwrap();
     let bin = home.join(".local/bin");
-    let git = home.join("bin");
+    let tools = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::create_dir(&git).unwrap();
-    executable(&git.join("git"), r#"echo "git $*" >> calls; echo "raw $*""#);
+    std::fs::create_dir(&tools).unwrap();
+    executable(
+        &tools.join("git"),
+        r#"echo "git $*" >> calls; echo "raw $*""#,
+    );
+    executable(
+        &tools.join("go"),
+        r#"echo "go $*" >> calls; echo "raw $*"; exit 1"#,
+    );
     // Probes do not inherit the test's environment. Use a fixture file to
     // select each response, and a fresh process and workspace per scenario.
     let script = r#"
@@ -135,6 +151,7 @@ esac"#;
     assert_eq!(ready.stdout, b"ready\n");
     for case in [
         "filtered",
+        "go-test",
         "failure",
         "missing",
         "disabled",
@@ -154,7 +171,7 @@ esac"#;
         let root = home.join(case);
         std::fs::create_dir(&root).unwrap();
         std::fs::write(home.join("mode"), format!("{case}\n")).unwrap();
-        let mut path = vec![git.clone()];
+        let mut path = vec![tools.clone()];
         if matches!(case, "shadow" | "symlink") {
             executable(&root.join("rtk"), r#": > "${0%/rtk}/probed"; exit 1"#);
             if case == "symlink" {

@@ -17,6 +17,8 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
         };
         let filtered = run("git status").await;
         assert!(filtered.contains("filtered git status"), "{filtered}");
+        let go = run("go test ./...").await;
+        assert!(go.contains("raw test ./..."), "{go}");
         let patch = run("git diff").await;
         assert!(patch.contains("raw diff"), "{patch}");
         let plain = run("git status --porcelain").await;
@@ -32,6 +34,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir(&root).unwrap();
     for (name, script) in [
+        ("go", "echo raw \"$@\""),
         ("git", "echo raw \"$@\""),
         (
             "rtk",

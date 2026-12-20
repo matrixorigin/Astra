@@ -155,8 +155,9 @@ required. Set `RTK_DISABLED=1` when starting that process to keep raw output.
 Restart after installing or upgrading RTK. Shared server executors, file
 tools and search tools are unchanged.
 
-Only exact foreground commands qualify in this first version, namely
-`git status`, `cargo check`, `cargo test` and `go test ./...`.
+Only the exact foreground commands `git status`, `cargo check` and `cargo test`
+qualify. Astra runs `go test ./...` directly because RTK adds `-json`, which
+changes `testing.Verbose()` and can change which tests run.
 Astra leaves `git diff` alone because a shortened patch can omit changed lines.
 Scripts, pipes, flags, interactive commands and explicit RTK calls retain
 their existing behavior. Request a specific output format, for example
