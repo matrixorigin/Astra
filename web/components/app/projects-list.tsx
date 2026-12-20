@@ -2,7 +2,7 @@
 
 import { FolderPlus, Plus } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageHeader } from '@/components/ui/page-header';
@@ -14,6 +14,8 @@ import { useDebouncedValue } from '@/hooks/use-debounced-value';
 
 type SortMode = 'activity' | 'created' | 'name';
 
+type ProjectPage = { cursor: string; request: number };
+
 export function ProjectsList() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -21,7 +23,9 @@ export function ProjectsList() {
   const debounced = useDebouncedValue(query, 250);
   const [sort, setSort] = useState<SortMode>((searchParams.get('sort') as SortMode) || 'activity');
   const [items, setItems] = useState<ProjectSummary[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [nextPage, setNextPage] = useState<ProjectPage | null>(null);
+  const [loading, setLoading] = useState<'first' | 'more' | null>('first');
+  const latestRequest = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -31,31 +35,41 @@ export function ProjectsList() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sort]);
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
+  const loadPage = useCallback(async (page?: ProjectPage) => {
+    if (page && page.request !== latestRequest.current) return;
+    const request = ++latestRequest.current;
+    setLoading(page ? 'more' : 'first');
     setError(null);
-    listProjects({ q: debounced, sort })
-      .then((result) => {
-        if (!cancelled) {
-          setItems(result.items);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load projects');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
+    if (!page) {
+      setItems([]);
+      setNextPage(null);
+    }
+    try {
+      const result = await listProjects({ q: debounced, sort, cursor: page?.cursor });
+      if (request !== latestRequest.current) return;
+      setItems((current) => {
+        if (!page) return result.items;
+        // An offset can overlap the last page if another project moves up in the list.
+        const projects = new Map(current.map((project) => [project.id, project]));
+        for (const project of result.items) projects.set(project.id, project);
+        return [...projects.values()];
       });
-    return () => {
-      cancelled = true;
-    };
+      setNextPage(result.nextCursor ? { cursor: result.nextCursor, request } : null);
+    } catch (err) {
+      if (request !== latestRequest.current) return;
+      if (page) setNextPage({ cursor: page.cursor, request });
+      setError(err instanceof Error ? err.message : 'Failed to load projects');
+    } finally {
+      if (request === latestRequest.current) setLoading(null);
+    }
   }, [debounced, sort]);
 
+  useEffect(() => {
+    void loadPage();
+    return () => { latestRequest.current += 1; };
+  }, [loadPage]);
+
+  const searching = query !== debounced;
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
       <div className="mx-auto w-full max-w-[1200px]">
@@ -85,21 +99,29 @@ export function ProjectsList() {
           </select>
         </div>
 
-        {error ? (
+        {!searching && error ? (
           <div className="mt-6 rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">
             {error}
           </div>
         ) : null}
 
         <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {loading
+          {searching || loading === 'first'
             ? Array.from({ length: 6 }).map((_, index) => (
                 <div key={index} className="h-[140px] rounded-card border border-border bg-surface" />
               ))
             : items.map((project) => <ProjectCard key={project.id} project={project} />)}
         </div>
 
-        {!loading && items.length === 0 ? (
+        {!searching && nextPage ? (
+          <div className="mt-6 flex justify-center">
+            <Button variant="ghost" disabled={loading !== null} onClick={() => void loadPage(nextPage)}>
+              Load more
+            </Button>
+          </div>
+        ) : null}
+
+        {!searching && !loading && !error && items.length === 0 ? (
           <div className="mt-8">
             <EmptyState
               icon={FolderPlus}
