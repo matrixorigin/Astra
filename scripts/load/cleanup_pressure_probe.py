@@ -129,15 +129,33 @@ def run_command(probe: ProbeCommand, output_dir: Path) -> dict[str, Any]:
     }
 
 
+def completed_cleanup(command: dict[str, Any], expected_rows: int) -> bool:
+    results = command.get("results", [])
+    if expected_rows <= 0 or command["returncode"] != 0 or len(results) != 1:
+        return False
+    measurement = results[0]
+    if not isinstance(measurement, dict) or measurement.get("path") != "agent_message_queue.expired":
+        return False
+    # Match the counters emitted by db_cleanup_expired_pressure_probe.
+    expected = {
+        "rows_inserted": expected_rows,
+        "rows_deleted": expected_rows,
+        "remaining_queue_rows": 0,
+        "remaining_delivery_rows": 0,
+    }
+    return all(
+        type(measurement.get(key)) is int and measurement[key] == value
+        for key, value in expected.items()
+    )
+
+
 def build_summary(args: argparse.Namespace, command_results: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = args.queue_rows if args.queue_rows is not None else profile_defaults(args.profile)["queue_rows"]
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "profile": args.profile,
         "database_base": args.database_base,
-        "ok": bool(command_results) and all(
-            result["returncode"] == 0 and len(result.get("results", [])) == 1
-            for result in command_results
-        ),
+        "ok": bool(command_results) and all(completed_cleanup(result, rows) for result in command_results),
         "commands": command_results,
     }
 
