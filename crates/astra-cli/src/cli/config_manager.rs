@@ -176,42 +176,62 @@ pub(crate) async fn resolve_optional_remote_session_id(
     }
 }
 
-pub(crate) fn latest_artifact_id(body: &str) -> Result<String, String> {
-    let json: serde_json::Value = serde_json::from_str(body)
-        .map_err(|error| format!("Invalid latest artifact response: {error}"))?;
-    json.get("artifact_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| "Latest artifact response missing artifact_id".to_string())
-}
-
-pub(crate) fn resolve_download_output_path(
+/// The authenticated latest-artifact response already includes its payload.
+/// Borrow it verbatim so large captures need no second request or JSON copy.
+pub(crate) fn save_latest_capture(
+    body: &str,
+    session_id: &str,
+    kind: &str,
     output: Option<&std::path::Path>,
-    suggested_name: &str,
-) -> std::path::PathBuf {
-    // Sanitize server-supplied filename: strip directory components and reject traversal.
-    let safe_name = std::path::Path::new(suggested_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .unwrap_or("download.json");
-    match output {
-        Some(path) if path.is_dir() => path.join(safe_name),
-        Some(path) => path.to_path_buf(),
-        None => std::path::PathBuf::from(safe_name),
-    }
-}
+) -> Result<std::path::PathBuf, String> {
+    use astra_thin_client::paths::is_safe_path_segment;
+    use std::io::Write;
+    use std::path::Path;
 
-pub(crate) fn write_downloaded_capture(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    #[derive(serde::Deserialize)]
+    struct Capture<'a> {
+        artifact_id: &'a str,
+        session_id: &'a str,
+        artifact_kind: &'a str,
+        status: &'a str,
+        #[serde(borrow)]
+        content: &'a serde_json::value::RawValue,
     }
-    std::fs::write(path, bytes).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+
+    let capture: Capture<'_> =
+        serde_json::from_str(body).map_err(|_| "Invalid latest artifact response".to_string())?;
+    if capture.session_id != session_id
+        || capture.artifact_kind != kind
+        || !is_safe_path_segment(kind)
+        || !is_safe_path_segment(capture.artifact_id)
+    {
+        return Err("Latest artifact does not match the requested capture".into());
+    }
+    if !astra_services::session_artifact_store::session_artifact_raw_payload_is_available(
+        capture.status,
+    ) || capture.content.get() == "null"
+    {
+        return Err("Capture content is unavailable or expired".into());
+    }
+    let name = format!("{kind}_{}.json", capture.artifact_id);
+    let path = match output {
+        Some(dir) if dir.is_dir() => dir.join(name),
+        Some(path) => path.to_path_buf(),
+        None => name.into(),
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(capture.content.get().as_bytes())?;
+        file.persist(&path)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("Failed to save capture to {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn write_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {

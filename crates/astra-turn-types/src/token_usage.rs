@@ -63,6 +63,22 @@ pub struct TokenUsagePresence {
 }
 
 impl TokenUsagePresence {
+    /// Project a dispatched attempt without treating absent billing lanes as zero.
+    pub fn qualified_usage(
+        self,
+        input: NormalizedPromptCacheUsage,
+        output: u64,
+    ) -> Result<crate::CanonicalTokenUsage, String> {
+        crate::CanonicalTokenUsage::from_measurements(
+            (self.fresh_input_tokens && !self.input_invalid).then_some(input.fresh_input_tokens),
+            (self.cache_read_tokens && !self.input_invalid).then_some(input.cache_read_tokens),
+            (self.cache_creation_tokens && !self.input_invalid)
+                .then_some(input.cache_creation_tokens),
+            (self.output_tokens && !self.output_invalid).then_some(output),
+            self.measured_input_tokens.filter(|_| !self.input_invalid),
+        )
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.fresh_input_tokens |= other.fresh_input_tokens;
         self.cache_read_tokens |= other.cache_read_tokens;

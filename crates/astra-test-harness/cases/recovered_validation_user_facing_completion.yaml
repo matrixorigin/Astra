@@ -40,7 +40,7 @@ debug_log: true
 setup_cmd: >-
   mkdir -p target/astra-harness-recovery &&
   printf 'max_workers=1\n' > target/astra-harness-recovery/service.conf &&
-  printf '#!/usr/bin/env bash\nset -euo pipefail\ngrep -qx "max_workers=4" "$(dirname "$0")/service.conf"\nprintf "PASS max_workers=4\\n"\n' > target/astra-harness-recovery/verify.sh
+  printf '#!/usr/bin/env bash\nset -euo pipefail\nif ! grep -qx "max_workers=4" "$(dirname "$0")/service.conf"; then\n  echo "FAIL expected max_workers=4" >&2\n  exit 1\nfi\nprintf "PASS max_workers=4\\n"\n' > target/astra-harness-recovery/verify.sh
 teardown_cmd: "rm -rf target/astra-harness-recovery"
 criteria:
   - type: exit_code

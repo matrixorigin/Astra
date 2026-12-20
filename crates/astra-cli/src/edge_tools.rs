@@ -887,12 +887,10 @@ struct FanoutTaskOutputProjection {
 #[derive(Debug, Clone)]
 pub struct BgTaskOutputSearchSnapshot {
     pub kind: String,
-    pub title: Option<String>,
     pub output: String,
     pub matching_lines: u64,
     pub truncated: bool,
     pub status: BgTaskOutputStatus,
-    pub output_ref: String,
     pub output_complete: Option<bool>,
 }
 
@@ -1202,9 +1200,8 @@ fn format_background_task_output(
         }
     }
     if kind == "shell" && snapshot.status == BgTaskOutputStatus::Failed {
-        result["diagnosis"] = json!(
-            "The failure cause is unverified. Search captured output before assigning a cause; a failed status alone does not establish a flaky test."
-        );
+        result["diagnosis"] =
+            json!("Cause unverified. Check the captured output with a literal pattern.");
     }
     if snapshot.status == BgTaskOutputStatus::Unavailable {
         result["status_note"] = json!(
@@ -1240,25 +1237,6 @@ fn format_background_task_output_search(
         "cancelled" => "stopped",
         other => other,
     };
-    let title = snapshot
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .map(|title| {
-            let title =
-                astra_text_utils::credential_redaction::redact_credentials_for_display(title).0;
-            format!(" · title {}", title.trim())
-        })
-        .unwrap_or_default();
-    let output_ref = if snapshot.output_ref.trim().is_empty() {
-        String::new()
-    } else {
-        let output_ref = astra_text_utils::credential_redaction::redact_credentials_for_display(
-            &snapshot.output_ref,
-        )
-        .0;
-        format!(" · output_ref {output_ref}")
-    };
     let truncation = if snapshot.truncated {
         " · result_truncated true"
     } else {
@@ -1270,7 +1248,7 @@ fn format_background_task_output_search(
         ""
     };
     let header = format!(
-        "Search {kind} output {task_id}\npattern {pattern:?} · {} matching {} · context_lines {context_lines} · terminal {} · {status_label}{truncation}{incomplete}{title}{output_ref}",
+        "Search {kind} output {task_id}\npattern {pattern:?} · {} matching {} · context_lines {context_lines} · terminal {} · {status_label}{truncation}{incomplete}",
         snapshot.matching_lines,
         if snapshot.matching_lines == 1 {
             "line"
@@ -1279,17 +1257,18 @@ fn format_background_task_output_search(
         },
         snapshot.status.is_terminal(),
     );
-    let evidence_contract = if snapshot.status == BgTaskOutputStatus::Failed {
-        "\nDiagnostic search returns evidence, not a classification. Call a test flaky only after a controlled rerun succeeds or equivalent repeatability evidence exists. Retained output may expire."
-    } else {
-        "\nRetained output may expire."
-    };
-    if snapshot.output.trim().is_empty() {
-        return format!("{header}\nNo matching output lines.{evidence_contract}");
+    let evidence_contract = "\nRetained output may expire.";
+    if snapshot.output.is_empty() {
+        let detail = if snapshot.matching_lines == 0 {
+            "No matching output lines for this literal."
+        } else {
+            "The match did not fit. Increase max_bytes to read it."
+        };
+        return format!("{header}\n{detail}{evidence_contract}");
     }
     format!(
         "{header}\nMatched output:\n{}{evidence_contract}",
-        snapshot.output.trim_end()
+        snapshot.output.trim_end_matches('\n')
     )
 }
 
@@ -3609,8 +3588,7 @@ impl ToolExecutor {
         let pattern = match args.get("pattern") {
             None => None,
             Some(Value::String(pattern)) => {
-                let pattern = pattern.trim();
-                if pattern.is_empty() {
+                if pattern.trim().is_empty() {
                     return format_background_task_argument_error("pattern must not be empty");
                 }
                 if pattern.chars().count() > 512 {
@@ -3621,7 +3599,7 @@ impl ToolExecutor {
                 if pattern.contains(['\r', '\n']) {
                     return format_background_task_argument_error("pattern must be a single line");
                 }
-                Some(pattern.to_string())
+                Some(pattern.as_str())
             }
             Some(_) => {
                 return format_background_task_argument_error("pattern must be a string");
@@ -3731,7 +3709,7 @@ impl ToolExecutor {
             );
         }
 
-        if let Some(pattern) = pattern.as_deref() {
+        if let Some(pattern) = pattern {
             return match request_background_task_output_search(
                 bg_commands,
                 &task_id,
@@ -3778,6 +3756,19 @@ impl ToolExecutor {
         // A capture read can queue behind other readers or a busy blocking pool.
         // The wait controls cover that time too, both before and after a wake.
         let read_output = async |interrupted: &mut astra_tools::detach::ForegroundWait| {
+            // Activity is a wake signal, not a cursor into either output
+            // stream. Sample a small, redacted tail from the capture owner.
+            // Explicit windows and ordinary completion reads retain their budget.
+            let max_bytes = if wake_on_output
+                && args.get("max_bytes").is_none()
+                && shell
+                    .as_ref()
+                    .is_some_and(|task| !task.status().is_terminal())
+            {
+                1024
+            } else {
+                max_bytes
+            };
             tokio::select! {
                 biased;
                 _ = interrupted.released() => Err("released"),
@@ -3833,7 +3824,13 @@ impl ToolExecutor {
                         tool_result_fields,
                     );
                 }
-                initial_snapshot = Some(initial);
+                // A timed-out wait must not replay the previous log window.
+                // Retain status and revision so callers can resume observing.
+                let (offset, mut snapshot) = initial;
+                if after_output_revision.is_some() {
+                    snapshot.output.clear();
+                }
+                initial_snapshot = Some((offset, snapshot));
             }
             tokio::select! {
                 biased;
@@ -3849,10 +3846,12 @@ impl ToolExecutor {
                 } => "output",
                 _ = interrupted.released() => "released",
                 _ = async {
-                    // Sample only near a normal wait's deadline. Fast completions
-                    // avoid an extra read. A busy capture cannot extend the wait
-                    // or delay a terminal signal or user interruption.
-                    if !wake_on_output && requested_offset.is_none() {
+                    // Ordinary completion waits need no capture read on timeout.
+                    // Preserve interactive prompts and explicitly requested tails.
+                    if !wake_on_output && requested_offset.is_none()
+                        && (args.get("max_bytes").is_some()
+                            || shell.as_ref().is_some_and(|task| task.stdin_available()))
+                    {
                         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                         let reserve = (remaining / 10).min(Duration::from_millis(50));
                         tokio::time::sleep_until(deadline - reserve).await;
@@ -4941,9 +4940,11 @@ impl ToolExecutor {
                     Some("output_missing" | "output_unavailable")
                 )
             });
+            let include_preview = name != "task_output" || read_failed;
             if let Some(id) = task_id.as_deref()
-                && let Some((mut context, observation)) = self.background_tasks.control_context(id)
-                && (name != "task_output" || read_failed || {
+                && let Some((mut context, observation)) =
+                    self.background_tasks.control_context(id, include_preview)
+                && (include_preview || {
                     let observed = snapshot
                         .as_ref()
                         .and_then(|result| result.get("status"))
@@ -5010,6 +5011,14 @@ impl ToolExecutor {
                         if let Some(execution) =
                             context.get("execution").filter(|value| !value.is_null())
                         {
+                            if execution["error_kind"] == "tool_timeout" {
+                                result.insert(
+                                    "diagnosis".into(),
+                                    json!(
+                                        "The command timed out. Captured output may be incomplete."
+                                    ),
+                                );
+                            }
                             result.insert("execution".into(), execution.clone());
                         }
                         if unknown {
@@ -6992,6 +7001,7 @@ pub(crate) mod tests {
                 absolute_round_ceiling: None,
             },
             context: RuntimeContextFeedback {
+                partial_cache_read: None,
                 prompt_cache_identity: None,
                 model_context_window_tokens: Some(1_000_000),
                 effective_input_limit_tokens: Some(800_000),
@@ -9504,15 +9514,17 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn task_output_pattern_rejects_multiline_literal() {
         let executor = test_executor();
-        let output = executor
-            .task_output(&serde_json::json!({
-                "task_id": "bg-shell-1",
-                "pattern": "failure\npanic"
-            }))
-            .await;
-        let result = parse_control_result(&output);
-        assert_eq!(result["status"], "invalid_argument", "{output}");
-        assert_eq!(result["error"], "pattern must be a single line", "{output}");
+        for pattern in ["failure\npanic", "failure\n", "\rpanic"] {
+            let output = executor
+                .task_output(&serde_json::json!({
+                    "task_id": "bg-shell-1",
+                    "pattern": pattern,
+                }))
+                .await;
+            let result = parse_control_result(&output);
+            assert_eq!(result["status"], "invalid_argument", "{output}");
+            assert_eq!(result["error"], "pattern must be a single line", "{output}");
+        }
     }
 
     #[tokio::test]

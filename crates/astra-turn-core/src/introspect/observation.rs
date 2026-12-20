@@ -48,6 +48,8 @@ pub struct IntrospectReport {
     /// Desktop. Text summaries are projections of this frame, never a second
     /// authority that clients must parse.
     pub runtime_feedback: Option<crate::context_feedback::RuntimeFeedbackFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_retained_run_id: Option<uuid::Uuid>,
     /// Configured runtime policy, not a measurement of provider-internal effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<crate::thinking_config::ThinkingConfig>,
@@ -276,6 +278,7 @@ pub fn build_introspect_report(
         data_coverage,
         summary,
         runtime_feedback: snapshot.runtime_feedback.clone(),
+        prior_retained_run_id: super::prior_run_link(snapshot, request),
         thinking: snapshot.thinking.clone(),
         judgment_usage,
         semantic_judgments,
@@ -373,6 +376,7 @@ fn build_edge_local_unavailable_report(request: &IntrospectRequest) -> Introspec
         data_coverage,
         summary,
         runtime_feedback: None,
+        prior_retained_run_id: None,
         thinking: None,
         judgment_usage: None,
         semantic_judgments: None,
@@ -411,6 +415,7 @@ pub(crate) fn evidence_revision(
             .collect::<Vec<_>>(),
         "working_memory_summary": snapshot.working_memory_summary,
         "lifecycle_summary": snapshot.lifecycle_summary,
+        "prior_retained_run_id": snapshot.prior_retained_run_id,
         "capacity_provider_coverage": snapshot.capacity_provider_coverage,
         "tool_admission": snapshot.tool_admission,
         "thinking": snapshot.thinking,

@@ -967,6 +967,14 @@ fn decode_result_window(
     })
 }
 
+/// Reserve a small part of a search page for the subject preceding a hit.
+/// The literal itself takes priority, even in very short pages.
+pub fn literal_search_lookbehind(needle: &str, max_bytes: usize) -> usize {
+    (max_bytes / 4)
+        .min(256)
+        .min(max_bytes.saturating_sub(needle.len()))
+}
+
 fn read_verified_persisted_result_window(
     session_dir: &Path,
     descriptor: &astra_services::session_journal::ToolResultArtifactDescriptor,
@@ -1006,9 +1014,10 @@ fn read_verified_persisted_result_window(
     }
     let mut file = std::fs::File::open(&file_path)
         .map_err(|error| format!("failed to open persisted result: {error}"))?;
-    // Search during the existing integrity pass. Retain only a possible
-    // cross-chunk prefix and never return a hit or miss before verification.
+    // Search during the integrity pass. Carry enough for a split match and
+    // its subject, never returning a hit or miss before verification.
     let finder = find.map(memchr::memmem::Finder::new);
+    let lookbehind = find.map_or(0, |needle| literal_search_lookbehind(needle, max_bytes));
     // Keep a three-byte lookbehind for arbitrary UTF-8 offsets. The bytes
     // returned below come from the hash pass, never from a second file read.
     let mut start = find.is_none().then_some(offset.saturating_sub(3));
@@ -1030,9 +1039,16 @@ fn read_verified_persisted_result_window(
             && consumed > offset
         {
             let from = offset.saturating_sub(base);
-            start = finder.find(&buffer[from..end]).map(|pos| base + from + pos);
+            start = finder.find(&buffer[from..end]).map(|pos| {
+                let hit = from + pos;
+                let mut begin = from + pos.saturating_sub(lookbehind);
+                while begin < hit && buffer[begin] & 0xc0 == 0x80 {
+                    begin += 1;
+                }
+                base + begin
+            });
             if start.is_none() {
-                carry = (finder.needle().len() - 1).min(end - from);
+                carry = (lookbehind + finder.needle().len() - 1).min(end - from);
                 buffer.copy_within(end - carry..end, 0);
             }
         }
@@ -1271,9 +1287,15 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 /// taking the first bytes alone therefore turns a recoverable result into an
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
-fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
+pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
     let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
-        return truncate_preview(persisted, budget);
+        return if tool_name == "task_output" {
+            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                persisted, budget,
+            )
+        } else {
+            truncate_preview(persisted, budget)
+        };
     };
     // Keep observation controls ahead of the unbounded log, regardless of
     // the JSON map's key order. The artifact retains the original document.
@@ -1283,6 +1305,18 @@ fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
         // A delegated task title can itself be longer than the preview.
         // The ID identifies the task and the title remains in the artifact.
         object.remove("title");
+        // The terminal error often repeats the captured log. Keep its typed
+        // facts and a bounded explanation before allocating space to output.
+        if let Some(Value::String(error)) = object
+            .get_mut("execution")
+            .and_then(|execution| execution.get_mut("error"))
+            && error.chars().count() > budget / 5
+        {
+            *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                error,
+                budget / 5,
+            );
+        }
         let controls = Value::Object(object).to_string();
         let header = format!("{controls}\nOutput preview:\n");
         let remaining = budget.saturating_sub(header.chars().count());
@@ -1292,7 +1326,7 @@ fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
             &output,
             remaining.saturating_sub(64),
         );
-        return if sample.chars().count() <= remaining {
+        return if remaining > 0 && sample.chars().count() <= remaining {
             format!("{header}{sample}")
         } else {
             truncate_preview(&controls, budget)
@@ -2406,6 +2440,41 @@ mod tests {
         );
         let small = read(serde_json::json!({"artifact":handle,"max_bytes":64}));
         assert!(small.contains("offset=64, max_bytes=64"));
+    }
+
+    #[test]
+    fn artifact_search_keeps_the_subject_with_the_hit_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let subject = "西区审批：";
+        let needle = "pending";
+        let start = 64 * 1024 - subject.len() - 2;
+        let source = format!(
+            "{}😀{subject}{needle} {}",
+            "x".repeat(start),
+            "z".repeat(100)
+        );
+        let stored =
+            persist_tool_result_with_descriptor(dir.path(), "run", "call", "bash", &source)
+                .unwrap();
+        let hit = source.find(needle).unwrap();
+        let page = |offset, budget| {
+            read_verified_persisted_result_window(
+                dir.path(),
+                &stored.descriptor,
+                offset,
+                budget,
+                Some(needle),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        // There is room for the subject, but only part of the preceding emoji.
+        let first = page(0, 4 * (subject.len() + 1));
+        assert!(first.content.starts_with(&format!("{subject}{needle}")));
+        assert_eq!(first.content, source[first.offset..first.next_offset]);
+        assert!(first.content.len() <= 4 * (subject.len() + 1));
+        assert_eq!(page(hit - 3, 64).offset, hit - 3);
+        assert_eq!(page(0, needle.len()).content, needle);
     }
 
     #[test]

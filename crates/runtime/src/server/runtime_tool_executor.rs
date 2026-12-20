@@ -660,11 +660,7 @@ impl GovernableRuntimeToolResult {
     }
 
     fn schema_preflight_rejected(mut result: astra_tools::ToolResult) -> Self {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        metadata.insert(
-            PRE_DISPATCH_REJECTION_FIELD.to_string(),
-            Value::String(PROVIDER_SCHEMA_VALIDATION_REJECTION.to_string()),
-        );
+        mark_schema_preflight_rejection(result.metadata.get_or_insert_default());
         Self {
             confirmed_invocation: None,
             result,
@@ -673,6 +669,13 @@ impl GovernableRuntimeToolResult {
             accepted_send: None,
         }
     }
+}
+
+pub(super) fn mark_schema_preflight_rejection(fields: &mut Map<String, Value>) {
+    fields.insert(
+        PRE_DISPATCH_REJECTION_FIELD.into(),
+        PROVIDER_SCHEMA_VALIDATION_REJECTION.into(),
+    );
 }
 
 fn strip_pre_dispatch_rejection_metadata(result: &mut astra_tools::ToolResult) {

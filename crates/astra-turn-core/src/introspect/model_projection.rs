@@ -25,6 +25,9 @@ impl IntrospectReport {
                 "summary_shortened": false
             }
         });
+        if let Some(run) = &self.prior_retained_run_id {
+            projected["prior_retained_run_id"] = json!(run);
+        }
         if self.semantic_judgments.is_some() {
             projected["projection_budget"]["omitted_fields"]
                 .as_array_mut()

@@ -213,7 +213,9 @@ pub fn continuation_metadata_bytes(message: &Value) -> usize {
         .map_or(0, json_string_bytes)
 }
 
-fn json_string_bytes(value: &Value) -> usize {
+/// Lower bound on serialized size. Counts unescaped keys and strings only,
+/// without scanning large strings, allocating or changing replay metadata.
+pub fn json_string_bytes(value: &Value) -> usize {
     match value {
         Value::String(value) => value.len(),
         Value::Array(values) => values

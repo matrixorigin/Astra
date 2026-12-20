@@ -672,6 +672,7 @@ async fn consume_remote_turn_inner(
             message_start: Some(state.messages.len()),
             transcript_start: state.run_transcript_capture.len(),
             projected_count: guidance.len(),
+            replies: std::mem::take(&mut turn.core.guidance_replies),
         });
         state.messages.extend(guidance.iter().cloned());
         state.run_transcript_capture.extend(guidance);
@@ -761,17 +762,10 @@ async fn consume_remote_turn_inner(
         } else {
             collector.record_request_manifest(turn.core.context_manifest_trace.as_ref());
         }
-        if let Some(tokens) = turn.core.system_prompt_tokens {
-            collector.set_system_prompt_tokens(tokens);
-        }
-        if let Some(breakdown) = turn
-            .core
-            .system_prompt_breakdown
-            .as_ref()
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-        {
-            collector.record_system_prompt(breakdown);
-        }
+        collector.record_system_prompt(
+            turn.core.system_prompt_tokens,
+            turn.core.system_prompt_breakdown.as_ref(),
+        );
     }
     match outcome {
         AgenticTurnIngestOutcome::Fatal(error) => return Err(error),

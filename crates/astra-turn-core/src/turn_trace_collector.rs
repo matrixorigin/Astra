@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use astra_core::sync_poison::{recover_rwlock_read, recover_rwlock_write};
 use astra_turn_types::ContextWindowUsage;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::context_assembly_trace::{
@@ -126,10 +127,39 @@ impl TurnTraceCollector {
         state.wire_context = Some(context.window);
     }
 
-    /// Record system prompt breakdown.
-    pub fn record_system_prompt(&self, breakdown: SystemPromptBreakdown) {
+    /// Stable prompt tokens exclude volatile memory excerpts. Count only
+    /// confirmed admissions and keep a server or provider total authoritative.
+    pub fn record_system_prompt(&self, tokens: Option<u32>, metadata: Option<&Value>) {
+        let breakdown = metadata.and_then(|value| SystemPromptBreakdown::deserialize(value).ok());
+        if tokens.is_none() && breakdown.is_none() {
+            return;
+        }
         let mut state = recover_rwlock_write(&self.inner);
-        state.system_prompt = Some(breakdown);
+        let budget = state
+            .token_budget
+            .get_or_insert_with(TokenBudgetTrace::default);
+        if let Some(total) = tokens.or_else(|| breakdown.as_ref().map(|sp| sp.total_tokens)) {
+            budget.system_prompt_tokens = total;
+        }
+        if let Some(entries) = breakdown
+            .as_ref()
+            .and_then(SystemPromptBreakdown::admitted_memories)
+        {
+            budget.memory_tokens = entries
+                .iter()
+                .map(|entry| entry.tokens)
+                .fold(0, u32::saturating_add);
+        }
+        if budget.usage_source == astra_turn_types::ContextWindowUsageSource::Estimated {
+            budget.total_used = budget.component_total();
+            if budget.max_tokens > 0 {
+                budget.budget_pressure =
+                    f64::from(budget.total_used) / f64::from(budget.max_tokens);
+            }
+        }
+        if let Some(breakdown) = breakdown {
+            state.system_prompt = Some(breakdown);
+        }
     }
 
     /// Record the concrete tool surface exposed to the model.
@@ -159,6 +189,33 @@ impl TurnTraceCollector {
         );
         let mut state = recover_rwlock_write(&self.inner);
         state.tools = Some(trace);
+    }
+
+    /// Replace the Edge estimate with the observed provider surface. Preparing
+    /// the Edge manifest has its own latency and omissions, even after a merge.
+    pub fn record_provider_tool_surface(
+        &self,
+        surface: &crate::chat_turn_sse_dispatch::ProviderToolSurface,
+        cost: impl Fn(&str) -> u32,
+    ) {
+        let visible_tools = surface
+            .visible_tools
+            .iter()
+            .map(|name| crate::context_assembly_trace::VisibleTool {
+                tool_name: name.clone(),
+                tokens: cost(name),
+            })
+            .collect::<Vec<_>>();
+        let mut state = recover_rwlock_write(&self.inner);
+        let tools = state.tools.get_or_insert_default();
+        tools.tools_available = visible_tools.len().min(u32::MAX as usize) as u32;
+        tools
+            .deferred_active_tools
+            .retain(|name| surface.visible_tools.contains(name));
+        tools.visible_tools = visible_tools;
+        if let Some(count) = surface.deferred_available {
+            tools.deferred_available = count;
+        }
     }
 
     /// Replace the observed CLI admission input. Local group ordinals are
@@ -270,18 +327,6 @@ impl TurnTraceCollector {
         }
     }
 
-    /// Update just the system_prompt_tokens field without clobbering other budget fields.
-    pub fn set_system_prompt_tokens(&self, tokens: u32) {
-        let mut state = recover_rwlock_write(&self.inner);
-        let budget = state
-            .token_budget
-            .get_or_insert_with(TokenBudgetTrace::default);
-        budget.system_prompt_tokens = tokens;
-        if budget.usage_source == astra_turn_types::ContextWindowUsageSource::Estimated {
-            budget.total_used = budget_component_total(budget);
-        }
-    }
-
     // ─── Finalization ────────────────────────────────────────────────────────
 
     /// Finalize and return the complete trace.
@@ -342,15 +387,6 @@ impl Clone for TurnTraceCollector {
     fn clone(&self) -> Self {
         self.clone_arc()
     }
-}
-
-fn budget_component_total(budget: &TokenBudgetTrace) -> u32 {
-    budget
-        .system_prompt_tokens
-        .saturating_add(budget.history_tokens)
-        .saturating_add(budget.memory_tokens)
-        .saturating_add(budget.tool_schema_tokens)
-        .saturating_add(budget.user_message_tokens)
 }
 
 #[cfg(test)]
@@ -502,6 +538,24 @@ mod tests {
             vec!["github".to_string()]
         );
         assert_eq!(trace.tools.surface_latency_ms, 11);
+
+        for (reported, expected) in [(None, 5), (Some(3), 3), (Some(0), 0)] {
+            collector.record_provider_tool_surface(
+                &crate::chat_turn_sse_dispatch::ProviderToolSurface {
+                    visible_tools: vec!["start_work".into()],
+                    deferred_available: reported,
+                },
+                |_| 120,
+            );
+            let tools = collector.finalize().tools;
+            assert_eq!(tools.tools_available, 1);
+            assert_eq!(tools.visible_tools[0].tool_name, "start_work");
+            assert_eq!(tools.visible_tools[0].tokens, 120);
+            assert_eq!(tools.deferred_available, expected);
+            assert!(tools.deferred_active_tools.is_empty());
+            assert_eq!(tools.surface_latency_ms, 11);
+            assert_eq!(tools.deferred_omitted_tools, ["github"]);
+        }
     }
 
     #[test]
@@ -546,7 +600,7 @@ mod tests {
     fn system_prompt_measurement_reconciles_an_estimated_context_total() {
         let collector = TurnTraceCollector::new("turn-1", "session-1");
         collector.record_token_budget_estimate(0, 5_000, 0, 3_000, 200, 8_200, 100_000, 0.082);
-        collector.set_system_prompt_tokens(12_000);
+        collector.record_system_prompt(Some(12_000), None);
 
         let trace = collector.finalize();
         assert_eq!(trace.token_budget.total_used, 20_200);
@@ -566,7 +620,7 @@ mod tests {
                 "effective_input_limit": 407_700
             }}
         })));
-        collector.set_system_prompt_tokens(5_655);
+        collector.record_system_prompt(Some(5_655), None);
         let pressure = collector.settle_token_budget(None, 409_600, false);
         let budget = collector.finalize().token_budget;
         assert_eq!(budget.total_used, 133_309);
@@ -593,7 +647,7 @@ mod tests {
         let collector = TurnTraceCollector::new("turn-0", "s1");
 
         collector.record_token_budget_estimate(0, 1, 0, 0, 0, 1, 0, 0.0);
-        collector.set_system_prompt_tokens(u32::MAX);
+        collector.record_system_prompt(Some(u32::MAX), None);
 
         let trace = collector.finalize();
         assert_eq!(trace.token_budget.total_used, u32::MAX);
@@ -624,7 +678,16 @@ mod tests {
             total_tokens: 9100,
             ..Default::default()
         };
-        collector.record_system_prompt(breakdown);
+        let mut metadata = serde_json::to_value(breakdown).unwrap();
+        collector.record_system_prompt(None, Some(&metadata));
+        let budget = collector.finalize().token_budget;
+        assert_eq!(budget.memory_tokens, 200);
+        assert_eq!(budget.total_used, 9300);
+        collector.settle_token_budget(Some(15_000), 100_000, false);
+        collector.record_system_prompt(Some(9100), Some(&metadata));
+        let budget = collector.finalize().token_budget;
+        assert_eq!(budget.total_used, 15_000);
+        assert_eq!(budget.unattributed_tokens(), 5700);
         let trace = collector.finalize();
         let sp = &trace.system_prompt;
         assert_eq!(sp.total_tokens, 9100);
@@ -633,6 +696,15 @@ mod tests {
         assert_eq!(sp.skills_injected[0].skill_name, "review");
         assert_eq!(sp.repository_memories.len(), 1);
         assert_eq!(sp.repository_memories[0].memory_id, "m-42");
+        let unconfirmed = TurnTraceCollector::new("turn-1", "sess-1");
+        metadata["memory_admission_recorded"] = serde_json::json!(false);
+        unconfirmed.record_system_prompt(None, Some(&metadata));
+        assert_eq!(unconfirmed.finalize().token_budget.memory_tokens, 0);
+
+        metadata["memory_admission_recorded"] = serde_json::json!(true);
+        metadata["repository_memories"] = serde_json::json!([]);
+        collector.record_system_prompt(None, Some(&metadata));
+        assert_eq!(collector.finalize().token_budget.memory_tokens, 0);
     }
 
     #[test]

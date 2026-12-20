@@ -547,7 +547,7 @@ fn safety_section() -> &'static str {
 fn planning_section() -> &'static str {
     "\n## Plan, Batch, Execute\n\
      Act on the current request. A preference about future work does not start that work. \
-     Reuse current evidence and read only missing ranges. You can request independent \
+     Reuse current evidence and read only missing ranges. Group compatible checks in one test runner invocation when it preserves distinct outcomes. Request independent \
      calls together when their effects can safely overlap; wait for results \
      that later calls depend on. Use known paths, commands and supplied instructions directly when sufficient. Discover unknown paths before reading. For code investigations, verify search hits against relevant definitions and callers. \
      Preserve sole evidence before an operation can change it. A checksum cannot restore it. \
@@ -561,8 +561,8 @@ fn planning_section() -> &'static str {
 fn resilience_section() -> &'static str {
     "\n## Failure Handling & Resilience\n\
      - Automatic compaction handles context pressure; continue from the latest request and state.\n\
-     - Diagnose errors before changing approach; never retry an unchanged action blindly.\n\
-     - If told to continue, execute or report a concrete blocker; ask only for a missing decision.\n\
+     - Scope blockers to affected work. Continue independent, authorized steps. Respect shared prerequisites.\n\
+     - Reuse working checks. Report any blocker and the smallest missing decision or capability.\n\
      - For large refactors, use verified batches. After two str_replace failures, re-read the exact range.\n\
      - **Protected output edits**: a complete opaque redaction marker from a source-owning read is a safe old_str anchor only for the corresponding source-owning editor. Preserve public surrounding syntax and the marker unchanged; replace only with non-secret text. Do not use shell/Python to recover hidden bytes. A display-only, foreign, or stale marker has no edit capability; re-read with the owning tool.\n"
 }
@@ -583,7 +583,7 @@ fn coding_discipline_section() -> &'static str {
 /// summarize; requiring a turn-end summary creates implicit convergence pressure.
 fn turn_discipline_section() -> &'static str {
     "\n## Turn Discipline\n\
-     - Announce substantial progress only when compatible with the requested output format.\n\
+     - For long tasks, share brief progress at meaningful milestones when compatible with the requested output format.\n\
      - When the user speaks during work, respond promptly when appropriate and continue unless redirected or stopped.\n\
      - **Summarize changes and verification only when requested format permits**; do not append a summary to a constrained answer.\n\
      - **Finish within constraints**: progress alone is not completion. Report what remains and why if format permits. Honor chosen restrictions. Do not reopen them or request another turn unless asked. Ask only necessary, permitted questions. Required safety/approval still applies. Stop after the requested answer.\n\
@@ -615,13 +615,12 @@ fn output_format_section() -> &'static str {
 /// Tool error recovery. Scenario-based: diagnose → fix → anti-pattern.
 fn tool_error_recovery_section() -> &'static str {
     "\n## Tool Error Recovery\n\
-     ### Retry Budget\n\
-     Fix the cause and retry ONCE, then use a permitted path or report the blocker.\n\
+     Diagnose failures from results. Check partial effects before retrying. Never replay completed changes.\n\
      - **File not found**: confirm; never guess variants.\n\
      - **Tool schema or argument error**: follow the schema; do not mask it by switching to bash/python. `read_file` uses inclusive lines, not offset/limit.\n\
      - **str_replace old_str did not match**: re-read exact lines with unique context.\n\
      - **bash command timeout**: narrow it; no identical longer retry.\n\
-     - **Truncated output**: narrow scope or result limit.\n\
+     - **Truncated output**: search retained results for missing evidence before rerunning.\n\
      - **ask_user shape error**: use top-level `questions[]` when visible; otherwise ask normally.\n\
      - **Auth / credential / permission error**: preserve the authorization boundary and report the missing capability.\n\
      - **Non-errors**: a memory read returns empty or search finds nothing; these are evidence.\n\
@@ -673,7 +672,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
         ));
         body.push_str(concat!(
-            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Use runtime model/status receipts, not child self-report. ",
+            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
             " Share brief verified command/flag limits with same-executor children, not review conclusions. Recheck after path or version changes.\n",
         ));
@@ -683,11 +682,11 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - After spawn, do independent requested work, then observe or wait for child results. Use `agent(send_message, message_type=question)` only for an active mailbox; answer with the incoming `request_id`. Questions are async; wait if needed. Confirm stops only from tool/runtime outcomes, not guidance. Continue a completed provider collaborator with spawn+exact collaborator_id, never another identity. Ask once on typed model selection; never guess or present an unstarted child as failure. Final prose is not a coordination message; running is not failure.\n",
+            "         - If blocked on a child, send launch/reply and `agent(action=\"wait\")` together. Wait observes run input (no agent_id). Otherwise do independent requested work. Ask via `send_message` (message_type=question). Reply with `message_type=answer` and the incoming `request_id`. Plain text leaves questions open. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
-        body.push_str("         - Prefer structured grep for text searches. It distinguishes no matches from errors without relying on installed shell commands.\n");
+        body.push_str("         - Prefer structured grep(path, pattern, context_lines) within large files. Read near matches. No matches is normal.\n");
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
@@ -868,15 +867,6 @@ fn overrides_dir_from(explicit: Option<&std::ffi::OsStr>, local_root: &Path) -> 
 
 // ── Tool-round guidance ─────────────────────────────────────────────────────
 
-use astra_turn_core::context_assembly_trace::PromptGuidanceSignals;
-
-/// Threshold for the parallel-batching nudge: how many consecutive trailing
-/// single-tool rounds we tolerate before injecting a corrective directive.
-/// Set lower than the force threshold (=8) so we intervene EARLY — by round 6
-/// of the same pattern, the turn is already wasting tokens and we want to
-/// break the streak.
-pub const PARALLEL_BATCHING_NUDGE_THRESHOLD: usize = 6;
-
 /// Walk the conversation tail backwards and count how many consecutive
 /// most-recent rounds each ran exactly one tool. A "round" here is a contiguous
 /// run of `tool` messages produced after one assistant turn; trailing
@@ -916,25 +906,6 @@ pub fn trailing_single_tool_round_streak(messages: &[serde_json::Value]) -> usiz
         }
     }
     streak
-}
-
-/// Inject a corrective batching nudge once the model has produced a streak of
-/// single-tool rounds. Positive execution feedback belongs to the typed tool
-/// outcome lane, which knows which calls actually executed.
-pub fn parallel_batching_nudge_directive(messages: &[serde_json::Value]) -> String {
-    let streak = trailing_single_tool_round_streak(messages);
-    if streak < PARALLEL_BATCHING_NUDGE_THRESHOLD {
-        return String::new();
-    }
-    // This remains advisory — the model still decides whether a dependency
-    // requires sequential execution. Make the next action explicit enough to
-    // survive a long read-only investigation without turning a useful
-    // sequential dependency into a false batching requirement.
-    format!(
-        "\n\n## Sequential Tool Calls Detected\n\
-         Last {streak} rounds each ran one tool. Independent calls can run \
-         together; calls that depend on earlier results can remain sequential.\n"
-    )
 }
 
 /// Returns `true` for messages that the runtime injects at the tail of the
@@ -990,19 +961,6 @@ pub fn execution_round_limit_guidance(
     format!(
         "<execution-round-limit>\n{{\"available_model_boundaries_including_current\":{available_boundaries},\"hard_round_limit\":{hard_round_limit},\"authority\":\"advisory_only\",\"instruction\":{}}}\n</execution-round-limit>",
         serde_json::to_string(instruction).expect("static execution-limit instruction serializes")
-    )
-}
-
-pub fn tool_round_guidance_trace(
-    messages: &[serde_json::Value],
-) -> (String, PromptGuidanceSignals) {
-    let parallel_batching_nudge =
-        trailing_single_tool_round_streak(messages) >= PARALLEL_BATCHING_NUDGE_THRESHOLD;
-    (
-        parallel_batching_nudge_directive(messages),
-        PromptGuidanceSignals {
-            parallel_batching_nudge,
-        },
     )
 }
 
@@ -1151,8 +1109,7 @@ mod tests {
 
         // Error recovery
         assert!(contains("Tool Error Recovery"));
-        assert!(contains("Retry Budget"));
-        assert!(contains("retry ONCE"));
+        assert!(contains("Check partial effects before retrying"));
         assert!(contains("File not found"));
         assert!(contains("Tool schema or argument error"));
         assert!(contains("read_file"));
@@ -1167,8 +1124,8 @@ mod tests {
         assert!(contains("Unknown tool name"));
         assert!(contains("current capability binding"));
         assert!(contains("Do not claim it was 'reclaimed', 'on-demand'"));
-        assert!(contains("Diagnose errors before changing approach"));
-        assert!(contains("never retry an unchanged action blindly"));
+        assert!(contains("Continue independent, authorized steps"));
+        assert!(contains("Respect shared prerequisites"));
         assert!(contains("memory read returns empty"));
     }
 
@@ -1266,7 +1223,8 @@ mod tests {
             agent_with_discovery
                 .contains("Use the visible `agent` schema directly for its permitted actions")
         );
-        assert!(agent_surface.contains("then observe or wait for child results"));
+        assert!(agent_surface.contains("`agent(action=\"wait\")`"));
+        assert!(agent_surface.contains("no agent_id"));
         assert!(agent_surface.contains("do independent requested work"));
         assert!(
             agent_with_discovery
@@ -1604,35 +1562,6 @@ mod tests {
     // ── Consolidated tool round + budget tests ───────────────────
 
     #[test]
-    fn batching_nudge_survives_runtime_context_between_single_tool_rounds() {
-        let mut messages = Vec::new();
-        for index in 0..PARALLEL_BATCHING_NUDGE_THRESHOLD {
-            messages.push(serde_json::json!({
-                "role": "assistant",
-                "content": null,
-                "tool_calls": [{"id": format!("call-{index}")}],
-            }));
-            messages.push(serde_json::json!({
-                "role": "tool",
-                "content": format!("evidence-{index}"),
-            }));
-            // Server-owned required context is interleaved before the next
-            // provider response. It must not make the history look like the
-            // single-tool streak ended.
-            messages.push(astra_turn_types::runtime_owned_message(
-                "user",
-                format!("runtime frame {index}"),
-                astra_turn_types::RuntimeMessageDelivery::RequiredContext,
-            ));
-        }
-
-        let (guidance, signals) = tool_round_guidance_trace(&messages);
-        assert!(signals.parallel_batching_nudge);
-        assert_eq!(guidance, parallel_batching_nudge_directive(&messages));
-        assert!(guidance.contains("can remain sequential"));
-    }
-
-    #[test]
     fn explicit_round_limit_guidance_is_bounded_and_advisory() {
         assert!(execution_round_limit_guidance(8, 40).is_empty());
 
@@ -1743,7 +1672,7 @@ mod tests {
             direct.contains("Use the visible `agent` schema directly for its permitted actions")
         );
         assert!(direct.contains("message_type=question"));
-        assert!(direct.contains("answer with the incoming `request_id`"));
+        assert!(direct.contains("`message_type=answer` and the incoming `request_id`"));
         assert!(direct.contains("Final prose is not a coordination message"));
         assert!(!direct.contains("tool_search(names=[\"agent\"])"));
         assert!(!direct.contains("select `agent` then use `invoke_tool`"));
@@ -1845,16 +1774,6 @@ mod tests {
         assert!(load_overrides(&dir.path().join("missing")).is_empty());
     }
 
-    // ─── Parallel batching nudge (real-session-shaped fixtures) ─────────
-    //
-    // Scenarios pulled from real sessions:
-    //   - 6566d6a8 turn 1: 10 trailing single-tool read rounds → strong nudge
-    //   - 03945541 turn 1: 6 single-tool rounds (locate→read) → soft case,
-    //     but the nudge still fires at round 4+ since it cannot distinguish
-    //     "legitimate dependency chain" from "should-have-batched" — the
-    //     model's own next-round planning is the right place to disambiguate.
-    //   - well-batched runs (≥2 tools per round) → never trigger.
-
     fn assistant_with_tool_calls(n: usize) -> Vec<serde_json::Value> {
         let mut msgs = vec![serde_json::json!({"role": "assistant", "tool_calls": []})];
         for _ in 0..n {
@@ -1892,36 +1811,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_batching_nudge_fires_after_threshold_streak() {
-        // 6 single-tool rounds in a row — at threshold.
-        let msgs = rounds_pattern(&[1, 1, 1, 1, 1, 1]);
-        let directive = parallel_batching_nudge_directive(&msgs);
-        assert!(
-            directive.contains("Sequential Tool Calls Detected"),
-            "expected nudge at threshold; got {:?}",
-            directive
-        );
-        assert!(directive.contains("6 rounds"));
-    }
-
-    #[test]
-    fn parallel_batching_nudge_silent_below_threshold() {
-        let msgs = rounds_pattern(&[1, 1, 1]);
-        assert!(parallel_batching_nudge_directive(&msgs).is_empty());
-    }
-
-    #[test]
-    fn parallel_batching_nudge_silent_when_last_round_was_parallel() {
-        // Long single-tool history followed by a 3-tool batch → no nudge,
-        // because the model already corrected the pattern.
-        let msgs = rounds_pattern(&[1, 1, 1, 1, 1, 1, 3]);
-        assert!(
-            parallel_batching_nudge_directive(&msgs).is_empty(),
-            "should not nudge after the model already batched"
-        );
-    }
-
-    #[test]
     fn trailing_single_tool_streak_skips_typed_runtime_messages() {
         let mut msgs = rounds_pattern(&[1, 1, 1, 1, 1, 1]);
         msgs.push(astra_turn_types::runtime_owned_message(
@@ -1933,10 +1822,6 @@ mod tests {
             trailing_single_tool_round_streak(&msgs),
             6,
             "runtime-owned tail messages must not alter tool-round cadence"
-        );
-        assert!(
-            parallel_batching_nudge_directive(&msgs).contains("Sequential Tool Calls Detected"),
-            "policy evidence must still react to the producer-owned cadence"
         );
     }
 

@@ -382,6 +382,8 @@ impl OwnedShellInvocation {
                 "Captured output reached its 50 MiB limit."
             } else if !streams_complete {
                 "Command output is incomplete."
+            } else if capture.is_some() {
+                "Preview truncated. Capture complete."
             } else {
                 "Command output is truncated."
             };
@@ -531,7 +533,7 @@ fn delivered_shell_outcome(
             }) {
                 if registry.retain_completed_output(&task.id) {
                     delivered.output = format!(
-                        "[Captured output: task_output(task_id=\"{}\") while retained. Use offset=0 to page or pattern to search before rerunning. Select task_output if deferred. Capture may be incomplete.]\n{}",
+                        "[Captured output: task_output(task_id=\"{}\") while retained. Use pattern for one literal with context or offset=0 to page. Select task_output if deferred.]\n{}",
                         task.id, delivered.output
                     );
                     delivered

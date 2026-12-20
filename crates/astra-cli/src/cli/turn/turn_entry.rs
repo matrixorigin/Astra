@@ -251,6 +251,7 @@ impl TurnUsage {
         self.usage_observed = coverage.attempts > 0
             || coverage.unavailable > 0
             || self.has_values()
+            || self.qualified_usage.is_some()
             || self.usage_attribution.has_observed_state();
         (self.usage_observed
             || self.confirmed_tool_count.is_some()

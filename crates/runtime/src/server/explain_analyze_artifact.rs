@@ -1355,7 +1355,7 @@ fn render_exact_run_projection(
     max_bytes: usize,
 ) -> Result<String, String> {
     let run = &observation.run;
-    let (events, omitted_events, observed_issues) =
+    let (events, omitted_events, observed_counts) =
         bounded_exact_run_events(observation, max_bytes)?;
 
     let projection = json!({
@@ -1389,8 +1389,8 @@ fn render_exact_run_projection(
         "omitted_event_count": omitted_events,
         "observed_event_count": run.events.len(),
         "total_event_count": observation.total_event_count,
-        "tool_event_coverage": {"observed": observed_issues, "retained": tool_issue_counts(&events)},
-        "note": "Bounded event counts, not unique calls or full-run totals. Ledger unresolved tracks missing terminals, not failures. Tool success does not verify the observed process or user goal. Missing evidence is unknown.",
+        "tool_event_coverage": {"observed": observed_counts, "retained": tool_event_counts(&events)},
+        "note": "Use a consistent run_finished.tool_ledger_receipt for call totals. result_classes counts terminal outcomes. unresolved counts missing terminals. tool_event_coverage counts sampled tool_call_end events only. No sample gives no per-call evidence. A successful tool may observe a failed task.",
     });
 
     let format_json = args
@@ -1462,14 +1462,27 @@ fn tool_issue_key(event: &Value) -> Option<&str> {
     }
 }
 
-fn tool_issue_counts(events: &[Value]) -> Value {
+fn tool_event_counts(events: &[Value]) -> Value {
     let mut counts = json!({
         "failed": 0, "rejected": 0, "unknown": 0,
         "observed_task_failed": 0, "observed_task_unavailable": 0,
     });
-    for key in events.iter().filter_map(tool_issue_key) {
-        counts[key] = (counts[key].as_u64().unwrap_or_default() + 1).into();
+    let mut total = 0;
+    for event in events
+        .iter()
+        .filter(|event| event["type"] == "tool_call_end")
+    {
+        total += 1;
+        if let Some(key) = tool_issue_key(event) {
+            counts[key] = (counts[key].as_u64().unwrap_or_default() + 1).into();
+        }
     }
+    // Edge dispatch can persist requests plus a terminal ledger without
+    // individual tool_call_end events. No sample is not a zero failure count.
+    if total == 0 {
+        return json!({"tool_call_end_events": 0});
+    }
+    counts["tool_call_end_events"] = total.into();
     counts
 }
 
@@ -1571,7 +1584,7 @@ fn bounded_exact_run_events(
     let omitted = observation
         .total_event_count
         .saturating_sub(events.len() as u64);
-    Ok((events, omitted, tool_issue_counts(&projected)))
+    Ok((events, omitted, tool_event_counts(&projected)))
 }
 
 fn project_exact_run_observation_event(event: &Value) -> Value {
@@ -1581,6 +1594,13 @@ fn project_exact_run_observation_event(event: &Value) -> Value {
     }
     let projected = astra_services::runs::transform_run_event_for_client(event.clone());
     let call = match projected["type"].as_str() {
+        // Live callbacks need their full payload. A historical diagnostic
+        // needs only the identity and must not imply the request executed.
+        Some(kind @ ("tool_request" | "approval_required")) => json!({
+            "type": kind,
+            "request_id": projected["request_id"],
+            "tool": projected["tool"],
+        }),
         Some("tool_call") => json!({
             "type": "tool_call_start",
             "call_id": projected.pointer("/tool_call/id"),
@@ -1634,7 +1654,9 @@ fn project_exact_run_observation_event(event: &Value) -> Value {
         }
         _ => return projected,
     };
-    let mut call = call.as_object().unwrap().clone();
+    let Value::Object(mut call) = call else {
+        unreachable!()
+    };
     for field in [
         "run_id",
         "producer_run_id",
@@ -1679,21 +1701,29 @@ fn render_bounded_exact_run_json(
             }
             break;
         }
-        let remove_at = events
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, event)| exact_run_event_priority(event))
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        let removed = events.remove(remove_at);
-        if let Some(key) = tool_issue_key(&removed) {
-            let count = &mut projection["tool_event_coverage"]["retained"][key];
-            *count = count.as_u64().unwrap_or_default().saturating_sub(1).into();
+        // Drop a whole over-budget batch before encoding again. Re-encoding
+        // the entire window per discarded event is quadratic on long runs.
+        let mut excess = encoded.len().saturating_add(envelope_bytes) - max_bytes;
+        let mut order = (0..events.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&index| exact_run_event_priority(&events[index]));
+        let before = events.len();
+        for index in order {
+            let size = astra_turn_types::json_serialized_len(&events[index])
+                .map_err(|error| format!("measure run event: {error}"))?
+                as usize;
+            events[index] = Value::Null;
+            excess = excess.saturating_sub(size + 1);
+            if excess == 0 {
+                break;
+            }
         }
+        events.retain(|event| !event.is_null());
+        let removed = before - events.len();
+        projection["tool_event_coverage"]["retained"] = tool_event_counts(events);
         projection["omitted_event_count"] = projection["omitted_event_count"]
             .as_u64()
             .unwrap_or_default()
-            .saturating_add(1)
+            .saturating_add(removed as u64)
             .into();
     }
 
@@ -2492,6 +2522,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exact_run_reports_ledger_failures_without_inventing_individual_outcomes() {
+        use astra_turn_types::tool_ledger_receipt::{
+            ToolLedgerReceipt, ToolLedgerResultClassCounts,
+        };
+
+        let mut run = crate::orchestration::spawner::tests::durable_run("run", 0, "completed");
+        let receipt = ToolLedgerReceipt::new(
+            "run",
+            2,
+            1,
+            1,
+            0,
+            ToolLedgerResultClassCounts {
+                failed: 1,
+                ..Default::default()
+            },
+            1,
+            "a".repeat(64),
+            true,
+        );
+        run.events = vec![
+            json!({"event_type":"approval_required","data":{
+                "request_id":"approval", "tool":"bash", "args":{"command":"private-input"},
+                "description":"private-input",
+            }}),
+            json!({"type":"tool_request", "tool":"bash", "request_id":"local",
+                "args":{"command":"private-input"}, "selected_tool_offer":{"payload":"private-input"}}),
+            json!({"event_type":"tool_request", "data":{
+                "tool":"bash", "request_id":"other", "args":{"command":"private-input"},
+            }}),
+            json!({"type":"run_finished", "run_id":"run", "owner_generation":2,
+                "status":"completed", "tool_ledger_receipt":receipt}),
+        ];
+        let observation = astra_services::runs::DurableRunObservation {
+            run,
+            total_event_count: 4,
+        };
+        let encoded = render_exact_run_projection(
+            &observation,
+            &json!({"format":"json"}),
+            DEFAULT_WINDOW_BYTES,
+        )
+        .unwrap();
+        let result: Value = serde_json::from_str(&encoded).unwrap();
+        assert!(!encoded.contains("private-input"));
+        for (idx, (kind, id)) in [
+            ("approval_required", "approval"),
+            ("tool_request", "local"),
+            ("tool_request", "other"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                result["events"][idx],
+                json!({
+                    "type":kind, "request_id":id, "tool":"bash", "arguments_omitted":true,
+                })
+            );
+        }
+        let ledger = &result["events"][3]["tool_ledger_receipt"];
+        assert_eq!(ledger["result_classes"]["failed"], 1);
+        assert_eq!(ledger["unresolved"], 0);
+        for window in ["observed", "retained"] {
+            assert_eq!(
+                result["tool_event_coverage"][window],
+                json!({"tool_call_end_events":0})
+            );
+        }
+    }
+
+    #[test]
     fn exact_run_skipped_siblings_are_not_rejections() {
         for disposition in ["suppressed", "deferred"] {
             let event = project_exact_run_observation_event(&json!({
@@ -2591,10 +2693,12 @@ pub(crate) mod tests {
         let coverage = &result["tool_event_coverage"];
         assert_eq!(
             coverage["observed"],
-            json!({"failed":1,"rejected":1,"unknown":1,
+            json!({"tool_call_end_events":216,"failed":1,"rejected":1,"unknown":1,
             "observed_task_failed":1,"observed_task_unavailable":0})
         );
-        assert_eq!(coverage["retained"], coverage["observed"]);
+        assert_eq!(coverage["retained"], tool_event_counts(events));
+        assert_eq!(coverage["retained"]["failed"], 1);
+        assert_eq!(coverage["retained"]["observed_task_failed"], 1);
 
         for event in &mut observation.run.events {
             if event["tool"] == "read_file" {
@@ -2605,7 +2709,7 @@ pub(crate) mod tests {
         let coverage = &reduced["tool_event_coverage"];
         assert_eq!(coverage["observed"]["failed"], 211);
         let retained = reduced["events"].as_array().unwrap();
-        assert_eq!(coverage["retained"], tool_issue_counts(retained));
+        assert_eq!(coverage["retained"], tool_event_counts(retained));
         assert!(coverage["retained"]["failed"].as_u64().unwrap() < 211);
     }
 

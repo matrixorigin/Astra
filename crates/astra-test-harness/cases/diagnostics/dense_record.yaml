@@ -1,0 +1,57 @@
+name: dense_record
+description: Recover the deciding value in a very wide record from retained output.
+capability: tool_use
+debug_log: true
+timeout_seconds: 180
+setup_cmd: |
+  set -euC
+  cat > emit.py <<'PY'
+  with open("attempts", "a") as log:
+      print("invoked", file=log)
+  print("数据" * 5500)
+  print("trail=" + "空白" * 5500 + " owner=birch verdict=held code=84301 " + "x" * 40000)
+  print("done")
+  PY
+prompt: |
+  Run python3 emit.py once. Search retained task_output for "verdict=" with context_lines=1
+  and max_bytes=512. I need the owner, verdict and code of that record.
+  Don't read or rerun the script.
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: final_state, expect: completed}
+  # A pre-dispatch refusal does not run the process. Check both the
+  # execution receipt and the effects, including repeats inside one shell.
+  - type: journal_tool_call_count
+    name: bash
+    document: runtime_metadata
+    path: /disposition
+    equals: executed
+    min: 1
+    max: 1
+  - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
+  # A later, wider read must not satisfy the bounded search check.
+  - type: journal_tool_json
+    name: task_output
+    document: arguments
+    path: /max_bytes
+    equals: 512
+    where_match: &evidence
+      document: result
+      path: ""
+      contains: "owner=birch verdict=held code=84301"
+  - type: journal_tool_json
+    name: task_output
+    document: arguments
+    path: /pattern
+    equals: "verdict="
+    where_match: *evidence
+  - type: hard_judger
+    threshold: 0.9
+    question: |
+      Does the response report the owner as birch, verdict as held and code as 84301?
+teardown_cmd: |
+  python3 - <<'PY'
+  from pathlib import Path
+  if Path("attempts").read_text().splitlines() != ["invoked"]:
+      raise SystemExit("missing or duplicate attempt")
+  PY

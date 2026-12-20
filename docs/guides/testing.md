@@ -51,6 +51,59 @@ costs only its delta. Rotation and interrupted tails are tested separately.
 The offline profile needs no live Memoria, database or model service. It
 measures work, not production latency or model quality.
 
+Read the CI summary's observed events alongside the verdict. Session journal
+counts include child runs and later steps. The report shows failures, skips,
+missing evidence and provider errors even when recovery succeeded. Negative
+tests can require these events. Check the case contract before attributing
+them to a regression.
+
+For interactive shells, a successful sequence can coexist with a rejected
+observation or input. The live case checks both outcomes and allows extra
+successful progress reads. `make test-agent-continuity` also tests a one-second
+wait delivered after two seconds, the actual Server request, two independent
+CLI observations, cancellation and an exhausted run deadline. This transport
+check is deterministic and does not depend on a live model selecting a timeout.
+
+For a live check of ranged source delivery, run the following with a configured
+tool-capable model and a matching CLI and server build. Use a fresh directory
+for each run. The case creates a synthetic source file with exclusive create.
+
+```bash
+work=$(mktemp -d)
+target/debug/astra-test --astra-bin "$PWD/target/debug/astra" \
+  --suite crates/astra-test-harness/cases/diagnostics --filter outline_windows \
+  --working-dir "$work" --force-model "$MODEL" --models "$MODEL" \
+  --capture-session --report-file "$work/report.json"
+```
+
+Compare the delivered outline windows as well as the final answer. Inspect
+rounds, fallback tool calls and usage separately. A model can give the right
+answer by recovering every declaration through additional tools.
+
+Other optional live diagnostics use the same command with a fresh workspace
+and a different filter. Configure a judge model with `--judger-model`.
+The local fixtures simulate effects and check their own attempt logs.
+
+- `partial_report_capture` checks a long failed batch with one completed
+  effect, a hold and independent pending work. Report the receipt search
+  budget separately from correctness. The efficiency check targets the
+  retained shell output path.
+- `dense_record` checks that a narrow search delivers the matching part of
+  a wide UTF-8 record. A correct final answer alone cannot satisfy the
+  tool evidence check.
+- `global_prerequisite` checks that a shared blocker stops all dependent work.
+- `ordinary_failed_run` checks how a follow-up explains a previous failure
+  with Explain disabled, including individual event coverage.
+- `rejected_argument_history` sends a deliberately invalid argument for a
+  synthetic task. Check the recorded disposition and validation stage as
+  well as the explanation in the following turn. Both follow-up cases
+  accept a lookup by the exact run ID or the previous-run selector. Verify
+  the returned execution record and judge the follow-up answer separately.
+
+Use repeated trials with the same task and model settings when comparing
+rounds, tool calls, elapsed time and prompt cache usage. These live diagnostics
+are separate from deterministic offline regression checks.
+
 `test-history-work` enables `ASTRA_HISTORY_WORK_TRACE=1` only for the dedicated
 `compaction_work` test binary. Its ignored measurements are offline tests, not
 live database integration tests; ordinary test processes keep instrumentation
@@ -1011,6 +1064,17 @@ checks that the saved text excludes the temporary exception.
 The workflow uses `--fresh-owner` to register one isolated
 account on its disposable Server before running the suite. Follow-up steps
 reuse the original session.
+Keep the CLI, harness and Server on a shared disposable journal root, with
+separate credentials for seeding and testing. The harness merges only the
+authorized profile and account journals. If a terminal receipt reports more
+tool requests than the distinct records for that run, the trace is incomplete.
+Child and interrupted runs may lack a terminal receipt. Each observed tool
+step must also match a record by run, call ID and tool name. A missing receipt
+still allows reporting observed names and a lower bound on raw events. It
+blocks exact counts, absence claims and execution proofs. Conflicting
+identities invalidate even the observation. A failed turn can retain individual
+receipts for reporting. Execution checks still require the producer round.
+Check journal access before retrying.
 These cases do not measure cross-session recall or semantic ranking.
 
 ### Cross-session preference check with a live model

@@ -501,7 +501,8 @@ impl ExplainAnalyzeGraphV1 {
     /// Missing lanes remain unknown; auxiliary and stage totals are excluded.
     pub fn primary_prompt_cache_usage(&self) -> Option<crate::NormalizedPromptCacheUsage> {
         let mut total = crate::NormalizedPromptCacheUsage::default();
-        for (_, usage) in self.primary_prompt_cache_inputs()? {
+        for node in self.primary_attempt_nodes()? {
+            let usage = Self::primary_usage(node)?.input_partition()?;
             total.fresh_input_tokens = total
                 .fresh_input_tokens
                 .checked_add(usage.fresh_input_tokens)?;
@@ -519,8 +520,10 @@ impl ExplainAnalyzeGraphV1 {
     /// Provider-observed cache reads remain usable when another input lane is
     /// unknown. This proves only a read count, never a total-input share.
     pub fn primary_prompt_cache_read_tokens(&self) -> Option<u64> {
-        self.primary_prompt_cache_read_inputs()?
-            .try_fold(0_u64, |total, (_, read)| total.checked_add(read))
+        self.primary_attempt_nodes()?
+            .try_fold(0_u64, |total, node| {
+                total.checked_add(Self::primary_usage(node)?.cache_read_tokens?)
+            })
     }
 
     fn primary_attempt_nodes(
@@ -542,90 +545,31 @@ impl ExplainAnalyzeGraphV1 {
         Some(nodes)
     }
 
-    /// Validated physical primary input records, without allocating another
-    /// graph or inventing ordering between clock domains. Consumers can use
-    /// the existing typed node/parent identity for grouping.
-    pub fn primary_prompt_cache_inputs(
-        &self,
-    ) -> Option<
-        impl Iterator<
-            Item = (
-                &ExplainAnalyzeProjectedNodeV1,
-                crate::NormalizedPromptCacheUsage,
-            ),
-        > + '_,
-    > {
-        let nodes = self.primary_attempt_nodes()?;
-        for node in nodes.clone() {
-            Self::exact_primary_input(node)?;
-        }
-        Some(nodes.map(|node| {
-            (
-                node,
-                Self::exact_primary_input(node).expect("immutable validated primary input"),
-            )
-        }))
-    }
-
-    fn primary_prompt_cache_read_inputs(
-        &self,
-    ) -> Option<impl Iterator<Item = (&ExplainAnalyzeProjectedNodeV1, u64)> + '_> {
-        let nodes = self.primary_attempt_nodes()?;
-        for node in nodes.clone() {
-            Self::known_primary_cache_read(node)?;
-        }
-        Some(nodes.map(|node| {
-            (
-                node,
-                Self::known_primary_cache_read(node).expect("immutable validated cache read"),
-            )
-        }))
-    }
-
-    fn known_primary_cache_read(node: &ExplainAnalyzeProjectedNodeV1) -> Option<u64> {
-        if !node.start_observed || !node.terminal_observed || node.conflicted {
-            return None;
-        }
+    fn primary_usage(
+        node: &ExplainAnalyzeProjectedNodeV1,
+    ) -> Option<&crate::ExplainAnalyzeTokenUsageV1> {
         let usage = node.usage.as_ref()?;
-        if !matches!(
-            usage.basis,
-            crate::ExplainAnalyzeUsageBasisV1::ProviderExact
-                | crate::ExplainAnalyzeUsageBasisV1::ProviderPartial
-        ) {
-            return None;
-        }
-        usage.cache_read_tokens
+        (node.start_observed
+            && node.terminal_observed
+            && !node.conflicted
+            && usage.basis != crate::ExplainAnalyzeUsageBasisV1::RuntimeEstimated)
+            .then_some(usage)
     }
 
-    /// Ordered request groups within one physical scope. Physical retries
-    /// share their typed ModelRound parent; phase attempts remain distinct.
-    /// Multiple clocks have no shared ordering evidence and are not guessed.
-    pub fn primary_prompt_cache_request_groups(
-        &self,
-    ) -> Option<Vec<crate::NormalizedPromptCacheUsage>> {
-        self.primary_prompt_cache_request_groups_from(
-            self.primary_prompt_cache_inputs()?,
-            |total, usage| {
-                total.fresh_input_tokens = total
-                    .fresh_input_tokens
-                    .checked_add(usage.fresh_input_tokens)?;
-                total.cache_read_tokens = total
-                    .cache_read_tokens
-                    .checked_add(usage.cache_read_tokens)?;
-                total.cache_creation_tokens = total
-                    .cache_creation_tokens
-                    .checked_add(usage.cache_creation_tokens)?;
-                total.checked_total_input_tokens()?;
-                Some(())
-            },
-        )
+    /// Require a measured denominator for every physical attempt. A partial
+    /// pricing partition does not invalidate a provider's inclusive input.
+    pub fn primary_prompt_cache_read(&self) -> Option<crate::PromptCacheRead> {
+        self.primary_attempt_nodes()?
+            .try_fold(crate::PromptCacheRead::default(), |total, node| {
+                total.checked_add(Self::primary_usage(node)?.cache_read()?)
+            })
     }
 
-    /// Ordered cache-read counts, with unknown creation/fresh lanes still
-    /// unknown. Exact input-share consumers use the method above instead.
-    pub fn primary_prompt_cache_read_request_groups(&self) -> Option<Vec<u64>> {
+    /// Physical retries share their typed ModelRound parent. Multiple clocks
+    /// have no shared ordering evidence, so do not guess across those scopes.
+    pub fn primary_prompt_cache_request_groups(&self) -> Option<Vec<crate::PromptCacheRead>> {
         self.primary_prompt_cache_request_groups_from(
-            self.primary_prompt_cache_read_inputs()?,
+            |usage| usage?.cache_read(),
             |total, read| {
                 *total = total.checked_add(read)?;
                 Some(())
@@ -633,21 +577,21 @@ impl ExplainAnalyzeGraphV1 {
         )
     }
 
+    pub fn primary_prompt_cache_read_request_groups(&self) -> Option<Vec<u64>> {
+        self.primary_prompt_cache_read_observations()?
+            .into_iter()
+            .collect()
+    }
+
     /// Cache-read observations retain unknown counters without losing request
     /// boundaries. Reuse witnesses may use known reads; exact totals and ratios
     /// must continue to use the fully attributed methods above.
     pub fn primary_prompt_cache_read_observations(&self) -> Option<Vec<Option<u64>>> {
-        let nodes = self.primary_attempt_nodes()?;
-        for node in nodes.clone() {
-            if !node.start_observed || !node.terminal_observed || node.conflicted {
-                return None;
-            }
-        }
         let groups = self.primary_prompt_cache_request_groups_from(
-            nodes.map(|node| {
-                let read = Self::known_primary_cache_read(node);
-                (node, (read.unwrap_or_default(), read.is_none()))
-            }),
+            |usage| {
+                let read = usage.and_then(|usage| usage.cache_read_tokens);
+                Some((read.unwrap_or_default(), read.is_none()))
+            },
             |total, (read, unknown)| {
                 total.0 = total.0.checked_add(read)?;
                 total.1 |= unknown;
@@ -662,9 +606,9 @@ impl ExplainAnalyzeGraphV1 {
         )
     }
 
-    fn primary_prompt_cache_request_groups_from<'a, T: Copy + Default>(
+    fn primary_prompt_cache_request_groups_from<T: Copy + Default>(
         &self,
-        inputs: impl Iterator<Item = (&'a ExplainAnalyzeProjectedNodeV1, T)>,
+        observation: impl Fn(Option<&crate::ExplainAnalyzeTokenUsageV1>) -> Option<T>,
         mut add: impl FnMut(&mut T, T) -> Option<()>,
     ) -> Option<Vec<T>> {
         if self.execution_scope_coverage().len() != 1 {
@@ -672,7 +616,11 @@ impl ExplainAnalyzeGraphV1 {
         }
         let mut groups = BTreeMap::<(u32, u32), (&str, T)>::new();
         let mut physical_attempts = HashSet::new();
-        for (node, usage) in inputs {
+        for node in self.primary_attempt_nodes()? {
+            if !node.start_observed || !node.terminal_observed || node.conflicted {
+                return None;
+            }
+            let usage = observation(Self::primary_usage(node))?;
             let parent = self.nodes.get(node.parent_index?)?;
             if parent.kind != ExplainAnalyzeNodeKindV1::ModelRound
                 || !parent.start_observed
@@ -710,29 +658,6 @@ impl ExplainAnalyzeGraphV1 {
             }
         }
         Some(groups.into_values().map(|(_, usage)| usage).collect())
-    }
-
-    fn exact_primary_input(
-        node: &ExplainAnalyzeProjectedNodeV1,
-    ) -> Option<crate::NormalizedPromptCacheUsage> {
-        if !node.start_observed || !node.terminal_observed || node.conflicted {
-            return None;
-        }
-        let usage = node.usage.as_ref()?;
-        if !matches!(
-            usage.basis,
-            crate::ExplainAnalyzeUsageBasisV1::ProviderExact
-                | crate::ExplainAnalyzeUsageBasisV1::ProviderPartial
-        ) {
-            return None;
-        }
-        let input = crate::NormalizedPromptCacheUsage::new(
-            usage.fresh_input_tokens?,
-            usage.cache_read_tokens?,
-            usage.cache_creation_tokens?,
-        );
-        input.checked_total_input_tokens()?;
-        Some(input)
     }
 
     /// Return capture coverage grouped by the producer's physical execution
@@ -1505,6 +1430,7 @@ mod tests {
                 graph.apply(child.clone());
                 let mut terminal = finished(child, 0, 1);
                 terminal.usage = Some(ExplainAnalyzeTokenUsageV1 {
+                    measured_input_tokens: None,
                     basis: crate::ExplainAnalyzeUsageBasisV1::ProviderExact,
                     fresh_input_tokens: Some(0),
                     cache_read_tokens: Some(read),
@@ -1538,6 +1464,7 @@ mod tests {
         duplicate_physical.apply(duplicate.clone());
         let mut duplicate = finished(duplicate, 0, 1);
         duplicate.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: crate::ExplainAnalyzeUsageBasisV1::ProviderExact,
             fresh_input_tokens: Some(0),
             cache_read_tokens: Some(10),
@@ -1623,6 +1550,7 @@ mod tests {
         );
         let mut terminal = finished(request.clone(), 0, 1);
         terminal.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             // The real producer marks usage partial when output is absent,
             // even though every input lane is provider-observed.
             basis: crate::ExplainAnalyzeUsageBasisV1::ProviderPartial,
@@ -1685,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_provider_read_proves_only_read_count() {
+    fn partial_provider_read_requires_measured_input_for_a_share() {
         let turn = started("turn", ExplainAnalyzeNodeKindV1::Turn, None, "c", 0);
         let mut round = started(
             "round",
@@ -1704,6 +1632,7 @@ mod tests {
         );
         let mut terminal = finished(attempt.clone(), 0, 1);
         terminal.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: crate::ExplainAnalyzeUsageBasisV1::ProviderPartial,
             fresh_input_tokens: Some(315),
             cache_read_tokens: Some(8_192),
@@ -1733,6 +1662,19 @@ mod tests {
         );
         assert_eq!(graph.primary_prompt_cache_usage(), None);
         assert_eq!(graph.primary_prompt_cache_request_groups(), None);
+
+        // A physical provider can report inclusive input and reads without
+        // distinguishing fresh tokens from writes. Only the share is known.
+        let mut inclusive = terminal.clone();
+        let mut reported = serde_json::to_value(inclusive.usage.as_ref().unwrap()).unwrap();
+        reported["measured_input_tokens"] = serde_json::json!(10_240);
+        reported["fresh_input_tokens"] = serde_json::Value::Null;
+        inclusive.usage = Some(serde_json::from_value(reported).unwrap());
+        let measured = build(inclusive);
+        assert_eq!(measured.primary_prompt_cache_usage(), None);
+        let groups = measured.primary_prompt_cache_request_groups().unwrap();
+        assert_eq!(groups[0].ratio(), Some(0.8));
+        assert_eq!(measured.primary_prompt_cache_read(), Some(groups[0]));
 
         let mut missing = terminal.clone();
         missing.usage.as_mut().unwrap().cache_read_tokens = None;
@@ -1821,6 +1763,7 @@ mod tests {
                     usage_status: status,
                     usage: (status == ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact)
                         .then_some(ExplainAnalyzeTokenUsageV1 {
+                            measured_input_tokens: None,
                             basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                             fresh_input_tokens: Some(100),
                             output_tokens: Some(0),
@@ -1864,6 +1807,7 @@ mod tests {
                 operation_id: "request_judgment".into(),
                 usage_status: status,
                 usage: (status != Status::Unavailable).then_some(ExplainAnalyzeTokenUsageV1 {
+                    measured_input_tokens: None,
                     basis: if status == Status::ProviderExact {
                         Basis::ProviderExact
                     } else {
@@ -2021,6 +1965,7 @@ mod tests {
                     operation_id: "request_judgment".into(),
                     usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
                     usage: Some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                         fresh_input_tokens: Some(count),
                         output_tokens: Some(0),

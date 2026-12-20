@@ -3447,6 +3447,144 @@ fn responses_and_openai_share_runtime_role_projection() {
 }
 
 #[test]
+fn provider_cache_prefix_survives_tool_failure_and_user_correction_on_both_wires() {
+    use astra_core::model_wire::{responses::CONTINUATION_KEY, thinking::ThinkingProtocol};
+    use astra_turn_core::cache_placement::{
+        CacheProtocol, CacheReuseScope, VolatileDeliveryPolicy,
+    };
+    let thinking: ThinkingConfig =
+        serde_json::from_value(json!({"mode":"adaptive","effort":"max"})).unwrap();
+    let tools = [json!({"type":"function","function":{
+        "name":"read_file","description":"Read a file",
+        "parameters":{"type":"object","properties":{"path":{"type":"string"}}}
+    }})];
+    for (protocol, control, key) in [
+        (
+            LlmProviderProtocol::OpenAiResponses,
+            ThinkingProtocol::ResponsesReasoning,
+            "input",
+        ),
+        (
+            LlmProviderProtocol::OpenAiCompatible,
+            ThinkingProtocol::ReasoningEffort,
+            "messages",
+        ),
+    ] {
+        let responses = protocol == LlmProviderProtocol::OpenAiResponses;
+        let capability = responses.then_some(CacheCapability {
+            protocol: CacheProtocol::StrictHistoryMatch,
+            volatile_placement: VolatilePlacement::AppendOnlyUserTail,
+            volatile_delivery: VolatileDeliveryPolicy::All,
+            reuse_scope: Some(CacheReuseScope::ConversationTurns),
+        });
+        let prepare = |messages: &[Value]| {
+            let prepared = prepare_streaming_call(
+                LlmCall {
+                    purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                    route: LlmExecutionRoute {
+                        inference_protocol: Some(protocol),
+                        thinking_protocol: Some(control),
+                        response_scope: responses.then_some("scope"),
+                        ..test_responses_route()
+                    },
+                    cache_capability: capability,
+                    messages,
+                    tools: &tools,
+                    thinking: &thinking,
+                    max_output_tokens: Some(1024),
+                    temperature: None,
+                },
+                RuntimeToolChoice::Auto,
+            )
+            .unwrap();
+            let body: Value = serde_json::from_slice(&prepared.request.body).unwrap();
+            assert_eq!(
+                body.pointer(if responses {
+                    "/reasoning/effort"
+                } else {
+                    "/reasoning_effort"
+                })
+                .unwrap(),
+                "max"
+            );
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            body
+        };
+        let mut messages = vec![
+            json!({"role":"system","content":"Stable instructions"}),
+            json!({"role":"user","content":"Check the first file"}),
+        ];
+        let start = prepare(&messages);
+        let mut call = json!({"role":"assistant","tool_calls":[{
+            "id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}
+        }]});
+        if responses {
+            call[CONTINUATION_KEY] = ResponseOutput {
+                items: vec![
+                    json!({"type":"reasoning","summary":[],"encrypted_content":"opaque"}),
+                    json!({"type":"function_call","name":"read_file","call_id":"call-1","arguments":"{}"}),
+                ],
+                ..Default::default()
+            }.continuation("scope", "model");
+        }
+        messages.extend([
+            call,
+            json!({"role":"tool","tool_call_id":"call-1","content":"file unavailable"}),
+        ]);
+        let after_tool = prepare(&messages);
+        let tool_prefix_len = messages.len();
+        messages.extend([
+            json!({"role":"assistant","content":"The file is unavailable."}),
+            json!({"role":"user","content":"Use the second file instead"}),
+        ]);
+        let corrected = prepare(&messages);
+        for (before, after) in [(&start, &after_tool), (&after_tool, &corrected)] {
+            assert_eq!(before["tools"], after["tools"]);
+            let prefix = serde_json::to_vec(&before[key]).unwrap();
+            let extended = serde_json::to_vec(&after[key]).unwrap();
+            assert!(
+                extended.len() > prefix.len() && extended.starts_with(&prefix[..prefix.len() - 1]),
+                "the provider-visible {key} prefix changed"
+            );
+        }
+        if !responses {
+            use crate::turn::wire_assembly::{
+                insert_runtime_system_context, runtime_system_context_message,
+            };
+            // A tool round ends with optional context. At the next human
+            // turn that context moves past the answer and before the user.
+            // The whole call/result pair must still be a byte-stable prefix.
+            let with_suffix = |history: &[Value], hint: &str| {
+                let mut request = history.to_vec();
+                insert_runtime_system_context(
+                    &mut request,
+                    vec![runtime_system_context_message(hint, false).unwrap()],
+                    VolatilePlacement::TailSuffix,
+                );
+                prepare(&request)
+            };
+            let first = with_suffix(&messages[..tool_prefix_len], "first snapshot");
+            let next = with_suffix(&messages, "updated snapshot");
+            let prefix = |body: &Value| {
+                let ms = body[key].as_array().unwrap();
+                assert_eq!(ms[tool_prefix_len - 1]["role"], "tool");
+                serde_json::to_vec(&ms[..tool_prefix_len]).unwrap()
+            };
+            assert_eq!(prefix(&first), prefix(&next));
+            assert!(first[key].to_string().contains("first snapshot"));
+            assert!(next[key].to_string().contains("updated snapshot"));
+            assert!(!next[key].to_string().contains("first snapshot"));
+        }
+        assert!(corrected[key].to_string().contains("file unavailable"));
+        assert!(
+            corrected[key]
+                .to_string()
+                .contains("Use the second file instead")
+        );
+    }
+}
+
+#[test]
 fn responses_continuation_is_private_to_its_protocol() {
     let mut messages = vec![
         json!({"role":"assistant","content":"visible","_astra_responses":{"items":[{"encrypted_content":"private"}]}}),

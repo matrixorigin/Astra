@@ -3061,6 +3061,7 @@ mod tests {
             purpose: "introspection".into(),
             operation_id: "request_judgment".into(),
             usage: Some(ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(120),
                 output_tokens: Some(14),
@@ -3142,6 +3143,7 @@ mod tests {
             purpose: "introspection".into(),
             operation_id: "work_plan".into(),
             usage: Some(ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(2),
                 output_tokens: Some(3),
@@ -3213,6 +3215,7 @@ mod tests {
             operation_id: "completion_proxy:tool_result_rerank".into(),
             usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
             usage: Some(ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(40),
                 output_tokens: Some(4),

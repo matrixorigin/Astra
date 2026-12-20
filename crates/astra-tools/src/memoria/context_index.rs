@@ -22,8 +22,8 @@ pub enum IndexError {
     Unavailable,
     #[error("The memory service is busy. Please try again later.")]
     Throttled,
-    #[error("The memory check timed out.")]
-    Timeout,
+    #[error("The memory check timed out during {0}.")]
+    Timeout(&'static str),
     #[error("The memory service did not return a valid page for this scope.")]
     InvalidPage,
     #[error("This memory snapshot is no longer current.")]
@@ -83,10 +83,10 @@ impl MemoriaToolGateway {
             .begin_context_lookup(user_id, session_id)
             .ok_or(IndexError::Changed)?;
         let transport = self.index_transport(deadline).await;
-        if matches!(transport, Err(IndexError::Timeout)) {
+        if let Err(reason @ IndexError::Timeout(_)) = &transport {
             runtime
                 .grants
-                .record_index_failure("authorization", IndexError::Timeout);
+                .record_index_failure("authorization", *reason);
         } else {
             runtime.grants.record_service_success();
         }
@@ -199,7 +199,7 @@ impl MemoriaToolGateway {
         let port = self.memoria_port.as_ref().ok_or(IndexError::Unavailable)?;
         timeout_at(deadline, port.resolve_tool_transport(false))
             .await
-            .map_err(|_| IndexError::Timeout)?
+            .map_err(|_| IndexError::Timeout("access verification"))?
             .map_err(|_| IndexError::Access)?
             .ok_or(IndexError::Unavailable)
     }
@@ -215,8 +215,9 @@ struct IndexReader {
 impl IndexReader {
     async fn new(transport: MemoriaToolTransport, deadline: Instant) -> Result<Self, IndexError> {
         let endpoint = format!("{}/v1/memories", transport.base_url.trim_end_matches('/'));
-        let client = memoria_client(&endpoint)
+        let client = timeout_at(deadline, memoria_client(&endpoint))
             .await
+            .map_err(|_| IndexError::Timeout("client setup"))?
             .map_err(|_| IndexError::Unavailable)?;
         Ok(Self {
             client,
@@ -235,7 +236,7 @@ impl IndexReader {
     ) -> Result<(), IndexError> {
         timeout_at(self.deadline, cell.get_or_try_init(|| load))
             .await
-            .map_err(|_| IndexError::Timeout)??;
+            .map_err(|_| IndexError::Timeout("a shared index read"))??;
         Ok(())
     }
 
@@ -290,10 +291,10 @@ impl IndexReader {
             read_page(self.client, &self.endpoint, &self.transport, query),
         )
         .await
-        .unwrap_or(Err(IndexError::Timeout));
+        .unwrap_or(Err(IndexError::Timeout(page)));
         match &result {
             Ok(_) => circuit.record_service_success(),
-            Err(reason @ (IndexError::Timeout | IndexError::Unavailable)) => {
+            Err(reason @ (IndexError::Timeout(_) | IndexError::Unavailable)) => {
                 circuit.record_index_failure(page, *reason);
             }
             // A single account's access, throttling or data cannot suppress
@@ -497,7 +498,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             reader.fill(&cell, async { panic!("duplicate read") }).await,
-            Err(IndexError::Timeout)
+            Err(IndexError::Timeout("a shared index read"))
         );
         assert!(!cell.initialized());
         assert!(initializer.await.is_empty());

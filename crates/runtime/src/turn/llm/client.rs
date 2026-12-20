@@ -24691,19 +24691,20 @@ mod tests {
                         assert!(!serialized.contains("HISTORY_SIDE_POLICY"));
                         assert!(!serialized.contains(HISTORY_SUMMARY_FIELD));
                         assert_eq!(serialized.contains("RUNTIME_CONTROL"), append_only);
-                        if previous.is_some() {
+                        if let Some(previous) = &previous {
+                            let evidence = history_summary_text(previous).unwrap();
                             assert_eq!(wire[1]["role"], "assistant");
                             assert!(
                                 wire[1]["content"][0]["text"]
                                     .as_str()
                                     .unwrap()
-                                    .contains("PRIOR_FACT")
+                                    .contains(evidence)
                             );
-                            assert!(
-                                !serde_json::to_string(&wire[0])
-                                    .unwrap()
-                                    .contains("PRIOR_FACT")
-                            );
+                            assert!(!wire[0]["content"].as_array().unwrap().iter().any(|part| {
+                                part["text"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains(evidence))
+                            }));
                         }
                         let mut pending_tools = Vec::new();
                         let mut paired = 0;
@@ -27353,7 +27354,7 @@ mod tests {
         assert_eq!(schema["required"], json!(["action"]));
         assert_eq!(
             schema["description"],
-            "Action contract: spawn requires description; spawn accepts only action + description."
+            "Action contract: spawn requires description (no extras)."
         );
     }
 
@@ -27584,7 +27585,7 @@ mod tests {
             fallback["description"]
                 .as_str()
                 .unwrap()
-                .contains("remember accepts only action + content + memory_type + project")
+                .contains("remember requires content (other allowed: memory_type, project)")
         );
     }
 

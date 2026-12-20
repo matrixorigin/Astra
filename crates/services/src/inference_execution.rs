@@ -5776,6 +5776,7 @@ pub(crate) fn projected_auxiliary_usage(
         })
     };
     Ok(Some(ExplainAnalyzeTokenUsageV1 {
+        measured_input_tokens: None,
         basis,
         fresh_input_tokens: count(counts[0])?,
         output_tokens: count(counts[1])?,

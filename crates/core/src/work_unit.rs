@@ -364,6 +364,12 @@ impl WorkUnitObservationTracker {
             .collect()
     }
 
+    pub fn has_active_wait(&self) -> bool {
+        self.cursors
+            .values()
+            .any(|cursor| cursor.mode == WorkUnitObservationMode::Wait)
+    }
+
     /// Return the latest canonical producer observations, preserving revision
     /// so another turn or deployment entrypoint can seed its own tracker
     /// without reconstructing lifecycle state from display projections.

@@ -139,14 +139,21 @@ pub fn normalize_read_file_line_range(
     start_line: Option<usize>,
     end_line: Option<usize>,
     total_lines: usize,
-) -> ReadLineRange {
-    let (start_line, end_line) = astra_text_utils::line_range::ordered_bounds(start_line, end_line);
-    let start = start_line.unwrap_or(1);
-    let end = end_line.unwrap_or(total_lines);
-    ReadLineRange {
-        start_line: start,
-        end_line: end,
+) -> Result<Option<ReadLineRange>, String> {
+    if start_line.is_none() && end_line.is_none() {
+        return Ok(None);
     }
+    let (start_line, end_line) = astra_text_utils::line_range::ordered_bounds(start_line, end_line);
+    let start_line = start_line.unwrap_or(1);
+    if start_line > total_lines {
+        return Err(format!(
+            "Error: start_line {start_line} exceeds file length {total_lines}"
+        ));
+    }
+    Ok(Some(ReadLineRange {
+        start_line,
+        end_line: end_line.unwrap_or(total_lines).min(total_lines),
+    }))
 }
 
 /// Build a structured str_replace failure message.
@@ -311,9 +318,11 @@ fn path_resolution_failed(
             message.push_str(&candidate);
         }
     }
-    message.push_str(
-        "\nNEXT: Choose one canonical candidate explicitly, or inspect the workspace with glob/list_dir. Do not retry the stale path.",
-    );
+    if tool_name != "read_file" {
+        message.push_str(
+            "\nNEXT: Choose one canonical candidate explicitly, or inspect the workspace with glob/list_dir. Do not retry the stale path.",
+        );
+    }
     ToolResult::error(message)
 }
 
@@ -326,6 +335,12 @@ pub enum FileDiscovery<'a> {
 }
 
 impl FileDiscovery<'_> {
+    async fn yield_for_entry(self, index: usize) {
+        if index.is_multiple_of(32) && matches!(self, Self::Cooperative(_)) {
+            tokio::task::yield_now().await;
+        }
+    }
+
     pub fn check_cancelled(self, tool: &str) -> Result<(), ToolResult> {
         if let Self::Cooperative(Some(token)) = self
             && token.is_cancelled()
@@ -341,6 +356,96 @@ fn inline_lookup<T>(future: impl std::future::Future<Output = T>) -> T {
     future
         .now_or_never()
         .expect("inline file discovery does not suspend")
+}
+
+/// Best-effort suggestions for a missing read. A lookup is evidence even when
+/// there are no suggestions. Never apply a candidate to the caller's request.
+pub fn missing_read_candidates(workspace_root: &Path, resolved: &Path) -> Vec<String> {
+    inline_lookup(read_candidates(
+        workspace_root,
+        resolved,
+        FileDiscovery::Inline,
+    ))
+}
+
+const READ_HINT_ENTRY_LIMIT: usize = 500;
+
+async fn read_candidates(
+    workspace_root: &Path,
+    resolved: &Path,
+    discovery: FileDiscovery<'_>,
+) -> Vec<String> {
+    match nearby_paths(
+        workspace_root,
+        resolved,
+        discovery,
+        std::fs::FileType::is_file,
+    )
+    .await
+    {
+        Ok(paths) => paths,
+        // A renamed directory can move a file. In an existing directory, a
+        // same-name file elsewhere is not evidence about the requested file.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let Some(relative) = relative_to_workspace_root(workspace_root, resolved) else {
+                return Vec::new();
+            };
+            workspace_file_identity_candidates(
+                workspace_root,
+                &relative.to_string_lossy(),
+                "read_file",
+                READ_HINT_ENTRY_LIMIT,
+                discovery,
+            )
+            .await
+            .unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Inspect only siblings of an already authorized workspace path.
+pub(crate) async fn nearby_paths(
+    workspace_root: &Path,
+    resolved: &Path,
+    discovery: FileDiscovery<'_>,
+    include: impl Fn(&std::fs::FileType) -> bool,
+) -> std::io::Result<Vec<String>> {
+    let Some(relative) = relative_to_workspace_root(workspace_root, resolved) else {
+        return Ok(Vec::new());
+    };
+    let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let entries = std::fs::read_dir(parent)?;
+    let target = name.to_string_lossy().to_lowercase();
+    let mut candidates = Vec::new();
+    for (index, entry) in entries.take(READ_HINT_ENTRY_LIMIT).enumerate() {
+        discovery.yield_for_entry(index).await;
+        if matches!(discovery, FileDiscovery::Cooperative(Some(token)) if token.is_cancelled()) {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let candidate = name.to_string_lossy().to_lowercase();
+        let prefix = target
+            .chars()
+            .zip(candidate.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if (prefix >= 2 || target.contains(&candidate) || candidate.contains(&target))
+            && entry.file_type().is_ok_and(|kind| include(&kind))
+        {
+            let path = relative.with_file_name(name).to_string_lossy().into_owned();
+            candidates.push((std::cmp::Reverse(prefix), path));
+        }
+    }
+    candidates.sort_unstable();
+    Ok(candidates
+        .into_iter()
+        .take(3)
+        .map(|(_, path)| path)
+        .collect())
 }
 
 async fn resolve_existing_path_for_tool(
@@ -430,9 +535,7 @@ async fn workspace_file_identity_candidates(
             continue;
         };
         for entry in entries {
-            if visited.is_multiple_of(32) && matches!(discovery, FileDiscovery::Cooperative(_)) {
-                tokio::task::yield_now().await;
-            }
+            discovery.yield_for_entry(visited).await;
             check_path_candidate_budget(tool_name, deadline, discovery)?;
             if visited >= entry_limit {
                 return Err(path_candidate_budget_exhausted(tool_name));
@@ -523,6 +626,8 @@ fn should_skip_path_identity_dir(path: &Path) -> bool {
     )
 }
 
+pub const LARGE_FILE_GUIDANCE: &str = "For text or references, use grep with context_lines on this file if allowed. Read matching ranges with start_line/end_line. Use outline=true for declarations only.";
+
 pub fn read_file(workspace_root: &Path, args: &Value) -> ToolResult {
     inline_lookup(read_file_with_discovery(
         workspace_root,
@@ -569,16 +674,9 @@ async fn read_file_inner(
             crate::internal_artifacts::internal_tool_result_artifact_access_error("read_file"),
         );
     }
-    let path = match resolve_existing_path_for_tool(
-        workspace_root,
-        path_str,
-        "read_file",
-        discovery,
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => return e,
+    let path = match resolve_path(workspace_root, path_str) {
+        Ok(path) => path,
+        Err(error) => return ToolResult::error(error),
     };
     if astra_services::session_artifact_store::is_local_session_tool_result(&path) {
         return ToolResult::error(
@@ -601,6 +699,16 @@ async fn read_file_inner(
 
     let metadata = match std::fs::metadata(&path) {
         Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let candidates = read_candidates(workspace_root, &path, discovery).await;
+            if let Err(cancelled) = discovery.check_cancelled("read_file") {
+                return cancelled;
+            }
+            return path_resolution_failed("read_file", path_str, "does not exist", candidates)
+                .with_failure_evidence(astra_core::ToolFailureEvidence::from_error_kind(
+                    astra_core::ErrorKind::ToolNotFound,
+                ));
+        }
         Err(e) => return ToolResult::error(format!("Error: Cannot read file: {e}")),
     };
     if metadata.is_dir() {
@@ -741,69 +849,44 @@ async fn read_file_inner(
         // Since outline uses tree-sitter, we need to read the full file anyway
         // But only do this for reasonably sized code files (< 1MB)
         if file_size < 1_000_000
-            && let Some(outline_str) = render_outline(&path, &raw_content, total_lines)
+            && let Some(outline_str) = outline_preview(&path, &raw_content, total_lines)
         {
             preview.push_str(&outline_str);
         }
 
-        let tip = "\n**Tip**: Use `start_line`/`end_line` to read specific sections, or `outline=true` for definitions only.";
         return ToolResult::text(bound_read_auxiliary(
-            format!("{tip}\n{preview}"),
+            format!("{LARGE_FILE_GUIDANCE}\n{preview}"),
             astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
             per_tool_output_limit("read_file"),
         ));
     }
 
+    let range = match normalize_read_file_line_range(start_line, end_line, total_lines) {
+        Ok(range) => range,
+        Err(message) => return ToolResult::error(message),
+    };
+    let max_chars = if range.is_some() {
+        astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS
+    } else {
+        astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
+    };
     if outline {
-        let rendered = render_outline(&path, &raw_content, total_lines)
-            .unwrap_or_else(|| no_definitions_outline_message(total_lines));
-        return ToolResult::text(bound_read_auxiliary(
-            rendered,
-            astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
-            per_tool_output_limit("read_file"),
-        ));
-    }
-
-    if !has_range {
-        let content = astra_text_utils::credential_redaction::redact_line_window(
+        return ToolResult::text(read_file_outline(
+            &path,
             &raw_content,
-            1,
             total_lines,
-        );
-        return ToolResult::text(
-            bounded_numbered_source(
-                &content,
-                1,
-                total_lines,
-                total_lines,
-                astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
-                per_tool_output_limit("read_file"),
-            )
-            .output,
-        );
-    }
-
-    let range = normalize_read_file_line_range(start_line, end_line, total_lines);
-    if total_lines == 0 {
-        if has_range {
-            return ToolResult::error(format!(
-                "Error: start_line {} exceeds file length 0",
-                range.start_line
-            ));
-        }
-        return ToolResult::text("(empty file)".to_string());
-    }
-
-    let start = range.start_line.saturating_sub(1).min(total_lines);
-    let end = range.end_line.min(total_lines);
-
-    if start >= total_lines {
-        return ToolResult::error(format!(
-            "Error: start_line {} exceeds file length {}",
-            range.start_line, total_lines
+            range.as_ref(),
+            astra_core::runtime_limits::read_file_presentation_limit(max_chars),
+            astra_core::runtime_limits::read_file_presentation_limit(per_tool_output_limit(
+                "read_file",
+            )),
         ));
     }
-    if start >= end {
+
+    let (start, end) = range.map_or((0, total_lines), |range| {
+        (range.start_line.saturating_sub(1), range.end_line)
+    });
+    if has_range && start >= end {
         return ToolResult::text(format!(
             "(empty range: start_line {} >= end_line {} or file has only {} lines)",
             start + 1,
@@ -820,7 +903,7 @@ async fn read_file_inner(
             start + 1,
             end,
             total_lines,
-            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
+            max_chars,
             per_tool_output_limit("read_file"),
         )
         .output,
@@ -927,7 +1010,7 @@ pub fn bounded_numbered_source(
         let overhead = prefix.len() + usize::from(idx > 0);
         let next_chars = chars + overhead + line.chars().count();
         if next_chars > safe_chars || output.len() + overhead + line.len() > safe_bytes {
-            // Only trim complete lines if the actual continuation needs space.
+            // Keep optional search guidance out of the space reserved for source lines.
             for complete_lines in (1..=idx).rev() {
                 let last = start_line + complete_lines - 1;
                 let suffix = format!(
@@ -992,24 +1075,118 @@ pub fn bounded_numbered_source(
     }
 }
 
-/// Render AST signatures for display. Unsupported languages and files without
-/// symbols have no outline; this does not authorize edits or imply full delivery.
-pub fn render_outline(path: &Path, content: &str, total_lines: usize) -> Option<String> {
-    let language = code_intel::detect_language(path)?;
-    let outline = code_intel::generate_outline(content, language);
-    if outline.is_empty() {
-        return None;
-    }
-    let symbol_count = outline.lines().count();
-    let safe_outline =
-        astra_text_utils::credential_redaction::redact_credentials_for_display(&outline).0;
-    Some(format!(
-        "# Outline ({total_lines} lines, {symbol_count} symbols)\n{safe_outline}"
-    ))
+/// A sample can offer navigation hints, but cannot certify a full-file continuation.
+pub fn outline_preview(path: &Path, content: &str, total_lines: usize) -> Option<String> {
+    let (text, _) = render_outline(
+        path,
+        content,
+        total_lines,
+        None,
+        code_intel::OutlineDetail::Names,
+    )?;
+    Some(text)
 }
 
-fn no_definitions_outline_message(total_lines: usize) -> String {
-    format!("(no definitions found in {total_lines}-line file)")
+/// Render a read-only page of declarations in original source coordinates.
+pub fn read_file_outline(
+    path: &Path,
+    content: &str,
+    total_lines: usize,
+    range: Option<&ReadLineRange>,
+    max_chars: usize,
+    max_bytes: usize,
+) -> String {
+    let Some((text, starts)) = render_outline(
+        path,
+        content,
+        total_lines,
+        range,
+        code_intel::OutlineDetail::Signatures,
+    ) else {
+        let message = range.map_or_else(
+            || format!("(no definitions found in {total_lines}-line file)"),
+            |r| {
+                format!(
+                    "(no definitions found starting in lines {}-{} of {total_lines})",
+                    r.start_line, r.end_line
+                )
+            },
+        );
+        return bound_read_auxiliary(message, max_chars, max_bytes);
+    };
+    if text.len() <= max_bytes && text.chars().count() <= max_chars {
+        return text;
+    }
+
+    // Only advertise a cursor when redaction preserved the row mapping.
+    // Never derive source coordinates from a signature or partial display text.
+    if text.lines().count() != starts.len() + 1 || !starts.is_sorted() {
+        return bound_read_auxiliary(text, max_chars, max_bytes);
+    }
+    let end = range.map_or(total_lines, |r| r.end_line);
+    let notice = |next| {
+        format!("[truncated — continue with outline=true, start_line={next}, end_line={end}]")
+    };
+    // The last line number bounds the cursor width for every earlier page.
+    let reserve = notice(end).len();
+    let mut rows = text.split_inclusive('\n');
+    let header = rows.next().expect("outline header");
+    let mut bytes = header.len();
+    let mut chars = header.chars().count();
+    let mut boundary = None;
+    for (index, (&line, row)) in starts.iter().zip(rows).enumerate() {
+        if bytes + reserve > max_bytes || chars + reserve > max_chars {
+            break;
+        }
+        if index > 0 && starts[index - 1] != line {
+            boundary = Some((bytes, line));
+        }
+        bytes += row.len();
+        chars += row.chars().count();
+    }
+    if let Some((at, next)) = boundary {
+        let mut text = text;
+        text.truncate(at);
+        text.push_str(&notice(next));
+        return text;
+    }
+
+    // A whole group starting on one physical line can exceed an entire page.
+    // Point to the source and skip the group instead of issuing a looping cursor.
+    let line = starts[0];
+    let mut hint = format!(
+        "[truncated — declarations on line {line} exceed this page. Read line {line} without outline."
+    );
+    if let Some(next) = starts.iter().find(|&&n| n > line) {
+        hint.push_str(&format!(
+            " Continue with outline=true, start_line={next}, end_line={end}."
+        ));
+    }
+    hint.push(']');
+    bound_read_auxiliary(hint, max_chars, max_bytes)
+}
+
+fn render_outline(
+    path: &Path,
+    content: &str,
+    total_lines: usize,
+    range: Option<&ReadLineRange>,
+    detail: code_intel::OutlineDetail,
+) -> Option<(String, Vec<usize>)> {
+    let language = code_intel::detect_language(path)?;
+    let lines = range.map_or(1..=total_lines, |r| r.start_line..=r.end_line);
+    let (outline, starts) = code_intel::generate_outline(content, language, lines, detail);
+    if starts.is_empty() {
+        return None;
+    }
+    let safe = astra_text_utils::credential_redaction::redact_credentials_for_display(&outline).0;
+    Some((
+        format!(
+            "# Outline ({total_lines} lines, {} symbols)\n{safe}",
+            starts.len()
+        ),
+        starts,
+    ))
 }
 
 #[derive(Debug)]
@@ -3717,6 +3894,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn read_file_missing_in_existing_directory_keeps_the_original_failure() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("active")).unwrap();
+        std::fs::write(tmp.path().join("report.log"), "stale").unwrap();
+        std::fs::write(tmp.path().join("active/other.log"), "unrelated").unwrap();
+        let args = serde_json::json!({"path":"active/report.log"});
+        let result = read_file(tmp.path(), &args);
+        assert!(result.is_error);
+        assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
+        assert!(result.output.contains("active/report.log"));
+        assert!(
+            !result.output.contains("canonical_candidates"),
+            "{}",
+            result.output
+        );
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result =
+            read_file_with_discovery(tmp.path(), &args, FileDiscovery::Cooperative(Some(&cancel)))
+                .await;
+        assert!(result.is_error);
+        assert!(
+            result.output.to_lowercase().contains("cancel"),
+            "{}",
+            result.output
+        );
+    }
+
     #[test]
     fn read_file_missing_path_returns_structured_canonical_candidates() {
         let tmp = TempDir::new().unwrap();
@@ -3839,11 +4046,14 @@ mod tests {
 
     #[test]
     fn first_line_must_leave_room_for_the_next_line_hint() {
-        let source = format!("{}\n{}", "a".repeat(7300), "b".repeat(512));
-        let page = bounded_numbered_source(&source, 1, 2, 2, 8000, 32000);
-        assert_eq!(page.complete_lines, 1);
-        assert!(page.output.contains("start_line=2"));
-        assert!(!page.output.contains("middle omitted"));
+        for (first, max_bytes) in [("a".repeat(7300), 32000), ("界".repeat(2434), 8000)] {
+            let source = format!("{first}\n{}", "b".repeat(512));
+            let page = bounded_numbered_source(&source, 1, 2, 2, 8000, max_bytes);
+            assert_eq!(page.complete_lines, 1);
+            assert!(page.output.starts_with(&format!("1\t{first}\n")));
+            assert!(page.output.contains("start_line=2"));
+            assert!(!page.output.contains("middle omitted"));
+        }
         for size in [7486, 27000] {
             let source = format!("HEAD{}TAIL\nnext", "x".repeat(size - 8));
             let page = bounded_numbered_source(&source, 1, 2, 2, 8000, 32000);
@@ -3912,6 +4122,106 @@ mod tests {
         );
         assert!(result.output.contains("parse"), "got: {}", result.output);
         assert!(result.output.contains("User"), "got: {}", result.output);
+    }
+
+    #[test]
+    fn read_file_outline_pages_preserve_every_declaration_and_source_bound() {
+        let tmp = TempDir::new().unwrap();
+        let source: String = (1..=400)
+            .map(|n| format!("fn head_{n}_α() {{}} fn tail_{n}() {{}}\n"))
+            .collect();
+        // A smaller requested range can hit either budget independently.
+        let range = ReadLineRange {
+            start_line: 21,
+            end_line: 99,
+        };
+        for (chars, bytes) in [(320, 500), (500, 320)] {
+            let page = read_file_outline(
+                Path::new("large.rs"),
+                &source,
+                400,
+                Some(&range),
+                chars,
+                bytes,
+            );
+            assert!(page.chars().count() <= chars && page.len() <= bytes);
+            assert!(page.contains("L21: fn head_21_α()"));
+            assert!(page.ends_with(", end_line=99]"));
+        }
+
+        std::fs::write(tmp.path().join("large.rs"), source).unwrap();
+        let mut args = serde_json::json!({"path": "large.rs", "outline": true});
+        let mut expected = 1;
+        loop {
+            let result = read_file(tmp.path(), &args);
+            assert!(!result.is_error);
+            let mut rows = result.output.lines().skip(1).peekable();
+            while rows
+                .peek()
+                .is_some_and(|row| !row.starts_with("[truncated"))
+            {
+                let n = expected;
+                assert_eq!(rows.next().unwrap(), format!("L{n}: fn head_{n}_α()"));
+                assert_eq!(rows.next().unwrap(), format!("L{n}: fn tail_{n}()"));
+                expected += 1;
+            }
+            let Some(cursor) = rows.next() else { break };
+            assert!(expected > args["start_line"].as_u64().unwrap_or(1));
+            assert_eq!(
+                cursor,
+                format!(
+                    "[truncated — continue with outline=true, start_line={expected}, end_line=400]"
+                )
+            );
+            args["start_line"] = expected.into();
+            args["end_line"] = 400.into();
+        }
+        assert!(args["start_line"].is_number());
+        assert_eq!(expected, 401);
+    }
+
+    #[test]
+    fn read_file_outline_does_not_loop_on_an_oversized_declaration_group() {
+        let source = "fn x() {} ".repeat(90) + "\nfn last() {}";
+        let result = read_file_outline(Path::new("large.rs"), &source, 2, None, 300, 300);
+        assert!(result.contains("Read line 1 without outline"));
+        assert!(result.contains("start_line=2, end_line=2"));
+        assert!(result.len() <= 300);
+    }
+
+    #[test]
+    fn read_file_outline_selects_declaration_starts_in_original_source() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("lib.rs"),
+            "struct A;\nimpl A {\n    fn first() {\n    }\n    fn second() {}\n}\nfn last() {}\n",
+        )
+        .unwrap();
+        let outline = |start, end| {
+            read_file(
+                tmp.path(),
+                &serde_json::json!({
+                    "path": "lib.rs", "outline": true, "start_line": start, "end_line": end,
+                }),
+            )
+        };
+        let page = outline(5, 3);
+        assert!(!page.is_error);
+        assert!(
+            page.output.contains("L3:") && page.output.contains("first"),
+            "{}",
+            page.output
+        );
+        assert!(page.output.contains("L5:") && page.output.contains("second"));
+        assert!(!page.output.contains("L1:") && !page.output.contains("last"));
+        let empty = outline(4, 4);
+        assert!(
+            !empty.is_error
+                && empty
+                    .output
+                    .contains("no definitions found starting in lines 4-4")
+        );
+        assert!(outline(8, 10).is_error);
     }
 
     #[test]

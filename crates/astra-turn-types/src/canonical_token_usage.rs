@@ -11,7 +11,9 @@ pub struct CanonicalTokenUsage {
     cache_creation_tokens: Option<i64>,
     output_tokens: Option<i64>,
     input_column: Option<i64>,
-    total_column: Option<i64>,
+    // Some providers give an inclusive count without a complete billing split.
+    // Only persist that extra measurement when the lanes cannot derive it.
+    partial_input: Option<i64>,
 }
 
 impl serde::Serialize for CanonicalTokenUsage {
@@ -39,11 +41,12 @@ impl CanonicalTokenUsage {
                 })
                 .transpose()
         };
-        Self::new(
+        Self::from_measurements(
             add(self.input_tokens(), other.input_tokens())?,
             add(self.cached_input_tokens(), other.cached_input_tokens())?,
             add(self.cache_creation_tokens(), other.cache_creation_tokens())?,
             add(self.output_tokens(), other.output_tokens())?,
+            add(self.measured_input_tokens(), other.measured_input_tokens())?,
         )
     }
 
@@ -52,6 +55,16 @@ impl CanonicalTokenUsage {
         cached: Option<u64>,
         creation: Option<u64>,
         output: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::from_measurements(input, cached, creation, output, None)
+    }
+
+    pub(crate) fn from_measurements(
+        input: Option<u64>,
+        cached: Option<u64>,
+        creation: Option<u64>,
+        output: Option<u64>,
+        measured_input: Option<u64>,
     ) -> Result<Self, String> {
         let checked = |value: Option<u64>| {
             value
@@ -63,42 +76,31 @@ impl CanonicalTokenUsage {
         let cached_input_tokens = checked(cached)?;
         let cache_creation_tokens = checked(creation)?;
         let output_tokens = checked(output)?;
-        // Unknown non-negative lanes cannot make an overflowing known subtotal
-        // representable. Validate that lower bound even for partial samples.
-        [
-            input_tokens,
-            cached_input_tokens,
-            cache_creation_tokens,
-            output_tokens,
-        ]
-        .into_iter()
-        .flatten()
-        .try_fold(0_i64, i64::checked_add)
-        .ok_or("token_usage known subtotal overflow")?;
-        let input_column = match (input, cached, creation) {
-            (Some(input), Some(cached), Some(creation)) => Some(
-                crate::NormalizedPromptCacheUsage::new(input, cached, creation)
-                    .checked_total_input_tokens()
-                    .and_then(|value| i64::try_from(value).ok())
-                    .ok_or("token_usage input column overflow")?,
-            ),
-            _ => None,
-        };
-        let total_column = match (input_column, output_tokens) {
-            (Some(input), Some(output)) => Some(
-                input
-                    .checked_add(output)
-                    .ok_or("token_usage total column overflow")?,
-            ),
-            _ => None,
-        };
+        let measured_input = checked(measured_input)?;
+        let lanes = [input_tokens, cached_input_tokens, cache_creation_tokens];
+        let subtotal = lanes
+            .into_iter()
+            .flatten()
+            .try_fold(0_i64, i64::checked_add)
+            .ok_or("token_usage known subtotal overflow")?;
+        let input_column = lanes.iter().all(Option::is_some).then_some(subtotal);
+        if let Some(input) = measured_input
+            && (input < subtotal || input_column.is_some_and(|total| total != input))
+        {
+            return Err("token_usage measured_input_tokens conflicts with input lanes".into());
+        }
+        // The inclusive count already includes the observed cache lanes.
+        measured_input
+            .unwrap_or(subtotal)
+            .checked_add(output_tokens.unwrap_or_default())
+            .ok_or("token_usage known subtotal overflow")?;
         Ok(Self {
             input_tokens,
             cached_input_tokens,
             cache_creation_tokens,
             output_tokens,
             input_column,
-            total_column,
+            partial_input: measured_input.filter(|_| input_column.is_none()),
         })
     }
 
@@ -112,6 +114,7 @@ impl CanonicalTokenUsage {
             "cache_creation_tokens",
             "output_tokens",
             "total_tokens",
+            "measured_input_tokens",
         ];
         // An alternate dialect is not an unavailable canonical sample.
         if !object.is_empty() && !keys.iter().any(|key| object.contains_key(*key)) {
@@ -125,14 +128,15 @@ impl CanonicalTokenUsage {
                 }),
             }
         };
-        let usage = Self::new(
+        let usage = Self::from_measurements(
             read(keys[0])?,
             read(keys[1])?,
             read(keys[2])?,
             read(keys[3])?,
+            read(keys[5])?,
         )?;
         if let Some(total) = read(keys[4])? {
-            let expected = usage.total_column.ok_or(
+            let expected = usage.total_column().ok_or(
                 "token_usage total_tokens requires complete input_tokens and output_tokens",
             )?;
             if u64::try_from(expected).ok() != Some(total) {
@@ -151,13 +155,22 @@ impl CanonicalTokenUsage {
             ("cached_input_tokens", self.cached_input_tokens),
             ("cache_creation_tokens", self.cache_creation_tokens),
             ("output_tokens", self.output_tokens),
-            ("total_tokens", self.total_column),
+            ("total_tokens", self.total_column()),
+            ("measured_input_tokens", self.partial_input),
         ] {
             if let Some(value) = value {
                 object.insert(key.into(), value.into());
             }
         }
         Value::Object(object)
+    }
+
+    /// Inclusive provider input for context and cache reporting. This is
+    /// independent of whether every disjoint billing lane is known.
+    pub fn measured_input_tokens(self) -> Option<u64> {
+        self.input_column
+            .or(self.partial_input)
+            .map(|input| input as u64)
     }
 
     pub fn input_column(self) -> Option<i64> {
@@ -176,13 +189,13 @@ impl CanonicalTokenUsage {
         self.output_tokens.map(|value| value as u64)
     }
     pub fn total_tokens(self) -> Option<u64> {
-        self.total_column.map(|value| value as u64)
+        self.total_column().map(|value| value as u64)
     }
     pub fn output_column(self) -> Option<i64> {
         self.output_tokens
     }
     pub fn total_column(self) -> Option<i64> {
-        self.total_column
+        self.input_column?.checked_add(self.output_tokens?)
     }
 }
 
@@ -208,6 +221,47 @@ mod tests {
         assert!(max.checked_add(complete).is_err());
         let output = CanonicalTokenUsage::new(Some(0), Some(0), Some(0), Some(1)).unwrap();
         assert!(max.checked_add(output).is_err());
+    }
+
+    #[test]
+    fn inclusive_input_survives_partial_billing_and_only_adds_across_covered_attempts() {
+        let raw = json!({"measured_input_tokens":100,"cached_input_tokens":80,"output_tokens":5});
+        let partial: CanonicalTokenUsage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(partial.to_json(), raw);
+        assert_eq!(partial.measured_input_tokens(), Some(100));
+        assert_eq!(partial.input_column(), None);
+        assert_eq!(partial.total_column(), None);
+
+        let complete = CanonicalTokenUsage::new(Some(5), Some(15), Some(0), Some(2)).unwrap();
+        let combined = partial.checked_add(complete).unwrap();
+        assert_eq!(
+            combined.to_json(),
+            json!({
+                "measured_input_tokens":120, "cached_input_tokens":95, "output_tokens":7,
+            })
+        );
+        let gap = CanonicalTokenUsage::new(None, Some(10), None, Some(2)).unwrap();
+        assert_eq!(
+            combined.checked_add(gap).unwrap().measured_input_tokens(),
+            None
+        );
+        let zero = CanonicalTokenUsage::from_json(&json!({"measured_input_tokens":0})).unwrap();
+        assert_eq!(
+            zero.checked_add(partial).unwrap().measured_input_tokens(),
+            Some(100)
+        );
+        let max =
+            CanonicalTokenUsage::from_json(&json!({"measured_input_tokens":i64::MAX})).unwrap();
+        assert!(max.checked_add(complete).is_err());
+        for bad in [
+            json!({"measured_input_tokens":100,"cached_input_tokens":80,"input_tokens":21}),
+            json!({"measured_input_tokens":101,"input_tokens":20,"cached_input_tokens":80,"cache_creation_tokens":0}),
+            json!({"measured_input_tokens":100,"output_tokens":5,"total_tokens":105}),
+            json!({"measured_input_tokens":i64::MAX,"output_tokens":1}),
+            json!({"measured_input_tokens":-1}),
+        ] {
+            assert!(CanonicalTokenUsage::from_json(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -3973,17 +3973,9 @@ impl ProviderAttemptState {
                             return unknown;
                         }
                         let usage = &terminal.usage;
-                        astra_turn_types::CanonicalTokenUsage::new(
-                            (presence.fresh_input_tokens && !presence.input_invalid)
-                                .then_some(usage.input.fresh_input_tokens),
-                            (presence.cache_read_tokens && !presence.input_invalid)
-                                .then_some(usage.input.cache_read_tokens),
-                            (presence.cache_creation_tokens && !presence.input_invalid)
-                                .then_some(usage.input.cache_creation_tokens),
-                            (presence.output_tokens && !presence.output_invalid)
-                                .then_some(usage.output_tokens),
-                        )
-                        .unwrap_or(unknown)
+                        presence
+                            .qualified_usage(usage.input, usage.output_tokens)
+                            .unwrap_or(unknown)
                     }),
                 }
             })
@@ -8890,7 +8882,7 @@ mod tests {
         );
         assert_eq!(
             pending[1].qualified_usage.unwrap().to_json(),
-            serde_json::json!({"input_tokens":10,"output_tokens":0})
+            serde_json::json!({"measured_input_tokens":10,"input_tokens":10,"output_tokens":0})
         );
         state.terminals.insert(1, terminal.clone());
         assert_eq!(

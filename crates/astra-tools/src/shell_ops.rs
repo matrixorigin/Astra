@@ -24,6 +24,7 @@ use crate::{ToolResult, per_tool_output_limit, truncate_output};
 
 const GREP_TIMEOUT: Duration = Duration::from_secs(20);
 const GREP_MAX_RENDERED_LINE_CHARS: usize = 1_200;
+pub(crate) const MAX_GREP_CONTEXT_LINES: u64 = 10;
 
 pub fn background_task_tool_pseudo_call_error(command: &str) -> Option<String> {
     if !command.to_ascii_lowercase().contains("task_") {
@@ -1930,7 +1931,7 @@ pub async fn grep(ctx: &crate::ToolContext, args: &Value) -> ToolResult {
         return crate::cancelled_tool_result("grep", false);
     }
     let requested_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let resolved = match resolve_existing_search_path(&ctx.workspace_root, requested_path) {
+    let resolved = match crate::fs_ops::resolve_path(&ctx.workspace_root, requested_path) {
         Ok(path) => path,
         Err(error) => return ToolResult::error(error),
     };
@@ -1967,11 +1968,8 @@ async fn grep_at_authorized_path_with_rg(
         Some(p) => p,
         None => return ToolResult::error("Error: Missing 'pattern' parameter".into()),
     };
-    if !resolved.exists() {
-        return ToolResult::error(format!(
-            "Error: path '{}' does not exist. Use list_dir or glob to discover valid paths.",
-            resolved.display()
-        ));
+    if let Err(error) = check_search_path(ctx, resolved, "grep").await {
+        return error;
     }
     let target = relative_search_target(workspace_root, resolved);
     let ignore_rules = match load_search_ignore_rules(workspace_root) {
@@ -2010,20 +2008,14 @@ async fn grep_at_authorized_path_with_rg(
         .get("word_match")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let context_lines = args
-        .get("context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize);
-    let before_context_lines = args
-        .get("before_context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize)
-        .or(context_lines);
-    let after_context_lines = args
-        .get("after_context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize)
-        .or(context_lines);
+    let context = |field: &str| {
+        args.get(field)
+            .and_then(Value::as_u64)
+            .map(|lines| lines.min(MAX_GREP_CONTEXT_LINES) as usize)
+    };
+    let context_lines = context("context_lines");
+    let before_context_lines = context("before_context_lines").or(context_lines);
+    let after_context_lines = context("after_context_lines").or(context_lines);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -2592,10 +2584,13 @@ async fn glob_with_rg(
         Ok(normalized) => normalized,
         Err(e) => return ToolResult::error(e),
     };
-    let resolved = match resolve_existing_search_path(workspace_root, &requested_path) {
+    let resolved = match crate::fs_ops::resolve_path(workspace_root, &requested_path) {
         Ok(path) => path,
         Err(e) => return ToolResult::error(e),
     };
+    if let Err(error) = check_search_path(ctx, &resolved, "glob").await {
+        return error;
+    }
     let target = relative_search_target(workspace_root, &resolved);
     let sort_mode = match parse_search_sort_mode(args) {
         Ok(mode) => mode,
@@ -2858,110 +2853,37 @@ fn run_ripgrep_probe(program: &str, cwd: &Path, args: &[&str], expected: &str) -
         .unwrap_or(false)
 }
 
-fn resolve_existing_search_path(
-    workspace_root: &Path,
-    requested_path: &str,
-) -> Result<PathBuf, String> {
-    let resolved = crate::fs_ops::resolve_path(workspace_root, requested_path)?;
-    if !resolved.exists() {
-        let suggestions = suggest_near_miss_paths(workspace_root, requested_path);
-        let hint = if suggestions.is_empty() {
-            "Use list_dir or glob to discover valid paths.".to_string()
-        } else {
-            format!(
-                "Did you mean one of these?\n{}",
-                suggestions
-                    .iter()
-                    .map(|s| format!("  • {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
-        return Err(format!(
-            "Error: path '{requested_path}' does not exist.\n{hint}"
-        ));
-    }
-    Ok(resolved)
-}
-
-/// Suggest up to 3 paths that look similar to `requested_path` by
-/// searching siblings of the deepest existing ancestor. Uses a simple
-/// substring + basename match — no heavy fuzzy-matching dependency.
-fn suggest_near_miss_paths(workspace_root: &Path, requested: &str) -> Vec<String> {
-    let full = workspace_root.join(requested);
-    // Walk up to find the deepest ancestor that exists, but never
-    // escape above workspace_root (security: prevents leaking
-    // /etc, /home, etc. via `../../../` traversals).
-    let mut ancestor = full.as_path();
-    loop {
-        if let Some(parent) = ancestor.parent() {
-            if !parent.starts_with(workspace_root) {
-                return Vec::new();
-            }
-            if parent.exists() {
-                break;
-            }
-            ancestor = parent;
-        } else {
-            return Vec::new();
+async fn check_search_path(
+    ctx: &crate::ToolContext,
+    resolved: &Path,
+    tool: &str,
+) -> Result<(), ToolResult> {
+    match resolved.try_exists() {
+        Ok(true) => return Ok(()),
+        Err(error) => {
+            return Err(ToolResult::error(format!(
+                "Error: cannot inspect '{}': {error}",
+                resolved.display()
+            )));
         }
+        Ok(false) => {}
     }
-    let search_dir = ancestor.parent().unwrap_or(workspace_root);
-    if !search_dir.starts_with(workspace_root) {
-        return Vec::new();
-    }
-    let needle = full
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(search_dir) else {
-        return Vec::new();
-    };
-    // Cap iteration to avoid O(n) scan of huge dirs (node_modules etc.)
-    for entry in entries.flatten().take(500) {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.contains(&needle) || needle.contains(&name) {
-            let rel = entry
-                .path()
-                .strip_prefix(workspace_root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| entry.path().to_string_lossy().to_string());
-            candidates.push(rel);
-        }
-        if candidates.len() >= 3 {
-            break;
-        }
-    }
-    // Also try: if the full path minus the last component exists, list
-    // its children and pick ones that substring-match the last component.
-    if candidates.is_empty()
-        && let Some(parent) = full.parent()
-        && parent.starts_with(workspace_root)
-        && parent.exists()
-        && let Ok(entries) = std::fs::read_dir(parent)
+    let target = relative_search_target(&ctx.workspace_root, resolved);
+    let mut message = format!("Error: path '{target}' does not exist.");
+    let discovery = crate::fs_ops::FileDiscovery::Cooperative(ctx.cancel_token.as_deref());
+    let hints = crate::fs_ops::nearby_paths(&ctx.workspace_root, resolved, discovery, |kind| {
+        kind.is_dir() || kind.is_file()
+    })
+    .await;
+    discovery.check_cancelled(tool)?;
+    if let Ok(paths) = hints
+        && !paths.is_empty()
     {
-        for entry in entries.flatten().take(500) {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.contains(&needle) || needle.contains(&name) {
-                let rel = entry
-                    .path()
-                    .strip_prefix(workspace_root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| entry.path().to_string_lossy().to_string());
-                candidates.push(rel);
-            }
-            if candidates.len() >= 3 {
-                break;
-            }
-        }
+        message.push_str(&format!("\nDid you mean: {}?", paths.join(", ")));
     }
-    candidates
+    Err(ToolResult::error(message).with_failure_evidence(
+        astra_core::ToolFailureEvidence::from_error_kind(astra_core::ErrorKind::ToolNotFound),
+    ))
 }
 
 fn relative_search_target(workspace_root: &Path, resolved: &Path) -> String {
@@ -5390,6 +5312,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_search_path_identifies_siblings_without_redirecting_queries() {
+        let root = tempdir().unwrap();
+        std::fs::create_dir(root.path().join("reports")).unwrap();
+        std::fs::write(root.path().join("reports/one.txt"), "current").unwrap();
+        let ctx = crate::ToolContext::test(root.path());
+        let args = serde_json::json!({"path":"reprts", "pattern":"current"});
+        for result in [grep(&ctx, &args).await, glob(&ctx, &args).await] {
+            assert!(result.is_error);
+            assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
+            assert!(
+                result.output.contains("reprts") && result.output.contains("reports"),
+                "{}",
+                result.output
+            );
+            assert!(!result.output.contains("one.txt"));
+        }
+    }
+
+    #[tokio::test]
     async fn content_grep_preserves_the_complete_display_sized_native_match() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("ordinary.log");
@@ -6931,57 +6872,42 @@ printf 'probe.txt\0%s\n' '1:needle'
     }
 
     #[tokio::test]
-    async fn grep_before_and_after_context_lines_are_independent() {
+    async fn grep_context_lines_bound_neighboring_evidence_on_both_backends() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        std::fs::write(
-            dir.path().join("sample.txt"),
-            "zero\none\nneedle\ntwo\nthree\nfour\n",
-        )
-        .unwrap();
-
-        let result = grep(
-            &ctx,
-            &serde_json::json!({
-                "pattern": "needle",
-                "path": ".",
-                "before_context_lines": 1,
-                "after_context_lines": 2
-            }),
-        )
-        .await;
-
-        assert!(!result.is_error, "grep should succeed: {}", result.output);
-        assert!(
-            result.output.contains("sample.txt-2-one"),
-            "expected one line of leading context, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt:3:needle"),
-            "expected match line, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt-4-two"),
-            "expected first trailing context line, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt-5-three"),
-            "expected second trailing context line, got: {}",
-            result.output
-        );
-        assert!(
-            !result.output.contains("sample.txt-1-zero"),
-            "should not include extra leading context: {}",
-            result.output
-        );
-        assert!(
-            !result.output.contains("sample.txt-6-four"),
-            "should not include extra trailing context: {}",
-            result.output
-        );
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "zero\none\nneedle\ntwo\nthree\nfour\n").unwrap();
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for (mut args, visible) in [
+                (serde_json::json!({}), 3..=3),
+                (serde_json::json!({"context_lines":1}), 2..=4),
+                (
+                    serde_json::json!({"before_context_lines":1, "after_context_lines":2}),
+                    2..=5,
+                ),
+                (serde_json::json!({"context_lines":10}), 1..=6),
+            ] {
+                args["path"] = "sample.txt".into();
+                args["pattern"] = "needle".into();
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+                let text = &result.output;
+                assert!(
+                    !result.is_error && text.contains("sample.txt:3:needle"),
+                    "{text}"
+                );
+                for line in [1, 2, 4, 5, 6] {
+                    assert_eq!(
+                        text.contains(&format!("sample.txt-{line}-")),
+                        visible.contains(&line),
+                        "args={args}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

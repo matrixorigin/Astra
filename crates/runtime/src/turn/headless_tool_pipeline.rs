@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use astra_services::session_journal::ToolCallRecord;
 use astra_thin_client::ThinClient;
+use futures_util::StreamExt;
 use serde_json::{Map, Value};
 
 use super::agentic::headless_round::HeadlessRoundTerminal;
@@ -25,6 +26,22 @@ pub(crate) mod record;
 
 pub(crate) use record::CANONICAL_WORK_TASK_BOARD_UPDATE_FIELD;
 use record::safe_args_preview;
+
+// Bound outstanding work *before* receipt lookup and shared admission. A
+// single wide batch must not put all its waiters ahead of other sessions.
+const MAX_IN_FLIGHT_PER_BATCH: usize = 4;
+
+async fn dispatch_batch<T: Default + Clone>(
+    tasks: impl ExactSizeIterator<Item = impl Future<Output = T>>,
+) -> Vec<T> {
+    let mut results = vec![T::default(); tasks.len()];
+    futures_util::stream::iter(tasks.zip(&mut results))
+        .for_each_concurrent(MAX_IN_FLIGHT_PER_BATCH, |(task, slot)| async move {
+            *slot = task.await;
+        })
+        .await;
+    results
+}
 
 /// Compute the set of tool names the validator should admit.
 ///
@@ -1068,7 +1085,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             None
         };
 
-        // Phase 2: execute all concurrently (no &mut self needed).
+        // Phase 2: dispatch with bounded fan-out, then settle in model order.
         let mut executions = permitted_batch;
 
         let server_executor = self.ctx.runtime_tool_executor;
@@ -1088,41 +1105,38 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             self.begin_execution_trace(&permitted.execution, permitted.idem_key.as_ref());
         }
 
-        let futs: Vec<_> = executions
-            .iter_mut()
-            .map(|permitted| async move {
-                let exec = &mut permitted.execution;
-                let runtime_control_kind = runtime_control_calls.get(&exec.id).copied();
-                let mut batch = ConcurrentToolDispatch::new(step_deadline);
-                let delegation_model_admission =
-                    delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
-                let control = execute_tool_pure(
-                    exec,
-                    server_executor,
-                    api,
-                    token,
-                    session_id,
-                    run_id,
-                    turn_chain_id,
-                    durable_dispatch_admission,
-                    delegation_model_admission,
-                    permitted.resolved_provider_policy.as_ref(),
-                    permitted.permission_grant.as_ref(),
-                    session_turn,
-                    edge_round_present,
-                    runtime_control_kind,
-                    Some(&mut batch),
-                )
-                .await;
-                let dispatched = exec
-                    .pending_runtime_completion
-                    .as_ref()
-                    .and_then(|pending| pending.dispatch())
-                    .is_some();
-                (control, dispatched)
-            })
-            .collect();
-        let dispatches = futures_util::future::join_all(futs).await;
+        let futs = executions.iter_mut().map(|permitted| async move {
+            let exec = &mut permitted.execution;
+            let runtime_control_kind = runtime_control_calls.get(&exec.id).copied();
+            let mut batch = ConcurrentToolDispatch::new(step_deadline);
+            let delegation_model_admission =
+                delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
+            let control = execute_tool_pure(
+                exec,
+                server_executor,
+                api,
+                token,
+                session_id,
+                run_id,
+                turn_chain_id,
+                durable_dispatch_admission,
+                delegation_model_admission,
+                permitted.resolved_provider_policy.as_ref(),
+                permitted.permission_grant.as_ref(),
+                session_turn,
+                edge_round_present,
+                runtime_control_kind,
+                Some(&mut batch),
+            )
+            .await;
+            let dispatched = exec
+                .pending_runtime_completion
+                .as_ref()
+                .and_then(|pending| pending.dispatch())
+                .is_some();
+            (control, dispatched)
+        });
+        let dispatches = dispatch_batch(futs).await;
 
         let parallel = dispatches
             .iter()
@@ -2225,6 +2239,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_batch_bounds_fanout_and_settles_in_input_order() {
+        use std::cell::Cell;
+        let active = &Cell::new(0usize);
+        let peak = &Cell::new(0usize);
+        let result = dispatch_batch((0..1000usize).map(|index| async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            if index.is_multiple_of(2) {
+                tokio::task::yield_now().await;
+            }
+            active.set(active.get() - 1);
+            index
+        }))
+        .await;
+        assert_eq!(peak.get(), MAX_IN_FLIGHT_PER_BATCH);
+        assert_eq!(result, (0..1000).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -3751,6 +3784,62 @@ mod tests {
         assert_eq!(pipeline.ctx.tool_results.len(), 1);
         assert_eq!(pipeline.executed_this_turn, 1);
         assert_eq!(pipeline.ctx.tool_call_records.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_shell_keeps_one_recovery_hint_and_the_original_receipt() {
+        use astra_turn_core::tool::result::advisory::project_advisories;
+
+        for (command, typed) in [
+            ("submit", true),
+            ("submit; check", true),
+            ("submit; check", false),
+        ] {
+            let mut harness = PipelineHarness::new();
+            let args = json!({"command": command});
+            harness.valid_tool_names.insert("bash".into());
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.status = "failed".into();
+            let output = "first submitted, second held\n[exit code: 3]";
+            edge.output = output.into();
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("exit_code".into(), json!(3));
+            if typed {
+                fields.insert("side_effects_maybe".into(), json!(true));
+                fields.insert(
+                    "recovery_evidence".into(),
+                    json!(astra_tools::exit_semantics::command_exit_failure_evidence(
+                        Some(3)
+                    )),
+                );
+            }
+            assert!(harness.pipeline().run_slot_with_control(0).await);
+            let record = &harness.tool_call_records[0];
+            assert!(!record.ok);
+            assert_eq!(record.result_full.as_deref(), Some(output));
+            let effects: Vec<_> = record
+                .runtime_advisories
+                .iter()
+                .filter(|hint| hint.contains("effects"))
+                .collect();
+            assert_eq!(
+                effects.len(),
+                1,
+                "{command}: {:?}",
+                record.runtime_advisories
+            );
+            if typed {
+                assert_eq!(record.runtime_advisories.len(), 1);
+            }
+            let hint = effects[0];
+            let mut wire = harness.messages.last().unwrap().clone();
+            project_advisories(&mut wire);
+            let shown = wire["content"].as_str().unwrap();
+            assert!(shown.starts_with(output) && shown.contains(hint), "{shown}");
+        }
     }
 
     #[tokio::test]
@@ -5447,6 +5536,50 @@ mod tests {
         let receipt: Value = serde_json::from_str(content).unwrap();
         assert_eq!(receipt["provider_outcome_acknowledged"], false);
         assert!(!tool_result_storage::tool_results_dir(&session_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn task_output_terminal_controls_survive_edge_recording_and_persistence() {
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = PipelineHarness::new();
+        let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+        let args = json!({"task_id":"build"});
+        harness.valid_tool_names.insert("task_output".into());
+        harness.tool_calls[0]["function"] =
+            json!({"name":"task_output","arguments":args.to_string()});
+        harness.edge_tool_round[0].tool = "task_output".into();
+        harness.edge_tool_round[0].args = args;
+        harness.edge_tool_round[0].output = json!({
+            "task_id":"build", "status":"failed", "terminal":true, "wait_result":"terminal",
+            "ok":true, "kind":"shell", "controls":{"wait":true}, "cleanup_notice":"unconfirmed",
+            "execution":{"error_kind":"tool_timeout", "exit_code":137, "error":"x".repeat(12000)},
+            "execution_notice":"unknown", "output":"HEAD".to_owned() + &"x".repeat(9000) + "TAIL",
+            "output_ref":"task: build", "output_complete":false, "note":"bounded", "total_lines":150
+        })
+        .to_string();
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+        assert!(pipeline.run_slot_with_control(0).await);
+        assert!(pipeline.ctx.tool_call_records[0].result_artifact.is_some());
+        let message = pipeline.ctx.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        for field in [
+            r#""status":"failed""#,
+            r#""terminal":true"#,
+            r#""wait_result":"terminal""#,
+            r#""task_id":"build""#,
+            "tool_timeout",
+            r#""exit_code":137"#,
+            "HEAD",
+            "TAIL",
+        ] {
+            assert!(message.contains(field), "missing {field}");
+        }
+        assert!(
+            message.chars().count() <= astra_turn_core::tool_result_sanitize::MAX_TOOL_RESULT_CHARS
+        );
     }
 
     #[tokio::test]

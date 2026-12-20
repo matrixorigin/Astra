@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::{SANDBOX_DENIED_PREFIX, ToolExecutor, code_intel, tool_output_limit, truncate_output};
 use astra_runtime::tool_sandbox::validate_path;
 use astra_tools::fs_ops::{
-    PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
+    LARGE_FILE_GUIDANCE, PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
     normalize_read_file_line_range, read_to_string_lossy, unified_diff_raw,
     validate_read_file_args,
 };
@@ -470,12 +470,8 @@ impl ToolExecutor {
             .get("outline")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // Pre-read size gate: large files without a line range auto-degrade
-        // to outline mode + guidance. Old behavior was a hard refusal ("Error:
-        // file is too large") which gave the LLM no useful content — it then
-        // had to guess start_line/end_line blind. New behavior: read the file
-        // anyway (for outline only), return the outline + explicit instructions
-        // on how to drill into specific ranges.
+        // A bounded symbol index lets a reader choose ranges without loading
+        // the whole source. Only an explicit outline requests full signatures.
         if !has_range
             && !has_outline
             && let Ok(meta) = fs::metadata(&path)
@@ -490,7 +486,7 @@ impl ToolExecutor {
                     .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
                 let lines_in_cap = content.lines().count();
                 let safe_outline_text =
-                    astra_tools::fs_ops::render_outline(&path, &content, lines_in_cap)
+                    astra_tools::fs_ops::outline_preview(&path, &content, lines_in_cap)
                         .unwrap_or_else(|| {
                             format!("(no definitions found in {lines_in_cap}-line sample)")
                         });
@@ -503,8 +499,7 @@ impl ToolExecutor {
                 return Ok(bound_read_auxiliary(
                     format!(
                         "File is large ({size} bytes, {coverage}). \
-                     Use start_line/end_line to read specific sections.\n\n\
-                     Outline of the captured content below.\n\n{safe_outline_text}"
+                     {LARGE_FILE_GUIDANCE}\n\n{safe_outline_text}"
                     ),
                     safe_chars,
                     safe_bytes,
@@ -522,20 +517,16 @@ impl ToolExecutor {
                 Err(e) => {
                     let msg = format!("Error: {e}");
                     if e.kind() == std::io::ErrorKind::NotFound {
-                        let suggestions = self.find_similar_files(path_str);
-                        let hint = if !suggestions.is_empty() {
-                            format!("\nDid you mean: {}?", suggestions.join(", "))
-                        } else {
-                            String::new()
-                        };
-                        let root = self.effective_project_root();
-                        let cwd = root.display();
-                        return Err(FsLeafError::io(
-                            &e,
-                            format!(
-                                "{msg}. Note: current working directory is {cwd}. Use list_dir or glob to find the correct path first.{hint}"
-                            ),
-                        ));
+                        let suggestions = astra_tools::fs_ops::missing_read_candidates(
+                            &self.effective_project_root(),
+                            &path,
+                        );
+                        let mut detail = format!("{msg}: {}", path.display());
+                        if !suggestions.is_empty() {
+                            detail
+                                .push_str(&format!("\nDid you mean: {}?", suggestions.join(", ")));
+                        }
+                        return Err(FsLeafError::io(&e, detail));
                     }
                     if e.kind() == std::io::ErrorKind::IsADirectory {
                         return Err(FsLeafError::io(
@@ -555,44 +546,26 @@ impl ToolExecutor {
                 }
             }
         };
-        // Outline isolation: return only definition signatures with line numbers
+        let total_lines = raw_content.lines().count();
+        let normalized_range = normalize_read_file_line_range(
+            start_raw.map(|n| n as usize),
+            end_raw.map(|n| n as usize),
+            total_lines,
+        )?;
         if has_outline {
-            let total_lines = raw_content.lines().count();
-            // An outline does not authorize a full overwrite, even when cached.
-            self.record_read_cached(&path, true, raw_content.clone());
-            return Ok(bound_read_auxiliary(
-                astra_tools::fs_ops::render_outline(&path, &raw_content, total_lines)
-                    .unwrap_or_else(|| {
-                        format!("(no definitions found in {total_lines}-line file)")
-                    }),
-                safe_chars.min(
-                    astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
-                        .saturating_sub(astra_core::runtime_limits::READ_FILE_SAFETY_RESERVE),
-                ),
+            let rendered = astra_tools::fs_ops::read_file_outline(
+                &path,
+                &raw_content,
+                total_lines,
+                normalized_range.as_ref(),
+                safe_chars,
                 safe_bytes,
-            ));
+            );
+            // An outline does not authorize a full overwrite, even when cached.
+            self.record_read_cached(&path, true, raw_content);
+            return Ok(rendered);
         }
 
-        let total_lines = raw_content.lines().count();
-        let normalized_range = if has_range {
-            let range = normalize_read_file_line_range(
-                start_raw.map(|n| n as usize),
-                end_raw.map(|n| n as usize),
-                total_lines,
-            );
-            // A full-file optimization must not turn a past-EOF request
-            // (including a ranged read of an empty file) into success.
-            if range.start_line > total_lines {
-                return Err(format!(
-                    "Error: start_line {} exceeds file length {}",
-                    range.start_line, total_lines
-                )
-                .into());
-            }
-            Some(range)
-        } else {
-            None
-        };
         // Auto-expand: promote ranged reads to full-file reads when the file
         // is small enough. This eliminates fragmented multi-range reads that
         // waste tool calls (e.g., 6 read_file calls for different hunks of
@@ -649,9 +622,8 @@ impl ToolExecutor {
             expanded_view = Some(expanded_content);
         }
 
-        let (start, end) = normalized_range.map_or((1, total_lines), |range| {
-            (range.start_line, range.end_line.min(total_lines))
-        });
+        let (start, end) =
+            normalized_range.map_or((1, total_lines), |range| (range.start_line, range.end_line));
         if has_range && start > end {
             return Ok(format!(
                 "(empty range: start_line {start} >= end_line {end} or file has only {total_lines} lines)"
@@ -1695,144 +1667,6 @@ impl ToolExecutor {
         }
     }
 
-    /// Find files with similar names to a missing file.
-    /// Returns up to 3 suggestions based on filename similarity.
-    fn find_similar_files(&self, path_str: &str) -> Vec<String> {
-        let path = Path::new(path_str);
-
-        // Get the filename we're looking for
-        let target_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_lowercase(),
-            None => return Vec::new(),
-        };
-
-        // Get the parent directory to search in
-        let search_dir = if path.is_absolute() {
-            path.parent().map(|p| p.to_path_buf())
-        } else {
-            Some(
-                self.effective_project_root()
-                    .join(path.parent().unwrap_or(Path::new(""))),
-            )
-        };
-
-        // When the parent directory doesn't exist (e.g. crate renamed from
-        // mo-agent → astra-cli), fall back to a project-wide filename search
-        // so the error message can suggest the correct path immediately instead
-        // of forcing the LLM through a glob → read recovery loop.
-
-        let mut candidates: Vec<(String, usize)> = Vec::new();
-
-        if let Some(search_dir) = search_dir.filter(|d| d.exists()) {
-            Self::collect_similar_in_dir(
-                &search_dir,
-                &target_name,
-                &self.effective_project_root(),
-                &mut candidates,
-            );
-        }
-
-        // If no candidates found locally (or dir missing), do a project-wide
-        // search for exact filename matches using a bounded walk.
-        if candidates.is_empty() {
-            Self::collect_exact_name_in_tree(
-                &self.effective_project_root(),
-                &target_name,
-                &self.effective_project_root(),
-                &mut candidates,
-            );
-        }
-
-        // Sort by score descending and take top 3
-        candidates.sort_by_key(|x| std::cmp::Reverse(x.1));
-        candidates
-            .into_iter()
-            .take(3)
-            .map(|(path, _)| path)
-            .collect()
-    }
-
-    /// Collect similar filenames from a single directory.
-    fn collect_similar_in_dir(
-        dir: &Path,
-        target_name: &str,
-        project_root: &Path,
-        candidates: &mut Vec<(String, usize)>,
-    ) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let name_str = entry.file_name().to_string_lossy().to_lowercase();
-            let mut best = similarity_score(target_name, &name_str);
-            if let Some(without_dot) = name_str.strip_prefix('.') {
-                best = best.max(similarity_score(target_name, without_dot));
-            }
-            const MIN_SIMILARITY: usize = 5;
-            if best >= MIN_SIMILARITY {
-                let display = entry
-                    .path()
-                    .strip_prefix(project_root)
-                    .unwrap_or(&entry.path())
-                    .display()
-                    .to_string();
-                candidates.push((display, best));
-            }
-        }
-    }
-
-    /// Walk the project tree (bounded depth) looking for exact filename matches.
-    /// Used when the requested parent directory doesn't exist (e.g. crate rename).
-    fn collect_exact_name_in_tree(
-        root: &Path,
-        target_name: &str,
-        project_root: &Path,
-        candidates: &mut Vec<(String, usize)>,
-    ) {
-        const MAX_DEPTH: usize = 8;
-        const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".astra", "dist", "build"];
-
-        fn walk(
-            dir: &Path,
-            target: &str,
-            project_root: &Path,
-            candidates: &mut Vec<(String, usize)>,
-            depth: usize,
-        ) {
-            if depth > MAX_DEPTH || candidates.len() >= 5 {
-                return;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if is_dir {
-                    if SKIP_DIRS.contains(&name_str.as_ref()) {
-                        continue;
-                    }
-                    walk(&entry.path(), target, project_root, candidates, depth + 1);
-                } else if name_str.to_lowercase() == target {
-                    let display = entry
-                        .path()
-                        .strip_prefix(project_root)
-                        .unwrap_or(&entry.path())
-                        .display()
-                        .to_string();
-                    // Exact name match in different directory gets high score
-                    candidates.push((display, 90));
-                }
-            }
-        }
-
-        walk(root, target_name, project_root, candidates, 0);
-    }
-
     /// Query LSP diagnostics for a file after a write/edit and return a compact
     /// inline summary. Returns None if LSP is not available or has no diagnostics.
     fn inline_lsp_diagnostics(&self, path: &std::path::Path) -> Option<String> {
@@ -1907,45 +1741,6 @@ impl ToolExecutor {
     }
 }
 
-/// Calculate similarity score between two filenames.
-/// Higher score = more similar.
-fn similarity_score(target: &str, candidate: &str) -> usize {
-    let mut score = 0;
-
-    // Exact match (shouldn't happen but handle it)
-    if target == candidate {
-        return 100;
-    }
-
-    // Shared prefix
-    let common_prefix = target
-        .chars()
-        .zip(candidate.chars())
-        .take_while(|(a, b)| a == b)
-        .count();
-    score += common_prefix * 3;
-
-    // Same extension
-    let target_ext = target.rsplit('.').next();
-    let cand_ext = candidate.rsplit('.').next();
-    if target_ext == cand_ext && target_ext.is_some() {
-        score += 5;
-    }
-
-    // Contains target as substring
-    if candidate.contains(target) || target.contains(candidate) {
-        score += 10;
-    }
-
-    // Similar length
-    let len_diff = (target.len() as isize - candidate.len() as isize).unsigned_abs();
-    if len_diff < 5 {
-        score += 5 - len_diff;
-    }
-
-    score
-}
-
 // ─── unified diff generation ────────────────────────────────────────────────
 
 const CLI_UNIFIED_DIFF_MAX_LINES: usize = 400;
@@ -2009,9 +1804,7 @@ fn push_suffix_if_fits(output: &mut String, suffix: &str, max_chars: usize, max_
 #[cfg(test)]
 mod tests {
     use super::super::ToolExecutor;
-    use super::{
-        FsLeafError, SANDBOX_DENIED_PREFIX, bounded_numbered_source, is_unc_path, similarity_score,
-    };
+    use super::{FsLeafError, SANDBOX_DENIED_PREFIX, bounded_numbered_source, is_unc_path};
     use astra_core::runtime_limits::{DEFAULT_READ_FILE_RESULT_CHARS, MAX_READ_FILE_RESULT_CHARS};
     use astra_text_utils::str_preview::truncate_str;
     use serde_json::{Value, json};
@@ -2143,6 +1936,36 @@ mod tests {
             "should contain struct: {result}"
         );
         assert!(result.contains("1:"), "should have line numbers: {result}");
+    }
+
+    #[test]
+    fn read_file_outline_next_page_uses_the_original_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let source: String = (1..=500)
+            .map(|n| format!("fn declaration_{n}() {{}}\n"))
+            .collect();
+        std::fs::write(dir.path().join("large.rs"), source).unwrap();
+        let executor = test_executor_in(dir.path());
+        let first = executor.read_file(&serde_json::json!({"path": "large.rs", "outline": true}));
+        let next: usize = first
+            .split_once("start_line=")
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(first.contains(&format!("fn declaration_{}()", next - 1)));
+        assert!(!first.contains(&format!("fn declaration_{next}()")));
+        let rest = executor.read_file(&serde_json::json!({
+            "path": "large.rs", "outline": true, "start_line": next, "end_line": 500
+        }));
+        assert_eq!(
+            rest.lines().nth(1).unwrap(),
+            format!("L{next}: fn declaration_{next}()")
+        );
+        assert!(rest.contains("L500: fn declaration_500()"));
     }
 
     #[test]
@@ -2691,6 +2514,31 @@ mod tests {
     }
 
     // ── Bug fix: pre-read size gate allows ranged reads ──────────────────────
+
+    #[test]
+    fn large_preview_keeps_distant_symbols_without_spending_the_budget_on_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        let args = (0..50)
+            .map(|i| format!("parameter_{i}: u64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = (1..=150)
+            .map(|i| format!("pub fn entry_{i}({args}) {{}}\n"))
+            .collect::<String>();
+        assert!(source.len() > executor.scaled_output_limit());
+        std::fs::write(dir.path().join("api.rs"), source).unwrap();
+        let preview = executor.read_file(&serde_json::json!({"path":"api.rs"}));
+        assert!(preview.contains("L150: fn entry_150"), "{preview}");
+        assert!(!preview.contains("parameter_"));
+        let signature = executor.read_file(&serde_json::json!({
+            "path":"api.rs","outline":true,"start_line":150,"end_line":150
+        }));
+        assert!(
+            signature.contains("L150: pub fn entry_150(parameter_0: u64"),
+            "{signature}"
+        );
+    }
 
     #[test]
     fn read_file_size_gate_allows_ranged_read_of_large_file() {
@@ -3313,23 +3161,22 @@ mod tests {
     }
 
     #[test]
-    fn read_file_consecutive_identical_outline_replays_content() {
+    fn read_file_outline_replays_only_the_requested_declarations() {
         let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("o.rs");
-        std::fs::write(&file_path, "fn alpha() {}\nfn beta() {}\n").unwrap();
-
+        std::fs::write(dir.path().join("o.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
         let executor = test_executor_in(dir.path());
-        let args = serde_json::json!({ "path": "o.rs", "outline": true });
-        let first = executor.read_file(&args);
+        let page = |start| {
+            executor.read_file(&json!({
+                "path": "o.rs", "outline": true, "start_line": start,
+            }))
+        };
+        let second = page(2);
         assert!(
-            first.contains("Outline") || first.contains("fn "),
-            "first outline read: {first}"
+            second.contains("L2:") && second.contains("beta") && !second.contains("alpha"),
+            "{second}"
         );
-        let second = executor.read_file(&args);
-        assert!(
-            second.contains("Outline") || second.contains("fn "),
-            "second outline should replay content: {second}"
-        );
+        assert_eq!(second, page(2));
+        assert!(page(3).contains("exceeds file length"));
     }
 
     #[test]
@@ -3735,16 +3582,20 @@ mod tests {
     // ── read_file not-found hints ────────────────────────────────────────────
 
     #[test]
-    fn read_file_not_found_suggests_alternatives() {
+    fn read_file_missing_in_existing_parent_keeps_hints_local() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("active")).unwrap();
+        std::fs::write(dir.path().join("report.log"), "old").unwrap();
         let executor = test_executor_in(dir.path());
-        let result = executor.read_file(&serde_json::json!({"path": "nonexistent.rs"}));
-
-        assert!(result.contains("Error"), "should be error: {result}");
+        let result = executor.read_file_with_metadata(&json!({"path":"active/report.log"}));
+        assert!(result.is_error);
+        assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
         assert!(
-            result.contains("list_dir") || result.contains("glob"),
-            "should suggest list_dir/glob: {result}"
+            result.output.contains("active/report.log"),
+            "{}",
+            result.output
         );
+        assert!(!result.output.contains("Did you mean"), "{}", result.output);
     }
 
     // ── normalize_ws ─────────────────────────────────────────────────────────
@@ -3755,18 +3606,7 @@ mod tests {
         assert_eq!(truncate_str("short", 10), "short");
         // truncate_str over limit truncates with ellipsis
         assert_eq!(truncate_str("this is a long string", 7), "this is…");
-
-        // similarity_score: exact match = 100
-        assert_eq!(similarity_score("test.rs", "test.rs"), 100);
-        // same extension scores higher than different extension
-        let with_ext = similarity_score("config.rs", "setting.rs");
-        let without_ext = similarity_score("config.rs", "setting.py");
-        assert!(with_ext > without_ext, "same ext should score higher");
     }
-
-    // ── file_outline: strips trailing braces ─────────────────────────────────
-
-    // ── read_file: similar file suggestions ──────────────────────────────────
 
     #[test]
     fn read_file_not_found_suggests_similar() {
@@ -3786,7 +3626,7 @@ mod tests {
             "should report not found: {result}"
         );
         assert!(
-            result.contains("config.rs") || result.contains("Did you mean"),
+            result.contains("config.rs") && result.contains("Did you mean"),
             "should suggest similar: {result}"
         );
     }
@@ -3809,16 +3649,6 @@ mod tests {
             result.contains("list_dir"),
             "should suggest list_dir: {result}"
         );
-    }
-
-    #[test]
-    fn similarity_and_utility_functions() {
-        // similarity_score: exact match = 100
-        assert_eq!(similarity_score("test.rs", "test.rs"), 100);
-        // same extension scores higher than different extension
-        let with_ext = similarity_score("config.rs", "setting.rs");
-        let without_ext = similarity_score("config.rs", "setting.py");
-        assert!(with_ext > without_ext, "same ext should score higher");
     }
 
     #[test]
@@ -5971,14 +5801,6 @@ mod tests {
         );
     }
 
-    // ── find_similar_files: cross-directory fallback ────────────────────────
-    //
-    // When the requested parent directory doesn't exist (e.g. crate renamed
-    // from mo-agent → astra-cli), find_similar_files should search the
-    // project tree and suggest the correct path.
-
-    /// Core scenario: file exists under a different parent directory.
-    /// read_file("old_dir/foo.rs") should suggest "new_dir/foo.rs".
     #[test]
     fn read_file_suggests_file_in_different_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -6063,23 +5885,6 @@ mod tests {
         assert!(
             !result.contains("Did you mean"),
             "should not suggest files from .git or node_modules, got: {result}"
-        );
-    }
-
-    /// Same-directory suggestion still works after refactor (regression guard).
-    #[test]
-    fn read_file_same_dir_suggestion_still_works() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.rs"), "// cfg").unwrap();
-
-        let exe = test_executor_in(dir.path());
-        let result = exe.read_file(&json!({
-            "path": "confg.rs"
-        }));
-
-        assert!(
-            result.contains("config.rs"),
-            "same-dir typo suggestion should still work, got: {result}"
         );
     }
 }

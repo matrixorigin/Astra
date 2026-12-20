@@ -50,7 +50,11 @@ tool records, explicitly marked `admission_rejected`, separately from execution
 failures. It does not increment executor health or infer a dispatch. Records
 without captured wall-clock time show unknown age rather than a fabricated
 timestamp. The bounded projection retains the rejection's call and round
-identity and credential-safe reason, without another storage read.
+identity and credential-safe reason, without another storage read. The same
+classification applies when the server validates an activated tool against
+the current client's schema before dispatch. The journal attributes the
+rejection to provider schema validation. A corrected request requires new
+arguments and is subject to the same admission checks.
 
 ## On-demand authorized model discovery
 

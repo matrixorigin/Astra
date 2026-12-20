@@ -23,6 +23,22 @@ It does not own raw trace schema, which belongs to [observation-plane.md](observ
 A session should be explainable from durable projections and structured facts.
 ```
 
+## Reading tool observations
+
+The first selection report describes the tools offered on the initial
+request. The context assembly trace follows the latest observed provider
+request. It records visible tools and the runtime's deferred count, keeping
+the CLI's manifest preparation time and budget omissions. A reported zero
+is distinct from an absent count.
+
+For an ordinary previous run, use a consistent terminal tool ledger for
+aggregate outcomes. Its unresolved count measures calls still missing a
+terminal result. A failed command with a confirmed result counts as failed
+and resolved. The bounded event window reports the number of individual
+`tool_call_end` events observed and retained. Without such events it omits
+per-event failure counts. Historical tool requests and approval requests
+carry identities without their input payloads. Neither proves execution.
+
 ## Stream closure and execution outcome
 
 Only the run owner publishes a settled run outcome. A root-scoped
@@ -90,9 +106,24 @@ responses use the existing cancellable retry budget.
 
 One-shot CLI JSON reports `cache.hit` as true for an observed cache read,
 false for a supported zero with complete coverage, and null when unknown.
-Numeric fields remain known observed subtotals; qualified usage and its coverage
-identify missing buckets or calls. This changes reporting, not provider prompts,
-cache keys, or cacheable prefixes.
+The harness accepts an explicit null with zero observed reads, including a
+completed retry after an unmetered attempt. A missing hit field or a hit
+that contradicts the observed count still invalidates the terminal.
+
+When the provider gives inclusive input without a full billing split, both
+the qualified receipt and `LlmRoundCompleted` keep it in `measured_input_tokens`.
+This total already includes cache reads. The CLI uses the measurement for
+`prompt_tokens` and the turn cache percentage. Numeric lane counters are
+observed subtotals. Missing counts remain unknown for billing. A gap on any
+physical attempt prevents reporting an exact aggregate for that measure.
+Session totals from raw lanes are lower bounds.
+
+Live `introspect` session, recent, overview and trace views may include
+`prior_retained_run_id`. The hint requires an earlier admitted opening and a
+matching model response from the current session in the recent transcript.
+It is absent for children and when the evidence is gone. It only locates a
+record. The exact server lookup still checks ownership and returns the
+execution evidence. No history lookup runs on the ordinary prompt path.
 
 A cache miss with no established cause produces a single cache diagnostic
 with the reported token counts. Cache creation alone cannot establish a
@@ -458,6 +489,15 @@ the same API error formatter. Detachment is distinct from confirmed Server run
 cancellation; existing surface-specific settlement and recovery remain
 authoritative. An ambiguous acknowledgement must not be treated as proof of
 rejection or used to justify re-executing a completed tool.
+
+## Session capture downloads
+
+For a session with exchange capture enabled, `astra session capture download`
+saves the JSON content of the authenticated latest artifact in one request.
+The CLI checks the session, kind, artifact ID and payload availability before
+writing a private file. Missing or expired content leaves the destination
+untouched. `astra session capture latest` shows the enclosing record.
+These captures can contain sensitive prompts and tool output.
 
 ## Request context and failed-turn usage
 

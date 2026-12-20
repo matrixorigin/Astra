@@ -244,7 +244,7 @@ pub fn analyze_pipeline_health(
                 report.feedback_observations = report.feedback_observations.saturating_add(1);
                 if let (Some(eligible), Some(usage)) = (
                     frame.context.estimated_cache_eligible_tokens,
-                    frame.request_usage.as_ref(),
+                    frame.request_cache_read(),
                 ) && eligible > 0
                 {
                     report.stable_prefix_cache_observations =
@@ -262,7 +262,7 @@ pub fn analyze_pipeline_health(
                             .saturating_add(eligible);
                         report.stable_prefix_cache_read_tokens = report
                             .stable_prefix_cache_read_tokens
-                            .saturating_add(usage.cache_read.min(eligible));
+                            .saturating_add(usage.cache_read_tokens.min(eligible));
                     }
                 }
             }
@@ -327,12 +327,7 @@ pub fn analyze_pipeline_health(
         groups
             .into_iter()
             .flatten()
-            .filter_map(|usage| {
-                let input = usage
-                    .checked_total_input_tokens()
-                    .expect("qualified primary input");
-                (input > 0).then(|| usage.cache_read_tokens as f64 / input as f64)
-            })
+            .filter_map(astra_turn_types::PromptCacheRead::ratio)
             .collect::<Vec<_>>()
     });
     report.avg_cache_hit_ratio = report.cache_hit_ratios.as_ref().and_then(|ratios| {
@@ -355,11 +350,11 @@ pub fn analyze_pipeline_health(
 /// carries the actionable contract code (for example
 /// `work_settlement_evidence_required`) rather than a broad journal category.
 pub fn analyze_execution_trace(capture: &SessionCapture) -> ExecutionTraceReport {
-    let has_integrity_errors = capture.has_integrity_errors();
+    let integrity_errors = capture.integrity_error_count();
     if capture.events.is_empty()
         && capture.skipped_lines == 0
         && capture.dropped_lines == 0
-        && !has_integrity_errors
+        && integrity_errors == 0
     {
         return ExecutionTraceReport::default();
     }
@@ -369,12 +364,10 @@ pub fn analyze_execution_trace(capture: &SessionCapture) -> ExecutionTraceReport
         captured_capture_count: 1,
         evidence_complete: capture.skipped_lines == 0
             && capture.dropped_lines == 0
-            && !has_integrity_errors,
+            && integrity_errors == 0,
         skipped_lines: capture.skipped_lines,
         dropped_lines: capture.dropped_lines,
-        integrity_errors: capture.integrity_errors.max(u32::from(
-            has_integrity_errors && capture.integrity_errors == 0,
-        )),
+        integrity_errors,
         ..ExecutionTraceReport::default()
     };
     for call in capture.journal_tool_calls() {

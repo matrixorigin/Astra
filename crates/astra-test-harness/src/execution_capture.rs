@@ -54,6 +54,7 @@ pub struct SessionExecutionCapture {
 #[derive(Debug, Serialize)]
 pub struct VerifiedChildEvidence<'a> {
     pub(crate) run_id: &'a str,
+    pub(crate) status: SessionRunLifecycleStatus,
     pub(crate) agent_id: &'a str,
     pub(crate) model: &'a str,
     pub(crate) offering_id: Option<&'a str>,
@@ -1237,6 +1238,7 @@ impl SessionExecutionCapture {
             };
             verified.push(VerifiedChildEvidence {
                 run_id: child.run_id.as_str(),
+                status: child.status,
                 agent_id,
                 model,
                 offering_id: child.runtime.offering_id.as_deref(),

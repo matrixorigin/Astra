@@ -31,6 +31,7 @@ fn runtime_feedback(turn: u32) -> RuntimeFeedbackFrame {
             absolute_round_ceiling: None,
         },
         context: RuntimeContextFeedback {
+            partial_cache_read: None,
             prompt_cache_identity: None,
             model_context_window_tokens: Some(200_000),
             effective_input_limit_tokens: Some(160_000),

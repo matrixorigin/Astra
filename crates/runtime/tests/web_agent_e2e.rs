@@ -3760,30 +3760,48 @@ async fn text_with_reasoning_streams_both() {
 #[tokio::test]
 async fn usage_preserves_inclusive_input_without_inventing_cache_buckets() {
     init_env();
-    let (app, gateway, inference) = build_native_test_app(vec![ProviderScript::new("usage_event_emitted", |request| primary_request_for(request, "hello"), vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}))])]).await;
+    for cached in [None, Some(0), Some(80)] {
+        let mut provider = json!({"prompt_tokens":100, "completion_tokens":50, "total_tokens":150});
+        let mut expected = json!({"measured_input_tokens":100, "output_tokens":50});
+        if let Some(read) = cached {
+            provider["prompt_tokens_details"] = json!({"cached_tokens":read});
+            expected["cached_input_tokens"] = json!(read);
+        }
+        let response = ProviderResponse::OpenAi(json!({
+            "choices":[{"index":0, "message":{"role":"assistant","content":"hi"}, "finish_reason":"stop"}],
+            "usage":provider
+        }));
+        let (app, gateway, inference) = build_native_test_app(vec![ProviderScript::new(
+            "usage_event_emitted",
+            |request| primary_request_for(request, "hello"),
+            vec![response],
+        )])
+        .await;
 
-    let payload = json!({
-        "message": "hello",
-        "execution_policy": {"turn_intent":"fixed_default", "skill_auto_route":"disabled"}
-    });
-
-    let events = chat_stream_collect(&app, payload).await;
-    let usage = find_events(&events, "usage");
-    let [request, total] = usage.as_slice() else {
-        panic!("expected one request and one run usage receipt, got {usage:?}");
-    };
-    assert_eq!(request["usage_scope"], "logical_request_total");
-    assert_eq!(request["last_request_usage"]["input_total_tokens"], 100);
-    assert_eq!(total["usage_scope"], "run_total");
-    assert_eq!(total["last_request_input_tokens"], 100);
-    // The provider reported an inclusive total without a cache breakdown.
-    for receipt in [request, total] {
-        assert_eq!(receipt["qualified_usage"], json!({"output_tokens": 50}));
+        let events = chat_stream_collect(
+            &app,
+            json!({
+                "message": "hello",
+                "execution_policy": {"turn_intent":"fixed_default", "skill_auto_route":"disabled"}
+            }),
+        )
+        .await;
+        let usage = find_events(&events, "usage");
+        let [request, total] = usage.as_slice() else {
+            panic!("expected one request and one run usage receipt, got {usage:?}");
+        };
+        assert_eq!(request["usage_scope"], "logical_request_total");
+        assert_eq!(request["last_request_usage"]["input_total_tokens"], 100);
+        assert_eq!(total["usage_scope"], "run_total");
+        assert_eq!(total["last_request_input_tokens"], 100);
+        for receipt in [request, total] {
+            assert_eq!(receipt["qualified_usage"], expected, "cached={cached:?}");
+        }
+        gateway.assert_complete();
+        inference.assert_quiescent();
+        assert_eq!(inference.attempt_count(), 1);
+        assert_eq!(gateway.requests.lock().await.len(), 1);
     }
-    gateway.assert_complete();
-    inference.assert_quiescent();
-    assert_eq!(inference.attempt_count(), 1);
-    assert_eq!(gateway.requests.lock().await.len(), 1);
 }
 
 #[tokio::test]

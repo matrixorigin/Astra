@@ -1832,27 +1832,35 @@ mod tests {
         for i in 0..96 {
             std::fs::File::create(dir.path().join(format!("item-{i}"))).unwrap();
         }
-        let (mut client, mut transport) = tokio::io::duplex(1);
-        let token = CancellationToken::new();
-        let args = serde_json::json!({"path":"missing"});
-        let mut command = std::pin::pin!(ToolExecutor::execute_with_cancel(
-            &exec,
-            "read_file",
-            &args,
-            Some(&token)
-        ));
-        assert!(futures::poll!(&mut command).is_pending());
-        client.write_u8(1).await.unwrap();
-        let receive_stop = async {
-            transport.read_u8().await.unwrap();
-            token.cancel();
-        };
-        let (result, ()) = tokio::join!(command, receive_stop);
-        assert!(result.is_error);
-        assert_eq!(
-            serde_json::from_str::<Value>(&result.output).unwrap()["status"],
-            "cancelled"
-        );
+        for (tool, args) in [
+            ("read_file", serde_json::json!({"path":"missing"})),
+            (
+                "grep",
+                serde_json::json!({"path":"missing","pattern":"item"}),
+            ),
+            ("glob", serde_json::json!({"path":"missing","pattern":"*"})),
+        ] {
+            let (mut client, mut transport) = tokio::io::duplex(1);
+            let token = CancellationToken::new();
+            let mut command = std::pin::pin!(ToolExecutor::execute_with_cancel(
+                &exec,
+                tool,
+                &args,
+                Some(&token)
+            ));
+            assert!(futures::poll!(&mut command).is_pending());
+            client.write_u8(1).await.unwrap();
+            let receive_stop = async {
+                transport.read_u8().await.unwrap();
+                token.cancel();
+            };
+            let (result, ()) = tokio::join!(command, receive_stop);
+            assert!(result.is_error);
+            assert_eq!(
+                serde_json::from_str::<Value>(&result.output).unwrap()["status"],
+                "cancelled"
+            );
+        }
     }
 
     #[tokio::test]

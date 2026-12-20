@@ -69,7 +69,11 @@ pub fn enrich_headless_tool_output_for_errors_and_limits(
         // An unknown classification is not evidence of an execution failure or
         // a reason to suggest a different capability or workspace.
         if execution_disposition == ToolCallDisposition::Rejected
-            && category == ErrorCategory::Unknown
+            && (category == ErrorCategory::Unknown
+                || source_recovery_evidence.is_some_and(|evidence| {
+                    evidence.cause == astra_core::ToolFailureCause::InvalidArguments
+                        && !evidence.retryable
+                }))
         {
             return false;
         }
@@ -107,6 +111,7 @@ pub fn enrich_headless_tool_output_for_errors_and_limits(
 /// Record result quality without rewriting the executor's result document.
 pub struct HeadlessResultQualityRequest<'a> {
     pub name: &'a str,
+    pub result_fields: Option<&'a serde_json::Map<String, Value>>,
     pub result_str: &'a str,
     pub source_error_kind: Option<ErrorCategory>,
     pub execution_failed: bool,
@@ -121,6 +126,7 @@ pub fn append_headless_result_quality_feedback(
     advisories: &mut Vec<String>,
 ) -> ResultQuality {
     let HeadlessResultQualityRequest {
+        result_fields,
         name,
         result_str,
         source_error_kind,
@@ -146,8 +152,18 @@ pub fn append_headless_result_quality_feedback(
     // `enrich_headless_tool_output_for_errors_and_limits`. Appending generic
     // quality feedback here creates a second, often contradictory instruction
     // (for example "try another tool" after a route-scoped transport failure).
+    // A source window or retained shell capture supplies its own precise
+    // continuation. Preserve quality telemetry without suggesting a rerun.
+    let has_reader = result_quality == ResultQuality::Truncated
+        && (astra_tools::model_result_presentation(result_fields)
+            == astra_tools::ModelResultPresentation::SourceBounded
+            || (name == "bash"
+                && result_fields.is_some_and(|fields| {
+                    fields.get("task_output_retained") == Some(&Value::Bool(true))
+                })));
     if !execution_failed
         && !resource_limit_recorded
+        && !has_reader
         && let Some(feedback) = turn_guard.result_feedback(name, result_quality)
     {
         advisories.push(feedback);
@@ -398,6 +414,7 @@ mod tests {
         );
         let quality = append_headless_result_quality_feedback(
             HeadlessResultQualityRequest {
+                result_fields: None,
                 name: "read_file",
                 result_str: "capacity unavailable before execution",
                 source_error_kind: Some(astra_core::ErrorKind::ResourceLimit),
@@ -531,21 +548,37 @@ mod tests {
     }
 
     #[test]
-    fn unclassified_rejection_preserves_source_recovery_without_execution_advice() {
-        for disposition in [ToolCallDisposition::Rejected, ToolCallDisposition::Executed] {
+    fn preflight_rejection_preserves_source_recovery_without_execution_advice() {
+        let invalid = astra_tools::schemas::validate_tool_arguments(
+            "task_output",
+            &json!({"task_id":"id", "pattern":"hit", "context_lines":21}),
+        )
+        .unwrap_err();
+        let evidence = invalid.failure_evidence();
+        for (disposition, source) in [
+            (ToolCallDisposition::Rejected, None),
+            (ToolCallDisposition::Executed, None),
+            (ToolCallDisposition::Rejected, Some(&evidence)),
+            (ToolCallDisposition::Executed, Some(&evidence)),
+        ] {
             let mut guard = TurnGuard::new();
             let mut advisories = Vec::new();
-            let output = json!({"error": {"code": "precondition_changed",
-                "message": "Refresh the current context before submitting again"}})
-            .to_string();
+            let (tool, output) = if source.is_some() {
+                ("task_output", invalid.output())
+            } else {
+                (
+                    "update_plan",
+                    "Refresh the current context before submitting again".to_owned(),
+                )
+            };
             let mut is_error = true;
             let resource_limit = enrich_headless_tool_output_for_errors_and_limits(
                 HeadlessOutputEnrichRequest {
-                    name: "update_plan",
+                    name: tool,
                     result_str: &output,
                     is_err: &mut is_error,
-                    source_error_kind: None,
-                    source_recovery_evidence: None,
+                    source_error_kind: source.map(|item| item.kind),
+                    source_recovery_evidence: source,
                     tool_already_restricted: false,
                     execution_disposition: disposition,
                     outcome_unknown: false,
@@ -565,9 +598,10 @@ mod tests {
             );
             let quality = append_headless_result_quality_feedback(
                 HeadlessResultQualityRequest {
-                    name: "update_plan",
+                    result_fields: None,
+                    name: tool,
                     result_str: &output,
-                    source_error_kind: None,
+                    source_error_kind: source.map(|item| item.kind),
                     execution_failed: true,
                     execution_disposition: disposition,
                     outcome_unknown: false,
@@ -579,7 +613,7 @@ mod tests {
             assert_eq!(quality, ResultQuality::Error);
             assert_eq!(guard.errors.total_errors, 1);
             assert_eq!(
-                guard.health.get("update_plan").is_some(),
+                guard.health.get(tool).is_some(),
                 disposition == ToolCallDisposition::Executed
             );
         }
@@ -659,23 +693,34 @@ mod tests {
     }
 
     #[test]
-    fn append_feedback_after_success() {
-        let mut tg = TurnGuard::new();
-        let out = "ok".to_string();
-        let _q = append_headless_result_quality_feedback(
-            HeadlessResultQualityRequest {
-                name: "bash",
-                result_str: &out,
-                source_error_kind: None,
-                execution_failed: false,
-                execution_disposition: ToolCallDisposition::Executed,
-                outcome_unknown: false,
-                resource_limit_recorded: false,
-            },
-            &mut tg,
-            &mut Vec::new(),
-        );
-        assert_eq!(out, "ok");
+    fn source_continuations_supersede_generic_truncation_advice() {
+        let window =
+            json!({"model_result_presentation":{"schema_version":1,"kind":"source_bounded"}});
+        let retained = json!({"task_output_retained":true});
+        for (name, fields, needs_hint) in [
+            ("introspect", window.as_object(), false),
+            ("bash", retained.as_object(), false),
+            ("bash", None, true),
+            ("other", retained.as_object(), true),
+        ] {
+            let mut advisories = Vec::new();
+            let quality = append_headless_result_quality_feedback(
+                HeadlessResultQualityRequest {
+                    name,
+                    result_fields: fields,
+                    result_str: "prefix [output truncated]",
+                    source_error_kind: None,
+                    execution_failed: false,
+                    execution_disposition: ToolCallDisposition::Executed,
+                    outcome_unknown: false,
+                    resource_limit_recorded: false,
+                },
+                &mut TurnGuard::new(),
+                &mut advisories,
+            );
+            assert_eq!(quality, ResultQuality::Truncated);
+            assert_eq!(!advisories.is_empty(), needs_hint, "{name}: {advisories:?}");
+        }
     }
 
     #[test]
@@ -694,6 +739,7 @@ mod tests {
             let mut advisories = Vec::new();
             let quality = append_headless_result_quality_feedback(
                 HeadlessResultQualityRequest {
+                    result_fields: None,
                     name,
                     result_str: &result.to_string(),
                     source_error_kind: None,
@@ -730,6 +776,7 @@ mod tests {
             let mut advisories = Vec::new();
             let quality = append_headless_result_quality_feedback(
                 HeadlessResultQualityRequest {
+                    result_fields: None,
                     name,
                     result_str: &value.to_string(),
                     source_error_kind: None,
@@ -763,6 +810,7 @@ mod tests {
             let mut tg = TurnGuard::new();
             let quality = append_headless_result_quality_feedback(
                 HeadlessResultQualityRequest {
+                    result_fields: None,
                     name: "read_file",
                     result_str: &out,
                     source_error_kind: None,
@@ -796,6 +844,7 @@ mod tests {
 
         let quality = append_headless_result_quality_feedback(
             HeadlessResultQualityRequest {
+                result_fields: None,
                 name: "outline",
                 result_str: &out,
                 source_error_kind: Some(astra_core::ErrorKind::ToolNotFound),
@@ -824,6 +873,7 @@ mod tests {
         let mut tg = TurnGuard::new();
         let quality = append_headless_result_quality_feedback(
             HeadlessResultQualityRequest {
+                result_fields: None,
                 name: "outline",
                 result_str: "unknown tool",
                 source_error_kind: Some(astra_core::ErrorKind::ToolNotFound),

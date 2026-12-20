@@ -204,6 +204,46 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
 }
 
 #[tokio::test]
+async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipts() {
+    let (_root, executor) = fixture();
+    let id = launch(
+        &executor,
+        "printf 'one tag only\\ntwotag only\\nthree tags\\n'",
+        false,
+        10.0,
+    )
+    .await;
+    terminal(&executor, &id).await;
+    let result = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"pattern":" tag ","context_lines":0}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let observation = &result.tool_result_fields.as_ref().unwrap()["background_task_observation"];
+    assert_eq!(observation["pattern"], " tag ");
+    assert_eq!(observation["matching_lines"], 1);
+    assert!(
+        result.output.lines().any(|line| line == "1: one tag only"),
+        "{}",
+        result.output
+    );
+    assert!(!result.output.contains("twotag") && !result.output.contains("three tags"));
+    let tiny = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"pattern":" tag ","max_bytes":1}),
+    )
+    .await;
+    assert!(
+        tiny.output.contains("1 matching line") && tiny.output.contains("max_bytes"),
+        "{tiny:?}"
+    );
+    assert!(!tiny.output.contains("No matching"));
+}
+
+#[tokio::test]
 async fn delivered_terminal_task_output_omits_shell_title_and_clears_failure_attention() {
     let (_root, executor) = fixture();
     let id = launch(
@@ -262,11 +302,11 @@ async fn delivered_terminal_task_output_omits_shell_title_and_clears_failure_att
 }
 
 #[tokio::test]
-async fn partial_output_reports_its_window_and_acknowledges_the_terminal_fact() {
+async fn task_output_reports_only_its_window_and_acknowledges_the_terminal_fact() {
     let (_root, executor) = fixture();
     let id = launch(
         &executor,
-        "printf '%01024d' 0; printf 'compiler error at end\\n' >&2; exit 1",
+        "printf 'first line%01024d' 0; printf 'compiler error at end\\n' >&2; exit 1",
         false,
         10.0,
     )
@@ -279,6 +319,15 @@ async fn partial_output_reports_its_window_and_acknowledges_the_terminal_fact() 
     )
     .await;
     assert!(first.output.contains("only part"), "{first:?}");
+    assert!(output_chunk(&first).contains("first line"));
+    assert!(!first.output.contains("compiler error at end"));
+    let fields = first.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["task"]["execution"]["exit_code"], 1);
+    assert!(
+        !serde_json::to_string(fields)
+            .unwrap()
+            .contains("compiler error at end")
+    );
     let mut timeout = first.tool_result_fields.clone().unwrap();
     timeout.insert("wait_result".into(), json!("timeout"));
     executor.acknowledge_delivered_task_result("task_output", Some(&timeout));
@@ -300,8 +349,17 @@ async fn partial_output_reports_its_window_and_acknowledges_the_terminal_fact() 
             .unwrap()
             .terminal_unobserved()
     );
-    let last = call(&executor, "task_output", json!({"task_id": id})).await;
-    assert!(last.output.contains("compiler error at end"), "{last:?}");
+    let last = call(
+        &executor,
+        "task_output",
+        json!({"task_id": id, "offset": 900}),
+    )
+    .await;
+    assert!(
+        output_chunk(&last).contains("compiler error at end"),
+        "{last:?}"
+    );
+    assert!(!last.output.contains("first line"));
     executor.acknowledge_delivered_task_result("task_output", last.tool_result_fields.as_ref());
     assert!(
         !executor
@@ -1524,6 +1582,10 @@ async fn interactive_wait_can_follow_new_activity_without_replaying_old_prompt()
     .await
     .expect("first prompt activity settles");
     assert!(!no_change.is_error, "{no_change:?}");
+    let idle: Value = serde_json::from_str(&no_change.output).unwrap();
+    assert_eq!(idle["output"], "");
+    assert_eq!(idle["output_revision"], revision);
+    assert_eq!(idle["terminal"], false);
     assert_eq!(
         no_change.tool_result_fields.as_ref().unwrap()["wait_result"],
         "timeout"
@@ -1682,6 +1744,24 @@ async fn live_output_keeps_both_streams_visible_after_a_noisy_stream() {
         let id = launch(&executor, command, true, 10.0).await;
         stdin_ready(&executor, &id).await;
         wait_for_live_bytes(&executor, &id, 12_000 * "warning\n".len() + "READY:".len()).await;
+        let preview = call(
+            &executor,
+            "task_output",
+            json!({
+                "task_id":id,"block":true,"wake_on_output":true,"timeout_ms":1000
+            }),
+        )
+        .await;
+        let tail = output_chunk(&preview);
+        assert!(
+            tail.contains("READY:") && tail.contains("warning"),
+            "{preview:?}"
+        );
+        assert!(
+            tail.len() <= 1200,
+            "interactive preview replayed {} bytes",
+            tail.len()
+        );
         let output = call(
             &executor,
             "task_output",
@@ -1690,6 +1770,10 @@ async fn live_output_keeps_both_streams_visible_after_a_noisy_stream() {
         .await;
         assert!(!output.is_error, "{output:?}");
         let chunk = output_chunk(&output);
+        assert!(
+            chunk.len() > 8192,
+            "explicit window was limited to a preview"
+        );
         assert!(chunk.contains("READY:"), "missing prompt after {command}");
         assert!(
             chunk.contains("warning"),
@@ -1834,6 +1918,32 @@ async fn signalled_task_output_does_not_expose_incomplete_credential() {
             "{search:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them() {
+    let (_workspace, executor) = fixture();
+    let id = launch(&executor, "printf ready; sleep 60", false, 60.0).await;
+    wait_for_live_bytes(&executor, &id, 5).await;
+    for _ in 0..2 {
+        let wait = call(
+            &executor,
+            "task_output",
+            json!({
+                "task_id":id, "block":true, "timeout_ms":100
+            }),
+        )
+        .await;
+        let body: Value = serde_json::from_str(&wait.output).unwrap();
+        assert_eq!(body["wait_result"], "timeout", "{body}");
+        assert_eq!(body["terminal"], false);
+        assert_eq!(body["status"], "running");
+        assert!(body.get("output").is_none());
+        assert!(body["controls"].is_object());
+    }
+    let snapshot = call(&executor, "task_output", json!({"task_id":id})).await;
+    let _ = call(&executor, "task_stop", json!({"task_id":id})).await;
+    assert!(snapshot.output.contains("ready"), "{snapshot:?}");
 }
 
 #[tokio::test]
@@ -2029,7 +2139,7 @@ async fn foreground_bash_keeps_both_ends_beyond_the_raw_preview_limit() {
 }
 
 #[tokio::test]
-async fn large_foreground_output_uses_existing_task_controls_without_workspace_files() {
+async fn task_output_keeps_large_foreground_capture_without_repeating_the_command() {
     let (workspace, executor) = fixture();
     let result = call(
         &executor,
@@ -2042,6 +2152,8 @@ async fn large_foreground_output_uses_existing_task_controls_without_workspace_f
     assert_eq!(fields["exit_code"], 7);
     let id = fields["task_id"].as_str().unwrap();
     assert!(result.output.contains("task_output"));
+    assert_eq!(fields["bash_output_capture"]["complete"], true);
+    assert!(result.output.contains("Capture complete"));
     assert!(!workspace.path().join("astra-bash-outputs").exists());
     let mut registry = executor.background_tasks.clone();
     assert_eq!(registry.all_tasks().count(), 0);
@@ -2062,7 +2174,13 @@ async fn large_foreground_output_uses_existing_task_controls_without_workspace_f
         json!({"task_id":id,"pattern":"20000"}),
     )
     .await;
-    assert!(!last.is_error && last.output.contains("20000"), "{last:?}");
+    assert!(!last.is_error, "{last:?}");
+    assert_eq!(
+        last.tool_result_fields.as_ref().unwrap()["background_task_observation"]["matching_lines"],
+        1
+    );
+    assert!(last.output.lines().any(|line| line == "20000: 20000"));
+    assert!(!last.output.contains("seq 1 20000"));
     let private = executor.background_tasks.get(id).unwrap().stdout_path;
     assert!(private.exists());
     assert_eq!(registry.all_tasks().count(), 0);
@@ -2826,6 +2944,20 @@ async fn task_execution_release_keeps_one_task_and_original_deadline() {
     );
     assert_eq!(outcome.tool_result_fields.as_ref().unwrap()["task_id"], id);
     assert!(outcome.output.contains("same-pid:"), "{outcome:?}");
+    let observation = call(&executor, "task_output", json!({"task_id":id})).await;
+    let snapshot: Value = serde_json::from_str(&observation.output).unwrap();
+    assert_eq!(snapshot["execution"]["error_kind"], "tool_timeout");
+    assert!(
+        snapshot["execution"]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("timed out"))
+    );
+    assert!(
+        snapshot["diagnosis"]
+            .as_str()
+            .unwrap()
+            .contains("timed out")
+    );
     assert!(
         outcome
             .tool_result_fields

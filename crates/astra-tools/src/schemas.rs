@@ -109,40 +109,51 @@ pub fn project_action_fields(parameters: &mut Map<String, Value>) {
 /// them from tool names or prose.
 #[must_use]
 pub fn action_contract_description(parameters: &Map<String, Value>) -> Option<String> {
-    let per_action_required = parameters
-        .get(PER_ACTION_REQUIRED_KEY)
-        .and_then(Value::as_object);
-    let per_action_any_of = parameters
-        .get(PER_ACTION_ANY_OF_REQUIRED_KEY)
-        .and_then(Value::as_object);
-    let per_action_allowed = parameters
-        .get(PER_ACTION_ALLOWED_KEY)
-        .and_then(Value::as_object);
-
     let mut actions = BTreeSet::new();
-    for source in [per_action_required, per_action_any_of, per_action_allowed]
-        .into_iter()
-        .flatten()
-    {
-        actions.extend(source.keys().map(String::as_str));
+    for key in [
+        PER_ACTION_REQUIRED_KEY,
+        PER_ACTION_ANY_OF_REQUIRED_KEY,
+        PER_ACTION_ALLOWED_KEY,
+    ] {
+        if let Some(table) = parameters.get(key).and_then(Value::as_object) {
+            actions.extend(table.keys().map(String::as_str));
+        }
     }
 
     let mut requirements = Vec::new();
     for action in actions {
-        if let Some(fields) = per_action_required
-            .and_then(|source| source.get(action))
-            .and_then(Value::as_array)
-        {
-            let fields = fields.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            if !fields.is_empty() {
-                requirements.push(format!("{action} requires {}", fields.join(" + ")));
+        let fields = |key: &str| parameters.get(key)?.get(action)?.as_array();
+        let required = fields(PER_ACTION_REQUIRED_KEY)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        let mut rule = action.to_owned();
+        if !required.is_empty() {
+            rule.push_str(" requires ");
+            rule.push_str(&required.join(" + "));
+        }
+        if let Some(allowed) = fields(PER_ACTION_ALLOWED_KEY) {
+            // The action discriminator and mandatory fields are already named.
+            // Show only the remaining choices, including any alternatives below.
+            let extras = allowed
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|field| *field != "action" && !required.contains(field))
+                .collect::<Vec<_>>();
+            if extras.is_empty() {
+                rule.push_str(" (no extras)");
+            } else {
+                rule.push_str(" (other allowed: ");
+                rule.push_str(&extras.join(", "));
+                rule.push(')');
             }
         }
+        if rule != action {
+            requirements.push(rule);
+        }
 
-        if let Some(alternatives) = per_action_any_of
-            .and_then(|source| source.get(action))
-            .and_then(Value::as_array)
-        {
+        if let Some(alternatives) = fields(PER_ACTION_ANY_OF_REQUIRED_KEY) {
             let alternatives = alternatives
                 .iter()
                 .filter_map(Value::as_array)
@@ -160,16 +171,6 @@ pub fn action_contract_description(parameters: &Map<String, Value>) -> Option<St
                     "{action} also requires one of {}",
                     alternatives.join(" or ")
                 ));
-            }
-        }
-
-        if let Some(fields) = per_action_allowed
-            .and_then(|source| source.get(action))
-            .and_then(Value::as_array)
-        {
-            let fields = fields.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            if !fields.is_empty() {
-                requirements.push(format!("{action} accepts only {}", fields.join(" + ")));
             }
         }
     }
@@ -428,7 +429,7 @@ impl ToolArgumentValidationError {
             return body.to_string();
         }
         format!(
-            "Error: {self}. Correct the named fields using this invocation's advertised schema. Objects and arrays must be JSON values, not JSON-encoded strings. Do not repeat these identical arguments. Make a corrected call only if the task permits another call."
+            "Error: {self}\nCorrect the named fields only if the task permits another call. Do not repeat these identical arguments."
         )
     }
 
@@ -810,14 +811,14 @@ fn validate_schema_value(
         && let Some(expected) = expected_type
         && !schema_type_matches(value, expected)
     {
-        issues.push(diagnostic(
-            ValidationCode::Type,
-            location,
-            format!(
-                "{path} has type {}, expected {expected}",
-                json_type_name(value)
-            ),
-        ));
+        let mut message = format!(
+            "{path} has type {}, expected {expected}",
+            json_type_name(value)
+        );
+        if value.is_string() && matches!(expected.as_str(), Some("object" | "array")) {
+            message.push_str(". Pass the JSON value without string encoding");
+        }
+        issues.push(diagnostic(ValidationCode::Type, location, message));
         return false;
     }
     if validation.allow_blank_data && (!type_verified || !supports_blank_opt_in_node(schema, value))
@@ -2019,7 +2020,8 @@ macro_rules! heap_schema_vec {
 const CHILD_INITIAL_TURNS_DESCRIPTION: &str = "Optional initial execution-slice hint, not a total round limit. The slice may renew; when complexity is also present, the smaller initial slice wins.";
 
 fn child_output_limit_schema() -> Value {
-    let guidance = "First-request cap including reasoning. Explicit only. No native caps.";
+    let guidance =
+        "First-request cap including reasoning. Omit unless user set a token cap. No native caps.";
     json!({
         "type": "integer",
         "minimum": 1,
@@ -2159,7 +2161,7 @@ fn agent_parameters_schema() -> Value {
             "send_message": ["local", "server"]
         },
         "x-astra-surface-descriptions": {
-            "server": concat!(crate::agent_parent_scope_guidance!(), "\n", "Server-owned single-agent lifecycle. If visible, call it directly; use the current provider directory for provider-owned capacities and model_catalog only for unknown Astra Offering choices. Actions: spawn, list, get_result, wait, send_message. Omit agent_type to inherit parent-authorized capabilities; choose an explicit persona to restrict them. Spawn needs description+prompt and returns a launch receipt, not completion; execution deadlines, tool permissions, lineage, and cancellation still apply. list is read-only status of this agent's direct owned children; get_result collects an outcome; wait observes runtime activity instead of polling. The parent-owned completion boundary waits and presents the child result. send_message addresses active parent/child/peer mailboxes only; a completed provider collaborator is continued by a new spawn with its exact collaborator_id, never by a mailbox address. A child asks its parent with message_type=question, not ask_user, and the parent answers with the exact request_id. For Astra model requests, propose requested_model_policy with an exact authorized Offering ID or configured name; for provider-owned requests, copy the exact execution tool/model from the current provider directory. Preserve version and source; do not substitute. Task content is not an execution control. Never inspect workspace files, model configuration, or credentials. Use visible start_work for durable Work.")
+            "server": concat!(crate::agent_parent_scope_guidance!(), "\n", "Server-owned single-agent lifecycle. If visible, call it directly; use the current provider directory for provider-owned capacities and model_catalog only for unknown Astra Offering choices. Actions: spawn, list, get_result, wait, send_message. Omit agent_type to inherit parent-authorized capabilities; choose an explicit persona to restrict them. Spawn needs description+prompt and returns a launch receipt, not completion; execution deadlines, tool permissions, lineage, and cancellation still apply. list is read-only status of this agent's direct owned children; get_result collects an outcome; wait observes runtime activity instead of polling. The parent-owned completion boundary waits and presents the child result. send_message addresses active parent/child/peer mailboxes only; a completed provider collaborator is continued by a new spawn with its exact collaborator_id, never by a mailbox address. A child asks its parent with message_type=question, not ask_user, and the parent replies with message_type=answer and the exact request_id. For Astra model requests, propose requested_model_policy with an exact authorized Offering ID or configured name; for provider-owned requests, copy the exact execution tool/model from the current provider directory. Preserve version and source; do not substitute. Task content is not an execution control. Never inspect workspace files, model configuration, or credentials. Use visible start_work for durable Work.")
         },
         "x-astra-surface-discovery-summaries": {
             "server": DELEGATION_DISCOVERY_SUMMARY
@@ -2229,7 +2231,7 @@ fn agent_parameters_schema() -> Value {
             "tool_outcomes": child_tool_outcomes_schema(),
             "to": {"type": "string", "description": "REQUIRED for action='send_message'. Active child/peer agent_id, related exact run_id within the current delegation boundary, 'parent', or '*' for broadcast."},
             "message": {"type":"string", "minLength":1, "maxLength":3000, "description": "REQUIRED for action='send_message'. Concise coordination text; not an object or array. Share an artifact for larger content."},
-            "message_type": {"type": "string", "enum": ["text","question","answer","instruction","progress","result","shutdown_request","shutdown_response"], "description": "Default text. Provider-owned native stages accept text guidance, not structured requests such as question or shutdown_request. Shutdown is cooperative messaging, not runtime cancellation; queued never proves the recipient stopped. Hard cancellation belongs to the authenticated run/session control.", "x-astra-discovery-summary": "Provider-owned: text only."},
+            "message_type": {"type": "string", "enum": ["text","question","answer","instruction","progress","result","shutdown_request","shutdown_response"], "description": "Default text. Provider-owned native stages accept text guidance, not structured requests such as question or shutdown_request. Shutdown is cooperative messaging, not runtime cancellation; queued never proves the recipient stopped. Hard cancellation belongs to the authenticated run/session control.", "x-astra-discovery-summary": "Ask: to=parent, message_type=question. Reply: message_type=answer + request_id. Provider stages: text only."},
             "request_id": {"type": "string", "description": "Exact incoming question ID; required with message_type=answer. Optional correlation id for other follow-ups."}
         },
         "required": ["action"],
@@ -2294,7 +2296,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Yield task ID (0 now), not a process timeout."},
                         "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Pipe for task_input, not a PTY. Read via task_output."},
                         "workdir": {"type": "string", "minLength": 1, "description": "Existing execution directory for this call only; defaults to the selected workspace and does not change it. Local absolute paths may use existing sandbox grants; restrictive relative paths stay inside the workspace. Generic Server execution stays workspace-only. Directory selection never adds permission. Executors without pinned-directory support reject unsupported directories."},
-                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Omit for the command default or use 120 for two minutes. Only yield_time_ms uses milliseconds. A `timeout` inside the command does not extend Astra's outer timeout."},
+                    "timeout": {"type": "number", "description": "Outer execution timeout in seconds. Omit for command-specific defaults (up to 600s for tests and package commands). Yielding or waiting for output does not extend it. Only yield_time_ms uses milliseconds."},
                         "force": {"type": "boolean", "description": "Bypass the per-session identical-command cache."},
                         "source_artifacts": {
                             "type": "array",
@@ -2320,7 +2322,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "path": {"type": "string", "description": "File path relative to project root"},
                         "start_line": {"type": "integer", "minimum": 1, "description": "1-based first line of an inclusive range."},
                         "end_line": {"type": "integer", "minimum": 1, "description": "1-based final line of an inclusive range. Omit to read to end."},
-                        "outline": {"type": "boolean", "description": "Return only function/class/struct signatures with line numbers"}
+                        "outline": {"type": "boolean", "description": "Return only declarations starting in the requested lines, with absolute line numbers"}
                     },
                     "required": ["path"]
                 }
@@ -2451,6 +2453,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "case_sensitive": {"type": "boolean", "description": "Case-sensitive search."},
                         "fixed_strings": {"type": "boolean", "description": "Treat pattern as a literal string."},
                         "max_matches": {"type": "integer", "description": "Max matches per file"},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": crate::shell_ops::MAX_GREP_CONTEXT_LINES, "description": "Nearby lines before and after each match in content mode. Default 0."},
                         "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content, files_with_matches, or count."}
                     },
                     "required": ["pattern"]
@@ -2920,10 +2923,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "introspect",
-                "description": "Read bounded runtime observations or an identified artifact; use model_catalog for Chat models. Live queries default to facet=overview and depth=summary; use depth=hint for quick checks, diagnostic detail only for a concrete gap or requested deep audit. Exact historical execution evidence comes from Server Explain: explain={target:previous} selects the most recently admitted prior root in the active session, excluding the current root; target=run requires run_id and identifies that exact run. Make ONE Explain query per selected historical run for combined bounded model, tool, outcome, usage and trace evidence. Omit live topic/facet/horizon/source_policy/include_context/question fields: they do not subdivide Explain evidence, so never fan out live facets for the same historical run. Ordinary runs return bounded durable projections; Explain captures return summaries and detail handles. On follow-up questions about the same /explain report, reuse its run_id or handle. Read a known Explain handle with depth=summary for structured facts, or page it only for a concrete evidence gap or requested deep audit. Never substitute an older capture for unavailable evidence. CLI/Edge Explain selectors are unsupported. For session-level prior causality, use reflect. Live horizons are not historical truth; combine live and historical queries only when current state is requested or a concrete gap requires it. Do not repeat diagnostics without new state: a cached repeat adds no evidence. URNs such as urn:astra:observation:* are citations, not artifact handles; use artifact://session/tool-result/<opaque_token> for artifacts.",
+                "description": "Read bounded runtime observations or an identified artifact; use model_catalog for Chat models. Live queries default to facet=overview and depth=summary; use depth=hint for quick checks, diagnostic detail only for a concrete gap or requested deep audit. Exact historical execution evidence comes from Server Explain: explain={target:previous} selects the most recently admitted prior root in the active session, excluding the current root; target=run requires run_id and identifies that exact run. If an ID is required but unknown, facet=recent can show an earlier retained run ID. Make ONE Explain query per selected historical run for combined bounded model, tool, outcome, usage and trace evidence. Omit live topic/facet/horizon/source_policy/include_context/question fields: they do not subdivide Explain evidence, so never fan out live facets for the same historical run. Ordinary runs return bounded durable projections; Explain captures return summaries and detail handles. On follow-up questions about the same /explain report, reuse its run_id or handle. Read a known Explain handle with depth=summary for structured facts, or page it only for a concrete evidence gap or requested deep audit. Never substitute an older capture for unavailable evidence. CLI/Edge Explain selectors are unsupported. For session-level prior causality, use reflect. Live horizons are not historical truth; combine live and historical queries only when current state is requested or a concrete gap requires it. Do not repeat diagnostics without new state: a cached repeat adds no evidence. URNs such as urn:astra:observation:* are citations, not artifact handles; use artifact://session/tool-result/<opaque_token> for artifacts.",
                 "parameters": {
                     "type": "object",
-                    "x-astra-discovery-summary": "History: explain={\"target\":\"previous\"} or run + run_id. Once/run.",
+                    "x-astra-discovery-summary": "History: explain={\"target\":\"previous\"} or run + run_id. Find IDs via facet=recent. Once/run.",
                     "properties": {
                         "topic": {"type": "string", "enum": ["overview","runtime","execution","knowledge"], "description": "Area: runtime is default; execution covers errors/trace, knowledge covers context artifacts."},
                         "facet": {"type": "string", "enum": ["session","overview","recent","errors","trace","volatile","stall","noise","cache"], "description": "Live runtime observation facet."},
@@ -3112,7 +3115,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Wait together with block=true (timeout_ms up to 300000). Use wake_on_output=true for activity. Live output is a bounded snapshot. Timeout leaves tasks running.",
+                    "x-astra-discovery-summary": "Read a snapshot. For completion use block=true alone (timeout_ms up to 300000). Add wake_on_output=true only for interactive output.",
                     "properties": {
                         "task_id": {
                             "type": "string",
@@ -3120,11 +3123,12 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "block": {
                             "type": "boolean",
-                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout leaves the task running. Default false."
+                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout keeps the task running and normally returns status only. Use a snapshot for progress. Default false."
                         },
                         "wake_on_output": {
                             "type": "boolean",
-                            "description": "With block=true, wake for shell output as well as terminal status. Existing output returns immediately unless after_output_revision is supplied. Default false."
+                            "description": "For interactive prompts only. With block=true, wake for shell output as well as terminal status. Existing output returns immediately unless after_output_revision is supplied. Defaults to false.",
+                            "x-astra-discovery-summary": "Interactive only. Existing output wakes immediately. Omit when waiting for completion."
                         },
                         "after_output_revision": {
                             "type": "integer",
@@ -3142,14 +3146,15 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 512,
-                            "description": "Single-line literal text to find in captured stdout/stderr. While a shell is running, search covers only its latest bounded snapshot; after it ends, search covers the captured output. Returns bounded matching lines with context. Cannot be combined with block or offset. A failed status alone is not evidence that a test is flaky.",
-                            "x-astra-discovery-summary": "Search shell output; live search covers only the latest bounded snapshot. Cannot combine with block or offset."
+                            "description": "Search captured stdout/stderr for one single-line literal (no regex). Returns matching lines with context. While running, only the latest bounded snapshot is searchable. Omit block and offset.",
+                            "x-astra-discovery-summary": "One literal (no regex) with context. Live search uses the latest bounded snapshot. Cannot combine with block or offset."
                         },
                         "context_lines": {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": 20,
-                            "description": "Lines before and after each literal match. Used only with pattern. Default 3, max 20."
+                            "description": "Lines around each match, with pattern only. Default 3, max 20. Zero omits adjacent evidence such as error details.",
+                            "x-astra-discovery-summary": "With pattern only. Default 3 lines per side (0–20). Zero omits adjacent details."
                         },
                         "max_bytes": {
                             "type": "integer",
@@ -6016,10 +6021,9 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| description.contains("checksum alone is not a backup"))
         );
-        assert_eq!(
+        assert!(
             bash.pointer("/function/parameters/properties/timeout/default")
-                .and_then(Value::as_f64),
-            Some(crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS)
+                .is_none()
         );
         assert_eq!(
             bash.pointer("/function/parameters/properties/workdir/type")
@@ -6040,8 +6044,8 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|description| {
                     description.contains("timeout in seconds")
-                        && description.contains("120 for two minutes")
-                        && description.contains("does not extend Astra's outer timeout")
+                        && description.contains("command-specific defaults")
+                        && description.contains("does not extend")
                 })
         );
         assert_eq!(
@@ -6102,7 +6106,9 @@ mod tests {
             output["recovery_evidence"]["recovery_actions"],
             json!(["correct_arguments"])
         );
-        assert!(!output["error"].as_str().unwrap().contains("tool_search"));
+        let message = output["error"].as_str().unwrap();
+        assert!(message.contains("without string encoding"), "{message}");
+        assert!(!message.contains("tool_search"));
         args["requested_model_policy"] = policy;
         validate_tool_arguments("agent", &args).expect("a corrected object is admitted");
         args["requested_model_policy"]["selector"] =

@@ -6144,8 +6144,11 @@ impl JournalEvent {
 
     /// Opening input followed by applied guidance, in durable event order.
     pub fn user_inputs(&self) -> Vec<String> {
-        let intents = self
-            .metadata
+        ordered_user_inputs(self.user_input.as_deref(), &self.applied_user_intents())
+    }
+
+    pub fn applied_user_intents(&self) -> Vec<AppliedStreamUserIntent> {
+        self.metadata
             .as_ref()
             .and_then(|metadata| metadata.get("user_intents"))
             .and_then(serde_json::Value::as_array)
@@ -6158,8 +6161,7 @@ impl JournalEvent {
                     None
                 }
             })
-            .collect::<Vec<_>>();
-        ordered_user_inputs(self.user_input.as_deref(), &intents)
+            .collect()
     }
 
     /// Complete the opening from the run-local transcript before recording guidance.

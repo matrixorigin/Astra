@@ -989,26 +989,23 @@ fn model_tool_result_session_dir(
     }
 }
 
-// One shell exit cannot establish which parts of a script took effect.
+// Only a nominal success needs a status qualification here. Failure
+// recovery already tells the model to check for partial effects.
 fn shell_status_caution(
     args: &Value,
     fields: Option<&serde_json::Map<String, Value>>,
-    failed: bool,
 ) -> Option<&'static str> {
     if astra_tools::execution_outcome::outcome_is_unknown(fields)
         || fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
-        || (failed && astra_tools::exit_semantics::observed_failure_code(fields).is_none())
         || !astra_turn_core::evaluation::shell_status_may_mask_failure(
             args.get("command")?.as_str()?,
         )
     {
         return None;
     }
-    Some(if failed {
-        "Earlier commands may have succeeded. Check their output and effects before retrying only the unresolved steps."
-    } else {
-        "This script can hide individual command failures. Check uncertain results without repeating successful changes."
-    })
+    Some(
+        "This script can hide individual command failures. Check uncertain results without repeating successful changes.",
+    )
 }
 
 fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
@@ -1409,12 +1406,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        if execution.name == "bash"
-            && let Some(caution) = shell_status_caution(
-                &execution.args,
-                execution.tool_result_fields.as_ref(),
-                is_err,
-            )
+        if !is_err
+            && execution.name == "bash"
+            && let Some(caution) =
+                shell_status_caution(&execution.args, execution.tool_result_fields.as_ref())
         {
             runtime_advisories.push(caution.into());
         }
@@ -2044,39 +2039,20 @@ mod tests {
     use astra_services::session_journal::ToolCallDisposition;
 
     #[test]
-    fn shell_caution_distinguishes_partial_failure_from_unknown_execution() {
+    fn shell_status_caution_requires_a_terminal_observation() {
         let args = json!({"command":"printf evidence; grep absent input"});
-        assert!(shell_status_caution(&args, None, false).is_some());
-        let failed = json!({"exit_code":1});
-        assert!(
-            shell_status_caution(&args, failed.as_object(), true)
-                .unwrap()
-                .contains("Earlier commands")
-        );
-        assert!(
-            shell_status_caution(&json!({"command":"false"}), failed.as_object(), true).is_none()
-        );
+        assert!(shell_status_caution(&args, None).is_some());
         for fields in [
             json!({"bash_detached":true}),
             json!({"bash_detached":true,"exit_code":0}),
             json!({"exit_code":1,"execution_fact":"unknown"}),
         ] {
-            for failed in [true, false] {
-                assert_eq!(
-                    shell_status_caution(&args, fields.as_object(), failed),
-                    None,
-                    "{fields}"
-                );
-            }
+            assert_eq!(
+                shell_status_caution(&args, fields.as_object()),
+                None,
+                "{fields}"
+            );
         }
-        assert!(
-            shell_status_caution(
-                &args,
-                json!({"exit_code":1,"timed_out":true}).as_object(),
-                true
-            )
-            .is_none()
-        );
     }
 
     #[test]

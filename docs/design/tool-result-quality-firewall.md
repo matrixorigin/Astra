@@ -40,12 +40,38 @@ continue. Explicit verification requires affirmative evidence for the check.
 Recovery guidance preserves uncertainty when the executor cannot confirm
 an exit status.
 
+A missing file is a valid observation of absence. Read hints stay in the
+requested directory when it exists. A missing parent can trigger a bounded
+search for a moved file. Hints never redirect the read or replace the
+original failure. Mutations retain their separate path checks.
+
 Successful execution can deliver partial evidence. Source reads identify the
 last complete line, requested end and file length when a range exceeds the
-budget. Retained shell output can be searched or paged without repeating the
-command. Recover the evidence needed for a claim or describe the gap.
+budget. Search retained shell output with one literal pattern or page it by
+offset. Keep source-specific continuation instructions in preference to
+generic truncation hints. For failed commands, report partial effects once
+and preserve the original result. Check shared prerequisites before
+continuing independently authorized work. Recover the evidence needed for
+a claim or describe the gap.
 Ordinary escaped JSON keys and complete redaction markers preserve surrounding
 source. Ambiguous sensitive fragments still withhold the unsafe suffix.
+
+Large source previews use declaration names and source positions. An explicit
+`outline=true` request returns signatures in the requested source range.
+Neither form of outline proves that a file was fully read. A prefix sample
+does not establish the number of lines or symbols in the unread suffix.
+
+Literal shell searches include neighboring lines by default. With
+`context_lines=0` each stream labels its matches once and omits surrounding
+lines. Match counts cover the retained capture even when the result budget
+cannot fit every matching line.
+
+For long `task_output` receipts, the task ID, terminal status, wait result
+and execution facts take precedence over log text in the first model view.
+The full sanitized receipt remains recoverable through its artifact.
+Last-resort request projection admits up to four blocking jobs. Saturation
+uses the existing wire-budget fallback immediately. Cancellation never
+releases a slot while its blocking worker is still publishing.
 
 ## Result envelope
 

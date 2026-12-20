@@ -215,7 +215,6 @@ struct TaskCompletion {
     status: BgTaskStatus,
     exit_code: Option<i32>,
     summary: String,
-    error: Option<String>,
 }
 
 impl TaskCompletion {
@@ -230,7 +229,7 @@ impl TaskCompletion {
             BgTaskStatus::Failed => Some(BgTaskEvent::Failed {
                 id: self.id.clone(),
                 title,
-                error: self.error.clone().unwrap_or_default(),
+                error: self.summary.clone(),
             }),
             BgTaskStatus::Killed => Some(BgTaskEvent::Killed {
                 id: self.id.clone(),
@@ -1080,7 +1079,6 @@ impl BackgroundTaskRegistry {
                 let completion = Arc::new(TaskCompletion {
                     finished_at_ms: unix_epoch_millis(),
                     id: task_id, status: task_status, exit_code,
-                    error: (!successful).then(|| summary.clone()),
                     summary,
                     outcome: Arc::new(outcome),
                 });
@@ -1182,12 +1180,16 @@ impl BackgroundTaskRegistry {
     /// Bounded model context projected from the same producer record used by
     /// the task view. Private invocation/artifact metadata is not replayed.
     pub fn model_context(&self, id: &str) -> Option<Value> {
-        self.control_context(id).map(|(context, _)| context)
+        self.control_context(id, true).map(|(context, _)| context)
     }
 
     /// Sample lifecycle and display facts together. A later status read could
     /// pair a live output window with a completion it never reported.
-    pub(crate) fn control_context(&self, id: &str) -> Option<(Value, Option<WorkUnitObservation>)> {
+    pub(crate) fn control_context(
+        &self,
+        id: &str,
+        include_preview: bool,
+    ) -> Option<(Value, Option<WorkUnitObservation>)> {
         self.with_state(|state| {
         state.drain_join_set();
         let handle = state.tasks.get_mut(id)?;
@@ -1223,7 +1225,13 @@ impl BackgroundTaskRegistry {
                     }
                 }
             }
-            facts.insert("error".into(), json!(terminal.error));
+            // A normal exit's notification preview samples stdout/stderr. Replaying it
+            // on a successful output read would mix unrelated bytes into every window.
+            if terminal.status != BgTaskStatus::Completed
+                && (include_preview || terminal.exit_code.is_none() || facts.contains_key("stage") || terminal.outcome_unknown())
+            {
+                facts.insert("error".into(), json!(terminal.summary));
+            }
             if terminal.cleanup_unconfirmed() {
                 facts.insert("cleanup_unconfirmed".into(), json!(true));
             } else if terminal.outcome.tool_result_fields.as_ref().and_then(|fields| fields.get("cleanup_authoritative")).and_then(Value::as_bool) != Some(false) {
@@ -2090,16 +2098,13 @@ impl TaskRegistryState {
             // Force one final asynchronous preview after process exit so fast
             // commands and trailing buffered output reach the detail view.
             handle.output_sampled_at = None;
-            handle.terminal_reason = completion
-                .error
-                .clone()
-                .or_else(|| match completion.status {
-                    BgTaskStatus::Completed => {
-                        completion.exit_code.map(|code| format!("exit code {code}"))
-                    }
-                    BgTaskStatus::Killed => Some("stopped by user".to_string()),
-                    _ => None,
-                });
+            handle.terminal_reason = match completion.status {
+                BgTaskStatus::Completed => {
+                    completion.exit_code.map(|code| format!("exit code {code}"))
+                }
+                BgTaskStatus::Failed | BgTaskStatus::Killed => Some(completion.summary.clone()),
+                _ => None,
+            };
             handle.work_revision = handle.work_revision.saturating_add(1);
         }
         if self
@@ -3304,130 +3309,92 @@ fn search_projections(
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(String, u64, bool), String> {
     let mut output = String::new();
-    let mut matching_lines = 0_u64;
-    let mut truncated = false;
-
+    let mut matching_lines = 0;
+    let mut full = false;
+    let mut omitted_context = false;
     for (label, projection) in [("stdout", stdout), ("stderr", stderr)] {
         let Some(projection) = projection else {
             continue;
         };
-        search_output_source(
-            label,
-            projection.text(),
-            pattern,
-            context_lines,
-            max_bytes,
-            &mut output,
-            &mut matching_lines,
-            &mut truncated,
-            check,
-        )?;
-    }
-
-    Ok((output, matching_lines, truncated))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_output_source(
-    label: &str,
-    safe_text: &str,
-    pattern: &str,
-    context_lines: usize,
-    max_bytes: usize,
-    output: &mut String,
-    matching_lines: &mut u64,
-    truncated: &mut bool,
-    check: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
-    use std::io::BufRead;
-
-    // Search the owner-side redacted view, not raw output. In particular, a
-    // PEM block or assignment can span lines and would leak if each line were
-    // sanitized only after a raw window had already been selected.
-    let mut reader = std::io::BufReader::new(safe_text.as_bytes());
-    let mut bytes = Vec::new();
-    let mut prior_lines = VecDeque::<(u64, String)>::with_capacity(context_lines);
-    let mut following_context = 0_usize;
-    let mut line_number = 0_u64;
-
-    loop {
-        check()?;
-        bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| format!("cannot read {label} output: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        line_number = line_number.saturating_add(1);
-        let line = String::from_utf8_lossy(&bytes);
-        let line = line.trim_end_matches(&['\r', '\n'][..]);
-        let is_match = line.contains(pattern);
-        if is_match {
-            *matching_lines = matching_lines.saturating_add(1);
-        }
-
-        // Once the bounded response is full, keep scanning only to return an
-        // accurate match count. In particular, do not retain per-line state:
-        // captured shell output can contain millions of very short lines.
-        if *truncated {
-            continue;
-        }
-
-        if is_match {
-            if following_context == 0 {
-                if !output.is_empty() && append_utf8_bounded(output, "\n", max_bytes) {
-                    *truncated = true;
-                    continue;
-                }
-                let header = format!("[{label} context near line {line_number}]\n");
-                if append_utf8_bounded(output, &header, max_bytes) {
-                    *truncated = true;
-                    continue;
-                }
-                for (number, prior) in prior_lines.drain(..) {
-                    if append_numbered_search_line(output, number, &prior, max_bytes) {
-                        *truncated = true;
-                        break;
+        // Borrow only from the owner's redacted projection. A secret may span lines.
+        let mut prior = VecDeque::with_capacity(context_lines);
+        let mut following = 0;
+        let stream_start = output.len();
+        for (index, line) in projection.text().lines().enumerate() {
+            check()?;
+            let hit = line.find(pattern);
+            if hit.is_some() {
+                matching_lines += 1;
+            }
+            // Count all remaining matches without allocating per line.
+            if full {
+                continue;
+            }
+            let number = index + 1;
+            let Some(position) = hit else {
+                if following > 0 {
+                    full = append_numbered_search_line(&mut output, number, line, max_bytes);
+                    following -= 1;
+                } else if context_lines > 0 {
+                    if prior.len() == context_lines {
+                        prior.pop_front();
                     }
+                    prior.push_back((number, line));
                 }
-                if *truncated {
+                continue;
+            };
+
+            let prefix_len = number.ilog10() as usize + 1 + ": ".len();
+            let mut budget = max_bytes.saturating_sub(output.len() + prefix_len);
+            if following == 0 && (context_lines > 0 || output.len() == stream_start) {
+                let separator = if output.is_empty() { "" } else { "\n" };
+                let header = if context_lines == 0 {
+                    format!("{separator}[{label} matches only]\n")
+                } else {
+                    format!("{separator}[{label} context near line {number}]\n")
+                };
+                if header.len() + pattern.len() > budget {
+                    full = true;
                     continue;
                 }
+                output.push_str(&header);
+                budget -= header.len();
+            }
+
+            // A match can share the header of an earlier match. Do not
+            // spend the remaining bytes on a line number without its literal.
+            if budget < pattern.len() {
+                full = true;
+                continue;
+            }
+            // Only admit whole preceding lines that leave room for this hit.
+            let prior_limit = max_bytes.saturating_sub(prefix_len + line.len() + 1);
+            for (number, previous) in prior.drain(..) {
+                let checkpoint = output.len();
+                if append_numbered_search_line(&mut output, number, previous, prior_limit) {
+                    output.truncate(checkpoint);
+                    omitted_context = true;
+                }
+            }
+            let start = if position + pattern.len() > budget {
+                let before = astra_turn_core::tool_result_storage::literal_search_lookbehind(
+                    pattern, budget,
+                );
+                line.ceil_char_boundary(position.saturating_sub(before))
             } else {
-                prior_lines.clear();
-            }
-            if append_numbered_search_line(output, line_number, line, max_bytes) {
-                *truncated = true;
-                continue;
-            }
-            following_context = context_lines;
-        } else if following_context > 0 {
-            if append_numbered_search_line(output, line_number, line, max_bytes) {
-                *truncated = true;
-                continue;
-            }
-            following_context -= 1;
-        } else if context_lines > 0 {
-            // A retained context line can never contribute more than the
-            // response byte budget, so cap it before storing it in the ring.
-            let mut end = line.len().min(max_bytes);
-            while end > 0 && !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            prior_lines.push_back((line_number, line[..end].to_string()));
-            if prior_lines.len() > context_lines {
-                prior_lines.pop_front();
-            }
+                0
+            };
+            omitted_context |= start != 0;
+            full = append_numbered_search_line(&mut output, number, &line[start..], max_bytes);
+            following = context_lines;
         }
     }
-
-    Ok(())
+    Ok((output, matching_lines, full || omitted_context))
 }
 
 fn append_numbered_search_line(
     output: &mut String,
-    line_number: u64,
+    line_number: usize,
     line: &str,
     max_bytes: usize,
 ) -> bool {
@@ -3439,17 +3406,9 @@ fn append_numbered_search_line(
 
 /// Append as much UTF-8 text as fits and report whether any bytes were omitted.
 fn append_utf8_bounded(output: &mut String, text: &str, max_bytes: usize) -> bool {
-    let remaining = max_bytes.saturating_sub(output.len());
-    if text.len() <= remaining {
-        output.push_str(text);
-        return false;
-    }
-    let mut end = remaining.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(max_bytes.saturating_sub(output.len()));
     output.push_str(&text[..end]);
-    true
+    end < text.len()
 }
 
 // ── Notification XML rendering ──────────────────────────────────────
@@ -5678,6 +5637,15 @@ mod tests {
         assert!(output.contains("1: before one"), "{output}");
         assert!(output.contains("5: failing_test_name again"), "{output}");
         assert!(output.contains("[stderr context near line 1]"), "{output}");
+
+        let (matches, count, truncated) =
+            search_combined_output(&stdout, &stderr, "failing_test_name", 0, 4096, true).unwrap();
+        assert_eq!(count, 3);
+        assert!(!truncated);
+        assert_eq!(
+            matches,
+            "[stdout matches only]\n2: failing_test_name\n5: failing_test_name again\n\n[stderr matches only]\n1: panic detail for failing_test_name\n"
+        );
     }
 
     #[test]
@@ -5696,6 +5664,33 @@ mod tests {
         assert!(truncated, "{output}");
         assert!(output.len() <= 43, "{} bytes: {output}", output.len());
         assert!(std::str::from_utf8(output.as_bytes()).is_ok(), "{output:?}");
+    }
+
+    #[test]
+    fn output_search_prioritizes_the_literal_over_wide_lines_and_context() {
+        let tmp = crate::tests::test_temp_dir();
+        let stdout = tmp.path().join("stdout.log");
+        let stderr = tmp.path().join("stderr.log");
+        let wide = "数据".repeat(5000);
+        let hit = "owner=birch verdict=held code=84301";
+        std::fs::write(&stdout, format!("{wide}\n{wide} {hit} {wide}\n")).unwrap();
+        std::fs::write(&stderr, "another verdict=pending\n").unwrap();
+        for context in [0, 1] {
+            let (output, count, truncated) =
+                search_combined_output(&stdout, &stderr, "verdict=", context, 512, true).unwrap();
+            assert_eq!(count, 2);
+            assert!(truncated && output.len() <= 512);
+            assert!(output.contains(hit), "{output}");
+        }
+        // Omitting optional context must not hide later matches that still fit.
+        std::fs::write(&stdout, format!("{wide}\n{hit}\n")).unwrap();
+        let (output, count, truncated) =
+            search_combined_output(&stdout, &stderr, "verdict=", 1, 512, true).unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            truncated && output.contains(hit) && output.contains("verdict=pending"),
+            "{output}"
+        );
     }
 
     #[test]

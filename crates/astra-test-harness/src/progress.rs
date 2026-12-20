@@ -13,7 +13,7 @@ use std::sync::{
 };
 use tokio::sync::broadcast;
 
-pub const SCHEMA: &str = "astra.harness_progress.v8";
+pub const SCHEMA: &str = "astra.harness_progress.v9";
 pub const MAX_RECORD_BYTES: usize = 262_144;
 
 // Closed projections only: even machine-looking upstream tags can contain
@@ -159,9 +159,10 @@ fn execution_diagnostic(
         let mut counts = BTreeMap::<&str, u64>::new();
         let mut last_event = None;
         let mut last_provider_failure = None::<(chrono::DateTime<chrono::Utc>, Value)>;
+        let integrity_errors = session.integrity_error_count();
         let mut failure_order_unknown = session.skipped_lines > 0
             || session.dropped_lines > 0
-            || session.has_integrity_errors();
+            || integrity_errors > 0;
         let mut latest_failure_conflicts = false;
         let mut loop_reasons = BTreeMap::<&str, BTreeMap<&str, u64>>::new();
         let mut child_boundaries = BTreeMap::<&str, BTreeMap<&str, u64>>::new();
@@ -262,7 +263,7 @@ fn execution_diagnostic(
             (!failure_order_unknown && !latest_failure_conflicts).then_some(failure)
         });
         json!({"skipped_lines":session.skipped_lines, "dropped_lines":session.dropped_lines,
-            "integrity_errors":session.integrity_errors,
+            "integrity_errors":integrity_errors,
             "last_event":last_event, "event_counts":counts,
             "last_provider_failure":last_provider_failure,
             "loop_boundaries":{"llm_round":loop_reasons, "child_barrier":child_boundaries}})
@@ -275,6 +276,7 @@ fn execution_diagnostic(
         "interruption_kind":outcome.interruption_kind.as_deref().map(interruption),
         "error_kind":outcome.error_kind.as_deref().map(error_kind),
         "error_code":outcome.error_code.as_deref().map(error_code),
+        "observed_provider_errors":crate::explain_capture::observed_provider_failures(outcome),
         "server_admission_not_dispatched":outcome.server_admission_not_dispatched,
         "stream":stream, "journal":journal,
     })
@@ -302,11 +304,7 @@ fn criteria(
                     crate::criteria::execution_contract_proof(&c.criterion, outcome, session)
                         .map(|(_, diagnostic)| diagnostic)
                         .unwrap_or_else(|failure| failure.diagnostic()),
-                Criterion::JournalToolValueFlowBound { all_consumers: true, .. } =>
-                    c.full_detail.as_deref()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                        .filter(|value| value == &json!({"kind":"unavailable"}))
-                        .unwrap_or(Value::Null),
+                _ if crate::criteria::journal_verification_unavailable(c) => json!({"kind":"unavailable"}),
                 Criterion::JournalToolCallCount { .. }
                 | Criterion::JournalToolArgumentSet { .. }
                 | Criterion::JournalToolSuccessRatio { .. } => {
@@ -348,15 +346,10 @@ fn criteria(
                     }
                 }
                 Criterion::AllOf { .. } | Criterion::AnyOf { .. } => {
-                    let unavailable = c.full_detail.as_deref()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                        .is_some_and(|value| value == json!({"kind":"unavailable"}));
-                    let nested = c.full_detail.as_deref()
-                        .and_then(|raw| serde_json::from_str::<Vec<CriterionResult>>(raw).ok());
-                    match (unavailable, nested) {
-                        (true, _) => json!({"kind":"unavailable"}),
-                        (_, Some(nested)) => json!({"kind":"composite", "checks":criteria(&nested, outcome, session)?}),
-                        _ => Value::Null,
+                    match c.full_detail.as_deref()
+                        .and_then(|raw| serde_json::from_str::<Vec<CriterionResult>>(raw).ok()) {
+                        Some(nested) => json!({"kind":"composite", "checks":criteria(&nested, outcome, session)?}),
+                        None => Value::Null,
                     }
                 }
                 _ => Value::Null,
@@ -603,11 +596,14 @@ mod tests {
             ..RunOutcome::new("model")
         };
         let diagnostic = execution_diagnostic(&outcome, None);
-        assert_eq!(diagnostic["final_state"], "failed");
-        assert_eq!(diagnostic["error_kind"], "contract_violation");
-        assert_eq!(diagnostic["error_code"], "canonical_persistence_failed");
-        assert!(diagnostic["stream"].is_null());
-        assert!(diagnostic["journal"].is_null());
+        // The CI reader checks the same fixture against its closed allowlist.
+        let expected: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/progress_diagnostic.json"))
+                .unwrap();
+        assert_eq!(
+            json!({"schema": SCHEMA, "execution_diagnostic": diagnostic}),
+            expected
+        );
         assert!(!diagnostic.to_string().contains("private-sentinel"));
         for kind in ["timeout", "stream_transport", "executor_dropped"] {
             let timeout = RunOutcome {
@@ -807,7 +803,16 @@ mod tests {
                 JournalEvent {
                     event_type: "ToolCallCompleted".into(),
                     raw: json!({
-                        "event_type":"ToolCallCompleted", "run_id":"child", "created_at":220
+                        "event_type":"ToolCallCompleted", "run_id":"child", "created_at":220,
+                        "payload":{"call_id":"read","tool_name":"read_file","is_error":false}
+                    }),
+                },
+                JournalEvent {
+                    event_type: "llm_round".into(),
+                    raw: json!({
+                        "type":"llm_round", "ts":"1970-01-01T00:00:00.221Z",
+                        "producer_scope":{"run_id":"child"},
+                        "tool_calls":[{"tool_call_id":"read","name":"read_file","ok":true}]
                     }),
                 },
                 JournalEvent {
@@ -1118,6 +1123,86 @@ mod tests {
     }
 
     #[test]
+    fn partial_owner_journal_cannot_certify_tool_absence() {
+        use crate::session_capture::load_session_for_owners;
+        use astra_services::session_journal::{JournalDirGuard, journal_file_path_for_owner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(dir.path());
+        let owners = ["profile", "account"].map(|id| astra_services::OwnerScope::user(id).unwrap());
+        let session = "split-journal";
+        let [local, server] = owners.each_ref().map(|owner| {
+            let path = journal_file_path_for_owner(owner, session).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            path
+        });
+        let call = |id: &str| json!({"name":"read_file","tool_call_id":id,"ok":true,"ms":1});
+        let counts = astra_services::session_journal::ToolOutcomeSummary {
+            requested: 2,
+            executed: 1,
+            succeeded: 1,
+            rejected: 1,
+            ..Default::default()
+        };
+        let turn = json!({
+            "type":"turn","ts":"2026-08-09T00:00:02Z","metadata":{"run_id":"parent"},
+            "tool_outcomes":counts,"tool_count":1,"tool_calls":[call("one")]
+        });
+        let child_step = json!({
+            "event_id":"event","run_id":"child","step_id":"child-step",
+            "event_type":"ToolCallCompleted","caused_by":[],"created_at":1,
+            "payload":{"call_id":"two","tool_name":"read_file","cached":false,"is_error":false}
+        });
+        std::fs::write(&local, format!("{turn}\n{child_step}")).unwrap();
+        let round = |run: &str, calls: Value| {
+            json!({
+                "type":"llm_round","ts":"2026-08-09T00:00:01Z","producer_scope":{"run_id":run},
+                "round":1,"turn":1,"tool_calls":calls
+            })
+        };
+        let outcome = RunOutcome::new("model");
+        let absent = Criterion::JournalToolOutcomeCount {
+            name: "write_file".into(),
+            ok: true,
+            min: 0,
+            max: 0,
+        };
+        // The two runs reuse an ID. Neither a parent mirror nor an unrelated
+        // child call can cover a gap, even if the child has no terminal turn.
+        for (parent_complete, child_id) in [(false, "two"), (true, "other"), (true, "two")] {
+            let complete = parent_complete && child_id == "two";
+            let child = round("child", json!([call(child_id)]));
+            let mut records = vec![call("one")];
+            if parent_complete {
+                records.push(
+                    json!({"tool_call_id":"two","name":"bash","ok":false,"ms":0,"disposition":"rejected"}),
+                );
+            }
+            let parent = round("parent", json!(records));
+            std::fs::write(&server, format!("{child}\n{parent}")).unwrap();
+            let capture = load_session_for_owners(session, &owners).unwrap();
+            assert_eq!(capture.skipped_lines, 0);
+            assert_eq!(capture.integrity_error_count(), u32::from(!complete));
+            let execution = crate::pipeline_analysis::analyze_execution_trace(&capture);
+            assert_eq!(execution.evidence_complete, complete);
+            let checks = crate::criteria::evaluate_deterministic_with_session(
+                std::slice::from_ref(&absent),
+                &outcome,
+                Some(&capture),
+            );
+            assert_eq!(checks[0].passed, complete);
+            if !complete {
+                assert_eq!(
+                    crate::classify::classify(&outcome, &checks),
+                    crate::classify::FailureClass::InfraVerificationUnavailable
+                );
+                let rows = super::criteria(&checks, &outcome, Some(&capture)).unwrap();
+                assert_eq!(rows[0]["diagnostic"], json!({"kind":"unavailable"}));
+            }
+        }
+    }
+
+    #[test]
     fn journal_outcome_progress_matches_verdict_without_exposing_tool_payloads() {
         use crate::session_capture::{JournalEvent, SessionCapture};
         let outcome = RunOutcome::new("model");
@@ -1184,13 +1269,13 @@ mod tests {
             );
             let projected = super::criteria(&checks, &outcome, Some(&capture)).unwrap();
             assert_eq!(projected[0]["passed"], false);
-            assert!(projected[0]["diagnostic"].is_null());
+            assert_eq!(projected[0]["diagnostic"], json!({"kind":"unavailable"}));
         }
         let checks =
             crate::criteria::evaluate_deterministic_with_session(&[criterion], &outcome, None);
         let projected = super::criteria(&checks, &outcome, None).unwrap();
         assert_eq!(projected[0]["passed"], false);
-        assert!(projected[0]["diagnostic"].is_null());
+        assert_eq!(projected[0]["diagnostic"], json!({"kind":"unavailable"}));
     }
 
     #[test]

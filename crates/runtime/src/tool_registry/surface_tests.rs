@@ -535,12 +535,9 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     let resident = surface.always_load_schemas();
     let limit =
         &find(&resident, "agent")["function"]["parameters"]["properties"]["max_output_tokens"];
-    assert!(
-        limit["description"]
-            .as_str()
-            .unwrap()
-            .contains("First-request cap including reasoning")
-    );
+    let limit_help = limit["description"].as_str().unwrap();
+    assert!(limit_help.contains("including reasoning"));
+    assert!(limit_help.contains("unless user set a token cap"));
     let agent_description = find(&resident, "agent")["function"]["description"]
         .as_str()
         .expect("resident agent description");
@@ -553,12 +550,16 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         let canonical = &find(&full, "agent")["function"]["parameters"]["properties"][field];
         assert_eq!(fields[field], without_descriptions(canonical.clone()));
     }
-    assert!(
-        fields["message_type"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("text only")
-    );
+    let messaging = fields["message_type"]["description"].as_str().unwrap();
+    for term in [
+        "to=parent",
+        "message_type=question",
+        "message_type=answer",
+        "request_id",
+        "text only",
+    ] {
+        assert!(messaging.contains(term), "{messaging}");
+    }
     let policy =
         &find(&full, "agent")["function"]["parameters"]["properties"]["requested_model_policy"];
     assert_eq!(
@@ -596,6 +597,17 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .find(|schema| tool_schema_name(schema) == Some(name))
             .expect("schema")
     }
+    let grep = find(&resident, "grep");
+    for (lines, valid) in [(0, true), (10, true), (11, false), (-1, false)] {
+        let args = json!({"pattern":"needle","context_lines":lines});
+        assert_eq!(
+            astra_tools::schemas::validate_tool_arguments_against_schema("grep", &args, grep,)
+                .is_ok(),
+            valid,
+            "{args}"
+        );
+    }
+
     let bash = find(&resident, "bash");
     let bash_properties = bash["function"]["parameters"]["properties"]
         .as_object()
@@ -1691,6 +1703,14 @@ fn observation_recovery_is_eager_and_reflection_can_be_pinned() {
         .find(|schema| schema["function"]["name"] == "introspect")
         .expect("introspect recovery schema must be eager");
     let properties = &introspect["function"]["parameters"]["properties"];
+    let hint = introspect["function"]["description"].as_str().unwrap();
+    assert!(hint.contains("facet=recent") && hint.contains("run_id"));
+    assert!(
+        properties["facet"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("recent"))
+    );
     assert_eq!(
         properties["explain"]["properties"]["target"]["enum"],
         serde_json::json!(["previous", "run"])

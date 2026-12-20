@@ -31,6 +31,14 @@ of a warning or reduction threshold, not a reduction. Cache creation alone is
 not a cache break; the cache diagnostics owner compares request prefixes, not
 parent session turn numbers.
 
+When consecutive measured requests for the same run, agent, offering and
+model have identical system and tool prefixes, a drop of at least half
+from 16,384 or more cache-read tokens is reported only if new cache writes
+cover the missing reads. This diagnostic records counts and leaves the cause
+unknown. It adds no request content. Oversized fork snapshots can skip JSON
+serialization when the strings alone exceed the byte cap. A later, smaller
+history remains eligible for capture.
+
 For Responses auxiliary requests, prefer declared low effort, then explicitly
 supported suppression. Without an effort inventory, preserve the model default.
 This does not rewrite the user's reasoning choice. When a failed summary is
@@ -101,8 +109,14 @@ words in chat has no special meaning. The Server accepts no replacement text,
 tool grants or client history in this request.
 
 The existing Run admission fence checks the Session, cursor and model. An exact
-replay attaches to that Run. A busy Session, stale attachment or pending
-interrupted input must be resolved before a new action. The operation bypasses
+replay attaches to that Run. Live delivery, reattachment and settled replay
+all require an explicit terminal receipt for the bound Run. A closed stream
+without that receipt leaves the outcome unconfirmed.
+A busy Session, stale attachment or pending
+interrupted input must be resolved before a new action. An opening with no text
+or images carries the Context grant but does not enter the input recovery index.
+A failed compaction can therefore be retried with a new action ID. Interrupted
+text and image-only requests still require continuation first. The operation bypasses
 the automatic pressure threshold and skips the normal agent loop. It performs
 exact deduplication and can request one complete-input summary with tools
 disabled. The same dependency and pairing rules govern automatic and manual
@@ -122,6 +136,23 @@ count. The raw transcript stays available. Progress, step events and pipeline
 audits use the same compaction kind, including `manual` for explicit requests.
 Only the terminal receipt confirms a commit. After a lost response, recover the same action before submitting a
 new one.
+
+### Handoff provenance and cost
+
+The trailing summary request belongs to the runtime. The handoff does not
+reconstruct a transcript of user messages. The runtime quotes a single text
+request directly when it fits in 1 KiB after redaction and quoting. For
+multiple messages, prior summaries, long or multimodal requests, the handoff
+keeps the resolved goal and exclusions so that earlier instructions do not
+override subsequent corrections. Original history supplies exact wording.
+
+The `compaction_summary` trace span reports the trigger pressure, input limit,
+history size in messages, elapsed time and measured usage for a pre-turn
+summary. The preceding measured request, when available, describes a
+different point in time from the trigger, which includes fresh history.
+Auxiliary usage is included once in the run total. The model receives
+pressure bands so small changes in the estimate do not append another
+context snapshot.
 
 ## Mechanical rewrite ownership
 
@@ -204,7 +235,8 @@ complete list would exceed its bounds. It requires no extra history reads.
 History reads return at most 16 KiB of transcript per page, even when callers
 request more. Follow the returned UTF-8 byte offset or use `find` to locate
 specific evidence without loading the entire transcript. A literal search
-returns up to 2 KiB by default, starting at the match.
+returns up to 2 KiB by default, including a short prefix before the match
+so that a status stays with its subject.
 For long transcripts, an initial sequential read that already contains tool
 results can stop before the next user request or an incomplete message.
 An initial page can stop at an earlier history link. The adjacent earliest
@@ -449,8 +481,16 @@ not a reconstruction of the rewrite. Session marker lists identify turns with
 recorded markers; they do not count all compactions or prove absence.
 
 For a known context-history or tool-result handle, `introspect(artifact=…, find=…)`
-starts a bounded page at the first case-sensitive literal match at or after the
-byte offset. The literal is limited to 256 UTF-8 bytes. Search uses the same
-authorized content as paging. Tool results are searched during digest verification.
+locates the first case-sensitive literal at or after the byte offset.
+The window can include up to 256 bytes before the match, capped at a quarter
+of the page. It starts no earlier than the requested offset and prioritizes
+fitting the literal. The literal is limited to 256 UTF-8 bytes. Search uses
+the same authorized content as paging. Tool results are searched during
+digest verification.
+A default history search normally returns up to 2 KiB. When searching from
+the beginning, a match in the opening turn can include its tool results up
+to the ordinary 8 KiB page limit. An explicit byte budget still applies.
+Use the original message or tool result for exact values. Generated summaries
+can misquote them.
 A miss applies only to that artifact. Continue with the returned offset and omit
 `find`. Explain artifacts support paging only.

@@ -23,15 +23,13 @@ pub(crate) use context::{
 #[cfg(test)]
 pub(crate) use system::static_sections_for_test;
 pub use system::{
-    CacheScope, DeferredToolsPromptBlock, PARALLEL_BATCHING_NUDGE_THRESHOLD, PromptOverrides,
-    PromptSection, PromptTokenBucket, STALL_NUDGE, SYSTEM_PROMPT_BASE,
-    build_deferred_tool_names_prompt_block_with_budget,
+    CacheScope, DeferredToolsPromptBlock, PromptOverrides, PromptSection, PromptTokenBucket,
+    STALL_NUDGE, SYSTEM_PROMPT_BASE, build_deferred_tool_names_prompt_block_with_budget,
     build_deferred_tools_prompt_block_with_budget, build_deferred_tools_section_with_budget,
     build_pipeline_static_sections, build_skill_listing_section,
     build_skill_listing_section_for_model, build_skill_listing_section_with_caps,
     build_skill_listing_section_with_context_window_and_caps, default_overrides_dir,
-    execution_round_limit_guidance, load_overrides, parallel_batching_nudge_directive,
-    tool_round_guidance_trace, trailing_single_tool_round_streak,
+    execution_round_limit_guidance, load_overrides, trailing_single_tool_round_streak,
 };
 pub(crate) use system::{
     DURABLE_WORK_ATTEMPT_CONTINUATION_INSTRUCTION, DURABLE_WORK_ATTEMPT_FRAME_INSTRUCTION,

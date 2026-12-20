@@ -2517,7 +2517,7 @@ impl<'a> AccountedSummaryClient<'a> {
         Self { client, usage }
     }
 
-    fn settle(self, state: &mut AgenticLoopState) {
+    fn settle(self, state: &mut AgenticLoopState) -> WorkAdmissionUsage {
         let usage = std::mem::take(
             &mut *self
                 .usage
@@ -2525,7 +2525,63 @@ impl<'a> AccountedSummaryClient<'a> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         usage.settle_into(state);
+        usage
     }
+}
+
+/// Report the auxiliary call without opening a primary round or settling twice.
+fn record_summary_trace(
+    state: &mut AgenticLoopState,
+    usage: WorkAdmissionUsage,
+    started_us: u64,
+    pressure: f64,
+    source_messages: usize,
+    succeeded: bool,
+) {
+    let measured = state.current_prompt_measurement();
+    let Some(buffer) = state.turn_event_buffer.as_mut() else {
+        return;
+    };
+    let end_us = crate::turn::agentic_loop::host::now_us();
+    let outcome = if succeeded { "succeeded" } else { "failed" };
+    let mut attrs = HashMap::from([
+        (
+            "round_index".to_owned(),
+            state.current_round_index.to_string(),
+        ),
+        ("attempts".to_owned(), usage.attempts.to_string()),
+        ("outcome".to_owned(), outcome.to_owned()),
+        ("trigger_pressure".to_owned(), pressure.to_string()),
+        (
+            "input_limit_tokens".to_owned(),
+            state.max_turn_input_tokens.to_string(),
+        ),
+        ("source_messages".to_owned(), source_messages.to_string()),
+    ]);
+    if let Some(input) = measured {
+        attrs.insert("prior_request_input_tokens".to_owned(), input.to_string());
+    }
+    if let Some(usage) = usage.settled_qualified_usage() {
+        for (key, value) in [
+            ("input_tokens", usage.input_tokens()),
+            ("cache_read_tokens", usage.cached_input_tokens()),
+            ("cache_creation_tokens", usage.cache_creation_tokens()),
+            ("output_tokens", usage.output_tokens()),
+        ] {
+            if let Some(value) = value {
+                attrs.insert(key.to_owned(), value.to_string());
+            }
+        }
+    }
+    buffer.record_trace_span_v2(
+        astra_services::session_journal::TraceSpanBuilder::default()
+            .name("compaction_summary".into())
+            .span_id(format!("compaction_summary_{started_us}"))
+            .trace_id(state.current_run_id.clone())
+            .start_us(started_us)
+            .end_us(end_us)
+            .attrs(Some(&attrs)),
+    );
 }
 
 #[async_trait::async_trait]
@@ -5916,6 +5972,12 @@ fn explain_analyze_token_usage(
     };
     let measured = |value: u64, observed: bool| observed.then_some(value);
     let usage = astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+        measured_input_tokens: presence.measured_input_tokens.filter(|_| {
+            !presence.input_invalid
+                && !(presence.fresh_input_tokens
+                    && presence.cache_read_tokens
+                    && presence.cache_creation_tokens)
+        }),
         basis,
         fresh_input_tokens: measured(usage.input.fresh_input_tokens, presence.fresh_input_tokens),
         cache_read_tokens: measured(usage.input.cache_read_tokens, presence.cache_read_tokens),
@@ -14250,7 +14312,7 @@ impl ServerAgenticLoopHost {
         &self,
         tool_name: &str,
         args: &Value,
-    ) -> Option<String> {
+    ) -> Option<astra_tools::schemas::ToolArgumentValidationError> {
         self.edge_provider_tool_schemas
             .iter()
             .find(|schema| tool_schema_name(schema) == Some(tool_name))
@@ -14259,7 +14321,6 @@ impl ServerAgenticLoopHost {
                     tool_name, args, schema,
                 )
                 .err()
-                .map(|error| error.output())
             })
     }
 
@@ -15215,11 +15276,6 @@ impl ServerAgenticLoopHost {
         reason: &str,
         emit_edge_terminal: bool,
     ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
-        use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
-        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
-        use astra_turn_core::stream_events::build_tool_call_end_event;
-
-        let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
         let retryable = !matches!(
             error_kind,
             "action_superseded"
@@ -15230,79 +15286,56 @@ impl ServerAgenticLoopHost {
                 | "delegation_model_assessment_unavailable"
                 | "delegation_model_unavailable"
         );
-        let result = json!({
-            "status": "blocked",
-            "error_kind": error_kind,
-            "retryable": retryable,
-            "advisory": {"executed": false},
-            "output": reason,
-        });
+        self.unstarted_edge_result(
+            astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event(tool_call),
+            "blocked",
+            error_kind,
+            reason.to_owned(),
+            retryable,
+            emit_edge_terminal,
+        )
+    }
+
+    /// Only the admission owner can attest that no callback was dispatched.
+    /// The live event and the execution journal must carry the same fact.
+    fn unstarted_edge_result(
+        &mut self,
+        (request_id, tool, args): (String, String, Value),
+        status: &str,
+        error_kind: &str,
+        output: String,
+        retryable: bool,
+        emit_edge_terminal: bool,
+    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
+        use astra_turn_core::stream_events::build_tool_call_end_event;
+
         if emit_edge_terminal {
             self.emit_progress_event(Value::Object(build_tool_call_end_event(
                 &request_id,
-                result,
+                json!({
+                    "status": status,
+                    "error_kind": error_kind,
+                    "retryable": retryable,
+                    "advisory": {"executed": false},
+                    "output": output,
+                }),
             )));
         }
-        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-        fields.insert(
-            "error_kind".to_string(),
-            Value::String(error_kind.to_string()),
-        );
-        fields.insert("retryable".to_string(), Value::Bool(retryable));
-        fields.insert("executed".to_string(), Value::Bool(false));
-        // The headless journal uses this canonical execution-boundary
-        // field to distinguish a rejected request from a failed
-        // executor run. `executed` is only a model-visible hint.
-        fields.insert("execution_started".to_string(), Value::Bool(false));
-        EdgeToolExecResult {
+        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool, &args, None);
+        astra_tools::execution_outcome::insert_not_executed_fact(&mut fields);
+        fields.insert("error_kind".into(), error_kind.into());
+        fields.insert("retryable".into(), retryable.into());
+        fields.insert("executed".into(), false.into());
+        fields.insert("side_effects_maybe".into(), false.into());
+        astra_turn_core::sse_stream_host::EdgeToolExecResult {
             work_attribution: None,
             execution_completion: None,
             request_id,
-            tool: tool_name,
+            tool,
             args,
-            output: reason.to_string(),
+            output,
             tool_result_fields: Some(fields),
-            status: "blocked".to_string(),
-            duration_ms: 0,
-        }
-    }
-
-    fn edge_deferred_descriptor_stale_result(
-        &mut self,
-        tool_call: &Value,
-        reason: &str,
-    ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
-        use astra_turn_core::headless_tool_assembly::parse_flat_tool_call_event;
-        use astra_turn_core::sse_stream_host::EdgeToolExecResult;
-        use astra_turn_core::stream_events::build_tool_call_end_event;
-
-        let (request_id, tool_name, args) = parse_flat_tool_call_event(tool_call);
-        self.emit_progress_event(Value::Object(build_tool_call_end_event(
-            &request_id,
-            json!({
-                "status": "rejected",
-                "error_kind": "deferred_tool_descriptor_stale",
-                "retryable": true,
-                "advisory": {"executed": false},
-                "output": reason,
-            }),
-        )));
-        let mut fields = self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-        fields.insert(
-            "error_kind".to_string(),
-            Value::String("deferred_tool_descriptor_stale".to_string()),
-        );
-        fields.insert("retryable".to_string(), Value::Bool(true));
-        fields.insert("executed".to_string(), Value::Bool(false));
-        EdgeToolExecResult {
-            work_attribution: None,
-            execution_completion: None,
-            request_id,
-            tool: tool_name,
-            args,
-            output: reason.to_string(),
-            tool_result_fields: Some(fields),
-            status: "rejected".to_string(),
+            status: status.to_owned(),
             duration_ms: 0,
         }
     }
@@ -15411,7 +15444,7 @@ impl ServerAgenticLoopHost {
         use astra_turn_core::sse_stream_host::EdgeToolExecResult;
         use astra_turn_core::stream_events::{
             ApprovalBatchRequestEvent, build_approval_batch_required_event,
-            build_approval_required_event, build_tool_call_end_event,
+            build_approval_required_event,
         };
         use std::collections::HashMap;
 
@@ -15610,149 +15643,70 @@ impl ServerAgenticLoopHost {
             }
 
             let current_decision = &initial_decisions[tool_name.as_str()];
-            let edge_bound_current = matches!(
-                current_decision.selected_route(),
-                ToolExecutionRouteKind::EdgeBound
-            ) || resolved_deferred_activations.contains_key(&request_id);
-            let selected_edge_offer = current_decision.selected_offer.clone().filter(|offer| {
+            let activation = resolved_deferred_activations.get(&request_id);
+            let selected_edge_offer = current_decision.selected_offer.as_ref().filter(|offer| {
                 current_decision.visible && matches!(offer.route, ToolExecutionRouteKind::EdgeBound)
             });
-            if let Some(activation) = resolved_deferred_activations.get(&request_id)
-                && !selected_edge_offer.as_ref().is_some_and(|offer| {
+            let bound = activation.is_some()
+                || matches!(
+                    current_decision.selected_route(),
+                    ToolExecutionRouteKind::EdgeBound
+                );
+            let rejection = if let Some(activation) = activation
+                && !selected_edge_offer.is_some_and(|offer| {
                     Self::deferred_activation_matches_edge_offer(activation, &tool_name, offer)
-                })
+                }) {
+                Some((
+                    "deferred_tool_descriptor_stale",
+                    "The selected deferred tool descriptor is no longer bound to the current provider offer. Select it again before invoking it.".to_owned(),
+                    true,
+                ))
+            } else if (bound && selected_edge_offer.is_none())
+                || (activation.is_none() && !self.valid_tools.contains(&tool_name))
             {
-                results_by_id.insert(
-                    request_id.clone(),
-                    self.edge_deferred_descriptor_stale_result(
-                        tc,
-                        "The selected deferred tool descriptor is no longer bound to the current provider offer; select it again before invoking it.",
+                Some((
+                    "tool_not_admitted",
+                    astra_turn_core::tool::deferred_activation::tool_not_admitted_message(
+                        &tool_name, false,
                     ),
-                );
-                continue;
-            }
-            if let Some(offer) = selected_edge_offer {
-                admitted_edge_offers.insert(request_id.clone(), offer);
-            }
-            if edge_bound_current
-                && (!current_decision.visible
-                    || !current_decision
-                        .selected_offer
-                        .as_ref()
-                        .is_some_and(|offer| {
-                            matches!(offer.route, ToolExecutionRouteKind::EdgeBound)
-                        }))
+                    false,
+                ))
+            } else {
+                None
+            };
+            let result = if let Some((kind, reason, retryable)) = rejection {
+                self.unstarted_edge_result(
+                    (request_id, tool_name, args),
+                    "rejected",
+                    kind,
+                    reason,
+                    retryable,
+                    true,
+                )
+            } else if bound
+                && let Some(error) = self.edge_provider_argument_validation_error(&tool_name, &args)
             {
-                let output = astra_turn_core::tool::deferred_activation::tool_not_admitted_message(
-                    &tool_name, false,
+                let evidence = error.failure_evidence();
+                let mut result = self.unstarted_edge_result(
+                    (request_id, tool_name, args),
+                    "rejected",
+                    evidence.kind.as_str(),
+                    error.output(),
+                    evidence.retryable,
+                    true,
                 );
-                self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                    &request_id,
-                    json!({
-                        "status": "rejected",
-                        "error_kind": "tool_not_admitted",
-                        "advisory": {"executed": false},
-                        "output": output,
-                    }),
-                )));
-                results_by_id.insert(
-                    request_id.clone(),
-                    EdgeToolExecResult {
-                        work_attribution: None,
-                        execution_completion: None,
-                        request_id: request_id.clone(),
-                        tool: tool_name.clone(),
-                        args: args.clone(),
-                        output,
-                        tool_result_fields: Some(self.edge_result_fields_with_runtime(
-                            &request_id,
-                            &tool_name,
-                            &args,
-                            None,
-                        )),
-                        status: "rejected".to_string(),
-                        duration_ms: 0,
-                    },
+                crate::server::runtime_tool_executor::mark_schema_preflight_rejection(
+                    result.tool_result_fields.get_or_insert_default(),
                 );
-                continue;
-            }
-
-            if edge_bound_current
-                && let Some(output) =
-                    self.edge_provider_argument_validation_error(&tool_name, &args)
-            {
-                self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                    &request_id,
-                    json!({
-                        "status": "rejected",
-                        "error_kind": "tool_invalid_args",
-                        "advisory": {"executed": false},
-                        "output": output,
-                    }),
-                )));
-                let mut fields =
-                    self.edge_result_fields_with_runtime(&request_id, &tool_name, &args, None);
-                fields.insert(
-                    "error_kind".to_string(),
-                    Value::String("tool_invalid_args".to_string()),
-                );
-                fields.insert("retryable".to_string(), Value::Bool(true));
-                fields.insert("executed".to_string(), Value::Bool(false));
-                results_by_id.insert(
-                    request_id.clone(),
-                    EdgeToolExecResult {
-                        work_attribution: None,
-                        execution_completion: None,
-                        request_id: request_id.clone(),
-                        tool: tool_name.clone(),
-                        args: args.clone(),
-                        output,
-                        tool_result_fields: Some(fields),
-                        status: "rejected".to_string(),
-                        duration_ms: 0,
-                    },
-                );
-                continue;
-            }
-
-            if self.valid_tools.contains(&tool_name)
-                || resolved_deferred_activations.contains_key(&request_id)
-            {
+                result
+            } else {
+                if let Some(offer) = selected_edge_offer {
+                    admitted_edge_offers.insert(request_id, offer.clone());
+                }
                 tool_calls.push(tc.clone());
                 continue;
-            }
-
-            let output = astra_turn_core::tool::deferred_activation::tool_not_admitted_message(
-                &tool_name, false,
-            );
-            self.emit_progress_event(Value::Object(build_tool_call_end_event(
-                &request_id,
-                json!({
-                    "status": "rejected",
-                    "error_kind": "tool_not_admitted",
-                    "advisory": {"executed": false},
-                    "output": output,
-                }),
-            )));
-            results_by_id.insert(
-                request_id.clone(),
-                EdgeToolExecResult {
-                    work_attribution: None,
-                    execution_completion: None,
-                    request_id: request_id.clone(),
-                    tool: tool_name.clone(),
-                    args: args.clone(),
-                    output,
-                    tool_result_fields: Some(self.edge_result_fields_with_runtime(
-                        &request_id,
-                        &tool_name,
-                        &args,
-                        None,
-                    )),
-                    status: "rejected".to_string(),
-                    duration_ms: 0,
-                },
-            );
+            };
+            results_by_id.insert(result.request_id.clone(), result);
         }
 
         if deny_edge_actions {
@@ -16162,9 +16116,8 @@ impl ServerAgenticLoopHost {
                         break;
                     }
                 }
-                let command_timeout_cap_ms = self.edge_execution_timeout_ms(&tool_name, &args);
-                let Some(execution_timeout_ms) =
-                    self.clamped_edge_execution_timeout_ms(&tool_name, &args)
+                let Some((command_timeout_cap_ms, execution_timeout_ms)) =
+                    self.edge_timeouts_ms(&tool_name, &args)
                 else {
                     stopped = Some((
                         AdmittedToolCallControl::FailedClosed,
@@ -16854,14 +16807,11 @@ impl ServerAgenticLoopHost {
     /// races the executor's own timeout and turns a command timeout into an
     /// opaque transport cancellation.
     fn edge_execution_timeout_ms(&self, tool_name: &str, args: &Value) -> u64 {
-        // A resource policy is a ceiling, not a default duration. Treating a
-        // large deployment ceiling (for example 1800s) as the default made a
-        // normal timeout-omitting Bash/write_file call impossible to admit in
-        // a 900s Terminal-Bench run: there was no way to reserve another 30s
-        // for its receipt. Keep the server's default bounded. Bash refines it
-        // further using its local command-class default behind this cap.
+        // Mirror the executor's command default. Only an actual policy limit
+        // may shorten it. Run admission separately reserves settlement time.
         const DEFAULT_TIMEOUT_MS: u64 = 120_000;
-        let registry = astra_runtime_env::ToolRegistry::builtins();
+        let registry =
+            BUILTIN_TOOL_CONTRACTS.get_or_init(astra_runtime_env::ToolRegistry::builtins);
         let request = ToolExecutionRequest {
             user_id: self.user_id.clone(),
             run_id: String::new(),
@@ -16883,7 +16833,7 @@ impl ServerAgenticLoopHost {
             provider_stage_dispatch: None,
         };
         let policy_cap_ms = request
-            .runtime_environment_binding(&registry)
+            .runtime_environment_binding(registry)
             .policy
             .resources
             .max_execution_secs
@@ -16897,23 +16847,22 @@ impl ServerAgenticLoopHost {
             .get("timeout")
             .and_then(Value::as_f64)
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .map(|seconds| (seconds * 1_000.0).ceil().min(u64::MAX as f64) as u64);
-        let default_timeout_ms = if tool_name == "bash" {
-            let command = args.get("command").and_then(Value::as_str).unwrap_or("");
-            (astra_tools::shell_ops::workspace_edge_bash_timeout_secs(command) * 1_000.0)
-                .ceil()
-                .min(DEFAULT_TIMEOUT_MS as f64) as u64
-        } else {
-            DEFAULT_TIMEOUT_MS
-        };
-        requested_ms
-            .unwrap_or(default_timeout_ms)
-            .min(policy_cap_ms)
+            .map(|seconds| (seconds * 1_000.0).ceil() as u64)
+            .unwrap_or_else(|| {
+                if tool_name != "bash" {
+                    return DEFAULT_TIMEOUT_MS;
+                }
+                let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+                (astra_tools::shell_ops::workspace_edge_bash_timeout_secs(command) * 1_000.0).ceil()
+                    as u64
+            });
+        requested_ms.min(policy_cap_ms)
     }
 
     const EDGE_EXECUTION_WINDOW_REJECTION: &str = "The run no longer has enough time to safely execute and settle the next tool action. This and the other pending calls in this dispatch were not executed. Continue only with work that fits the remaining run budget; if a tool supports `timeout` and the work is safely bounded, set it explicitly, or synthesize from retained evidence.";
 
-    fn clamped_edge_execution_timeout_ms(&self, tool_name: &str, args: &Value) -> Option<u64> {
+    /// Return the executor cap and the outer delivery window, both in milliseconds.
+    fn edge_timeouts_ms(&self, tool_name: &str, args: &Value) -> Option<(u64, u64)> {
         // Only process-backed Edge calls need the long grace window: a
         // timed-out process must be terminated, reaped, and have its partial
         // receipt published. Direct structured callbacks (for example
@@ -16935,28 +16884,28 @@ impl ServerAgenticLoopHost {
             // publication interval.
             None => PROCESS_ACTION_SETTLEMENT_GRACE,
         };
-        let command_timeout =
-            Duration::from_millis(self.edge_execution_timeout_ms(tool_name, args));
-        let deadline = command_timeout.saturating_add(settlement_grace);
-        // Do not silently shorten the inner command budget when a run is
-        // nearly out of wall time. That reintroduces the timeout-vs-callback
-        // race and can interrupt a side-effecting process mid-transaction.
-        // Refuse admission before execution instead; the caller receives the
-        // existing typed `execution_time_budget_exhausted` result.
-        if self.execution_time_budget.is_some_and(|budget| {
-            command_timeout
-                > astra_turn_core::chat_turn_heuristics::action_command_window(
-                    budget
-                        .remaining_at(tokio::time::Instant::now().into_std())
-                        .work_remaining,
-                    settlement_grace,
-                )
-        }) {
+        let cap_ms = self.edge_execution_timeout_ms(tool_name, args);
+        let required = Duration::from_millis(cap_ms).saturating_add(settlement_grace);
+        let remaining = self.execution_time_budget.map_or(Duration::MAX, |budget| {
+            budget
+                .remaining_at(tokio::time::Instant::now().into_std())
+                .work_remaining
+        });
+        // Never shorten the command or spend the final-answer reserve.
+        if required > remaining {
             return None;
         }
-        u64::try_from(deadline.as_millis())
-            .ok()
-            .filter(|milliseconds| *milliseconds > 0)
+        // The deadline already runs during durable dispatch and transport. Give
+        // read-only observations up to one direct exchange to reach the CLI.
+        // Its wait is still capped by cap_ms and ends before receipt settlement.
+        let delivery = if tool_name == "task_output" {
+            required
+                .saturating_add(DIRECT_ACTION_SETTLEMENT_GRACE)
+                .min(remaining)
+        } else {
+            required
+        };
+        Some((cap_ms, u64::try_from(delivery.as_millis()).ok()?))
     }
 
     /// Wait on local callback custody without recurring database observation.
@@ -17128,6 +17077,7 @@ impl ServerAgenticLoopHost {
         // Execution ownership is server-derived after exact ledger delivery;
         // never preserve a client-authored assertion of that authority.
         fields.remove(crate::turn::headless_tool_pipeline::EDGE_RESULT_EXECUTION_ROUTE_FIELD);
+        fields.remove(crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD);
         // Model-result presentation can bypass generic truncation. An Edge
         // callback cannot grant that server-owned presentation authority.
         fields.remove(astra_tools::MODEL_RESULT_PRESENTATION_FIELD);
@@ -17190,6 +17140,7 @@ impl ServerAgenticLoopHost {
                 manifest_trace,
                 compactions,
                 visible_tools,
+                self.current_deferred_tool_names.len(),
             ),
         );
     }
@@ -18759,6 +18710,10 @@ impl ServerAgenticLoopHost {
                     output_tokens: u.output_tokens,
                 }),
             current_request_input_tokens: result.usage_presence.measured_input_tokens,
+            current_request_cache_read_tokens: result
+                .usage
+                .get("cached_input_tokens")
+                .and_then(serde_json::Value::as_u64),
             finish_reason: result.lifecycle_finish_reason().map(str::to_string),
             session_id: None,
             run_id: None,
@@ -23515,6 +23470,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err("Tool history is incomplete and cannot be summarized.");
             }
         };
+        let started_us = crate::turn::agentic_loop::host::now_us();
         let summary_text = astra_turn_core::cloud_summary::generate_inline_summary(
             &system_messages,
             &public_history,
@@ -23529,7 +23485,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &accounted_client,
         )
         .await;
-        accounted_client.settle(state);
+        let usage = accounted_client.settle(state);
+        record_summary_trace(
+            state,
+            usage,
+            started_us,
+            pressure,
+            spill_count,
+            summary_text.is_ok(),
+        );
         let summary_text = summary_text.inspect_err(|reason| {
             tracing::warn!(target: "astra::pre_turn_compaction", pressure,
                 session_id = %self.session_id, reason = *reason, "pre-turn summary unavailable");
@@ -23599,6 +23563,24 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .as_ref()
             .map(|execution| (execution.provider.as_str(), execution.upstream_model_name()))
             .unwrap_or(("", ""));
+        // Opaque provider replay data can exceed the capture limit on its
+        // own. Skip the allocation before serialization. The capture owner
+        // still checks the exact encoded size for escaping and structural bytes.
+        let cap = astra_turn_core::fork_capture::CAPTURE_BYTE_CAP;
+        if state
+            .messages
+            .iter()
+            .rev()
+            .try_fold(cap, |remaining, message| {
+                remaining.checked_sub(astra_core::model_wire::token_estimate::json_string_bytes(
+                    message,
+                ))
+            })
+            .is_none()
+        {
+            tracing::debug!(target: "astra::fork_prefix", cap, "parent prefix exceeds capture limit");
+            return;
+        }
         let canonical_prefix_bytes = match serde_json::to_vec(&state.messages) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -27756,11 +27738,35 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                host.edge_execution_timeout_ms("task_output", &args),
-                expected,
-                "the observation and its dispatch must share one wait budget"
+                host.edge_timeouts_ms("task_output", &args),
+                Some((expected, expected + 10_000)),
+                "dispatch and receipt time must not change the observation cap"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_observation_keeps_the_wait_cap_inside_the_original_run_deadline() {
+        let args = json!({"task_id":"task","block":true,"timeout_ms":1_000});
+        let host = test_host_builder("owner", "session")
+            .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
+            .with_execution_time_budget(Some(ExecutionTimeBudget {
+                remaining_seconds: 16,
+            }))
+            .build();
+        // Only half of a short run is available for tools. In 8s of work
+        // time a 1s wait and 5s receipt fit, plus at most 2s for dispatch.
+        assert_eq!(
+            host.edge_timeouts_ms("task_output", &args),
+            Some((1_000, 8_000))
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            host.edge_timeouts_ms("task_output", &args),
+            Some((1_000, 6_000))
+        );
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(host.edge_timeouts_ms("task_output", &args), None);
     }
 
     #[test]
@@ -27771,10 +27777,7 @@ mod tests {
         // This test runtime caps Bash at 30 seconds. The Edge deadline must
         // nevertheless leave the executor a further 30 seconds to report its
         // timeout receipt rather than cancelling it at the same instant.
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &args),
-            Some(60_000)
-        );
+        assert_eq!(host.edge_timeouts_ms("bash", &args), Some((30_000, 60_000)));
     }
 
     #[test]
@@ -27799,16 +27802,22 @@ mod tests {
         assert_eq!(host.edge_execution_timeout_ms("bash", &bash), 15_000);
         assert_eq!(
             host.edge_execution_timeout_ms("bash", &build),
-            120_000,
-            "long-running build/test commands retain their existing executor budget"
+            600_000,
+            "the executor and server must admit the same test duration"
+        );
+        let make = json!({"command":"make check"});
+        assert_eq!(
+            host.edge_timeouts_ms("bash", &make),
+            Some((600_000, 630_000))
         );
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &bash),
-            Some(45_000)
+            host.edge_execution_timeout_ms("bash", &json!({"command":"make check","timeout":120})),
+            120_000
         );
+        assert_eq!(host.edge_timeouts_ms("bash", &bash), Some((15_000, 45_000)));
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("write_file", &write_file),
-            Some(125_000)
+            host.edge_timeouts_ms("write_file", &write_file),
+            Some((120_000, 125_000))
         );
     }
 
@@ -27824,14 +27833,11 @@ mod tests {
             "command": "cd /tmp && echo review && git show HEAD:README.md"
         });
 
-        // The workspace Edge resolver gives this unrecognized first command
-        // the existing 30-second fallback. Admission adds 30 seconds for
+        // The workspace Edge resolver gives this compound command a
+        // 15-second budget. Admission adds 30 seconds for
         // process settlement while preserving the final-response reserve.
         assert_eq!(host.edge_execution_timeout_ms("bash", &args), 15_000);
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &args),
-            Some(45_000)
-        );
+        assert_eq!(host.edge_timeouts_ms("bash", &args), Some((15_000, 45_000)));
 
         let below_safe_budget = test_host_builder(
             "u-compound-shell-timeout-too-late",
@@ -27843,7 +27849,7 @@ mod tests {
         }))
         .build();
         assert_eq!(
-            below_safe_budget.clamped_edge_execution_timeout_ms("bash", &args),
+            below_safe_budget.edge_timeouts_ms("bash", &args),
             None,
             "admission still rejects when command plus settlement cannot fit"
         );
@@ -27864,7 +27870,7 @@ mod tests {
         // The effective command allowance is 30 seconds under this test
         // policy, plus 30 seconds of settlement. Starting it with only 59
         // seconds left would recreate the cancellation race.
-        assert_eq!(host.clamped_edge_execution_timeout_ms("bash", &args), None);
+        assert_eq!(host.edge_timeouts_ms("bash", &args), None);
     }
 
     #[test]
@@ -27884,17 +27890,13 @@ mod tests {
         // plus process settlement and also fits without consuming the model
         // convergence reserve.
         assert_eq!(
-            host.clamped_edge_execution_timeout_ms("write_file", &write_file),
-            Some(125_000)
+            host.edge_timeouts_ms("write_file", &write_file),
+            Some((120_000, 125_000))
         );
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &bash),
-            Some(45_000)
-        );
+        assert_eq!(host.edge_timeouts_ms("bash", &bash), Some((15_000, 45_000)));
     }
 
-    #[tokio::test]
-    async fn matched_completion_action_keeps_final_answer_budget_after_edge_call() {
+    async fn committed_edge_request(name: &str, args: &Value) -> Value {
         let mut host = test_host_builder("u-completion-edge-budget", "s-completion-edge-budget")
             .with_interaction_mode(Some(RequestedTurnInteractionMode::Auto))
             .with_execution_binding_snapshot(edge_ledger_runtime_snapshot())
@@ -27906,8 +27908,8 @@ mod tests {
             vec![json!({
                 "type": "function",
                 "function": {
-                    "name": "bash",
-                    "description": "Run a shell command",
+                    "name": name,
+                    "description": name,
                     "parameters": {"type": "object", "properties": {}}
                 }
             })],
@@ -27918,29 +27920,10 @@ mod tests {
             "id": "completion-verify",
             "type": "function",
             "function": {
-                "name": "bash",
-                "arguments": r#"{"command":"echo verified","timeout":15}"#
+                "name": name,
+                "arguments": args.to_string()
             }
         });
-        let bash_args = json!({"command": "echo verified", "timeout": 15});
-        let insufficient = test_host_builder(
-            "u-completion-edge-insufficient",
-            "s-completion-edge-insufficient",
-        )
-        .with_execution_time_budget(Some(ExecutionTimeBudget {
-            remaining_seconds: 46,
-        }))
-        .build();
-        assert_eq!(
-            insufficient.clamped_edge_execution_timeout_ms("bash", &bash_args),
-            None,
-            "a completion action cannot consume the time needed for its following answer"
-        );
-        assert_eq!(
-            host.clamped_edge_execution_timeout_ms("bash", &bash_args),
-            Some(45_000),
-            "a matched completion action still preserves time for the following answer"
-        );
         let identity = astra_services::multi_agent::EdgeDispatchIdentity::new(
             "u-completion-edge-budget",
             "s-completion-edge-budget",
@@ -27978,10 +27961,50 @@ mod tests {
         assert_eq!(outcome.results.len(), 1);
         assert_eq!(outcome.results[0].status, "ok");
         let committed = sink.committed.lock().expect("committed interactions");
-        let request = committed
+        committed
             .iter()
             .find(|event| event["type"] == "tool_request")
-            .expect("typed completion action reaches actual Edge admission");
+            .expect("admitted tool request was not delivered")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn short_observation_survives_dispatch_on_the_committed_wire() {
+        let args = json!({"task_id":"task","block":true,"timeout_ms":1_000});
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let request = committed_edge_request("task_output", &args).await;
+        assert_eq!(request["args"], args);
+        assert_eq!(request["command_timeout_cap_ms"], 1_000);
+        // The CLI takes the earlier cutoff, then reserves time to settle.
+        // Two seconds in transit used to consume the entire one-second wait.
+        let cutoff = request["execution_deadline_unix_ms"]
+            .as_u64()
+            .unwrap()
+            .min(start + request["execution_timeout_ms"].as_u64().unwrap());
+        let receipt = astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE;
+        assert!(cutoff >= start + 2_000 + 1_000 + receipt.as_millis() as u64);
+    }
+
+    #[tokio::test]
+    async fn matched_completion_action_keeps_final_answer_budget_after_edge_call() {
+        let bash_args = json!({"command": "echo verified", "timeout": 15});
+        let insufficient = test_host_builder(
+            "u-completion-edge-insufficient",
+            "s-completion-edge-insufficient",
+        )
+        .with_execution_time_budget(Some(ExecutionTimeBudget {
+            remaining_seconds: 46,
+        }))
+        .build();
+        assert_eq!(
+            insufficient.edge_timeouts_ms("bash", &bash_args),
+            None,
+            "a completion action cannot consume the time needed for its following answer"
+        );
+        let request = committed_edge_request("bash", &bash_args).await;
         assert_eq!(request["execution_timeout_ms"], 45_000);
         assert_eq!(request["command_timeout_cap_ms"], 15_000);
         assert_eq!(request["args"], bash_args);
@@ -34041,14 +34064,34 @@ mod tests {
                 .await;
             assert_eq!(invalid_outcome.results.len(), 1);
             assert_eq!(invalid_outcome.results[0].status, "rejected");
+            let fields = invalid_outcome.results[0]
+                .tool_result_fields
+                .as_ref()
+                .unwrap();
+            assert_eq!(fields["error_kind"], "tool_invalid_args");
             assert_eq!(
-                invalid_outcome.results[0]
-                    .tool_result_fields
-                    .as_ref()
-                    .and_then(|fields| fields.get("error_kind"))
-                    .and_then(Value::as_str),
-                Some("tool_invalid_args")
+                fields[crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD],
+                "provider_schema_validation"
             );
+            assert_eq!(fields.get("execution_started"), Some(&json!(false)));
+            assert_eq!(fields.get("side_effects_maybe"), Some(&json!(false)));
+            assert_eq!(fields.get("retryable"), Some(&json!(false)));
+            assert_eq!(
+                astra_services::session_journal::ToolCallDisposition::from_execution_metadata(
+                    fields.get("disposition"),
+                    fields.get("execution_started").and_then(Value::as_bool),
+                    astra_tools::execution_outcome::outcome_is_unknown(Some(fields)),
+                    astra_services::session_journal::ToolCallDisposition::Executed,
+                ),
+                astra_services::session_journal::ToolCallDisposition::Rejected
+            );
+            let recovery =
+                astra_tools::execution_outcome::execution_recovery_evidence(Some(fields)).unwrap();
+            assert_eq!(
+                recovery.cause,
+                astra_core::ToolFailureCause::InvalidArguments
+            );
+            assert!(!recovery.retryable);
             assert!(
                 sink.committed
                     .lock()
@@ -38648,7 +38691,13 @@ mod tests {
             usage_presence: presence,
             ..Default::default()
         };
-        let accum = ServerAgenticLoopHost::result_to_accum_with_usage(&result, None);
+        let aggregate = crate::turn::token_usage::TokenUsage {
+            cached_input_tokens: 180_000,
+            ..tokens
+        };
+        let accum = ServerAgenticLoopHost::result_to_accum_with_usage(&result, Some(aggregate));
+        assert_eq!(accum.cache_read_tokens, 180_000);
+        assert_eq!(accum.current_request_cache_read_tokens, Some(90_000));
         assert_eq!(accum.current_request_input_tokens, Some(100_000));
         assert_eq!(accum.measured_request_input_tokens(), Some(100_000));
         assert_eq!(accum.current_request_usage, None);
@@ -41016,11 +41065,13 @@ mod tests {
             crate::turn::token_usage::TokenUsagePresence {
                 fresh_input_tokens: true,
                 cache_read_tokens: true,
+                measured_input_tokens: Some(20),
                 output_tokens: true,
                 ..Default::default()
             },
         )
         .expect("reported lanes should be attached to the attempt");
+        assert_eq!(usage.measured_input_tokens, Some(20));
 
         assert_eq!(usage.fresh_input_tokens, Some(18));
         assert_eq!(usage.cache_read_tokens, Some(0));
@@ -42238,6 +42289,12 @@ mod tests {
                 host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
                     requests: requests.clone(),
                 }));
+                state.turn_event_buffer = Some(
+                    astra_services::session_journal::TurnEventBuffer::begin_producer_turn(
+                        Some("summary-session"),
+                        1,
+                    ),
+                );
                 let event = host
                     .maybe_pre_turn_compact(&mut state, 0.95, if generation == 1 { CompactionKind::Manual } else { CompactionKind::PreTurnSummary })
                     .await
@@ -42257,6 +42314,18 @@ mod tests {
                 let earliest = first_source.get_or_insert_with(|| links[0].to_owned());
                 assert_eq!(links.last().copied(), Some(earliest.as_str()));
                 assert_eq!(event.tokens_before - event.tokens_after, event.tokens_freed);
+                let trace = state
+                    .turn_event_buffer
+                    .as_mut()
+                    .unwrap()
+                    .drain()
+                    .into_iter()
+                    .filter_map(|event| event.metadata)
+                    .find(|data| data["name"] == "compaction_summary")
+                    .unwrap();
+                assert_eq!(trace["attrs"]["attempts"], "1");
+                assert_eq!(trace["attrs"]["source_messages"], spill.to_string());
+                assert!(trace["attrs"].get("cache_read_tokens").is_none());
                 assert!(state.messages.ends_with(&suffix));
                 assert!(
                     state
@@ -53735,6 +53804,10 @@ mod tests {
                     astra_tools::MODEL_RESULT_PRESENTATION_FIELD.to_string(),
                     json!({"schema_version":1,"kind":"source_bounded"}),
                 ),
+                (
+                    crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD.to_owned(),
+                    json!("provider_schema_validation"),
+                ),
             ])),
         );
 
@@ -53745,6 +53818,10 @@ mod tests {
             "only post-ledger server selection may stamp pipeline ownership"
         );
         assert!(!fields.contains_key(astra_tools::MODEL_RESULT_PRESENTATION_FIELD));
+        assert!(
+            !fields
+                .contains_key(crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD)
+        );
     }
 
     #[test]
@@ -59483,6 +59560,22 @@ mod tests {
             let state = state_with_run("run-1");
             host.on_turn_completed(&state);
             // Nothing to assert beyond "it ran without side effects".
+        }
+
+        #[test]
+        fn oversized_replay_does_not_disable_capture_after_history_shrinks() {
+            let store = Arc::new(InMemoryPrefixStore::new());
+            let mut host = build_host_with(Some(store.clone()), sample_edge_tools());
+            let mut state = state_with_run("bounded-capture");
+            state.messages.push(json!({
+                "role":"assistant", "_astra_responses": [{"encrypted_content":
+                    "x".repeat(astra_turn_core::fork_capture::CAPTURE_BYTE_CAP)}]
+            }));
+            host.on_turn_completed(&state);
+            assert_eq!(store.tracked_count(), 0);
+            state.messages.pop();
+            host.on_turn_completed(&state);
+            assert_eq!(store.tracked_count(), 1);
         }
 
         #[test]

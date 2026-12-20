@@ -14,8 +14,7 @@ use crate::cli::cli_config::cli_utils::{
     prompt_password_masked, validate_cli_session_id,
 };
 use crate::cli::config_manager::{
-    execute_config_command, latest_artifact_id, resolve_download_output_path,
-    resolve_remote_session_id, write_downloaded_capture,
+    execute_config_command, resolve_remote_session_id, save_latest_capture,
 };
 use crate::cli::exit_code::ExitCode;
 use crate::cli::interactive_chat::run_interactive_chat;
@@ -380,10 +379,13 @@ async fn fresh_access_token_or_error(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Result<String, String> {
-    session_runtime::fresh_access_token(api, profile)
+    session_runtime::presented_access_token(api, profile)
         .await
-        .ok_or_else(|| {
-            "Unable to obtain a valid access token; run `astra login` and retry.".to_string()
+        .map_err(|miss| {
+            format!(
+                "Unable to obtain a valid access token. {}",
+                miss.startup_warning()
+            )
         })
 }
 
@@ -524,6 +526,26 @@ pub(crate) fn persist_headless_session_state(
     let canonical_committed = commit_status == HeadlessCanonicalCommitStatus::Committed;
     let mut canonical_recovery_persisted = false;
     if let (Some(session_id), Some(persisted)) = (sr.session_id.clone(), persisted_turn) {
+        // A later interactive resume treats a missing workspace as lost
+        // checkout authority. Initialize it only for the first committed turn.
+        // Never infer a replacement for a missing selection on a later turn.
+        if persisted.turn == 1
+            && let Err(error) = astra_services::session_workspace::update_workspace(
+                &session_id,
+                || {
+                    astra_services::session_workspace::WorkspaceMetadata::new(
+                        &session_id,
+                        model.unwrap_or_default(),
+                    )
+                },
+                |workspace| workspace.turn_count = workspace.turn_count.max(persisted.turn),
+            )
+        {
+            record_stream_persistence_error(
+                sr,
+                format!("failed to persist one-shot workspace: {error}"),
+            );
+        }
         let canonical_messages = persisted.conversation.messages();
         if canonical_messages.is_empty() {
             record_stream_persistence_error(
@@ -1538,7 +1560,7 @@ mod token_refresh_error_tests {
             .await
             .unwrap_err();
         assert!(
-            err.contains("Unable to obtain a valid access token"),
+            err.contains("Unable to obtain a valid access token") && err.contains("astra login"),
             "cloud-backed slash commands should fail before running half-wired: {err}"
         );
 
@@ -3522,17 +3544,12 @@ async fn execute_cli_command_impl(
                 .get_session_artifact_latest_text(&token, &session_id, &args.artifact_kind)
                 .await
                 .map_err(map_thin_err)?;
-            let artifact_id = latest_artifact_id(&latest_body)?;
-            let (bytes, suggested_name) = api
-                .download_session_artifact(&token, &session_id, &artifact_id)
-                .await
-                .map_err(map_thin_err)?;
-            let fallback_name = format!("{}_{}.json", args.artifact_kind, artifact_id);
-            let output_path = resolve_download_output_path(
+            let output_path = save_latest_capture(
+                &latest_body,
+                &session_id,
+                &args.artifact_kind,
                 args.output.as_deref(),
-                suggested_name.as_deref().unwrap_or(&fallback_name),
-            );
-            write_downloaded_capture(&output_path, &bytes)?;
+            )?;
             stdout_println!(
                 "{} Saved latest {} for session {} to {}",
                 theme::icon_ok(),
@@ -4607,12 +4624,17 @@ fn final_json_output_with_context(
     trace_id: Option<String>,
     request_id: Option<String>,
 ) -> serde_json::Value {
-    let total_prompt_tokens = astra_turn_types::NormalizedPromptCacheUsage::new(
-        sr.prompt_tokens,
-        sr.cache_read_tokens,
-        sr.cache_creation_tokens,
-    )
-    .total_input_tokens();
+    let total_prompt_tokens = sr
+        .qualified_usage
+        .and_then(astra_turn_types::CanonicalTokenUsage::measured_input_tokens)
+        .unwrap_or_else(|| {
+            astra_turn_types::NormalizedPromptCacheUsage::new(
+                sr.prompt_tokens,
+                sr.cache_read_tokens,
+                sr.cache_creation_tokens,
+            )
+            .total_input_tokens()
+        });
     let tool_result_class_counts = if !sr
         .tool_ledger_aggregate
         .is_complete_for(sr.tool_calls_count)
@@ -7307,6 +7329,21 @@ mod final_json_output_tests {
     }
 
     #[test]
+    fn final_json_preserves_inclusive_input_when_only_cache_reads_are_itemized() {
+        let mut sr = stream_result_for_json();
+        sr.prompt_tokens = 0;
+        sr.cache_creation_tokens = 0;
+        let measured = serde_json::json!({
+            "measured_input_tokens":100, "cached_input_tokens":2, "output_tokens":3
+        });
+        sr.qualified_usage = Some(serde_json::from_value(measured.clone()).unwrap());
+        let output = final_json_output_with_context(&sr, ExitCode::Success, None, None);
+        assert_eq!(output["prompt_tokens"], 100);
+        assert_eq!(output["cache"]["read_tokens"], 2);
+        assert_eq!(output["qualified_usage"], measured);
+    }
+
+    #[test]
     fn final_json_marks_partial_tool_coverage_independently_of_terminal_authority() {
         let mut sr = stream_result_for_json();
         sr.tool_record_coverage_partial = true;
@@ -8087,6 +8124,13 @@ mod one_shot_persistence_tests {
             Some(sid.as_str())
         );
         assert_eq!(settlement.persistence_error, None);
+        let workspace = astra_services::session_workspace::read_workspace(&sid).unwrap();
+        assert_eq!(workspace.turn_count, 1);
+        assert!(workspace.selected_worktree.is_none());
+        assert_eq!(
+            std::path::Path::new(&workspace.cwd),
+            std::env::current_dir().unwrap()
+        );
         let restored =
             crate::cli::session::session_continuation::load_session_messages_for_continuation(&sid)
                 .expect("one-shot canonical continuation");
@@ -8780,8 +8824,8 @@ mod default_model_tests {
 #[cfg(test)]
 mod api_url_config_tests {
     use crate::cli::config_manager::{
-        DEFAULT_API_URL, KNOWN_SETTINGS, latest_artifact_id, read_config_api_url_from,
-        resolve_api_url_with, resolve_download_output_path, write_downloaded_capture,
+        DEFAULT_API_URL, KNOWN_SETTINGS, read_config_api_url_from, resolve_api_url_with,
+        save_latest_capture,
     };
 
     fn no_env() -> Option<String> {
@@ -8904,46 +8948,68 @@ mod api_url_config_tests {
     }
 
     #[test]
-    fn latest_artifact_id_reads_response_shape() {
-        let artifact_id =
-            latest_artifact_id(r#"{"artifact_id":"art-123","artifact_kind":"llm_capture"}"#)
-                .unwrap();
-        assert_eq!(artifact_id, "art-123");
-    }
-
-    #[test]
-    fn resolve_download_output_path_appends_to_directory() {
+    fn capture_download_writes_only_the_matching_payload() {
         let dir = tempfile::tempdir().unwrap();
-        let resolved = resolve_download_output_path(Some(dir.path()), "capture.json");
-        assert_eq!(resolved, dir.path().join("capture.json"));
+        let body = r#"{"session_id":"s","artifact_id":"a","artifact_kind":"llm_capture","status":"active","content":{"request": [1,2,3]}}"#;
+        for output in [
+            dir.path().to_path_buf(),
+            dir.path().join("nested/custom.json"),
+        ] {
+            let path = save_latest_capture(body, "s", "llm_capture", Some(&output)).unwrap();
+            let expected = if output.is_dir() {
+                output.join("llm_capture_a.json")
+            } else {
+                output
+            };
+            assert_eq!(path, expected);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                r#"{"request": [1,2,3]}"#
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
     }
 
     #[test]
-    fn resolve_download_output_path_strips_path_traversal() {
-        let resolved = resolve_download_output_path(None, "../../.bashrc");
-        assert_eq!(
-            resolved,
-            std::path::PathBuf::from(".bashrc"),
-            "path traversal components must be stripped from server-suggested filename"
+    fn capture_download_rejects_missing_expired_or_unrelated_data_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("existing.json");
+        std::fs::write(&target, "keep").unwrap();
+        let body = serde_json::json!({"session_id":"s","artifact_id":"a","artifact_kind":"llm_capture","status":"active","content":{"ok":true}});
+        for (key, value) in [
+            ("session_id", "other"),
+            ("artifact_kind", "other"),
+            ("artifact_id", "../unsafe"),
+            ("status", "expired"),
+            ("content", ""),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = if value.is_empty() {
+                serde_json::Value::Null
+            } else {
+                value.into()
+            };
+            assert!(
+                save_latest_capture(&invalid.to_string(), "s", "llm_capture", Some(&target))
+                    .is_err()
+            );
+        }
+        assert!(
+            save_latest_capture(
+                r#"{"artifact_id":"a","download_url":"/signed"}"#,
+                "s",
+                "llm_capture",
+                Some(&target)
+            )
+            .is_err()
         );
-    }
-
-    #[test]
-    fn resolve_download_output_path_strips_absolute_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let resolved = resolve_download_output_path(Some(dir.path()), "/etc/cron.d/backdoor");
-        assert_eq!(
-            resolved,
-            dir.path().join("backdoor"),
-            "absolute path components must be stripped"
-        );
-    }
-
-    #[test]
-    fn write_downloaded_capture_creates_parent_dirs() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("nested").join("capture.json");
-        write_downloaded_capture(&target, br#"{"ok":true}"#).unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
     }
 }

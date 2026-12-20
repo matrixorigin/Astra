@@ -247,6 +247,13 @@ pub struct RecordedRunOutput {
     pub usage: Option<(u64, u64)>,
 }
 
+/// Observed together on one Server request. This is telemetry, not admission.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderToolSurface {
+    pub visible_tools: Vec<String>,
+    pub deferred_available: Option<u32>,
+}
+
 /// State collected from one `/chat/turn` SSE stream (excluding edge executor bookkeeping).
 #[derive(Debug, Clone, Default)]
 pub struct ChatTurnSseAccum {
@@ -259,6 +266,7 @@ pub struct ChatTurnSseAccum {
     /// local turn commit; otherwise restart silently reconstructs a different
     /// conversation from the server's canonical transcript.
     pub applied_user_intents: Vec<StreamAppliedUserIntent>,
+    pub guidance_replies: Vec<crate::complete::GuidanceReply>,
     /// Exact-root coordination observations for transcript persistence only.
     /// These are not provider messages or execution authority.
     pub transcript_evidence: Vec<astra_turn_types::AgentTranscriptEvidence>,
@@ -314,6 +322,9 @@ pub struct ChatTurnSseAccum {
     /// Inclusive input for the latest physical request, independent of
     /// whether every pricing lane and output token count was reported.
     pub current_request_input_tokens: Option<u64>,
+    /// Read lane of that same physical request. The public cache_read_tokens
+    /// counter can span retries and cannot be divided by the final input.
+    pub current_request_cache_read_tokens: Option<u64>,
     pub error_message: Option<String>,
     pub error_code: Option<String>,
     pub error_metadata: Option<Value>,
@@ -337,7 +348,9 @@ pub struct ChatTurnSseAccum {
     /// the runtime. Thin clients assemble only the Edge-owned portion of the
     /// request, so their preflight report is not authoritative after the
     /// server merges server-owned tools such as the Work lifecycle surface.
-    pub provider_visible_tools: Option<Vec<String>>,
+    pub first_provider_visible_tools: Option<Vec<String>>,
+    /// The context trace follows the latest surface, unlike first selection.
+    pub latest_provider_tools: Option<ProviderToolSurface>,
     /// Distinct compactions observed while assembling or retrying this request.
     pub context_compactions: Vec<ContextCompactionObservation>,
     /// Per-turn injection-channel fingerprints captured from the
@@ -580,6 +593,8 @@ impl ChatTurnSseAccum {
             let [fresh, read, created, output] = fields.map(|field| usage.get(field)?.as_u64());
             astra_turn_types::RequestTokenUsage::try_new(fresh?, read?, created?, output?).ok()
         });
+        self.current_request_cache_read_tokens =
+            usage.and_then(|usage| usage.get(fields[1])?.as_u64());
         self.current_request_input_tokens = total
             .and_then(Value::as_u64)
             .filter(|tokens| i64::try_from(*tokens).is_ok());
@@ -615,6 +630,7 @@ impl ChatTurnSseAccum {
             || !(self.usage_is_run_total || same_request)
         {
             self.current_request_usage = None;
+            self.current_request_cache_read_tokens = None;
         }
         self.current_request_input_tokens = measured;
     }
@@ -1813,6 +1829,12 @@ fn apply_one_event(
                 match parse_server_loop_execution_summary(event) {
                     Some(summary) => {
                         receipt_failure = remote_tool_receipt_failure(accum, &summary);
+                        if receipt_failure.is_none() {
+                            accum.guidance_replies = event
+                                .get("guidance_replies")
+                                .and_then(|value| serde::Deserialize::deserialize(value).ok())
+                                .unwrap_or_default();
+                        }
                         accum.server_execution_summary = Some(summary);
                     }
                     None => {
@@ -2045,6 +2067,7 @@ fn apply_one_event(
                     )
                     .ok()
                 })();
+                accum.current_request_cache_read_tokens = validated.cached_input_tokens();
                 accum.current_request_input_tokens = event
                     .get("input_total_tokens")
                     .or_else(|| nested.and_then(|usage| usage.get("input_total_tokens")))
@@ -2223,20 +2246,31 @@ fn apply_one_event(
                 {
                     accum.current_request_usage = None;
                     accum.current_request_input_tokens = None;
+                    accum.current_request_cache_read_tokens = None;
                 }
             }
             accum.context_manifest_trace = manifest.cloned();
-            if accum.provider_visible_tools.is_none()
-                && let Some(tools) = event.get("visible_tools").and_then(Value::as_array)
-            {
-                let mut names = tools
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                let mut seen = std::collections::HashSet::new();
-                names.retain(|name| seen.insert(name.clone()));
-                accum.provider_visible_tools = Some(names);
+            if let Some(tools) = event.get("visible_tools").and_then(Value::as_array) {
+                let latest = accum.latest_provider_tools.get_or_insert_default();
+                latest.deferred_available = event
+                    .get("deferred_available")
+                    .and_then(Value::as_u64)
+                    .and_then(|count| u32::try_from(count).ok());
+                // The surface normally stays identical over many tool rounds.
+                let names = tools.iter().filter_map(Value::as_str);
+                if !names
+                    .clone()
+                    .eq(latest.visible_tools.iter().map(String::as_str))
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    latest.visible_tools = names
+                        .filter(|&name| seen.insert(name))
+                        .map(str::to_owned)
+                        .collect();
+                }
+                accum
+                    .first_provider_visible_tools
+                    .get_or_insert_with(|| latest.visible_tools.clone());
             }
             if let Some(compactions) = event.get("compactions").and_then(Value::as_array) {
                 for value in compactions {
@@ -4473,6 +4507,42 @@ mod tests {
             accum.error_kind,
             Some(astra_core::ErrorKind::ContractViolation)
         );
+    }
+
+    #[test]
+    fn guidance_replies_preserve_only_committed_visible_text_in_the_current_run() {
+        let mut user = serde_json::json!({"role":"user", "content":"question"});
+        astra_turn_types::mark_run_user_input(&mut user, "r", false);
+        astra_turn_types::mark_turn_message(&mut user, "guide");
+        let mut reply = serde_json::json!({
+            "role":"assistant", "content":"answer", "model_item_id":"item",
+            "tool_calls":[{"arguments":"private"}], "_astra_responses":["private"], "reasoning":"private"
+        });
+        astra_turn_types::mark_turn_message(&mut reply, "guide");
+        let mut other = reply.clone();
+        other["model_item_id"] = serde_json::json!("other");
+        astra_turn_types::mark_turn_message(&mut other, "different");
+        let mut last = reply.clone();
+        last["model_item_id"] = serde_json::json!("final");
+        let history = [user, reply.clone(), reply, other, last];
+        assert!(crate::complete::guidance_replies(&history, "other", None).is_empty());
+        let replies = crate::complete::guidance_replies(&history, "r", Some("final"));
+        let wire = serde_json::to_string(&replies).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(!wire.contains("private"));
+        let extra = format!(
+            r#"{},"guidance_replies":{}"#,
+            tool_receipt_fragment("r", 1, 1, 1, true),
+            wire
+        );
+        let mut stale = ChatTurnSseAccum::default();
+        dispatch_bound_server_terminal(&mut stale, extra.clone(), 2);
+        assert!(stale.guidance_replies.is_empty());
+        let mut accum = ChatTurnSseAccum::default();
+        dispatch_bound_server_terminal(&mut accum, extra, 1);
+        assert_eq!(accum.guidance_replies.len(), 1);
+        assert_eq!(accum.guidance_replies[0].text, "answer");
+        assert_eq!(accum.guidance_replies[0].intent_id, "guide");
     }
 
     #[test]
@@ -6887,6 +6957,7 @@ mod context_manifest_trace_sse_tests {
         let mut accum = ChatTurnSseAccum {
             run_id: Some("run-1".into()),
             current_request_input_tokens: Some(100),
+            current_request_cache_read_tokens: Some(90),
             current_request_usage: Some(
                 astra_turn_types::RequestTokenUsage::try_new(10, 90, 0, 2).unwrap(),
             ),
@@ -6918,27 +6989,31 @@ mod context_manifest_trace_sse_tests {
         }
         assert_eq!(accum.measured_request_input_tokens(), Some(100));
         assert_eq!(accum.current_request_usage, None);
+        assert_eq!(accum.current_request_cache_read_tokens, None);
     }
 
     #[test]
-    fn context_meta_sse_captures_first_exact_provider_tool_surface() {
+    fn context_meta_keeps_first_selection_separate_from_latest_tool_surface() {
         let mut accum = ChatTurnSseAccum::default();
         let mut effects = Vec::new();
         dispatch_chat_turn_sse_event_block(
-            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"start_work\",\"agent\",\"agent\"]}\n\n",
+            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"start_work\",\"agent\",\"agent\"],\"deferred_available\":7}\n\n",
             &mut accum,
             &mut effects,
         );
         dispatch_chat_turn_sse_event_block(
-            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"bash\"]}\n\n",
+            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"bash\"],\"deferred_available\":0}\n\n",
             &mut accum,
             &mut effects,
         );
 
         assert_eq!(
-            accum.provider_visible_tools,
+            accum.first_provider_visible_tools,
             Some(vec!["start_work".to_string(), "agent".to_string()])
         );
+        let latest = accum.latest_provider_tools.unwrap();
+        assert_eq!(latest.visible_tools, ["bash"]);
+        assert_eq!(latest.deferred_available, Some(0));
     }
 
     #[test]

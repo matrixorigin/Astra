@@ -88,7 +88,7 @@ static TRACE_CLOCK_ANCHOR: std::sync::LazyLock<(u64, Instant)> = std::sync::Lazy
     (wall_us, Instant::now())
 });
 
-pub(super) fn now_us() -> u64 {
+pub(crate) fn now_us() -> u64 {
     let (wall_us, monotonic_anchor) = &*TRACE_CLOCK_ANCHOR;
     wall_us.saturating_add(monotonic_anchor.elapsed().as_micros() as u64)
 }
@@ -1204,6 +1204,41 @@ pub(crate) fn build_introspect_snapshot(
     build_introspect_snapshot_with_tool_admission(state, lifecycle_summary, inspection, Vec::new())
 }
 
+/// A lookup hint, not evidence of the run's outcome or permission to read it.
+/// Match an admitted opening to a replay origin from this session. Imported
+/// text, a child transcript, or a compacted-away opening cannot supply a link.
+fn prior_retained_run_id(state: &AgenticLoopState) -> Option<uuid::Uuid> {
+    if state.recursion_depth != 0 {
+        return None;
+    }
+    let session = state
+        .current_session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    let current = state
+        .current_run_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    // Snapshot publication must stay bounded even after a long tool loop.
+    let recent = state.messages.iter().rev().take(128);
+    let opening = recent
+        .clone()
+        .filter_map(astra_turn_types::run_user_input_provenance)
+        .find(|input| input.opening && input.run_id != current)?;
+    let run = uuid::Uuid::try_parse(opening.run_id).ok()?;
+    let origin = recent
+        .filter(|message| {
+            message
+                .get(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD)
+                .and_then(|origin| origin.get("run_id"))
+                .and_then(Value::as_str)
+                == Some(opening.run_id)
+        })
+        .find_map(astra_turn_types::model_replay_origin)?;
+    (origin.session_id == session && !origin.runtime_generated && origin.run_id == run.to_string())
+        .then_some(run)
+}
+
 fn build_introspect_snapshot_with_tool_admission(
     state: &AgenticLoopState,
     lifecycle_summary: String,
@@ -1418,6 +1453,7 @@ fn build_introspect_snapshot_with_tool_admission(
         .collect();
 
     let mut snapshot = astra_turn_core::introspect::IntrospectSnapshot {
+        prior_retained_run_id: prior_retained_run_id(state),
         runtime_feedback: state
             .pipeline_session
             .as_ref()
@@ -2128,9 +2164,7 @@ pub struct StallTrackingState {
     /// is advisory only: long investigations retain full execution authority.
     /// One-shot per user turn so feedback cannot accumulate under load.
     pub work_evidence_advisory_emitted: bool,
-    /// Whether a parallel-batching advisory was emitted this loop. Set
-    /// when the model has produced a long streak of consecutive single-tool
-    /// rounds despite the soft prompt-layer nudge. One-shot per turn.
+    /// Whether this turn already offered the optional batching observation.
     pub parallel_batching_advisory_emitted: bool,
     /// Monotonic count of circuit-breaker introspection (self-check) prompts
     /// injected this turn. Used for post-turn telemetry so operators can see
@@ -15143,6 +15177,57 @@ print(json.dumps({'context': 'user said: ' + msg}))
             astra_turn_core::introspect::render_errors(&snapshot)
                 .contains("parallel topology was not admitted")
         );
+    }
+
+    #[test]
+    fn introspection_links_only_a_retained_earlier_run_in_this_session() {
+        use astra_turn_core::introspect::{IntrospectRequest, render_introspect_request};
+        let mut state = make_state();
+        let prior = uuid::Uuid::new_v4().to_string();
+        let current = uuid::Uuid::new_v4().to_string();
+        state.current_session_id = Some("session".into());
+        state.current_run_id = Some(current.clone());
+        let mut opening = serde_json::json!({"role":"user","content": "inspect a file"});
+        astra_turn_types::mark_run_user_input(&mut opening, &prior, true);
+        let mut active = serde_json::json!({"role":"user","content": format!("run: {prior}")});
+        astra_turn_types::mark_run_user_input(&mut active, &current, true);
+        state.messages = vec![opening, active];
+        assert!(prior_retained_run_id(&state).is_none());
+        let mut answer = serde_json::json!({"role":"assistant","content":"done"});
+        astra_turn_types::mark_model_replay_origin(
+            &mut answer,
+            &astra_turn_types::ModelReplayOrigin {
+                session_id: "session".into(),
+                run_id: prior.clone(),
+                item_id: "item".into(),
+                selection_revision: None,
+                route: "route".into(),
+                runtime_generated: false,
+                tool_calls_digest: None,
+                reasoning_digest: None,
+                durable_tool_calls_digest: None,
+                durable_reasoning_digest: None,
+                proof: "fixture".into(),
+            },
+        );
+        state.messages.insert(1, answer);
+        let snapshot = build_introspect_snapshot(&state, String::new(), None);
+        for format in ["text", "json"] {
+            let request = IntrospectRequest::from_args(
+                &serde_json::json!({"facet":"recent","format":format}),
+            );
+            let body = render_introspect_request(&snapshot, &request);
+            assert!(body.contains(&prior), "{body}");
+            assert!(!body.contains(&current));
+        }
+        state.recursion_depth = 1;
+        assert!(prior_retained_run_id(&state).is_none());
+        state.recursion_depth = 0;
+        state.current_session_id = Some("fork".into());
+        assert!(prior_retained_run_id(&state).is_none());
+        state.current_session_id = Some("session".into());
+        state.messages.remove(0);
+        assert!(prior_retained_run_id(&state).is_none());
     }
 
     #[test]

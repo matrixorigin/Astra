@@ -2224,7 +2224,7 @@ fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
             | "idempotency_mismatch",
         ) => "The session changed. Run `/resume` to refresh it before retrying `/compact`.",
         Some("context_compaction_failed") => {
-            "The Server did not complete context compaction. Check the session before retrying."
+            "Compaction did not complete. Check /context, then continue chatting or retry /compact. If it persists, switch models with /model."
         }
         Some("session_unavailable" | "session_not_found") => {
             "The session is unavailable. Run `/resume` to choose a session."
@@ -10481,10 +10481,14 @@ pub(crate) async fn run_tui_session(
     };
     let SessionStartupArtifacts {
         mut pipeline_modules,
-        mut edge_heartbeat_task,
+        edge_registration,
         shutdown_signal_rx,
         ..
     } = startup;
+    let (mut edge_heartbeat_task, registration_warning) = match edge_registration {
+        Ok(heartbeat) => (heartbeat, None),
+        Err(warning) => (None, Some(warning)),
+    };
     // An explicit launch flag is a session-local intent and wins over a
     // previously synced preference. Apply it after startup preference pull
     // but before transcript replay and the first turn so every surface sees
@@ -10848,6 +10852,9 @@ pub(crate) async fn run_tui_session(
         ));
     } else if let Some(notice) = state.perm_manager.workspace_trust_notice() {
         chat_widget.commit_system(history_cell::system::SystemCell::info(notice));
+    }
+    if let Some(warning) = registration_warning {
+        chat_widget.commit_ephemeral_warning(warning);
     }
 
     drop(startup_effect_tx);
@@ -15172,21 +15179,25 @@ pub(crate) async fn run_tui_session(
                                             auxiliary_summary: turn_usage.and_then(
                                                 |usage| usage.usage_attribution.auxiliary_summary(),
                                             ),
-                                            input_usage_complete: primary_usage.input_complete,
+                                            measured_input_tokens: primary_usage.measured_input_tokens,
                                             usage_partial: turn_usage
                                                 .is_some_and(|_| {
                                                     primary_usage.observed && !primary_usage.complete
                                                 }),
                                             tools: turn_tool_count,
-                                            cumulative_tokens: turn_usage.map(|_| {
-                                                state
-                                                    .total_prompt_tokens
-                                                    .saturating_add(state.total_completion_tokens)
-                                                    .saturating_add(
-                                                        state.total_cache_creation_tokens,
-                                                    )
-                                                    .saturating_add(state.total_cache_read_tokens)
-                                            }),
+                                            // Session counters sum only disjoint lanes. A
+                                            // measured input can cover this turn without
+                                            // making that cumulative subtotal comparable.
+                                            cumulative_tokens: turn_usage
+                                                .and_then(|usage| usage.qualified_usage)
+                                                .and_then(|usage| usage.total_tokens())
+                                                .map(|_| {
+                                                    state
+                                                        .total_prompt_tokens
+                                                        .saturating_add(state.total_completion_tokens)
+                                                        .saturating_add(state.total_cache_creation_tokens)
+                                                        .saturating_add(state.total_cache_read_tokens)
+                                                }),
                                             cumulative_cost_usd: turn_usage
                                                 .and(state.total_session_cost),
                                         };

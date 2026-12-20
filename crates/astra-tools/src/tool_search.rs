@@ -1047,6 +1047,17 @@ mod tests {
         }
         let parameters = &tool["parameters"];
         assert_eq!(parameters["required"], json!(["task_id"]));
+        let context = &parameters["properties"]["context_lines"];
+        assert_eq!(context["maximum"], 20);
+        assert!(context["description"].as_str().unwrap().contains("pattern"));
+        let invalid = crate::schemas::validate_tool_arguments(
+            "task_output",
+            &json!({"task_id":"id", "pattern":"hit", "context_lines":21}),
+        )
+        .unwrap_err()
+        .output();
+        assert!(invalid.contains("context_lines") && invalid.contains("at most 20"));
+        assert!(!invalid.contains("block=true") && !invalid.contains("string encoding"));
         let revision = &parameters["properties"]["after_output_revision"];
         assert_eq!(revision["type"], "integer");
         let guidance = revision["description"].as_str().unwrap();
@@ -1069,18 +1080,17 @@ mod tests {
             .as_str()
             .unwrap()
             .to_ascii_lowercase();
-        assert!(
-            pattern_guidance.contains("live search"),
-            "{pattern_guidance}"
-        );
-        assert!(
-            pattern_guidance.contains("bounded snapshot"),
-            "{pattern_guidance}"
-        );
-        assert!(
-            pattern_guidance.contains("cannot combine with block or offset"),
-            "{pattern_guidance}"
-        );
+        for term in [
+            "literal",
+            "live search",
+            "bounded snapshot",
+            "cannot combine with block or offset",
+        ] {
+            assert!(
+                pattern_guidance.contains(term),
+                "missing {term}: {pattern_guidance}"
+            );
+        }
     }
 
     #[test]
@@ -1335,6 +1345,10 @@ mod tests {
         for (query, required) in [
             (json!(["agent"]), "spawn requires description + prompt"),
             (json!(["worktree"]), "enter requires branch"),
+            (
+                json!(["memory"]),
+                "forget requires reason (other allowed: memory_id, memory_ids, selection_id); forget also requires one of memory_id or memory_ids or selection_id",
+            ),
         ] {
             let selected = tool_search(&schemas, &json!({"names":query}));
             let selected: Value = serde_json::from_str(&selected).expect("valid json");

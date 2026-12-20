@@ -1,0 +1,13 @@
+{
+  "schema": "astra.harness_progress.v9",
+  "execution_diagnostic": {
+    "final_state": "failed",
+    "error_kind": "contract_violation",
+    "error_code": "canonical_persistence_failed",
+    "interruption_kind": null,
+    "observed_provider_errors": [],
+    "server_admission_not_dispatched": false,
+    "stream": null,
+    "journal": null
+  }
+}

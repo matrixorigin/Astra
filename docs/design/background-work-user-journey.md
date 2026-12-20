@@ -99,13 +99,39 @@ still triggers a warning. A later conflicting identity cannot redirect writes.
 
 `task_output` returns a structured observation with separate task status,
 terminal flag, output and available execution facts. An observation can
-succeed even when the task fails. Structured shell output omits the task title,
-which can contain the original command. The local task panel and `task_list`
+succeed even when the task fails. For a normal command exit, successful reads
+return the requested bytes and exit facts without replaying the notification
+preview in each window. A failed read can still report the owner's failure
+summary. A truncated preview is distinct from an incomplete capture.
+Literal searches preserve leading and trailing spaces in a nonblank,
+single-line pattern. They search the redacted output, reserve space for
+the match before optional context and count matching lines across both
+streams even when the returned page is truncated.
+Shell output windows and literal searches omit the task title, which can
+contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
 terminal event. Independent observations may run concurrently. Input,
-cancellation and approval boundaries preserve ordering. Near a normal shell
-wait's deadline, the CLI attempts one bounded snapshot within the remaining
-time. A timeout can include recent output and leaves the task running.
+cancellation and approval boundaries preserve ordering. Ordinary completion
+waits return status on timeout and leave the task running. For interactive
+shells or explicit tail requests, the CLI can also sample recent output
+within the remaining wait budget. A separate snapshot can still read
+progress without consuming it.
+
+Short observation waits can be shorter than the time needed to deliver a
+request to the CLI. The Server allows up to five seconds for dispatch when
+the run has room, keeping the requested wait and receipt reserve separate.
+The CLI still applies the original wait cap and absolute cutoff. Queueing,
+replay and cancellation cannot extend the run deadline or restart the task.
+
+An execution timeout ends the command's budget. Omitting Bash `timeout`
+uses the same command-class default at admission and execution, subject to
+resource limits. An explicit timeout overrides that default. Yielding and
+waiting do not extend it. A confirmed command timeout is reported separately
+from uncertain process cleanup and partial capture.
+For completion, use `block=true` alone. For interactive shells, a live
+activity preview defaults to 1 KiB. Explicit windows and completed output
+retain their ordinary budgets. A timeout waiting for a newer revision
+returns the status and revision without repeating the old output.
 For interactive shells, `wake_on_output=true` also wakes the
 bounded wait for output. Pass the last live snapshot's `output_revision` as
 `after_output_revision` to wait for subsequent activity; without it, existing
