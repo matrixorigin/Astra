@@ -1612,6 +1612,17 @@ test("listWorkEvents accepts an empty final poll at the event head", async () =>
   await expect(client.listWorkEvents("work-1", { afterEventSeq: 3 })).resolves.toEqual(page);
 });
 
+test("listWorkEvents enforces the sent limit even when the options are reused", async () => {
+  const page = pagedWorkEventResponse(2, 4, 1, [3, 4]);
+  globalThis.fetch = vi.fn().mockImplementation(() => response(200, page));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const options = { afterEventSeq: 2, limit: 1 };
+  const first = client.listWorkEvents("work-1", options);
+  options.limit = 2;
+  await expect(first).rejects.toThrow("limit");
+  await expect(client.listWorkEvents("work-1", options)).resolves.toEqual(page);
+});
+
 test("listWorkEvents rejects a stale page returned for the next poll", async () => {
   const page = pagedWorkEventResponse(2, 4, 1, [3]);
   const fetchMock = vi.fn()
@@ -1824,6 +1835,26 @@ test("getWorkTaskGraph reads one revision-pinned bounded branch page", async () 
   expect(JSON.stringify(page)).not.toContain("session");
 });
 
+test.each([
+  { itemLimit: 1, dependencyLimit: 2 },
+  { itemLimit: 2, dependencyLimit: 1 },
+])("getWorkTaskGraph enforces the sent limits %o", async (limits) => {
+  const page = structuredClone(taskGraphPage);
+  page.items.total = page.basis.graph_item_count = 3;
+  page.dependencies.total = page.basis.graph_edge_count = 2;
+  page.items.limit = page.dependencies.limit = 2;
+  page.items.entries.unshift({ ...page.items.entries[0]!, item_id: "implementation" });
+  page.dependencies.entries.push({ ...page.dependencies.entries[0]!, successor_item_id: "second" });
+  page.next_cursor = { graph_revision: 2, item_offset: 2, dependency_offset: 2 };
+  globalThis.fetch = vi.fn().mockImplementation(() => response(200, page));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const options = { ...limits };
+  const first = client.getWorkTaskGraph("work-1", "branch-1", options);
+  options.itemLimit = options.dependencyLimit = 2;
+  await expect(first).rejects.toThrow("limit");
+  await expect(client.getWorkTaskGraph("work-1", "branch-1", options)).resolves.toEqual(page);
+});
+
 test("shared Rust/TypeScript Task Graph v2 fixture preserves typed delivery", () => {
   const page = decodeWorkTaskGraphPageV2(taskGraphFixture);
   expect(page.items.entries[0]?.delivery).toEqual({
@@ -1838,7 +1869,7 @@ test("shared Rust/TypeScript Task Graph v2 fixture preserves typed delivery", ()
   });
 });
 
-test("getWorkTaskGraph forwards the complete pinned continuation cursor", async () => {
+test("getWorkTaskGraph accepts a continuation page only for its pinned cursor", async () => {
   const terminal = {
     ...structuredClone(taskGraphPage),
     cursor: { graph_revision: 2, item_offset: 1, dependency_offset: 1 },
@@ -1881,7 +1912,7 @@ test("getWorkTaskGraph forwards the complete pinned continuation cursor", async 
       entries: [],
     },
   };
-  const fetchMock = vi.fn().mockResolvedValue(response(200, terminal));
+  const fetchMock = vi.fn().mockImplementation(() => response(200, terminal));
   globalThis.fetch = fetchMock;
   const client = new AstraClient({ baseUrl: "https://astra.example" });
 
@@ -1893,6 +1924,16 @@ test("getWorkTaskGraph forwards the complete pinned continuation cursor", async 
   expect(fetchMock.mock.calls[0]?.[0]).toBe(
     "https://astra.example/v1/works/work-1/branches/branch-1/task-graph?graph_revision=2&item_offset=1&dependency_offset=1",
   );
+  await expect(client.getWorkTaskGraph("work-1", "branch-1")).rejects.toThrow("cursor");
+});
+
+test("getWorkTaskGraph checks the cursor sent before the caller advances it", async () => {
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, taskGraphPage));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const cursor = { ...taskGraphPage.cursor };
+  const first = client.getWorkTaskGraph("work-1", "branch-1", { cursor });
+  Object.assign(cursor, taskGraphPage.next_cursor);
+  await expect(first).resolves.toEqual(taskGraphPage);
 });
 
 test("Task Graph boundary rejects torn cursors and malformed pages before use", async () => {

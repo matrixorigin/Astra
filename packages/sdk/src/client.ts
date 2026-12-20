@@ -1625,7 +1625,7 @@ export class AstraClient {
     workId: string,
     options: { afterEventSeq?: number; limit?: number } = {},
   ): Promise<WorkEventPageV1> {
-    const { afterEventSeq } = options;
+    const { afterEventSeq, limit } = options;
     if (
       afterEventSeq !== undefined &&
       (!Number.isSafeInteger(afterEventSeq) || afterEventSeq < 1)
@@ -1633,15 +1633,15 @@ export class AstraClient {
       throw new TypeError("afterEventSeq must be a positive safe integer");
     }
     if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     ) {
       throw new TypeError("limit must be a safe integer between 1 and 100");
     }
     const raw = await this.fetch<unknown>(
       `${workEventsPath(workId)}${buildQueryString({
         after_event_seq: afterEventSeq,
-        limit: options.limit,
+        limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
     );
@@ -1651,6 +1651,9 @@ export class AstraClient {
     }
     if (page.requested_after_event_seq !== (afterEventSeq ?? null)) {
       throw new TypeError("Work event page cursor does not match the request");
+    }
+    if (limit !== undefined && page.events.length > limit) {
+      throw new TypeError("Work event page exceeds the requested limit");
     }
     return page;
   }
@@ -1666,7 +1669,8 @@ export class AstraClient {
       signal?: AbortSignal;
     } = {},
   ): Promise<WorkTaskGraphPageV2> {
-    const cursor = options.cursor;
+    const { itemLimit, dependencyLimit } = options;
+    const cursor = options.cursor === undefined ? undefined : { ...options.cursor };
     if (
       cursor !== undefined &&
       (!Number.isSafeInteger(cursor.graph_revision) ||
@@ -1681,18 +1685,18 @@ export class AstraClient {
       throw new TypeError("cursor is not a bounded canonical Task Graph cursor");
     }
     if (
-      options.itemLimit !== undefined &&
-      (!Number.isSafeInteger(options.itemLimit) ||
-        options.itemLimit < 1 ||
-        options.itemLimit > 8)
+      itemLimit !== undefined &&
+      (!Number.isSafeInteger(itemLimit) ||
+        itemLimit < 1 ||
+        itemLimit > 8)
     ) {
       throw new TypeError("itemLimit must be a safe integer between 1 and 8");
     }
     if (
-      options.dependencyLimit !== undefined &&
-      (!Number.isSafeInteger(options.dependencyLimit) ||
-        options.dependencyLimit < 1 ||
-        options.dependencyLimit > 128)
+      dependencyLimit !== undefined &&
+      (!Number.isSafeInteger(dependencyLimit) ||
+        dependencyLimit < 1 ||
+        dependencyLimit > 128)
     ) {
       throw new TypeError(
         "dependencyLimit must be a safe integer between 1 and 128",
@@ -1702,9 +1706,9 @@ export class AstraClient {
       `${workBranchTaskGraphPath(workId, branchId)}${buildQueryString({
         graph_revision: cursor?.graph_revision,
         item_offset: cursor?.item_offset,
-        item_limit: options.itemLimit,
+        item_limit: itemLimit,
         dependency_offset: cursor?.dependency_offset,
-        dependency_limit: options.dependencyLimit,
+        dependency_limit: dependencyLimit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR }, signal: options.signal },
     );
@@ -1713,12 +1717,17 @@ export class AstraClient {
       throw new TypeError("Task Graph page belongs to a different Work branch");
     }
     if (
-      cursor !== undefined &&
-      (page.cursor.graph_revision !== cursor.graph_revision ||
-        page.cursor.item_offset !== cursor.item_offset ||
-        page.cursor.dependency_offset !== cursor.dependency_offset)
+      (cursor !== undefined && page.cursor.graph_revision !== cursor.graph_revision) ||
+      page.cursor.item_offset !== (cursor?.item_offset ?? 0) ||
+      page.cursor.dependency_offset !== (cursor?.dependency_offset ?? 0)
     ) {
       throw new TypeError("Task Graph page does not continue the requested cursor");
+    }
+    if (
+      (itemLimit !== undefined && page.items.entries.length > itemLimit) ||
+      (dependencyLimit !== undefined && page.dependencies.entries.length > dependencyLimit)
+    ) {
+      throw new TypeError("Task Graph page exceeds the requested limits");
     }
     return page;
   }
