@@ -16,8 +16,8 @@ fn executable(path: &Path, script: &str) {
 fn preflight(request: BashPreflightRequest<'_>) -> Option<String> {
     if let BashPreflightRequest::Command { command, .. } = request {
         match std::env::var("ASTRA_RTK_CASE").unwrap().as_str() {
-            "deny-original" if command == "git status" => return Some("original denied".into()),
-            "deny-wrapper" if command.ends_with("/rtk git status") => {
+            "deny-original" if command == "cargo check" => return Some("original denied".into()),
+            "deny-wrapper" if command.ends_with("/rtk cargo check") => {
                 return Some("wrapper denied".into());
             }
             _ => {}
@@ -42,10 +42,10 @@ async fn exercise(case: &str) {
     } else {
         vec![]
     };
-    let command = if case == "go-test" {
-        "go test ./..."
-    } else {
-        "git status"
+    let command = match case {
+        "go-test" => "go test ./...",
+        "git-status" => "git status",
+        _ => "cargo check",
     };
     let result = executor
         .execute_bash_with_environment(&json!({"command":command}), &environment, &cancel, None)
@@ -57,18 +57,18 @@ async fn exercise(case: &str) {
             assert!(!result.is_error, "{result:?}");
             assert_eq!(
                 result.output.trim(),
-                "filtered status",
+                "filtered check",
                 "version probe ran: {probed}"
             );
-            assert_eq!(calls, "rtk git status\n");
+            assert_eq!(calls, "rtk cargo check\n");
         }
-        "go-test" => {
+        "go-test" | "git-status" => {
             assert!(
-                result.is_error && result.output.contains("raw test ./..."),
+                result.is_error && result.output.contains("raw failure"),
                 "{result:?}"
             );
-            assert_eq!(result.metadata.unwrap()["exit_code"], 1);
-            assert_eq!(calls, "go test ./...\n");
+            assert_eq!(result.metadata.unwrap()["exit_code"], 17);
+            assert_eq!(calls, format!("{command}\n"));
             assert!(!probed);
         }
         "failure" => {
@@ -77,15 +77,15 @@ async fn exercise(case: &str) {
                 "{result:?}"
             );
             assert_eq!(result.metadata.unwrap()["exit_code"], 17);
-            assert_eq!(calls, "rtk git status\n");
+            assert_eq!(calls, "rtk cargo check\n");
         }
         "deny-original" | "cancel" => {
             assert!(result.is_error && !probed && calls.is_empty(), "{result:?}");
         }
         _ => {
             assert!(!result.is_error, "{result:?}");
-            assert_eq!(result.output.trim(), "raw status");
-            assert_eq!(calls, "git status\n");
+            assert_eq!(result.output.trim(), "raw check");
+            assert_eq!(calls, "cargo check\n");
             if matches!(
                 case,
                 "shared" | "scoped-env" | "disabled" | "shadow" | "deny-wrapper" | "symlink"
@@ -110,13 +110,15 @@ async fn edge_bash_rtk() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir(&tools).unwrap();
     executable(
-        &tools.join("git"),
-        r#"echo "git $*" >> calls; echo "raw $*""#,
+        &tools.join("cargo"),
+        r#"echo "cargo $*" >> calls; echo "raw $*""#,
     );
-    executable(
-        &tools.join("go"),
-        r#"echo "go $*" >> calls; echo "raw $*"; exit 1"#,
-    );
+    for name in ["go", "git"] {
+        executable(
+            &tools.join(name),
+            r#"echo "${0##*/} $*" >> calls; echo "raw failure" >&2; exit 17"#,
+        );
+    }
     // Probes do not inherit the test's environment. Use a fixture file to
     // select each response, and a fresh process and workspace per scenario.
     let script = r#"
@@ -131,8 +133,8 @@ rewrite)
     case "$mode" in
     failure) echo "rtk $3"; exit 0 ;;
     unrelated) echo "other tool" ;;
-    declined) echo "rtk git status"; exit 1 ;;
-    malformed) echo "rtk git status && echo surprise" ;;
+    declined) echo "rtk cargo check"; exit 1 ;;
+    malformed) echo "rtk cargo check && echo surprise" ;;
     timeout) exec /bin/sleep 30 ;;
     *) echo "rtk $3"; exit 3 ;;
     esac ;;
@@ -140,7 +142,7 @@ rewrite)
     [ "$RTK_TEE/$RTK_RECALL/$RTK_TELEMETRY_DISABLED" = 0/0/1 ] || exit 90
     echo "rtk $*" >> calls
     if [ "$mode" = failure ]; then echo "broken fixture" >&2; exit 17; fi
-    echo "filtered status" ;;
+    echo "filtered check" ;;
 esac"#;
     executable(&bin.join("rtk"), script);
     // Complete first-execution OS checks before the bounded version probe.
@@ -151,6 +153,7 @@ esac"#;
     assert_eq!(ready.stdout, b"ready\n");
     for case in [
         "filtered",
+        "git-status",
         "go-test",
         "failure",
         "missing",

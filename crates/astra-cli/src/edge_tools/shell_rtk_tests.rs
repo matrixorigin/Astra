@@ -15,16 +15,20 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
                     .output
             }
         };
-        let filtered = run("git status").await;
-        assert!(filtered.contains("filtered git status"), "{filtered}");
-        let go = run("go test ./...").await;
-        assert!(go.contains("raw test ./..."), "{go}");
-        let patch = run("git diff").await;
-        assert!(patch.contains("raw diff"), "{patch}");
-        let plain = run("git status --porcelain").await;
-        assert!(plain.contains("raw status --porcelain"), "{plain}");
-        let pipeline = run("git status | cat").await;
-        assert!(pipeline.contains("raw status"), "{pipeline}");
+        for command in ["cargo check", "cargo test"] {
+            let output = run(command).await;
+            assert!(output.contains(&format!("filtered {command}")), "{output}");
+        }
+        for (command, expected) in [
+            ("git status", "raw status"),
+            ("go test ./...", "raw test ./..."),
+            ("git diff", "raw diff"),
+            ("cargo test --lib", "raw test --lib"),
+            ("cargo check | cat", "raw check"),
+        ] {
+            let output = run(command).await;
+            assert!(output.contains(expected), "{command}: {output}");
+        }
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -34,6 +38,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir(&root).unwrap();
     for (name, script) in [
+        ("cargo", "echo raw \"$@\""),
         ("go", "echo raw \"$@\""),
         ("git", "echo raw \"$@\""),
         (

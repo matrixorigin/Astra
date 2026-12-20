@@ -8,9 +8,9 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
-// Keep git diff raw to preserve every change. RTK adds -json to go test,
-// which changes testing.Verbose() and can turn a failure into a skip.
-const COMMANDS: &[&str] = &["git status", "cargo check", "cargo test"];
+// RTK can run git status twice and mask the first failure, omit changes
+// from git diff, or change testing.Verbose() by adding -json to go test.
+const COMMANDS: &[&str] = &["cargo check", "cargo test"];
 
 /// Resolve only the first PATH hit. Never probe a project tool, even if it
 /// shadows an installation later on PATH. Homebrew uses a Cellar symlink.
