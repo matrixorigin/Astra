@@ -37,7 +37,14 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
     try {
       const result = await listChats({ projectId, q: debounced, cursor: page?.cursor, limit: 50 });
       if (request !== latestRequest.current) return;
-      setItems((current) => page ? [...current, ...result.items] : result.items);
+      setItems((current) => {
+        if (!page) return result.items;
+        // Activity between offset-based reads can push a visible chat onto
+        // the next page. Refresh its summary in place and append new rows.
+        const byId = new Map(current.map((chat) => [chat.id, chat]));
+        for (const chat of result.items) byId.set(chat.id, chat);
+        return Array.from(byId.values());
+      });
       setNextPage(result.nextCursor ? { cursor: result.nextCursor, request } : null);
     } catch (err) {
       if (request !== latestRequest.current) return;
