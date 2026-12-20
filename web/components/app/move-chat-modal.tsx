@@ -32,7 +32,17 @@ export function MoveChatModal({
     if (!open) {
       return;
     }
-    listProjects({ q: debounced, limit: 20 }).then((result) => setProjects(result.items)).catch(() => setProjects([]));
+    let cancelled = false;
+    listProjects({ q: debounced, limit: 20 })
+      .then((result) => {
+        if (!cancelled) setProjects(result.items);
+      })
+      .catch(() => {
+        if (!cancelled) setProjects([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [debounced, open]);
 
   async function move(projectId: string | null) {
