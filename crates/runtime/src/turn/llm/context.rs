@@ -1353,7 +1353,7 @@ pub(crate) fn assemble_wire_messages_with_drained(
     // This is a disposable request view. Keep the first complete immutable
     // result and compact only later identical observations, leaving canonical
     // history and previously sent result bodies intact.
-    crate::turn::cloud::compaction::compact_duplicate_artifact_outputs_for_request(
+    crate::turn::cloud::compaction::compact_duplicate_outputs_for_request(
         &mut input.compacted_messages,
     );
     crate::turn::wire_assembly::project_artifact_recovery_guidance(
@@ -4024,6 +4024,96 @@ mod context_cache_contract_tests {
         }
     }
 
+    fn projected_request(
+        messages: &[Value],
+        compacted_messages: Vec<Value>,
+        provider: &str,
+    ) -> Value {
+        let thinking = astra_turn_core::thinking_config::ThinkingConfig::Off;
+        let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+        state.messages = messages.to_vec();
+        let cache_cfg = PromptCacheConfig::latch(provider);
+        let wire = assemble_wire_messages(LlmWireAssemblyInput {
+            artifact_recovery_route: crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+            system_messages: vec![json!({"role":"system", "content":"stable"})],
+            volatile_preamble: Vec::new(),
+            compacted_messages,
+            state: &mut state,
+            thinking: &thinking,
+            session_id: "projection-session",
+            provider,
+            model_name: "fixture-model",
+            cache_capability: None,
+            cache_cfg: &cache_cfg,
+        })
+        .unwrap();
+        assert_eq!(
+            state.messages, messages,
+            "request projection changed canonical history"
+        );
+        crate::turn::llm::client::build_provider_request_body(
+            &wire,
+            &[],
+            "fixture-model",
+            provider,
+            Some(1024),
+            None,
+            false,
+            &thinking,
+        )
+    }
+
+    #[test]
+    fn plain_text_prefix_survives_budget_changes_and_history_trimming() {
+        use crate::turn::cloud::compaction::compact_tiered_impl;
+        use astra_turn_core::compaction_types::CompactionTier;
+        let mut history = vec![json!({"role":"user","content":"run the task"})];
+        let observation = "repeated tool output ".repeat(24);
+        let project = |messages: &[Value], tier| {
+            let compacted = compact_tiered_impl(messages, 1, tier, None);
+            let body = projected_request(messages, compacted.messages, "openai");
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|msg| matches!(msg["role"].as_str(), Some("assistant" | "tool")))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut previous = Vec::new();
+        for index in 0..4 {
+            let id = format!("canonical-{index}");
+            history.extend([
+                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                    astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD:format!("wire-{index}"),
+                    "function":{"name":"invoke_tool","arguments":r#"{"name":"write_file","arguments":{}}"#}}]}),
+                json!({"role":"tool","tool_call_id":id,"content":observation}),
+            ]);
+            let normal = project(&history, CompactionTier::Normal);
+            let pressure = project(&history, CompactionTier::CompactHistory);
+            assert_eq!(
+                normal, pressure,
+                "budget changed the provider-visible prefix"
+            );
+            assert!(normal.starts_with(&previous));
+            assert_eq!(normal[1]["content"], observation);
+            if index > 0 {
+                assert_eq!(
+                    normal.last().unwrap()["content"],
+                    "[identical output retained in tool result wire-0, occurrence 1]"
+                );
+            }
+            previous = normal;
+        }
+        let trimmed = [&history[..1], &history[3..]].concat();
+        let rebuilt = project(&trimmed, CompactionTier::CompactHistory);
+        assert_eq!(rebuilt[1]["content"], observation);
+        assert_eq!(
+            rebuilt[3]["content"],
+            "[identical output retained in tool result wire-1, occurrence 1]"
+        );
+    }
+
     #[test]
     fn repeated_artifact_windows_are_projected_once_and_survive_history_trimming() {
         use astra_turn_core::tool_result_storage as storage;
@@ -4040,40 +4130,8 @@ mod context_cache_contract_tests {
         let args = json!({"artifact":artifact, "offset":65000, "max_bytes":35000});
         let mut history = vec![json!({"role":"user", "content":"inspect the artifact"})];
         let mut window = String::new();
-        let thinking = astra_turn_core::thinking_config::ThinkingConfig::Off;
         let request = |messages: &[Value], provider: &str| {
-            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-            state.messages = messages.to_vec();
-            let cache_cfg = PromptCacheConfig::latch(provider);
-            let wire = assemble_wire_messages(LlmWireAssemblyInput {
-                artifact_recovery_route:
-                    crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
-                system_messages: vec![json!({"role":"system", "content":"stable"})],
-                volatile_preamble: Vec::new(),
-                compacted_messages: messages.to_vec(),
-                state: &mut state,
-                thinking: &thinking,
-                session_id: "artifact-session",
-                provider,
-                model_name: "fixture-model",
-                cache_capability: None,
-                cache_cfg: &cache_cfg,
-            })
-            .unwrap();
-            assert_eq!(
-                state.messages, messages,
-                "request projection changed canonical history"
-            );
-            crate::turn::llm::client::build_provider_request_body(
-                &wire,
-                &[],
-                "fixture-model",
-                provider,
-                Some(1024),
-                None,
-                false,
-                &thinking,
-            )
+            projected_request(messages, messages.to_vec(), provider)
         };
         let mut previous: Option<Vec<Value>> = None;
         for index in 0..3 {

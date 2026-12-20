@@ -1027,33 +1027,32 @@ pub(crate) fn compact_duplicate_tool_outputs(messages: &mut Vec<Value>) -> Compr
     compact_duplicate_outputs(messages, false)
 }
 
-/// Keep the first artifact result in a disposable provider projection so
-/// later identical observations do not rewrite previously sent result bodies.
-pub(crate) fn compact_duplicate_artifact_outputs_for_request(messages: &mut [Value]) {
+/// Project exact duplicates the same way before and after a budget change.
+/// The first full observation remains the target even as new results arrive.
+/// Skip the dependency and authority scans when no tool bodies repeat.
+pub(crate) fn compact_duplicate_outputs_for_request(messages: &mut [Value]) {
     let mut seen = HashSet::new();
     if messages
         .iter()
-        .filter_map(astra_turn_core::tool_result_storage::tool_result_artifact_descriptor)
-        .any(|artifact| !seen.insert((artifact.run_id, artifact.byte_len, artifact.content_sha256)))
+        .filter(|message| message["role"] == "tool" && message["_synthetic"] != true)
+        .filter_map(|message| message["content"].as_str())
+        .any(|content| !seen.insert(content))
     {
         compact_duplicate_outputs(messages, true);
     }
 }
 
-fn compact_duplicate_outputs(
-    messages: &mut [Value],
-    retain_first_artifact: bool,
-) -> CompressionResult {
+fn compact_duplicate_outputs(messages: &mut [Value], request_local: bool) -> CompressionResult {
     // Request projection preserves the first full result and every call pair.
     // A later first human message must not change earlier result projections.
-    let head_end = if retain_first_artifact {
+    let head_end = if request_local {
         0
     } else {
         protected_head_end(messages)
     };
     // The request view keeps all messages, so an anchorless frame can remain
     // protected without permitting an anchorless canonical history rewrite.
-    let Some(authority) = authority_retention(messages, None, None, !retain_first_artifact) else {
+    let Some(authority) = authority_retention(messages, None, None, !request_local) else {
         return CompressionResult::default();
     };
     let referenced = referenced_tool_results(messages);
@@ -1064,7 +1063,7 @@ fn compact_duplicate_outputs(
         let mut valid_artifact_pairing = None;
         let mut replacements = Vec::new();
         for position in 0..messages.len() {
-            let index = if retain_first_artifact {
+            let index = if request_local {
                 position
             } else {
                 messages.len() - position - 1
@@ -1074,7 +1073,6 @@ fn compact_duplicate_outputs(
                 astra_turn_core::tool_result_storage::tool_result_artifact_descriptor(message);
             if message.get("role").and_then(Value::as_str) != Some("tool")
                 || message.get("_synthetic").and_then(Value::as_bool) == Some(true)
-                || (retain_first_artifact && artifact.is_none())
                 || (artifact.is_none() && is_recoverable_tool_result(message))
             {
                 continue;
@@ -1105,7 +1103,7 @@ fn compact_duplicate_outputs(
             if result_index != index {
                 continue;
             }
-            let key = (name, arguments, content);
+            let key = (name, arguments, content, artifact.is_some());
             if let Some(&target) = retained_by_key.get(&key) {
                 let retained: &Value = &messages[target];
                 let target_id = retained["tool_call_id"]
@@ -1376,7 +1374,7 @@ pub(crate) fn compact_tiered_impl(
         && (budget_tokens == 0
             || crate::prompts::estimate_message_batch_tokens(messages) > budget_tokens);
     if over_budget && let Some(authority) = authority_retention(messages, None, protect, true) {
-        compact_duplicate_tool_outputs(&mut compacted);
+        compact_duplicate_outputs_for_request(&mut compacted);
         if authority
             .protected
             .iter()
@@ -3149,12 +3147,12 @@ mod mechanical_owner_tests {
             ]);
             assert_eq!(history.len(), 9);
             let mut first = history.clone();
-            compact_duplicate_artifact_outputs_for_request(&mut first);
+            compact_duplicate_outputs_for_request(&mut first);
             if length == 188 {
                 assert_eq!(duplicate_output_reference(&first[4]), Some("c1"));
             }
             history.push(json!({"role":"assistant", "content":"more progress"}));
-            compact_duplicate_artifact_outputs_for_request(&mut history);
+            compact_duplicate_outputs_for_request(&mut history);
             assert_eq!(
                 &history[..first.len()],
                 first.as_slice(),
