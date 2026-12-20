@@ -92,6 +92,46 @@ class DbCapacityReportTests(unittest.TestCase):
                     self.assertIn("no_probe_requests", report["failure_modes"])
                     self.assertNotEqual(report["verdict"], "release_safe_capacity_sample")
 
+    def test_release_gate_requires_an_explicit_failure_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.json"
+            for fields, expected_exit in (({}, 1), ({"failed": "0"}, 1), ({"failed": 0}, 0)):
+                with self.subTest(fields=fields):
+                    sample = {"total": 1, "completed": 1, **fields}
+                    path.write_text(json.dumps(sample), encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--probe-summary", str(path),
+                         "--require-release-safe"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected_exit, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["release_safe"], expected_exit == 0)
+                    if expected_exit:
+                        self.assertIsNone(report["evidence"]["failed"])
+
+    def test_invalid_request_counts_cannot_be_a_clean_baseline(self) -> None:
+        for fields in (
+            {"total": True}, {"total": 1.5}, {"total": -1},
+            {"completed": True}, {"completed": 1.0}, {"completed": -1}, {"completed": 2},
+            {"failed": None}, {"failed": False}, {"failed": 0.5},
+            {"failed": -1}, {"failed": 1},
+        ):
+            with self.subTest(fields=fields):
+                sample = {"total": 1, "completed": 1, "failed": 0, **fields}
+                report = reporter.build_report(sample, None, reporter.Thresholds())
+                self.assertFalse(report["release_safe"])
+                self.assertEqual(report["verdict"], "contract_or_request_failure")
+                self.assertIn("invalid_request_counts", report["failure_modes"])
+                self.assertNotIn("clean baseline", reporter.format_markdown(report))
+
+    def test_partial_counts_remain_incomplete(self) -> None:
+        sample = probe_summary(total=10, completed=8, failed=1)
+        report = reporter.build_report(sample, None, reporter.Thresholds())
+        self.assertEqual(report["failure_modes"], ["incomplete_requests"])
+        self.assertFalse(report["release_safe"])
+        self.assertNotIn("clean baseline", reporter.format_markdown(report))
+
     def test_pool_timeouts_and_broad_slowdown_are_db_saturation(self) -> None:
         report = reporter.build_report(
             probe_summary(

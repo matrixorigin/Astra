@@ -53,6 +53,11 @@ def as_int(value: Any) -> int:
     return 0
 
 
+def request_count(value: Any) -> int | None:
+    # Missing or malformed request counts cannot stand in for a measured zero.
+    return value if type(value) is int and value >= 0 else None
+
+
 def as_float(value: Any) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -112,9 +117,9 @@ def build_report(
     slow_sql_summary: dict[str, Any] | None,
     thresholds: Thresholds,
 ) -> dict[str, Any]:
-    total = as_int(probe_summary.get("total"))
-    completed = as_int(probe_summary.get("completed"))
-    failed = as_int(probe_summary.get("failed"))
+    total = request_count(probe_summary.get("total"))
+    completed = request_count(probe_summary.get("completed"))
+    failed = request_count(probe_summary.get("failed"))
     contract_violations = list_str(probe_summary.get("contract_violations"))
     error_codes = dict_int(probe_summary.get("error_codes"))
     failure_reasons = dict_int(probe_summary.get("failure_reasons"))
@@ -150,8 +155,12 @@ def build_report(
     )
 
     admission_limited = error_codes.get("run_admission_timeout", 0) > 0
-    no_probe_requests = total <= 0
-    incomplete_requests = total > 0 and completed < total
+    no_probe_requests = total is None or total == 0
+    invalid_counts = (
+        total is None or completed is None or failed is None
+        or completed + failed > total
+    )
+    incomplete_requests = total is not None and completed is not None and completed < total
     contract_failed = bool(contract_violations)
     external_failure_suspected = has_external_failure_hint(probe_summary) and not db_saturated
 
@@ -166,6 +175,8 @@ def build_report(
         failure_modes.append("contract_violations")
     if no_probe_requests:
         failure_modes.append("no_probe_requests")
+    if invalid_counts:
+        failure_modes.append("invalid_request_counts")
     if incomplete_requests:
         failure_modes.append("incomplete_requests")
     if external_failure_suspected:
@@ -177,7 +188,7 @@ def build_report(
         verdict = "external_or_harness_failure"
     elif admission_limited:
         verdict = "admission_limited"
-    elif contract_failed or incomplete_requests or no_probe_requests:
+    elif contract_failed or incomplete_requests or no_probe_requests or invalid_counts:
         verdict = "contract_or_request_failure"
     elif db_pressure:
         verdict = "db_pressure_watch"
@@ -208,8 +219,12 @@ def build_report(
         next_steps.append("validate run admission policy separately from DB latency")
     elif external_failure_suspected:
         next_steps.append("fix probe/provider/socket limits before interpreting DB results")
+    elif invalid_counts:
+        next_steps.append("repeat the probe with a positive total and valid completed and failed counts")
     elif no_probe_requests:
         next_steps.append("repeat the probe with at least one request before using it as a baseline")
+    elif contract_failed or incomplete_requests:
+        next_steps.append("resolve request or contract failures before testing the next scale tier")
     elif db_pressure:
         next_steps.append("watch DB latency dashboards and repeat at the next concurrency tier")
     else:
