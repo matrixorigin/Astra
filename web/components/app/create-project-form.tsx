@@ -1,7 +1,7 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,21 +22,34 @@ export function CreateProjectForm() {
   const [instructions, setInstructions] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const ignoreResult = useRef(false);
+
+  useEffect(() => () => {
+    ignoreResult.current = true;
+  }, []);
+
+  function cancel() {
+    // Navigation can take longer than the outstanding create request.
+    ignoreResult.current = true;
+    router.back();
+  }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (saving) return;
     const parsed = schema.safeParse({ name, description, instructions });
     if (!parsed.success) {
       setError(parsed.error.issues[0]?.message ?? 'Invalid project');
       return;
     }
+    ignoreResult.current = false;
     setSaving(true);
     setError(null);
     try {
       const result = await createProject(parsed.data);
-      router.replace(`/projects/${result.project.id}`);
+      if (!ignoreResult.current) router.replace(`/projects/${result.project.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create project');
+      if (!ignoreResult.current) setError(err instanceof Error ? err.message : 'Failed to create project');
     } finally {
       setSaving(false);
     }
@@ -61,7 +74,7 @@ export function CreateProjectForm() {
             <Textarea id="project-instructions" value={instructions} onChange={(event) => setInstructions(event.target.value)} maxLength={8000} className="mt-2 min-h-44" />
           </div>
           <div className="flex justify-end gap-3">
-            <Button type="button" variant="ghost" onClick={() => router.back()}>Cancel</Button>
+            <Button type="button" variant="ghost" onClick={cancel}>Cancel</Button>
             <Button type="submit" variant="primary" disabled={saving}>{saving ? 'Creating...' : 'Create project'}</Button>
           </div>
         </form>
