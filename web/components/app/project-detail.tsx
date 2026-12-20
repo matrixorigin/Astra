@@ -21,6 +21,8 @@ import type {
 import { relativeTime } from '@/lib/utils/time';
 import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 
+type FileError = 'unconfirmed' | 'refresh-error';
+
 export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -35,6 +37,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const [edgeWorkspacesError, setEdgeWorkspacesError] = useState<string | null>(
     null,
   );
+  const [fileStatus, setFileStatus] = useState<'idle' | 'pending' | FileError>('idle');
 
   const refreshEdgeWorkspaces = useCallback(async () => {
     setEdgeWorkspacesLoading(true);
@@ -67,6 +70,16 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   useEffect(() => {
     void refreshEdgeWorkspaces();
   }, [refreshEdgeWorkspaces]);
+
+  async function refreshFiles(onFailure: FileError) {
+    setFileStatus('pending');
+    try {
+      await refresh();
+      setFileStatus('idle');
+    } catch {
+      setFileStatus(onFailure);
+    }
+  }
 
   return (
     <div className="grid h-full overflow-y-auto overscroll-contain grid-cols-[minmax(0,1fr)_var(--right-panel-width)] gap-0 max-lg:grid-cols-1">
@@ -168,22 +181,46 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
 
           <KnowledgeCard
             title="Files"
-            action={<IconButton icon={FilePlus2} label="Upload file" onClick={() => fileInputRef.current?.click()} />}
+            action={
+              <IconButton
+                icon={FilePlus2}
+                label="Upload file"
+                disabled={fileStatus === 'pending'}
+                onClick={() => fileInputRef.current?.click()}
+              />
+            }
           >
             <input
               ref={fileInputRef}
               type="file"
               className="hidden"
+              disabled={fileStatus === 'pending'}
               onChange={async (event) => {
-                const file = event.target.files?.[0];
+                const file = event.currentTarget.files?.[0];
                 if (!file) {
                   return;
                 }
-                await uploadProjectFile(detail.project.id, file);
-                await refresh();
-                event.target.value = '';
+                event.currentTarget.value = '';
+                setFileStatus('pending');
+                try {
+                  await uploadProjectFile(detail.project.id, file);
+                } catch {
+                  setFileStatus('unconfirmed');
+                  return;
+                }
+                await refreshFiles('refresh-error');
               }}
             />
+            {fileStatus === 'unconfirmed' || fileStatus === 'refresh-error' ? (
+              <div role="alert" className="mb-2 text-sm text-danger">
+                {fileStatus === 'unconfirmed'
+                  ? 'Could not confirm the upload. Check the file list before trying again.'
+                  : 'File uploaded, but the file list could not be refreshed.'}
+                <Button size="sm" variant="ghost" onClick={() => refreshFiles(fileStatus)}>
+                  Refresh files
+                </Button>
+              </div>
+            ) : null}
             {detail.files.length ? (
               <div className="space-y-2">
                 {detail.files.map((file) => <KnowledgeItem key={file.id} file={file} />)}
