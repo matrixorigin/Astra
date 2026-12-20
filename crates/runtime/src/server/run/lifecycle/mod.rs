@@ -17585,6 +17585,10 @@ impl AgenticRunLifecycleService {
                             failure_code,
                             empty_pre_admission_terminal(),
                         );
+                        // Reattachment requires a self-identifying terminal receipt even
+                        // when preparation failed before the executor could start.
+                        events[1]["data"]["run_id"] = json!(&run_id);
+                        events[1]["data"]["status"] = json!(STATUS_FAILED);
                         super::stamp_run_finished_owner_generation(&mut events, generation);
                         matches!(
                             self.run_engine
