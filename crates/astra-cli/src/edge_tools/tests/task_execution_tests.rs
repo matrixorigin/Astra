@@ -725,7 +725,11 @@ async fn restored_nonterminal_tasks_do_not_emit_cleanup_notice() {
             "{output}"
         );
         assert_eq!(
-            output["task"]["execution"]["cleanup_unconfirmed"], false,
+            output["task"]["execution"]["cleanup_unconfirmed"], true,
+            "{output}"
+        );
+        assert_eq!(
+            output["task"]["execution"]["cleanup_authoritative"], false,
             "{output}"
         );
         assert!(output.get("cleanup_notice").is_none(), "{output}");

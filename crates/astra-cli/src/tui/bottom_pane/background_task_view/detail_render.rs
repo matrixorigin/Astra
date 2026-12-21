@@ -180,8 +180,10 @@ pub(crate) fn render_detail(
         .take(DETAIL_TAIL_LINES)
         .collect::<Vec<_>>();
     let body_height = usize::from(area.height);
+    // Keep at least one scrollable metadata row above the output. A full
+    // eight-line tail must not hide warnings or dismissal on short screens.
     let tail_capacity = body_height
-        .saturating_sub(3)
+        .saturating_sub(4)
         .min(DETAIL_TAIL_LINES)
         .min(tail_lines.len());
     let tail_budget = if tail_capacity > 0 {

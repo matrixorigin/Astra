@@ -4988,11 +4988,14 @@ impl ToolExecutor {
                             .and_then(Value::as_str)
                             == Some("unknown")
                     });
-                    let cleanup_unconfirmed = context
-                        .get("execution")
-                        .and_then(|facts| facts.get("cleanup_unconfirmed"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
+                    // Keep the original uncertainty in the structured task.
+                    // Only a terminal result warrants a cleanup notification.
+                    let show_cleanup_notice = context["status"] != "unavailable"
+                        && context
+                            .get("execution")
+                            .and_then(|facts| facts.get("cleanup_unconfirmed"))
+                            .and_then(Value::as_bool)
+                            == Some(true);
                     if let Some(result) = snapshot.as_mut() {
                         if read_failed {
                             // The read error and the owner's current state are
@@ -5026,7 +5029,7 @@ impl ToolExecutor {
                         if unknown {
                             result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
                         }
-                        if cleanup_unconfirmed {
+                        if show_cleanup_notice {
                             result.insert(
                                 "cleanup_notice".into(),
                                 json!("Process cleanup is unconfirmed."),
@@ -5036,7 +5039,7 @@ impl ToolExecutor {
                         if unknown {
                             outcome.output.push_str("\nThe execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry.");
                         }
-                        if cleanup_unconfirmed {
+                        if show_cleanup_notice {
                             outcome.output.push_str("\nProcess cleanup is unconfirmed.");
                         }
                     }

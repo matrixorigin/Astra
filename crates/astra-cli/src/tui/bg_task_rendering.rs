@@ -1200,11 +1200,17 @@ mod tests {
             assert_eq!(row.status, expected_status, "{stored_status}");
             assert_eq!(row.has_stale_nonterminal_status(), stale, "{stored_status}");
             assert!(row.outcome_unknown, "{stored_status}");
-            assert!(!row.cleanup_unconfirmed, "{stored_status}");
+            assert_eq!(row.cleanup_unconfirmed, stale, "{stored_status}");
+            if stale {
+                assert!(row.notices().is_empty());
+            }
 
             let xml = render_background_task_rows_xml(&rows);
             assert!(xml.contains("outcome_unknown=\"true\""), "{xml}");
-            assert!(xml.contains("cleanup_unconfirmed=\"false\""), "{xml}");
+            assert!(
+                xml.contains(&format!("cleanup_unconfirmed=\"{stale}\"")),
+                "{xml}"
+            );
         }
     }
 

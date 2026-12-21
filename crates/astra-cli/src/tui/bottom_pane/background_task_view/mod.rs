@@ -1210,6 +1210,33 @@ mod tests {
     }
 
     #[test]
+    fn short_detail_keeps_warnings_and_dismiss_reachable_above_output() {
+        let mut task = row("failed", "failed", "build")
+            .with_outcome_unknown(true)
+            .with_cleanup_unconfirmed(true)
+            .with_dismissible(true);
+        task.output_tail = Some("one\ntwo\nthree\nfour\nfive\nsix\nseven\nlast".into());
+        let mut view = BackgroundTaskView::new(vec![task]);
+        view.handle_key(key(KeyCode::Enter));
+        for height in [11, 6] {
+            view.handle_key(key(KeyCode::Home));
+            let mut seen = render(&view, 100, height);
+            for _ in 0..2 {
+                view.handle_key(key(KeyCode::Down));
+                seen.push_str(&render(&view, 100, height));
+            }
+            for value in [
+                "outcome unknown",
+                "cleanup unconfirmed",
+                "d dismiss",
+                "last",
+            ] {
+                assert!(seen.contains(value), "{value} missing at {height}: {seen}");
+            }
+        }
+    }
+
+    #[test]
     fn restored_cancelled_shell_keeps_cleanup_warning_visible() {
         let mut view = BackgroundTaskView::new(vec![
             row("cancelled", "cancelled", "sleep 120")
