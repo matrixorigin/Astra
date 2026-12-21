@@ -17,6 +17,9 @@ use super::ToolExecutor;
 /// least recently recorded entry is evicted.
 const MAX_FILE_STATE_ENTRIES: usize = 200;
 
+/// Shell output cannot be classified as complete until an edit checks the file.
+const MAX_SHELL_OUTPUTS_PER_PATH: usize = 8;
+
 /// Maximum size of a single file's cached content (256 KB).
 /// Larger files are tracked for staleness but content is not cached.
 const MAX_CACHED_FILE_BYTES: usize = 256 * 1024;
@@ -71,9 +74,10 @@ pub(crate) struct FileState {
     pub(super) content_sha256: Option<[u8; 32]>,
     /// Unverified output for a single inferred shell path. Only a later
     /// exact byte match can establish freshness, never overwrite authority.
-    shell_output: Option<ShellOutput>,
+    shell_outputs: Vec<ShellOutput>,
 }
 
+#[derive(PartialEq, Eq)]
 struct ShellOutput {
     digest: [u8; 32],
     // The map key uses the pinned working directory. Preserve the requested
@@ -228,7 +232,12 @@ impl ToolExecutor {
         if let Ok(mut state) = self.file_state.lock() {
             let alias = (requested != path).then_some(requested);
             let entry = state.entry(path).or_default();
-            entry.shell_output = Some(ShellOutput { digest, alias });
+            let output = ShellOutput { digest, alias };
+            // Keep alias and digest paired. A later partial view must not
+            // replace unrelated evidence or lend its digest to another alias.
+            entry.shell_outputs.retain(|previous| previous != &output);
+            entry.shell_outputs.truncate(MAX_SHELL_OUTPUTS_PER_PATH - 1);
+            entry.shell_outputs.insert(0, output);
             entry.recorded_order = next_recorded_order();
             enforce_limits(&mut state);
         }
@@ -309,7 +318,7 @@ impl ToolExecutor {
                     delivered_line_ranges,
                     cached_content,
                     content_sha256,
-                    shell_output: None,
+                    shell_outputs: Vec::new(),
                 },
             );
             enforce_limits(&mut state);
@@ -345,7 +354,7 @@ impl ToolExecutor {
                     delivered_line_ranges: Vec::new(),
                     cached_content,
                     content_sha256,
-                    shell_output: None,
+                    shell_outputs: Vec::new(),
                 },
             );
             enforce_limits(&mut state);
@@ -409,9 +418,9 @@ impl ToolExecutor {
         let canonical = state.get(&key);
         let observed = canonical.and_then(|file| file.content_sha256);
         let shell_matches = |file: &FileState| {
-            file.shell_output
-                .as_ref()
-                .is_some_and(|output| output.digest == current_sha256)
+            file.shell_outputs
+                .iter()
+                .any(|output| output.digest == current_sha256)
         };
         // Only scan the bounded cache for a requested cwd alias after both
         // direct lookups miss. Never resolve cached paths on the filesystem.
@@ -419,8 +428,8 @@ impl ToolExecutor {
             || canonical.is_some_and(shell_matches)
             || (spelling != key && state.get(spelling).is_some_and(shell_matches))
             || state.values().any(|file| {
-                file.shell_output.as_ref().is_some_and(|output| {
-                    output.alias.as_deref() == Some(spelling) && output.digest == current_sha256
+                file.shell_outputs.iter().any(|output| {
+                    output.digest == current_sha256 && output.alias.as_deref() == Some(spelling)
                 })
             })
         {
@@ -566,6 +575,11 @@ mod tests {
             "{spelling:?}: {}",
             read.output
         );
+        assert_batch_preview(executor, &spelling).await;
+    }
+
+    async fn assert_batch_preview(executor: &super::ToolExecutor, spelling: &std::path::Path) {
+        use serde_json::json;
         for args in [
             json!({"path":spelling,"edits":[{"old_str":"original","new_str":"updated"}],"dry_run":true}),
             json!({"edits":[{"path":spelling,"old_str":"original","new_str":"updated"}],"dry_run":true}),
@@ -623,6 +637,43 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rereading_from_real_directory_retains_the_previous_alias() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/file"), "original\n").unwrap();
+        symlink("real", root.join("alias")).unwrap();
+        symlink("file", root.join("real/link")).unwrap();
+        let executor = super::ToolExecutor::new(&root);
+        check_shell_batch_preview(&executor, "alias", "link").await;
+        check_shell_batch_preview(&executor, "real", "link").await;
+        assert_batch_preview(&executor, std::path::Path::new("alias/link")).await;
+    }
+
+    #[tokio::test]
+    async fn partial_shell_output_preserves_prior_matching_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let executor = super::ToolExecutor::new(&root);
+        let path = root.join("file");
+        std::fs::write(&path, "original\nsecond line\n").unwrap();
+        check_shell_batch_preview(&executor, ".", "file").await;
+        let result = executor
+            .execute_with_metadata("bash", &serde_json::json!({"command":"head -n 1 file"}))
+            .await;
+        assert!(
+            !result.is_error && result.output.trim() == "original",
+            "{result:?}"
+        );
+        assert_batch_preview(&executor, std::path::Path::new("file")).await;
+        assert!(executor.complete_content_digest(&path).is_none());
+        std::fs::write(&path, "original\nchanged\n").unwrap();
+        assert!(executor.check_staleness(&path).is_err());
+    }
+
     #[tokio::test]
     async fn shell_batch_preview_survives_full_file_state_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -638,6 +689,37 @@ mod tests {
         let state = executor.file_state.lock_recover();
         assert_eq!(state.len(), super::MAX_FILE_STATE_ENTRIES);
         assert!(!state.contains_key(&root.join("cached-0")));
+    }
+
+    #[test]
+    fn shell_output_history_bounds_distinct_pairs_and_refreshes_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = super::ToolExecutor::new(dir.path());
+        let path = dir.path().join("file");
+        let alias = dir.path().join("alias");
+        let record = |requested: &std::path::Path, output: &str| {
+            executor.record_shell_output(path.clone(), requested.to_owned(), output);
+        };
+        record(&alias, "original");
+        for i in 1..super::MAX_SHELL_OUTPUTS_PER_PATH {
+            record(&path, &i.to_string());
+        }
+        for _ in 0..super::MAX_SHELL_OUTPUTS_PER_PATH {
+            record(&alias, "original");
+        }
+        record(&path, "new");
+        assert_eq!(
+            executor.file_state.lock_recover()[&path]
+                .shell_outputs
+                .len(),
+            super::MAX_SHELL_OUTPUTS_PER_PATH
+        );
+        std::fs::write(&path, "original").unwrap();
+        assert!(executor.check_staleness_for(&path, &alias).is_ok());
+        std::fs::write(&path, "1").unwrap();
+        assert!(executor.check_staleness(&path).is_err());
+        std::fs::write(&path, "2").unwrap();
+        assert!(executor.check_staleness(&path).is_ok());
     }
 
     #[test]

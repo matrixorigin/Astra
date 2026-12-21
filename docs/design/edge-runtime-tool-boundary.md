@@ -95,8 +95,10 @@ shell read targets can establish freshness for anchored edits only. Whole-file
 replacement requires separate evidence of the complete current contents.
 Redacted reads and edits of visible fragments cannot grant that authority.
 Shell read tracking does no filesystem I/O. For a single inferred target
-with nonempty stdout, one cache entry associates the output digest with
-both the requested and resolved working directory spellings.
+with nonempty stdout, each resolved shell path retains the eight most recent
+distinct pairs of requested path and output digest. Repeated reads refresh
+the matching pair. A partial view does not replace the previous pair unless
+it ages out of this bounded history.
 Batch edits look up the original spelling and the canonical key, then require
 an exact digest match against the sandbox-approved file. The CLI does not
 collapse `..` across symlinked directories. Cache eviction follows observation
