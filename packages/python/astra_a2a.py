@@ -13,6 +13,7 @@ import re
 import stat
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -41,6 +42,7 @@ from starlette.responses import JSONResponse, Response
 
 HTTP_LIMIT = 64
 CONTROL_RESERVE = 16
+IDENTITY_CHECK_LIMIT = 4
 MAX_SAFE_INTEGER = 2**53 - 1  # Protobuf Struct stores numbers as doubles.
 STOP_WAIT = 10  # HTTP confirmation window, not a cancellation deadline.
 STOP_ATTEMPT = 60  # Yield the detached pipe to other actions on a stalled lookup.
@@ -194,19 +196,43 @@ class Outbox:
         self.root = Path(directory).absolute()
         if ".." in self.root.parts:
             raise ValueError("use a direct outbox path without '..'")
+        chain = []
         for path in (*reversed(self.root.parents), self.root):
             try:
-                mode = path.lstat().st_mode
+                info = path.lstat()
             except FileNotFoundError:
-                path.mkdir(mode=0o700, exist_ok=True)
-                mode = path.lstat().st_mode
-            if stat.S_ISLNK(mode):
+                if not chain:
+                    raise
+                parent, expected = chain[-1]
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if not os.path.samestat(expected, os.fstat(fd)):
+                        raise OSError("outbox directory changed")
+                    self._check_chain(chain)
+                    try:
+                        os.mkdir(path.name, mode=0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                finally:
+                    os.close(fd)
+            if stat.S_ISLNK(info.st_mode):
                 raise ValueError("use the real outbox path without symlinks")
+            chain.append((path, info))
+        self.chain = tuple(chain)
+        self.marker = ".astra-a2a-initialized"
+        self.binding = json.dumps(
+            [str(self.root), [[info.st_dev, info.st_ino] for _, info in self.chain]],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode()
         self.uncertain = False
         self.lock = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             info = os.fstat(self.lock)
             self.identity = info
+            if not os.path.samestat(self.chain[-1][1], info):
+                raise OSError("outbox directory changed")
             if info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise PermissionError("outbox must be private to the launcher")
             if info.st_mode & 0o700 != 0o700:
@@ -214,46 +240,80 @@ class Outbox:
                     "outbox must be readable, writable and searchable by its owner"
                 )
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.check_identity()
             self._initialize()
             # Persist initialization and reconcile uncertain renames.
             os.fsync(self.lock)
+            self.check_identity()
         except BaseException:
             os.close(self.lock)
             raise
 
+    @staticmethod
+    def _check_chain(chain):
+        for path, expected in reversed(chain):
+            current = path.lstat()
+            if stat.S_ISLNK(current.st_mode) or not os.path.samestat(expected, current):
+                raise OSError("outbox directory changed")
+
     def _initialize(self):
-        # A pre-created directory may never have been synced. Only publish
-        # evidence after the entire chain is durable, under the outbox lock.
-        info = self.identity
-        identity = digest(
-            os.fsencode(self.root) + f":{info.st_dev}:{info.st_ino}".encode()
-        )
-        marker = ".initialized-" + identity
+        # Keep only the proof for the current chain. A previously used chain
+        # can have new, unsynced directory entries if the path is restored.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
-            proof = os.stat(marker, dir_fd=self.lock, follow_symlinks=False)
+            fd = os.open(self.marker, flags, dir_fd=self.lock)
         except FileNotFoundError:
             pass
         else:
-            if not stat.S_ISREG(proof.st_mode):
-                raise ValueError("invalid outbox initialization marker")
-            return
-        for parent in self.root.parents:
-            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            with os.fdopen(fd, "rb") as proof:
+                if not stat.S_ISREG(os.fstat(proof.fileno()).st_mode):
+                    raise ValueError("invalid outbox initialization marker")
+                if proof.read(len(self.binding) + 1) == self.binding:
+                    return
+            self._forget_marker()
+
+        for parent, expected in reversed(self.chain[:-1]):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
+                if not os.path.samestat(expected, os.fstat(fd)):
+                    raise OSError("outbox directory changed")
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        self.check_identity()
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-        os.close(os.open(marker, flags, 0o600, dir_fd=self.lock))
+        fd = os.open(self.marker, flags, 0o600, dir_fd=self.lock)
+        try:
+            with os.fdopen(fd, "wb") as proof:
+                os.fchmod(proof.fileno(), 0o600)
+                proof.write(self.binding)
+                proof.flush()
+                os.fsync(proof.fileno())
+        except BaseException:
+            self._forget_marker()
+            raise
+
+    def _forget_marker(self):
+        try:
+            os.unlink(self.marker, dir_fd=self.lock)
+        except FileNotFoundError:
+            return
+        os.fsync(self.lock)
 
     def check_identity(self):
         if self.uncertain:
             raise OSError("outbox must be reopened")
         try:
-            if not os.path.samestat(self.identity, self.root.lstat()):
+            self._check_chain(self.chain)
+            if not os.path.samestat(self.identity, os.fstat(self.lock)):
                 raise OSError("outbox directory changed")
+            if self.uncertain:
+                raise OSError("outbox must be reopened")
         except OSError:
             self.uncertain = True
+            # A restored path can have the same inodes but new unsynced entries.
+            # Do not let a later open reuse proof from before the change.
+            self._forget_marker()
             raise
 
     def records(self):
@@ -274,6 +334,7 @@ class Outbox:
         fd = os.open(tmp, flags, 0o600, dir_fd=self.lock)
         try:
             with os.fdopen(fd, "wb") as file:
+                os.fchmod(file.fileno(), 0o600)
                 file.write(
                     json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
                 )
@@ -502,6 +563,8 @@ class Bridge(RequestHandler):
         self.workers = set()
         self.controls = set()
         self.stop_slot = asyncio.Lock()
+        self.identity_slots = asyncio.Semaphore(IDENTITY_CHECK_LIMIT)
+        self.stop_identity_slot = asyncio.Semaphore(1)
         self.operations = set()
         self.shutdown = None
         for data in outbox.records():
@@ -517,6 +580,9 @@ class Bridge(RequestHandler):
             self.messages[data["message"]["messageId"]] = entry
             for message_id in data.get("guidance", {}):
                 self.guidance[message_id] = entry
+        self.identity_executor = ThreadPoolExecutor(
+            max_workers=IDENTITY_CHECK_LIMIT + 1, thread_name_prefix="a2a-identity"
+        )
 
     def index(self, item):
         key = item.key["actionId"]
@@ -576,13 +642,34 @@ class Bridge(RequestHandler):
                 raise cancelled
             return True
 
-    async def check_open(self):
+    async def check_open(self, *, stop=False):
+        if self.shutdown is not None or self.outbox.uncertain:
+            raise InternalError(message="Delivery store unavailable")
+        # Reserve an independent bounded lane for Stop so a stalled ordinary
+        # check cannot prevent an interrupt from reaching the outbox.
+        slot = self.stop_identity_slot if stop else self.identity_slots
+        await slot.acquire()
         try:
-            await asyncio.to_thread(self.outbox.check_identity)
+            if self.shutdown is not None or self.outbox.uncertain:
+                raise InternalError(message="Delivery store unavailable")
+            check = self._track(self._check_identity())
+        except BaseException:
+            slot.release()
+            raise
+        # The check owns the slot until its thread completes, even when the
+        # HTTP waiter is cancelled. Waiters that cancel cannot queue threads.
+        check.add_done_callback(lambda _: slot.release())
+        try:
+            await asyncio.shield(check)
         except OSError:
             raise InternalError(message="Delivery store unavailable") from None
         if self.shutdown is not None or self.outbox.uncertain:
             raise InternalError(message="Delivery store unavailable")
+
+    async def _check_identity(self):
+        await asyncio.get_running_loop().run_in_executor(
+            self.identity_executor, self.outbox.check_identity
+        )
 
     async def owned(self, operation, *args):
         # Disconnecting cancels only the HTTP waiter, never the submission.
@@ -601,8 +688,8 @@ class Bridge(RequestHandler):
         task.add_done_callback(finished)
         return task
 
-    async def lookup(self, params):
-        await self.check_open()
+    async def lookup(self, params, *, stop=False):
+        await self.check_open(stop=stop)
         if params.tenant or params.id not in self.items:
             raise TaskNotFoundError()
         return self.items[params.id]
@@ -889,12 +976,16 @@ class Bridge(RequestHandler):
         return page
 
     async def on_cancel_task(self, params, context):
-        item = await self.lookup(params)
-        if "turn/interrupt" not in self.caps["methods"] or item.state() in TERMINAL:
-            raise TaskNotCancelableError()
-        committed = item.stopping()
+        committed = False
         try:
             async with asyncio.timeout(STOP_WAIT):
+                item = await self.lookup(params, stop=True)
+                if (
+                    "turn/interrupt" not in self.caps["methods"]
+                    or item.state() in TERMINAL
+                ):
+                    raise TaskNotCancelableError()
+                committed = item.stopping()
                 if not committed:
                     # HTTP timeouts detach waiters, not the shared commit.
                     if item.stop_commit is None:
@@ -1080,7 +1171,10 @@ class Bridge(RequestHandler):
                     except OSError as exc:
                         failures.append(exc)
         finally:
-            self.outbox.close()
+            try:
+                self.outbox.close()
+            finally:
+                self.identity_executor.shutdown(wait=False)
         if failures:
             raise ExceptionGroup("Failed to persist Stop rejections", failures)
 

@@ -363,21 +363,25 @@ only after durably accepting a conclusive result. Release retained content
 per host policy. The outbox tracks delivery only.
 
 Require a direct outbox path without symlinks or `..` components, including
-on reopen. A marker for the target cannot prove an alias survived a crash.
-Lock the private, owner-writable outbox before use. For a new or unmarked
-directory, sync its ancestor chain before creating an initialization marker
-bound to the resolved path, device and inode. Sync the outbox itself on
-every open. A matching marker permits recovery through search-only parents.
-Use the locked directory descriptor for recovery, temporary files, atomic
-replacement, cleanup and sync. Check the configured path against the locked
-device and inode on recovery, request admission and before and after writes.
-If the path disappears or changes identity, stop serving requests until the
-operator restores the original store and restarts the bridge.
-Keep the lock until all background writes finish, including on repeated
-cancellation. The bridge owns submissions and Stop handoffs independently of HTTP
+on reopen. Lock the private, owner-writable outbox before use. For a new or
+unmarked directory, sync its ancestor chain before creating a single durable
+initialization marker bound to the direct path and every directory's device
+and inode. Sync the outbox itself on every open. A matching marker permits
+recovery through search-only parents. Use the locked directory descriptor for
+recovery, temporary files, atomic replacement, cleanup and sync. Check the
+entire configured directory chain on recovery, request admission and before
+and after writes. If it changes, stop serving requests and invalidate the old
+marker so an observed replacement cannot reuse stale durability proof. The
+lock does not prevent external directory changes between checks or while the
+bridge is stopped; the operator must preserve the whole chain and force
+reinitialization after any such change. Keep the lock until all background
+writes and identity checks finish, including on repeated cancellation. Bound
+ordinary checks and reserve a separate check slot for Stop. Include the check
+in the Stop confirmation window; a Stop commit already started remains owned
+after that window, while a check that times out returns a retryable unconfirmed
+error. The bridge owns submissions and Stop handoffs independently of HTTP
 waiters. Use the existing attachment for live Stop. Detached Stop requests
 share a dedicated subprocess slot outside the 16 normal worker slots.
-An unconfirmed Stop remains pending after the HTTP confirmation window.
 On startup or loss of a live attachment, reattach unresolved saved Stops
 by action key with `turn/interrupt`. Limit each detached attempt to 60 seconds.
 Release the slot before backing off from one second to at most 30 seconds.

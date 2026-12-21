@@ -188,31 +188,47 @@ Push notifications and extended cards are disabled.
 The bridge publishes a terminal result only after saving its receipt. If
 the write fails, query the same task ID to recover the result. A Stop saved
 during reconnection takes precedence over read-only observation. The bridge
-owns submission and Stop delivery even if the HTTP caller disconnects.
+owns submission and Stop delivery even if the HTTP caller disconnects. Stop's
+confirmation window includes checking the outbox; it has a reserved check slot
+so stalled ordinary checks cannot block it. If the check or save cannot finish
+in time, the caller receives a retryable unconfirmed error. A save already
+started continues after the HTTP waiter times out; check the task before retrying.
 Shutdown blocks new work and begins draining before Uvicorn waits for HTTP
 handlers. An interrupted blocking request can recover using the original
 task ID. The launcher allows HTTP handlers 10 seconds to finish. Outstanding
 storage operations can take longer. Shutdown retains the outbox lock until
-all write threads finish, even if a timeout has already cancelled a worker.
+all write and identity-check threads finish, even if a timeout has already
+cancelled a worker.
 Shutdown alone does not send Stop to the Run.
 
-Keep the outbox directory and its mount in place while the bridge runs.
-If the path disappears or points to a different directory, the bridge stops
-accepting requests. Stop the bridge and restore the original directory before
-restarting. An empty replacement cannot deduplicate earlier submissions.
+Keep the outbox, its ancestor directories and their mounts in place for as
+long as the outbox holds delivery history, including while the bridge is
+stopped. If a check finds that a directory has disappeared, been replaced or
+become a symlink, the bridge stops accepting requests. These checks cannot lock
+the filesystem namespace or detect a change that occurs entirely between
+checks or while stopped. An empty replacement cannot deduplicate earlier
+submissions. A directory-sync failure after a record replacement also stops
+new work because the replacement may already be visible.
 
-If directory sync fails after replacing a record, the bridge stops accepting
-work because the replacement may already be visible. Restore storage and
-restart the bridge with the same outbox. Configure the real directory path
-without symlinks or `..` components. If you previously used an alias, point
-the launcher at the existing target to preserve message history.
-On first use, including for an
-existing directory without an initialization marker, the launcher must be
-able to open and sync the parent directory chain. The bridge records a
-private marker after those syncs succeed. Reopening the same initialized
-outbox needs only search permission on its ancestors. Moving the directory
-or losing the marker requires initialization again. A read-only outbox is
-rejected at startup. Verify ownership before restoring owner permissions.
+If any part of the path was moved or replaced, or directory sync fails, stop
+the bridge and restore the original outbox. With the bridge stopped, remove
+only its `.astra-a2a-initialized` marker; do not remove delivery records.
+The next startup must be able to open and sync the parent directory chain to
+reinitialize it. This also handles a failure to invalidate the marker during a
+storage error. Configure the real directory path without symlinks or `..`
+components; if you previously used an alias, point the launcher at the
+existing target to preserve history.
+
+On first use, including for an existing directory without an initialization
+marker, the launcher must be able to open and sync the parent directory chain.
+Markers from the earlier `.initialized-*` format do not prove the full chain
+and are not reused; the first start with this format likewise needs read and
+search access to the ancestors. The bridge records a private marker after those
+syncs succeed. Reopening the same initialized outbox through an unchanged path
+needs only search permission on its ancestors. A read-only outbox is rejected
+at startup. Verify ownership before restoring owner permissions. New markers
+and records are owner-readable and owner-writable even if the umask removes
+those permissions; the launcher does not adjust existing directory permissions.
 Reuse the original message ID. A task without admission evidence may remain
 pending. Duplicate identities in the outbox prevent startup.
 

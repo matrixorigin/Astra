@@ -8,6 +8,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from a2a.client import ClientConfig, ClientFactory
 from a2a.client.card_resolver import A2ACardResolver
 from a2a.types import a2a_pb2 as t
 from a2a.utils.errors import InternalError
-from astra_a2a import Outbox, build_app, build_server
+from astra_a2a import IDENTITY_CHECK_LIMIT, Outbox, build_app, build_server
 from astra_stdio import Client, Rejected
 
 BASE = "http://127.0.0.1:8765"
@@ -267,6 +268,367 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             json.loads((original / "record.json").read_bytes()), {"writer": "old"}
         )
 
+    async def test_ancestor_alias_fences_duplicate_submission(self):
+        await self.close()
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        root = ancestor / "outbox"
+        await self.open(directory=root)
+        self.assertIn("result", await self.rpc("SendMessage", post()))
+
+        moved = parent / "moved"
+        ancestor.rename(moved)
+        ancestor.symlink_to(moved, target_is_directory=True)
+        self.assertIn("error", await self.rpc("SendMessage", post()))
+        self.assertTrue(self.app.state.bridge.outbox.uncertain)
+        self.assertEqual(len(list(Path(self.peer).glob("*.json"))), 1)
+
+    def test_replaced_ancestor_fences_same_outbox_inode(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        root = ancestor / "outbox"
+        store = Outbox(root)
+        self.addCleanup(store.close)
+        store.write("before", {"writer": "original"})
+        identity = os.fstat(store.lock)
+
+        moved = parent / "moved"
+        ancestor.rename(moved)
+        ancestor.mkdir()
+        (moved / "outbox").rename(root)
+        self.assertTrue(os.path.samestat(identity, root.stat()))
+        with self.assertRaisesRegex(OSError, "directory changed"):
+            store.write("after", {"writer": "original"})
+        self.assertTrue(store.uncertain)
+        self.assertFalse((root / "after.json").exists())
+
+    def test_changed_ancestor_requires_resync_before_marker_reuse(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        root = ancestor / "outbox"
+        store = Outbox(root)
+        store.write("record", {"writer": "original"})
+        identity = os.fstat(store.lock)
+        store.close()
+
+        moved = parent / "moved"
+        ancestor.rename(moved)
+        ancestor.mkdir()
+        (moved / "outbox").rename(root)
+        self.assertTrue(os.path.samestat(identity, root.stat()))
+        sync = os.fsync
+
+        def fail_new_parent(fd):
+            if os.path.samestat(os.fstat(fd), ancestor.stat()):
+                raise OSError("new parent sync failed")
+            sync(fd)
+
+        with patch("os.fsync", fail_new_parent):
+            with self.assertRaisesRegex(OSError, "new parent sync failed"):
+                candidate = Outbox(root)
+                candidate.close()
+
+        reopened = Outbox(root)
+        try:
+            self.assertEqual(list(reopened.records()), [{"writer": "original"}])
+        finally:
+            reopened.close()
+        ancestor.chmod(0o100)
+        try:
+            with patch("os.fsync", wraps=os.fsync) as synced:
+                reopened = Outbox(root)
+                try:
+                    synced.assert_called_once_with(reopened.lock)
+                    self.assertEqual(list(reopened.records()), [{"writer": "original"}])
+                finally:
+                    reopened.close()
+        finally:
+            ancestor.chmod(0o700)
+
+    def test_returning_to_an_old_ancestor_requires_resync(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        root = ancestor / "outbox"
+        store = Outbox(root)
+        store.write("record", {"writer": "original"})
+        identity = os.fstat(store.lock)
+        store.close()
+
+        original_parent = parent / "original-parent"
+        ancestor.rename(original_parent)
+        ancestor.mkdir()
+        (original_parent / "outbox").rename(root)
+        Outbox(root).close()
+
+        replacement_parent = parent / "replacement-parent"
+        ancestor.rename(replacement_parent)
+        original_parent.rename(ancestor)
+        (replacement_parent / "outbox").rename(root)
+        self.assertTrue(os.path.samestat(identity, root.stat()))
+        sync = os.fsync
+
+        def fail_parent(fd):
+            if os.path.samestat(os.fstat(fd), ancestor.stat()):
+                raise OSError("old parent sync failed")
+            sync(fd)
+
+        with patch("os.fsync", fail_parent):
+            with self.assertRaisesRegex(OSError, "old parent sync failed"):
+                candidate = Outbox(root)
+                candidate.close()
+        reopened = Outbox(root)
+        try:
+            self.assertEqual(list(reopened.records()), [{"writer": "original"}])
+        finally:
+            reopened.close()
+
+    def test_restored_ancestor_requires_a_new_durability_proof(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        root = ancestor / "outbox"
+        store = Outbox(root)
+        store.write("record", {"writer": "original"})
+        moved = parent / "moved"
+        ancestor.rename(moved)
+        ancestor.symlink_to(moved, target_is_directory=True)
+        with self.assertRaisesRegex(OSError, "directory changed"):
+            store.check_identity()
+        ancestor.unlink()
+        moved.rename(ancestor)
+        store.close()
+
+        sync = os.fsync
+
+        def fail_parent(fd):
+            if os.path.samestat(os.fstat(fd), ancestor.stat()):
+                raise OSError("restored parent sync failed")
+            sync(fd)
+
+        with patch("os.fsync", fail_parent):
+            with self.assertRaisesRegex(OSError, "restored parent sync failed"):
+                candidate = Outbox(root)
+                candidate.close()
+        reopened = Outbox(root)
+        try:
+            self.assertEqual(list(reopened.records()), [{"writer": "original"}])
+        finally:
+            reopened.close()
+
+    def test_initialization_does_not_create_through_a_swapped_ancestor(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        ancestor.mkdir()
+        root = ancestor / "outbox"
+        moved = parent / "moved"
+        other = parent / "other"
+        other.mkdir()
+        lstat = Path.lstat
+        swapped = False
+
+        def swap_before_missing_path(path):
+            nonlocal swapped
+            if not swapped and path == root:
+                ancestor.rename(moved)
+                ancestor.symlink_to(other, target_is_directory=True)
+                swapped = True
+            return lstat(path)
+
+        with patch.object(Path, "lstat", swap_before_missing_path):
+            with self.assertRaises(OSError):
+                candidate = Outbox(root)
+                candidate.close()
+        self.assertTrue(swapped)
+        self.assertFalse((other / "outbox").exists())
+
+    def test_initialization_does_not_create_through_higher_ancestor_alias(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        nested = ancestor / "nested"
+        nested.mkdir(parents=True)
+        root = nested / "outbox"
+        moved = parent / "moved"
+        lstat = Path.lstat
+        swapped = False
+
+        def swap_before_missing_path(path):
+            nonlocal swapped
+            if not swapped and path == root:
+                ancestor.rename(moved)
+                ancestor.symlink_to(moved, target_is_directory=True)
+                swapped = True
+            return lstat(path)
+
+        with patch.object(Path, "lstat", swap_before_missing_path):
+            with self.assertRaises(OSError):
+                candidate = Outbox(root)
+                candidate.close()
+        self.assertTrue(swapped)
+        self.assertFalse((moved / "nested" / "outbox").exists())
+
+    def test_ancestor_change_during_initialization_does_not_publish_marker(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        ancestor.mkdir()
+        root = ancestor / "outbox"
+        moved = parent / "moved"
+        identity = ancestor.stat()
+        sync = os.fsync
+        swapped = False
+
+        def swap_after_sync(fd):
+            nonlocal swapped
+            sync(fd)
+            if not swapped and os.path.samestat(os.fstat(fd), identity):
+                ancestor.rename(moved)
+                ancestor.symlink_to(moved, target_is_directory=True)
+                swapped = True
+
+        with patch("os.fsync", swap_after_sync):
+            with self.assertRaisesRegex(OSError, "directory changed"):
+                candidate = Outbox(root)
+                candidate.close()
+        self.assertTrue(swapped)
+        self.assertFalse((moved / "outbox" / ".astra-a2a-initialized").exists())
+
+    def test_change_after_marker_sync_revokes_the_marker(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        ancestor.mkdir()
+        root = ancestor / "outbox"
+        marker = root / ".astra-a2a-initialized"
+        moved = parent / "moved"
+        sync = os.fsync
+        swapped = False
+
+        def swap_after_marker(fd):
+            nonlocal swapped
+            sync(fd)
+            if (
+                not swapped
+                and marker.exists()
+                and os.path.samestat(os.fstat(fd), root.stat())
+            ):
+                ancestor.rename(moved)
+                ancestor.symlink_to(moved, target_is_directory=True)
+                swapped = True
+
+        with patch("os.fsync", swap_after_marker):
+            with self.assertRaisesRegex(OSError, "directory changed"):
+                candidate = Outbox(root)
+                candidate.close()
+        self.assertTrue(swapped)
+        self.assertFalse((moved / "outbox" / marker.name).exists())
+
+    def test_failed_marker_invalidation_fences_until_manual_reset(self):
+        parent = Path(self.directory.name)
+        ancestor = parent / "direct"
+        root = ancestor / "outbox"
+        store = Outbox(root)
+        store.write("record", {"writer": "original"})
+        moved = parent / "moved"
+        ancestor.rename(moved)
+        ancestor.symlink_to(moved, target_is_directory=True)
+        with patch("os.unlink", side_effect=OSError("cannot invalidate marker")):
+            with self.assertRaisesRegex(OSError, "cannot invalidate marker"):
+                store.check_identity()
+        self.assertTrue(store.uncertain)
+        with self.assertRaisesRegex(OSError, "must be reopened"):
+            store.write("other", {"writer": "original"})
+        ancestor.unlink()
+        moved.rename(ancestor)
+        store.close()
+
+        marker = root / ".astra-a2a-initialized"
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        reopened = Outbox(root)
+        try:
+            self.assertEqual(list(reopened.records()), [{"writer": "original"}])
+        finally:
+            reopened.close()
+
+    def test_corrupt_initialization_marker_requires_resync(self):
+        parent = Path(self.directory.name)
+        root = parent / "direct" / "outbox"
+        Outbox(root).close()
+        marker = root / ".astra-a2a-initialized"
+        marker.write_bytes(b"incomplete")
+        sync = os.fsync
+
+        def fail_parent(fd):
+            if os.path.samestat(os.fstat(fd), root.parent.stat()):
+                raise OSError("parent sync failed")
+            sync(fd)
+
+        with patch("os.fsync", fail_parent):
+            with self.assertRaisesRegex(OSError, "parent sync failed"):
+                candidate = Outbox(root)
+                candidate.close()
+        self.assertFalse(marker.exists())
+        Outbox(root).close()
+
+    def test_marker_write_failure_leaves_no_durability_proof(self):
+        parent = Path(self.directory.name)
+        root = parent / "direct" / "outbox"
+        marker = root / ".astra-a2a-initialized"
+        sync = os.fsync
+
+        def fail_marker(fd):
+            if marker.exists() and os.path.samestat(os.fstat(fd), marker.stat()):
+                raise OSError("marker sync failed")
+            sync(fd)
+
+        with patch("os.fsync", fail_marker):
+            with self.assertRaisesRegex(OSError, "marker sync failed"):
+                candidate = Outbox(root)
+                candidate.close()
+        self.assertFalse(marker.exists())
+        Outbox(root).close()
+
+    def test_restrictive_umask_preserves_marker_and_record_recovery(self):
+        root = Path(self.directory.name) / "private"
+        root.mkdir(mode=0o700)
+        previous = os.umask(0o400)
+        try:
+            store = Outbox(root)
+            try:
+                store.write("record", {"writer": "original"})
+            finally:
+                store.close()
+            reopened = Outbox(root)
+            try:
+                self.assertEqual(list(reopened.records()), [{"writer": "original"}])
+                self.assertEqual(
+                    (root / ".astra-a2a-initialized").stat().st_mode & 0o777, 0o600
+                )
+                self.assertEqual((root / "record.json").stat().st_mode & 0o777, 0o600)
+            finally:
+                reopened.close()
+        finally:
+            os.umask(previous)
+
+    def test_private_file_permission_failure_cleans_up(self):
+        parent = Path(self.directory.name)
+        marker_root = parent / "marker-permissions"
+        marker_root.mkdir(mode=0o700)
+        with patch("os.fchmod", side_effect=OSError("permission setup failed")):
+            with self.assertRaisesRegex(OSError, "permission setup failed"):
+                Outbox(marker_root)
+        self.assertFalse((marker_root / ".astra-a2a-initialized").exists())
+
+        record_root = parent / "record-permissions"
+        record_root.mkdir(mode=0o700)
+        store = Outbox(record_root)
+        try:
+            with patch("os.fchmod", side_effect=OSError("permission setup failed")):
+                with self.assertRaisesRegex(OSError, "permission setup failed"):
+                    store.write("record", {"writer": "original"})
+            self.assertEqual(list(store.records()), [])
+            self.assertFalse(list(record_root.glob(".*.tmp")))
+            self.assertFalse(store.uncertain)
+        finally:
+            store.close()
+
     def test_precreated_outbox_syncs_parent_before_accepting_work(self):
         parent = Path(self.directory.name)
         root = parent / "precreated"
@@ -310,6 +672,197 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertIn(parent.stat().st_ino, synced)
         self.assertEqual(synced[-1], root.stat().st_ino)
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+
+    async def test_stalled_request_identity_checks_do_not_block_stop(self):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+        key = await self.waiting("stalled-request-check")
+        bridge = self.app.state.bridge
+        item = bridge.items[key]
+        entered, release = asyncio.Queue(), threading.Event()
+        check = bridge.outbox.check_identity
+        calls, guard = [], threading.Lock()
+
+        def block_requests():
+            with guard:
+                calls.append(True)
+                ordinary = len(calls) <= IDENTITY_CHECK_LIMIT
+            if ordinary:
+                loop.call_soon_threadsafe(entered.put_nowait, None)
+                if not release.wait(5):
+                    raise OSError("identity check gate timed out")
+            check()
+
+        with patch.object(bridge.outbox, "check_identity", block_requests):
+            try:
+                for _ in range(IDENTITY_CHECK_LIMIT):
+                    request = asyncio.create_task(self.rpc("GetTask", {"id": key}))
+                    await asyncio.wait_for(entered.get(), 3)
+                    request.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await request
+                with patch("astra_a2a.STOP_WAIT", 0.5):
+                    stop = await asyncio.wait_for(
+                        self.rpc("CancelTask", {"id": key}), 2
+                    )
+                self.assertIn("result", stop)
+                self.assertTrue(item.data["pending"]["stopPending"])
+                self.assertGreaterEqual(len(calls), IDENTITY_CHECK_LIMIT + 1)
+                self.assertFalse(release.is_set())
+            finally:
+                release.set()
+                await asyncio.gather(*tuple(bridge.operations), return_exceptions=True)
+
+    async def test_stalled_stop_identity_check_times_out_without_queuing(self):
+        key = await self.waiting("stalled-stop-check")
+        bridge = self.app.state.bridge
+        item = bridge.items[key]
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        check = bridge.outbox.check_identity
+        calls = []
+
+        def blocked():
+            calls.append(True)
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise OSError("identity check gate timed out")
+            check()
+
+        with patch.object(bridge.outbox, "check_identity", blocked):
+            with patch("astra_a2a.STOP_WAIT", 0.05):
+                first = asyncio.create_task(self.rpc("CancelTask", {"id": key}))
+                await asyncio.wait_for(entered.wait(), 3)
+                try:
+                    result = await asyncio.wait_for(asyncio.shield(first), 1)
+                    info = result["error"]["data"][0]["metadata"]
+                    self.assertEqual(info["taskId"], key)
+                    self.assertEqual(info["retryable"], "true")
+                    self.assertFalse(item.stopping())
+                    again = await asyncio.wait_for(
+                        self.rpc("CancelTask", {"id": key}), 1
+                    )
+                    self.assertEqual(
+                        again["error"]["data"][0]["metadata"]["retryable"], "true"
+                    )
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(len(bridge.operations), 1)
+                finally:
+                    release.set()
+                    await asyncio.gather(first, return_exceptions=True)
+                    await asyncio.gather(
+                        *tuple(bridge.operations), return_exceptions=True
+                    )
+                with patch("astra_a2a.STOP_WAIT", 0.5):
+                    recovered = await asyncio.wait_for(
+                        self.rpc("CancelTask", {"id": key}), 1
+                    )
+                self.assertIn("result", recovered)
+                self.assertTrue(item.data["pending"]["stopPending"])
+
+    async def test_shutdown_waits_for_cancelled_identity_check(self):
+        bridge = self.app.state.bridge
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        check = bridge.outbox.check_identity
+
+        def blocked():
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise OSError("identity check gate timed out")
+            check()
+
+        with patch.object(bridge.outbox, "check_identity", blocked):
+            checking = asyncio.create_task(bridge.check_open())
+            await asyncio.wait_for(entered.wait(), 3)
+            checking.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await checking
+            closing = asyncio.create_task(bridge.close())
+            try:
+                await asyncio.sleep(0.05)
+                self.assertFalse(closing.done())
+                with self.assertRaises(BlockingIOError):
+                    candidate = Outbox(self.directory.name)
+                    candidate.close()
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.shield(closing), 3)
+            with self.assertRaises(RuntimeError):
+                bridge.identity_executor.submit(lambda: None)
+
+    async def test_cancelled_identity_checks_do_not_accumulate(self):
+        bridge = self.app.state.bridge
+        entered, release = asyncio.Queue(), threading.Event()
+        loop = asyncio.get_running_loop()
+        check = bridge.outbox.check_identity
+
+        def blocked():
+            loop.call_soon_threadsafe(entered.put_nowait, None)
+            if not release.wait(5):
+                raise OSError("identity check gate timed out")
+            check()
+
+        with patch.object(bridge.outbox, "check_identity", blocked):
+            try:
+                for _ in range(IDENTITY_CHECK_LIMIT):
+                    checking = asyncio.create_task(bridge.check_open())
+                    await asyncio.wait_for(entered.get(), 3)
+                    checking.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await checking
+                for _ in range(24):
+                    waiter = asyncio.create_task(bridge.check_open())
+                    await asyncio.sleep(0)
+                    self.assertFalse(waiter.done())
+                    waiter.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await waiter
+                self.assertEqual(len(bridge.operations), IDENTITY_CHECK_LIMIT)
+                release.set()
+                await asyncio.gather(*tuple(bridge.operations), return_exceptions=True)
+                await asyncio.wait_for(bridge.check_open(), 3)
+                self.assertFalse(bridge.outbox.uncertain)
+            finally:
+                release.set()
+                await bridge.close()
+
+    async def test_shutdown_rejects_waiting_identity_checks(self):
+        bridge = self.app.state.bridge
+        entered, release = asyncio.Queue(), threading.Event()
+        loop = asyncio.get_running_loop()
+        check = bridge.outbox.check_identity
+        calls = []
+
+        def blocked():
+            calls.append(True)
+            loop.call_soon_threadsafe(entered.put_nowait, None)
+            if not release.wait(5):
+                raise OSError("identity check gate timed out")
+            check()
+
+        with patch.object(bridge.outbox, "check_identity", blocked):
+            active = []
+            try:
+                for _ in range(IDENTITY_CHECK_LIMIT):
+                    active.append(asyncio.create_task(bridge.check_open()))
+                    await asyncio.wait_for(entered.get(), 3)
+                waiting = asyncio.create_task(bridge.check_open())
+                await asyncio.sleep(0)
+                closing = asyncio.create_task(bridge.close())
+                while bridge.shutdown is None:
+                    await asyncio.sleep(0)
+                release.set()
+                results = await asyncio.wait_for(
+                    asyncio.gather(*active, waiting, closing, return_exceptions=True), 3
+                )
+                for result in results[:-1]:
+                    self.assertIsInstance(result, InternalError)
+                self.assertIsNone(results[-1])
+                self.assertEqual(len(calls), IDENTITY_CHECK_LIMIT)
+            finally:
+                release.set()
+                await bridge.close()
 
     async def test_repeated_cancellation_cannot_release_a_writing_outbox(self):
         key = await self.waiting("blocked")
