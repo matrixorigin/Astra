@@ -1704,6 +1704,19 @@ pub struct RequestConstraints {
 }
 
 impl RequestConstraints {
+    pub(crate) fn model_only(
+        delegated_model_requirements: astra_turn_types::DelegationIntentRequirements,
+    ) -> Self {
+        Self {
+            memory_disabled: true,
+            delegated_model_requirements,
+            allowed_tools: Some(HashSet::new()),
+            enabled_tools: Some(HashSet::new()),
+            allowed_skills: Some(HashSet::new()),
+            allowed_skill_sources: Some(HashSet::new()),
+        }
+    }
+
     pub(crate) fn memory_restricted(profile: &serde_json::Map<String, Value>) -> bool {
         astra_turn_core::chat_turn_edge_profile::restricted_tool_names(profile)
             .any(|name| name == "memory")
@@ -1716,16 +1729,36 @@ impl RequestConstraints {
         edge_profile: &serde_json::Map<String, Value>,
         delegated_model_requirements: astra_turn_types::DelegationIntentRequirements,
     ) -> Result<Self, &'static str> {
-        let astra_services::runs::DurableExecutionRestrictions::V1 {
+        use astra_services::runs::DurableExecutionRestrictions;
+        let restrictions = run
+            .execution_restrictions()
+            .map_err(|_| "original execution restrictions are malformed")?
+            .ok_or("original execution restrictions are missing")?;
+        if let DurableExecutionRestrictions::ScopedTools {
+            allow_tools,
+            enabled_tools,
+            ..
+        } = restrictions
+        {
+            return Ok(Self {
+                memory_disabled: true,
+                delegated_model_requirements,
+                allowed_tools: Some(allow_tools.into_iter().collect()),
+                enabled_tools: Some(enabled_tools.into_iter().collect()),
+                allowed_skills: Some(HashSet::new()),
+                allowed_skill_sources: Some(HashSet::new()),
+            });
+        }
+        let DurableExecutionRestrictions::V1 {
             allow_tools,
             enabled_tools,
             allow_skills,
             allow_skill_sources,
             ..
-        } = run
-            .execution_restrictions()
-            .map_err(|_| "original execution restrictions are malformed")?
-            .ok_or("original execution restrictions are missing")?;
+        } = restrictions
+        else {
+            return Ok(Self::model_only(delegated_model_requirements));
+        };
         Ok(Self {
             memory_disabled: Self::memory_restricted(edge_profile),
             delegated_model_requirements,

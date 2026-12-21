@@ -112,8 +112,11 @@ export function splitThinkingTags(text: string): ThinkingSplit {
     cursor = closeIndex + match.closeTag.length;
   }
 
+  // Keep the stream's trimmed tail, but preserve Markdown indentation,
+  // hard breaks and blank code lines when no protocol blocks were removed.
+  const plainMarkdown = !hasThinking && !DSML_TOOL_CALL_OPEN_RE.test(text);
   return {
-    visibleText: stripDsmlToolCallBlocks(visibleText),
+    visibleText: plainMarkdown ? text.trimEnd() : stripDsmlToolCallBlocks(visibleText),
     reasoning: stripDsmlToolCallBlocks(reasoning),
     hasThinking,
     reasoningOpen,

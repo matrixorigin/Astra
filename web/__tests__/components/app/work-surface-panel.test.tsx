@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { WorkSurfacePanel } from "@/components/app/work-surface-panel";
@@ -80,6 +80,47 @@ describe("WorkSurfacePanel", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("edge workspace")).toBeInTheDocument();
     expect(screen.getByText("Partial evidence")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Session is not bound yet.", "Session is not bound yet."],
+    ["", "Failed to load insights."],
+  ])("waits for Retry on Insights error %j", async (message, expected) => {
+    const user = userEvent.setup();
+    const first = Promise.withResolvers<never>();
+    const onLoadInsights = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValue({
+        sessionId: "session-1",
+        audit: null,
+        reflection: null,
+        decisionTrace: null,
+        warnings: [],
+        generatedAt: "2026-07-16T10:00:00.000Z",
+      });
+
+    render(
+      <WorkSurfacePanel
+        state={createEmptyWorkSurface("session-1", "run-1")}
+        tab="insights"
+        onTabChange={vi.fn()}
+        onRefresh={vi.fn()}
+        onLoadAgentRun={vi.fn()}
+        onLoadInsights={onLoadInsights}
+      />,
+    );
+    expect(screen.getByText("Loading activity")).toBeInTheDocument();
+    await act(async () => first.reject(new Error(message)));
+
+    expect(onLoadInsights).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(expected)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onLoadInsights).toHaveBeenCalledTimes(2);
+    expect(
+      await screen.findByText("Evidence-backed session view"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(expected)).not.toBeInTheDocument();
   });
 
   it("renders incomplete insight evidence without crashing", async () => {

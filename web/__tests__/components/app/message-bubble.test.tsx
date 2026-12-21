@@ -38,6 +38,39 @@ function assistantMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
 }
 
 describe("MessageBubble", () => {
+  it.each([
+    "Explain <think>this example</think> literally.",
+    "What follows <thinking> in this log?",
+    "Does this end with </think>?",
+    "<||DSML||tool_calls>example</||DSML||tool_calls>",
+    "first line  \n\n\n    last line",
+  ])("preserves literal user input %j", (content) => {
+    render(
+      <MessageBubble
+        message={{ id: "user", role: "user", content, createdAt: "2026-10-25" }}
+      />,
+    );
+
+    expect(screen.getByRole("article").textContent).toBe(content);
+  });
+
+  it("still separates assistant reasoning from the copyable answer", async () => {
+    render(
+      <MessageBubble
+        message={assistantMessage({
+          status: "complete",
+          content: "<think>working</think>Answer.",
+        })}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: /^Thought/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Copy response" }));
+    await waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith("Answer.");
+    });
+  });
+
   it("displays image-only user messages without adding placeholder text", () => {
     render(<MessageBubble message={{ id: "user", role: "user", content: "", imageCount: 2, createdAt: "2026-10-25", status: "complete" }} />);
     expect(screen.getByText("2 images")).toBeInTheDocument();

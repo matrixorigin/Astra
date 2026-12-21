@@ -21,6 +21,28 @@ beforeEach(() => {
   list.mockReset();
 });
 
+it("keeps one row per chat when new activity shifts the next page", async () => {
+  const boundary = page("previous title").items[0];
+  list.mockResolvedValueOnce({
+    items: [...page("first").items, boundary],
+    nextCursor: "50",
+  }).mockResolvedValueOnce({
+    items: [{ ...boundary, title: "updated title" }, ...page("older").items],
+    nextCursor: null,
+  });
+
+  render(<ChatsList />);
+  const more = await screen.findByRole("button", { name: "Load more" });
+  expect(screen.getByText("previous title")).toBeInTheDocument();
+  fireEvent.click(more);
+  await screen.findByText("older");
+
+  expect(screen.queryByText("previous title")).toBeNull();
+  expect(screen.getByText("updated title")).toBeInTheDocument();
+  expect(screen.getByText("first")).toBeInTheDocument();
+  expect(screen.queryByText("Load more")).toBeNull();
+});
+
 it("does not restore a deleted chat when the initial list settles after a refresh", async () => {
   const initial = Promise.withResolvers<ChatListResponse>();
   list.mockReturnValueOnce(initial.promise).mockResolvedValueOnce(page("fresh"));

@@ -18,6 +18,15 @@ describe("mergeTextDelta", () => {
 });
 
 describe("splitThinkingTags", () => {
+  it("keeps whitespace-only stream updates empty for status fallbacks", () => {
+    expect(splitThinkingTags("  \t\n").visibleText).toBe("");
+  });
+
+  it("trims the unfinished stream tail but preserves a completed hard break", () => {
+    expect(splitThinkingTags("First  ").visibleText).toBe("First");
+    expect(splitThinkingTags("First  \nSecond ").visibleText).toBe("First  \nSecond");
+  });
+
   it("splits visible text and reasoning from thinking tags", () => {
     expect(splitThinkingTags("<thinking>hidden</thinking>visible")).toEqual({
       visibleText: "visible",

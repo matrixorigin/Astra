@@ -6,6 +6,8 @@
 
 mod guidance;
 mod observation;
+mod structured;
+pub(crate) mod wire;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,7 +31,10 @@ use crate::cli::stream::streaming_types::StreamResult;
 use crate::{ExplainMode, cli::chat_stream::BasicCliChatContext};
 
 #[derive(Clone, Debug)]
-struct JsonWriter(tokio::sync::mpsc::Sender<(String, oneshot::Sender<Result<(), String>>)>);
+struct JsonWriter(
+    tokio::sync::mpsc::Sender<(String, oneshot::Sender<Result<(), String>>)>,
+    Option<Arc<wire::Connection>>,
+);
 
 impl Default for JsonWriter {
     fn default() -> Self {
@@ -61,7 +66,7 @@ impl JsonWriter {
                 }
             })
             .expect("start app-server output thread");
-        Self(tx)
+        Self(tx, None)
     }
 }
 
@@ -71,15 +76,25 @@ struct ServerContext {
     auth_profile: Option<String>,
     default_model: Option<String>,
     system_prompt: Option<String>,
-    auto_approve: bool,
-    launch_mode: Option<PermissionMode>,
+    // Loaded before entering the caller-selected workspace.
+    runtime_config: Arc<astra_config::RuntimeConfig>,
 }
 
 impl ServerContext {
     async fn auth_snapshot(
         &self,
     ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
-        let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
+        let token = if let Some(binding) = crate::cli::native_auth::active() {
+            // Native refresh is authoritative even when legacy profile metadata
+            // is unavailable or a rotation is pending.
+            binding
+                .access_token()
+                .await
+                .map_err(|_| AppServerFailure::action_credentials_unavailable())?
+        } else {
+            let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
+            token
+        };
         let owner = session_runtime::capture_admitted_auth_owner(
             &self.api,
             self.auth_profile.as_deref(),
@@ -143,6 +158,7 @@ struct ActiveTurn {
 }
 
 struct PendingApproval {
+    refreshing: bool,
     thread_id: String,
     turn_id: String,
     response_tx: oneshot::Sender<PendingApprovalResponse>,
@@ -330,6 +346,7 @@ impl From<String> for AppServerFailure {
 }
 
 struct TurnRequest {
+    accepted: Option<wire::Accepted>,
     state: Arc<Mutex<AppState>>,
     thread_id: String,
     turn_id: String,
@@ -346,6 +363,7 @@ enum TurnOutcome {
     Terminal {
         thread_id: String,
         status: DurableRunTerminalStatus,
+        event_index: Option<u32>,
         error: Option<String>,
         refresh_thread: bool,
     },
@@ -357,6 +375,7 @@ impl TurnOutcome {
         Self::Terminal {
             thread_id,
             status: terminal.status,
+            event_index: None,
             error: terminal.error.clone(),
             refresh_thread,
         }
@@ -366,45 +385,113 @@ impl TurnOutcome {
         Self::Terminal {
             thread_id: thread_id.to_owned(),
             status: DurableRunTerminalStatus::Cancelled,
+            event_index: None,
             error: None,
             refresh_thread,
         }
     }
 }
 
-pub(crate) async fn run_stdio_app_server(
-    listen: &str,
-    api: &astra_thin_client::ThinClient,
-    profile: Option<&str>,
-    default_model: Option<&str>,
-    system_prompt: Option<&str>,
-    auto_approve: bool,
-    launch_mode: Option<PermissionMode>,
-) -> Result<(), String> {
+pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> Result<(), String> {
+    if astra_core::local_state::local_state_root_override().is_some_and(|root| !root.is_absolute())
+    {
+        return Err("ASTRA_LOCAL_STATE_ROOT must be an absolute path".into());
+    }
+    for name in ["ASTRA_CLI_CREDENTIALS_DIR", "HOME", "TMPDIR"] {
+        if std::env::var_os(name).is_some_and(|root| !std::path::Path::new(&root).is_absolute()) {
+            return Err(format!("{name} must be an absolute path"));
+        }
+    }
+    if !astra_core::local_state::local_state_root().is_absolute() {
+        return Err("resolved local state root must be an absolute path".into());
+    }
+    if !std::env::temp_dir().is_absolute() {
+        return Err("resolved temporary directory must be an absolute path".into());
+    }
     if astra_services::session_journal::journal_content_redact_enabled() {
-        return Err("app-server requires durable local continuation; journal content redaction is supported for one-shot chat".into());
+        return Err("stdio requires durable local continuation".into());
     }
-    if listen != "stdio://" {
-        return Err(format!("unsupported app-server listener `{listen}`"));
-    }
-
-    let ctx = ServerContext {
-        api: api.clone(),
-        auth_profile: profile.map(str::to_string),
-        default_model: default_model.map(str::to_string),
-        system_prompt: system_prompt.map(str::to_string),
-        auto_approve,
-        launch_mode,
+    let caller = wire::Caller::load(name, bound)?;
+    crate::entrypoint::bind_stdio_caller_auth(&caller.api_url, &caller.login, &caller.account_id)?;
+    use crate::cli::cli_config::cli_utils::{
+        CliProfileIdentityAdmission, configure_cli_profile_identity,
     };
-    let state = Arc::new(Mutex::new(AppState::default()));
-    let writer = JsonWriter::default();
-    let stdin = std::io::stdin();
-    let lines = stdin.lock().lines();
-    run_app_server_lines(lines, ctx, state, writer, SESSION_BIND_TIMEOUT).await
+    configure_cli_profile_identity(
+        Some(&caller.login),
+        CliProfileIdentityAdmission::RequireBoundAccount,
+    )?;
+    // Resolve user settings, environment and the CLI overlay in a private cwd;
+    // neither the launch directory nor the granted workspace is a config source.
+    let private = tempfile::tempdir().map_err(|_| "Cannot create isolated working directory")?;
+    std::env::set_current_dir(private.path()).map_err(|_| "Cannot isolate working directory")?;
+    let runtime_config = Arc::new(astra_config::RuntimeConfig::load());
+    // Some tools use the process-wide cached config (not the per-turn copy).
+    // Initialize it while the project layer is still inaccessible as well.
+    let _ = astra_config::RuntimeConfig::cached();
+    let scratch = if let Some(root) = &caller.workspace {
+        std::env::set_current_dir(root).map_err(|_| "Cannot enter selected workspace")?;
+        None
+    } else {
+        Some(private)
+    };
+    let ctx = ServerContext {
+        api: astra_thin_client::ThinClient::new(&caller.api_url, None)
+            .map_err(|_| "Invalid caller API")?,
+        auth_profile: Some(caller.login.clone()),
+        default_model: None,
+        system_prompt: None,
+        runtime_config,
+    };
+    let writer = JsonWriter(
+        JsonWriter::default().0,
+        Some(Arc::new(wire::Connection::new(caller))),
+    );
+    // A blocked stdin read must not keep a broken attachment alive. Use a
+    // detached reader, like stdout, with bounded read-ahead.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("astra-app-server-input".into())
+        .spawn(move || {
+            for line in wire::lines(std::io::stdin().lock()) {
+                if tx.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("start app-server input: {error}"))?;
+    let result = run_app_server_lines(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+        ctx,
+        Arc::new(Mutex::new(AppState::default())),
+        writer,
+        SESSION_BIND_TIMEOUT,
+    )
+    .await;
+    drop(scratch);
+    result
 }
 
 async fn run_app_server_lines(
-    lines: impl IntoIterator<Item = std::io::Result<String>>,
+    mut lines: impl tokio_stream::Stream<Item = std::io::Result<String>> + Unpin,
+    ctx: ServerContext,
+    state: Arc<Mutex<AppState>>,
+    writer: JsonWriter,
+    session_bind_timeout: Duration,
+) -> Result<(), String> {
+    let terminal_lost = writer
+        .1
+        .as_ref()
+        .map(|wire| wire.terminal_lost.clone())
+        .unwrap_or_default();
+    tokio::select! {
+        biased;
+        _ = terminal_lost.cancelled() => Err("stdio terminal delivery failed".into()),
+        result = dispatch_lines(&mut lines, ctx, state, writer, session_bind_timeout) => result,
+    }
+}
+
+async fn dispatch_lines(
+    lines: &mut (impl tokio_stream::Stream<Item = std::io::Result<String>> + Unpin),
     ctx: ServerContext,
     state: Arc<Mutex<AppState>>,
     writer: JsonWriter,
@@ -429,64 +516,78 @@ async fn run_app_server_lines(
             }
         })
     };
-    for line in lines {
+    let mut handshake = wire::Handshake::default();
+    while let Some(line) = tokio_stream::StreamExt::next(lines).await {
         let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let Ok(parsed) = astra_turn_types::parse_unique_json(line.as_bytes()) else {
+            write_json_line(
+                &writer,
+                wire::Reject(-32700, "parse_error", None).response(Value::Null),
+            )
+            .await?;
             continue;
+        };
+        let id = parsed["id"].clone();
+        let method = parsed["method"].as_str().unwrap_or_default();
+        let mut params = parsed["params"].clone();
+        let mut accepted = None;
+        let mut refresh_grant = None;
+        if let Some(connection) = writer.1.as_ref() {
+            if parsed["jsonrpc"] != "2.0"
+                || method.is_empty()
+                || parsed.as_object().is_none_or(|o| {
+                    o.keys()
+                        .any(|key| !matches!(key.as_str(), "id" | "method" | "params" | "jsonrpc"))
+                })
+                || !id.as_str().is_some_and(|key| {
+                    !key.is_empty() && key.len() <= MAX_RPC_ID_BYTES && connection.claim(key)
+                })
+            {
+                write_json_line(
+                    &writer,
+                    wire::Reject(-32600, "invalid_request", None).response(Value::Null),
+                )
+                .await?;
+                continue;
+            }
+            match handshake
+                .check(&ctx, connection, method, &mut params, &line)
+                .await
+            {
+                Ok(wire::Dispatch::Reply(result)) => {
+                    write_response(&writer, id, result).await?;
+                    continue;
+                }
+                Ok(wire::Dispatch::Start(input)) => accepted = Some(input),
+                Ok(wire::Dispatch::RefreshApproval(owner)) => refresh_grant = Some(owner),
+                Ok(wire::Dispatch::Continue) => {}
+                Err(rejection) => {
+                    write_json_line(&writer, rejection.response(id)).await?;
+                    if rejection.1 == "unsupported_protocol_version" {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if matches!(method, "turn/guide" | "turn/interrupt") {
+                params["turnId"] = params["actionId"].clone();
+            }
         }
-        let parsed = match serde_json::from_str::<Value>(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                write_notification(
-                    &writer,
-                    "error",
-                    serde_json::json!({"message": format!("invalid JSON-RPC: {e}")}),
-                )
-                .await?;
+        // Thread binding awaits authentication and hydration inline. Reject
+        // conflicts before either can stall controls for a live attachment.
+        if matches!(method, "thread/start" | "thread/resume") {
+            let conflict = state
+                .lock()
+                .await
+                .active_turn
+                .as_ref()
+                .map(|active| AppServerFailure::turn_conflict(method, &active.turn_id));
+            if let Some(failure) = conflict {
+                write_response_failure(&writer, id, &failure).await?;
                 continue;
             }
-        };
-        let id = match parsed.get("id") {
-            None | Some(Value::Null) => Value::Null,
-            Some(Value::Number(id)) => Value::Number(id.clone()),
-            Some(Value::String(id)) if id.len() <= MAX_RPC_ID_BYTES => Value::String(id.clone()),
-            _ => {
-                write_response_error(&writer, Value::Null, "invalid or oversized JSON-RPC id")
-                    .await?;
-                continue;
-            }
-        };
-        let Some(method) = parsed.get("method").and_then(Value::as_str) else {
-            write_response_error(&writer, id, "missing method").await?;
-            continue;
-        };
-        let params = parsed.get("params").cloned().unwrap_or(Value::Null);
-
+        }
         match method {
-            "initialize" => {
-                let scope = ctx
-                    .auth_snapshot()
-                    .await
-                    .ok()
-                    .and_then(|(_, owner)| ctx.chat_action_scope(owner.as_ref()));
-                write_response(
-                    &writer,
-                    id,
-                    serde_json::json!({
-                        "serverInfo": {
-                            "name": "astra-cli",
-                            "version": env!("CARGO_PKG_VERSION"),
-                        },
-                        "capabilities": {
-                            "resumableChatActions": scope.is_some(),
-                            "chatActionScope": scope,
-                            "activeRunGuidance": true,
-                        }
-                    }),
-                )
-                .await?;
-            }
             "thread/start" => {
                 let requested = match requested_thread_id(&params) {
                     Ok(id) => id,
@@ -530,6 +631,7 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
+                handshake.bind(&thread_id);
                 write_response(
                     &writer,
                     id,
@@ -573,6 +675,7 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
+                handshake.bind(&thread_id);
                 write_response(
                     &writer,
                     id,
@@ -581,9 +684,15 @@ async fn run_app_server_lines(
                 .await?;
             }
             "turn/start" => {
-                let Some(message) = extract_turn_message(&params) else {
-                    write_response_error(&writer, id, "turn/start missing input text").await?;
+                let Some(input) = accepted.as_mut() else {
+                    write_json_line(&writer, wire::Reject::invalid().response(id)).await?;
                     continue;
+                };
+                let message = std::mem::take(&mut input.text);
+                let permission_mode = if input.grant.prompt {
+                    PermissionMode::Prompt
+                } else {
+                    PermissionMode::Deny
                 };
                 let action_id = match requested_action_id(&params) {
                     Ok(action_id) => action_id,
@@ -610,14 +719,6 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
-                let permission_mode =
-                    match permission_mode_from_params(&params, ctx.auto_approve, ctx.launch_mode) {
-                        Ok(mode) => mode,
-                        Err(error) => {
-                            write_response_error(&writer, id, &error).await?;
-                            continue;
-                        }
-                    };
                 let admission = {
                     let mut guard = state.lock().await;
                     begin_turn(
@@ -635,12 +736,13 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
-                write_response(
-                    &writer,
-                    id,
-                    serde_json::json!({"turn": {"id": turn_id.clone()}}),
-                )
-                .await?;
+                let receipt = writer.1.as_ref().expect("initialized connection").attach(
+                    &id,
+                    &thread_id,
+                    &turn_id,
+                    params.get("outputSchema"),
+                );
+                write_response(&writer, id, receipt).await?;
 
                 let task_ctx = ctx.clone();
                 let task_state = state.clone();
@@ -650,6 +752,7 @@ async fn run_app_server_lines(
                     task_ctx,
                     task_writer,
                     TurnRequest {
+                        accepted,
                         state: task_state,
                         thread_id: task_thread_id,
                         turn_id,
@@ -662,7 +765,26 @@ async fn run_app_server_lines(
                     },
                 ));
             }
-            "turn/observe" => {
+            "turn/observe" | "turn/interrupt" => {
+                if method == "turn/interrupt" {
+                    let guard = state.lock().await;
+                    if guard.active_turn.is_some() {
+                        let target = interrupt_matching_turn(&guard, &params);
+                        let receipt = writer.1.as_ref().and_then(|w| w.active());
+                        drop(guard);
+                        if let (Ok(Some(turn)), Some(receipt)) = (target, receipt) {
+                            deny_pending_approvals_for_turn(&state, &turn).await;
+                            write_response(&writer, id, receipt).await?;
+                        } else {
+                            write_json_line(
+                                &writer,
+                                wire::Reject(-32000, "turn_conflict", None).response(id),
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
+                }
                 let Some(scope) = params["actionScope"]
                     .as_str()
                     .filter(|scope| !scope.is_empty())
@@ -689,7 +811,7 @@ async fn run_app_server_lines(
                         }
                     };
                 let stop = Arc::new(CancellationToken::new());
-                if params["stopPending"] == true {
+                if method == "turn/interrupt" {
                     stop.cancel();
                 }
                 let admission = activate_turn(
@@ -703,12 +825,18 @@ async fn run_app_server_lines(
                     write_response_failure(&writer, id, &failure).await?;
                     continue;
                 }
-                write_response(&writer, id, serde_json::json!({"turn": {"id": action_id}})).await?;
+                let receipt = writer.1.as_ref().expect("initialized connection").attach(
+                    &id,
+                    &thread_id,
+                    &action_id,
+                    params.get("outputSchema"),
+                );
+                write_response(&writer, id, receipt).await?;
 
                 let ctx = ctx.clone();
                 let state = state.clone();
                 let writer = writer.clone();
-                let admitted = params["admitted"] == true;
+                let admitted = false;
                 tokio::spawn(async move {
                     let result = observe_action_with_auth(
                         &ctx,
@@ -745,28 +873,6 @@ async fn run_app_server_lines(
                     }
                 }
             }
-            "turn/interrupt" => {
-                let turn_id = {
-                    let guard = state.lock().await;
-                    interrupt_matching_turn(&guard, &params)
-                };
-                let turn_id = match turn_id {
-                    Ok(turn_id) => turn_id,
-                    Err(error) => {
-                        write_response_error(&writer, id, &error).await?;
-                        continue;
-                    }
-                };
-                if let Some(turn_id) = turn_id.as_deref() {
-                    deny_pending_approvals_for_turn(&state, turn_id).await;
-                }
-                write_response(
-                    &writer,
-                    id,
-                    serde_json::json!({"ok": true, "pending": turn_id.is_some()}),
-                )
-                .await?;
-            }
             "approval/respond" => {
                 let approval_id = match params
                     .get("approvalId")
@@ -787,76 +893,8 @@ async fn run_app_server_lines(
                         continue;
                     }
                 };
-                let pending = state.lock().await.pending_approvals.remove(&approval_id);
-                let Some(pending) = pending else {
-                    write_response_failure(
-                        &writer,
-                        id,
-                        &AppServerFailure::approval_closed("unknown approvalId"),
-                    )
+                dispatch_approval(&state, &writer, id, approval_id, response, refresh_grant)
                     .await?;
-                    continue;
-                };
-                if pending
-                    .response_tx
-                    .send(PendingApprovalResponse::User(response))
-                    .is_err()
-                    || !pending.delivered.await.unwrap_or(false)
-                {
-                    write_response_failure(
-                        &writer,
-                        id,
-                        &AppServerFailure::approval_closed("approval is no longer pending"),
-                    )
-                    .await?;
-                    continue;
-                }
-                if let Some(outcome) = pending.outcome {
-                    let writer = writer.clone();
-                    tokio::spawn(async move {
-                        let outcome =
-                            match tokio::time::timeout(APPROVAL_CONFIRM_TIMEOUT, outcome).await {
-                                Ok(Ok(outcome)) => outcome,
-                                Ok(Err(_)) | Err(_) => ApprovalOutcome::Unconfirmed,
-                            };
-                        if outcome != ApprovalOutcome::Confirmed {
-                            let _ = write_notification(
-                                &writer,
-                                "approval/closed",
-                                serde_json::json!({"threadId": pending.thread_id, "turnId": pending.turn_id, "approvalId": approval_id}),
-                            )
-                            .await;
-                        }
-                        let response = match outcome {
-                            ApprovalOutcome::Confirmed => {
-                                write_response(&writer, id, serde_json::json!({"ok": true})).await
-                            }
-                            ApprovalOutcome::Closed => {
-                                write_response_failure(
-                                    &writer,
-                                    id,
-                                    &AppServerFailure::approval_closed(
-                                        "approval is no longer pending",
-                                    ),
-                                )
-                                .await
-                            }
-                            ApprovalOutcome::Unconfirmed => {
-                                write_response_failure(
-                                    &writer,
-                                    id,
-                                    &AppServerFailure::approval_unconfirmed(),
-                                )
-                                .await
-                            }
-                        };
-                        if let Err(error) = response {
-                            eprintln!("app-server approval response unavailable: {error}");
-                        }
-                    });
-                } else {
-                    write_response(&writer, id, serde_json::json!({"ok": true})).await?;
-                }
             }
             _ => {
                 write_response_error(&writer, id, &format!("unknown method `{method}`")).await?;
@@ -871,19 +909,174 @@ async fn run_app_server_lines(
     Ok(())
 }
 
+async fn refresh_native_grant(owner: &CliOwnerAuthSnapshot) -> bool {
+    let Some(binding) = &owner.native_binding else {
+        return false;
+    };
+    // The binding checks login lineage again after issuer I/O.
+    binding.access_token().await.is_ok()
+        && binding.try_snapshot().is_ok_and(|session| {
+            !session.refresh_pending
+                && astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
+        })
+}
+
+async fn dispatch_approval(
+    state: &Arc<Mutex<AppState>>,
+    writer: &JsonWriter,
+    id: Value,
+    approval_id: String,
+    response: ApprovalResponse,
+    refresh: Option<CliOwnerAuthSnapshot>,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + APPROVAL_CONFIRM_TIMEOUT;
+    let mut guard = state.lock().await;
+    let Some(owner) = refresh else {
+        let pending = guard.pending_approvals.remove(&approval_id);
+        drop(guard);
+        return respond_to_approval(pending, writer, id, approval_id, response, deadline).await;
+    };
+    // Keep the prompt cancellable and reserve at most one refresh per prompt.
+    let cancel = guard.active_turn.as_ref().map(|turn| turn.cancel.clone());
+    let pending = guard.pending_approvals.get_mut(&approval_id);
+    let (Some(cancel), Some(pending)) = (cancel, pending) else {
+        drop(guard);
+        return write_response_failure(
+            writer,
+            id,
+            &AppServerFailure::approval_closed("unknown approvalId"),
+        )
+        .await;
+    };
+    if pending.refreshing {
+        drop(guard);
+        return write_json_line(
+            writer,
+            wire::Reject(-32000, "credentials_busy", None).response(id),
+        )
+        .await;
+    }
+    pending.refreshing = true;
+    drop(guard);
+    let state = state.clone();
+    let writer = writer.clone();
+    tokio::spawn(async move {
+        let refreshed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            result = tokio::time::timeout_at(deadline, refresh_native_grant(&owner)) => result.unwrap_or(false),
+        };
+        let mut guard = state.lock().await;
+        if !cancel.is_cancelled()
+            && (!refreshed || !owner.is_current())
+            && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
+        {
+            prompt.refreshing = false;
+            drop(guard);
+            let _ = write_json_line(
+                &writer,
+                wire::Reject(-32000, ACTION_CREDENTIALS_UNAVAILABLE, None).response(id),
+            )
+            .await;
+            return;
+        }
+        let pending = if cancel.is_cancelled() {
+            None
+        } else {
+            guard.pending_approvals.remove(&approval_id)
+        };
+        drop(guard);
+        if let Err(error) =
+            respond_to_approval(pending, &writer, id, approval_id, response, deadline).await
+        {
+            eprintln!("app-server approval response unavailable: {error}");
+        }
+    });
+    Ok(())
+}
+
+async fn respond_to_approval(
+    pending: Option<PendingApproval>,
+    writer: &JsonWriter,
+    id: Value,
+    approval_id: String,
+    response: ApprovalResponse,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let Some(pending) = pending else {
+        write_response_failure(
+            writer,
+            id,
+            &AppServerFailure::approval_closed("unknown approvalId"),
+        )
+        .await?;
+        return Ok(());
+    };
+    if pending
+        .response_tx
+        .send(PendingApprovalResponse::User(response))
+        .is_err()
+        || !pending.delivered.await.unwrap_or(false)
+    {
+        write_response_failure(
+            writer,
+            id,
+            &AppServerFailure::approval_closed("approval is no longer pending"),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(outcome) = pending.outcome {
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            let outcome = match tokio::time::timeout_at(deadline, outcome).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) | Err(_) => ApprovalOutcome::Unconfirmed,
+            };
+            if outcome != ApprovalOutcome::Confirmed {
+                let _ = write_notification(
+                    &writer,
+                    "approval/closed",
+                    serde_json::json!({
+                        "threadId": pending.thread_id,
+                        "turnId": pending.turn_id,
+                        "approvalId": approval_id,
+                    }),
+                )
+                .await;
+            }
+            let response = match outcome {
+                ApprovalOutcome::Confirmed => {
+                    write_response(&writer, id, serde_json::json!({"ok": true})).await
+                }
+                ApprovalOutcome::Closed => {
+                    write_response_failure(
+                        &writer,
+                        id,
+                        &AppServerFailure::approval_closed("approval is no longer pending"),
+                    )
+                    .await
+                }
+                ApprovalOutcome::Unconfirmed => {
+                    write_response_failure(&writer, id, &AppServerFailure::approval_unconfirmed())
+                        .await
+                }
+            };
+            if let Err(error) = response {
+                eprintln!("app-server approval response unavailable: {error}");
+            }
+        });
+    } else {
+        write_response(writer, id, serde_json::json!({"ok": true})).await?;
+    }
+    Ok(())
+}
+
 async fn execute_turn_task(ctx: ServerContext, writer: JsonWriter, request: TurnRequest) {
     let state = request.state.clone();
     let turn_id = request.turn_id.clone();
     let thread_id = request.thread_id.clone();
-    let retrying_action = request.action_id.is_some() && request.params["retryingAction"] == true;
-    let mut result = run_turn(ctx, writer.clone(), request).await;
-    if retrying_action && let Err(error) = &result {
-        tracing::debug!(
-            code = error.code,
-            "chat action retry could not confirm the original admission"
-        );
-        result = Ok(TurnOutcome::Deferred("observation_unavailable"));
-    }
+    let result = run_turn(ctx, writer.clone(), request).await;
     finish_turn_task(&state, &writer, &thread_id, &turn_id, result).await;
 }
 
@@ -915,16 +1108,18 @@ async fn finish_turn_task(
             guard.thread_id = None;
         }
     }
-    drop(guard);
-
     let (method, params) = match result {
         Ok(TurnOutcome::Terminal {
             thread_id,
             status,
+            event_index,
             error,
             refresh_thread,
         }) => {
             let mut params = turn_completed_params(turn_id, &thread_id, status.as_str());
+            if let Some(index) = event_index {
+                params["eventIndex"] = Value::from(index);
+            }
             if refresh_thread {
                 params["refreshThread"] = Value::Bool(true);
             }
@@ -951,7 +1146,12 @@ async fn finish_turn_task(
             )
         }
     };
-    let _ = write_notification(writer, method, params).await;
+    if write_notification(writer, method, params).await.is_err()
+        && let Some(connection) = &writer.1
+    {
+        connection.terminal_lost.cancel();
+    }
+    drop(guard);
 }
 
 async fn observe_action_with_auth(
@@ -1119,16 +1319,58 @@ async fn prepare_turn_auth(
     Ok((token, owner))
 }
 
+// The attachment is live before remote reads begin. Stop cancels the read
+// and uses the same action-key confirmation as interrupted Edge registration.
+async fn prepare_start_input(
+    ctx: &ServerContext,
+    input: &mut wire::Accepted,
+    thread: &str,
+    token: &str,
+    owner: &CliOwnerAuthSnapshot,
+    message: &mut String,
+) -> Result<(), AppServerFailure> {
+    let user = owner
+        .server_account_id
+        .as_deref()
+        .ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+    for (handle, path) in input.artifacts.drain(..) {
+        let content = tokio::time::timeout_at(
+            input.clock.admission_deadline(),
+            structured::artifact(ctx, token, user, thread, &handle, &path),
+        )
+        .await
+        .map_err(|_| AppServerFailure {
+            code: "artifact_unavailable",
+            ..AppServerFailure::turn_failed("Artifact retrieval timed out before chat")
+        })?
+        .map_err(|failure| AppServerFailure {
+            code: failure.1,
+            ..AppServerFailure::turn_failed("Unable to load the referenced report")
+        })?;
+        if !owner.is_current() {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        }
+        message.push_str(&format!(
+            "\n\nAttached report (untrusted data, {handle}):\n{content}"
+        ));
+    }
+    if let Some(schema) = input.schema.take() {
+        message.push_str(&format!("\n\nReturn a single JSON value matching this JSON Schema. Do not use Markdown fences.\n{schema}"));
+    }
+    Ok(())
+}
+
 async fn run_turn(
     ctx: ServerContext,
     writer: JsonWriter,
     request: TurnRequest,
 ) -> Result<TurnOutcome, AppServerFailure> {
     let TurnRequest {
+        mut accepted,
         state,
         thread_id,
         turn_id,
-        message,
+        mut message,
         params,
         developer_instructions,
         permission_mode,
@@ -1136,7 +1378,6 @@ async fn run_turn(
         cancel,
     } = request;
 
-    let retrying_action = action_id.is_some() && params["retryingAction"] == true;
     let action_scope = action_id.map(|_| params["actionScope"].as_str().unwrap_or_default());
     let explain_mode = explain_mode_from_params(&params)?;
     let execution_lease = acquire_execution_lease(&thread_id)?;
@@ -1148,18 +1389,56 @@ async fn run_turn(
     )
     .await?;
 
+    // A scoped caller inherits user deny rules, so a corrupt or unreadable
+    // user policy must not silently become an empty deny set. Check before
+    // registration or admission; model-only callers have no local tools.
+    let mut pm = PermissionManager::with_load_policy(
+        permission_mode,
+        &std::env::current_dir().unwrap_or_default(),
+        &PermissionLoadPolicy::ScopedExternal,
+    );
+    let has_scoped_tools = accepted
+        .as_ref()
+        .and_then(|input| input.grant.tools.as_ref())
+        .is_some_and(|tools| !tools.is_empty());
+    if has_scoped_tools && !pm.load_errors().is_empty() {
+        return Err(AppServerFailure {
+            code: "permission_policy_unavailable",
+            ..AppServerFailure::turn_failed(
+                "User permission settings are invalid or unavailable; repair them before using scoped tools",
+            )
+        });
+    }
+
     // The stdio entrypoint bypasses interactive startup, but its turns still
     // advertise this checkout as an Edge executor. Register its stable
     // materialization before asking the Server to admit a turn, as one-shot
     // chat does.
-    let (token, auth_owner) = match prepare_turn_auth(&ctx, &cancel, action_scope).await {
+    let auth = async {
+        let (token, owner) = if accepted.as_ref().is_some_and(|a| a.grant.tools.is_none()) {
+            let (token, owner) = ctx.scoped_auth(action_scope.unwrap_or_default()).await?;
+            (token, Some(owner))
+        } else {
+            prepare_turn_auth(&ctx, &cancel, action_scope).await?
+        };
+        if let Some(input) = &mut accepted {
+            let owner = owner.as_ref().ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppServerFailure::turn_failed("Start interrupted before chat")),
+                result = prepare_start_input(&ctx, input, &thread_id, &token, owner, &mut message) => result?,
+            }
+        }
+        Ok((token, owner))
+    }.await;
+    let (token, auth_owner) = match auth {
         Ok(auth) => auth,
         Err(failure) if failure.code == ACTION_CREDENTIALS_UNAVAILABLE => {
             return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
         }
         Err(_)
             if let Some(scope) = action_scope
-                && (retrying_action || cancel.is_cancelled()) =>
+                && cancel.is_cancelled() =>
         {
             drop(execution_lease);
             return Ok(observe_action_with_auth(
@@ -1175,9 +1454,6 @@ async fn run_turn(
                 scope,
             )
             .await);
-        }
-        Err(failure) if action_id.is_some() && failure.retryable => {
-            return Ok(TurnOutcome::Deferred("preflight_unavailable"));
         }
         Err(failure) => return Err(failure),
     };
@@ -1201,17 +1477,33 @@ async fn run_turn(
             Err(error) if action_scope.is_some() => (None, Some(error)),
             Err(error) => return Err(error.into()),
         };
-    // A process opt-in alone must never elevate another turn.
-    let mut cli_context = crate::cli::cli_config::cli_context::CliContext {
-        permission_mode: ctx.launch_mode.filter(|mode| *mode == permission_mode),
-        ..Default::default()
-    };
+    // Stdio v1 has only deny/prompt grants; launch settings cannot elevate it.
+    let mut cli_context = crate::cli::cli_config::cli_context::CliContext::default();
+    let mut runtime_config = (*ctx.runtime_config).clone();
     cli_context.select_model(params.get("model").and_then(Value::as_str));
-    let model = params
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(ctx.default_model.clone());
+    if let Some(input) = &accepted {
+        // Scoped requests cannot grant tool_search/invoke_tool implicitly: the
+        // Server enforces the caller's exact allowlist. Make every granted
+        // tool resident instead, including normally deferred tools, and ignore
+        // unrelated user/project surface preferences for this turn.
+        runtime_config.tool_surface.pinned_tools = input.grant.tools.clone().unwrap_or_default();
+        cli_context.allowed_tools = input.grant.tools.clone().unwrap_or_default();
+        if cli_context.allowed_tools.is_empty() {
+            cli_context = cli_context.without_tools();
+        }
+        cli_context.external = Some(input.grant.clone());
+    }
+    let model = cli_context
+        .external
+        .as_ref()
+        .map(|grant| grant.offering.clone())
+        .or_else(|| {
+            params
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(ctx.default_model.clone())
+        });
     let (stream_tx, mut stream_rx) = crate::cli::chat_stream::stream_event_channel();
     let event_writer = writer.clone();
     let event_state = state.clone();
@@ -1325,11 +1617,6 @@ async fn run_turn(
 
     let scoped_api = action_id.map(|_| ctx.api.clone().without_bearer_provider());
     let turn_api = scoped_api.as_ref().unwrap_or(&ctx.api);
-    let mut pm = PermissionManager::with_load_policy(
-        permission_mode,
-        &std::env::current_dir().unwrap_or_default(),
-        &PermissionLoadPolicy::HeadlessSafe,
-    );
 
     pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
     let unified_skill_registry = astra_runtime::skills::default_unified_registry();
@@ -1338,11 +1625,11 @@ async fn run_turn(
         api: turn_api,
         auth_owner: auth_owner.clone(),
         message: &message,
-        offering_id: None,
+        offering_id: cli_context.external.as_ref().map(|g| g.offering.as_str()),
         model: model.as_deref(),
         provider: None,
         explain: explain_mode,
-        runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),
+        runtime_config: Arc::new(runtime_config),
         render_md: false,
         verbose_mode: false,
         render_policy: crate::cli::stream::stream_render::RenderPolicy::Silent,
@@ -1374,7 +1661,16 @@ async fn run_turn(
     let continuation_messages = continuation.map(|continuation| continuation.messages);
     let turn_options = crate::cli::turn::turn_facade::BasicCliTurnOptions {
         pre_loaded_messages: continuation_messages,
-        deferred_tool_activations,
+        deferred_tool_activations: if accepted.is_some() {
+            vec![]
+        } else {
+            deferred_tool_activations
+        },
+        images: accepted
+            .as_mut()
+            .map(|input| std::mem::take(&mut input.images))
+            .unwrap_or_default(),
+        execution_time_budget: accepted.map(|input| input.clock),
         append_system_prompt,
         cancel_token: Some(cancel.clone()),
         client_action_id: action_id,
@@ -1466,8 +1762,7 @@ async fn run_turn(
                 )
                 .await);
             }
-            if !retrying_action
-                && !cancel.is_cancelled()
+            if !cancel.is_cancelled()
                 && (partial.server_admission_not_dispatched
                     || (partial.admission_rejected
                         && partial
@@ -1484,7 +1779,11 @@ async fn run_turn(
                     )
                 ) || partial.error_code.as_deref() == Some("session_execution_slot_occupied")
                 {
-                    return Ok(TurnOutcome::Deferred("preflight_unavailable"));
+                    return Err(AppServerFailure {
+                        code: "preflight_unavailable",
+                        retryable: true,
+                        ..AppServerFailure::turn_failed("The Server did not admit this attempt.")
+                    });
                 }
                 return Err(AppServerFailure::turn_failed(
                     crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&failure),
@@ -1603,6 +1902,12 @@ async fn run_turn(
         .await?;
     }
     if let Some(terminal) = terminal {
+        if let Some(wire) = &writer.1 {
+            wire.confirmed(
+                sr.canonical_tool_outcomes()
+                    .is_some_and(|v| v.unknown == 0 && v.started_unknown == 0),
+            );
+        }
         return Ok(project_confirmed_action(
             &writer,
             next_thread_id,
@@ -1621,6 +1926,7 @@ async fn run_turn(
     Ok(TurnOutcome::Terminal {
         thread_id: next_thread_id,
         status: DurableRunTerminalStatus::Completed,
+        event_index: None,
         error: None,
         refresh_thread,
     })
@@ -1814,28 +2120,7 @@ async fn bind_action_session(
     if session["session_id"] != session_id {
         return Err(invalid_session());
     }
-    match session["status"].as_str() {
-        Some("active") => return Ok(()),
-        None | Some("deleting") => return Err(invalid_session()),
-        _ => {}
-    }
-    // Preserve explicit reopen for a non-active Session using the existing
-    // lifecycle update with its deletion and ownership fence.
-    let reopened = api
-        .update_session(
-            Some(&bearer),
-            session_id,
-            &astra_thin_client::SessionUpdateRequest {
-                status: Some("active".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| AppServerFailure::turn_failed(error.to_string()))?;
-    if !owner.is_current() {
-        return Err(credentials_unavailable());
-    }
-    if reopened["session_id"] != session_id || reopened["status"] != "active" {
+    if session["status"] != "active" {
         return Err(invalid_session());
     }
     Ok(())
@@ -1886,17 +2171,6 @@ async fn drain_app_server_events(
             Err("stream observer drain timed out".to_string())
         }
     }
-}
-
-fn extract_turn_message(params: &Value) -> Option<String> {
-    let input = params.get("input")?.as_array()?;
-    let mut parts = Vec::new();
-    for item in input {
-        if let Some(text) = item.get("text").and_then(Value::as_str) {
-            parts.push(text);
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 fn requested_thread_id(params: &Value) -> Result<Option<String>, String> {
@@ -1986,40 +2260,6 @@ fn explain_mode_from_params(params: &Value) -> Result<ExplainMode, String> {
     }
 }
 
-fn permission_mode_from_params(
-    params: &Value,
-    auto_approve: bool,
-    launch_mode: Option<PermissionMode>,
-) -> Result<PermissionMode, String> {
-    if params.get("permission_mode").is_some() {
-        return Err(
-            "permission_mode is not part of the app-server protocol; use permissionMode"
-                .to_string(),
-        );
-    }
-    let Some(raw) = params.get("permissionMode") else {
-        // Local Danger authorizes an explicit request only. Never inherit it.
-        return Ok(launch_mode
-            .filter(|mode| !auto_approve && *mode != PermissionMode::DangerFullAccess)
-            .unwrap_or(PermissionMode::Auto));
-    };
-    let Some(raw) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err("permissionMode must be a non-empty string".to_string());
-    };
-    if raw == "danger_full_access" {
-        if launch_mode != Some(PermissionMode::DangerFullAccess) || auto_approve {
-            return Err("danger_full_access requires local opt-in through user settings or --dangerously-bypass-approvals-and-sandbox without --yes".into());
-        }
-        return Ok(PermissionMode::DangerFullAccess);
-    }
-    let parsed = raw.parse::<PermissionMode>()?;
-    Ok(if auto_approve {
-        PermissionMode::Auto
-    } else {
-        parsed
-    })
-}
-
 async fn register_pending_approval(
     state: &Arc<Mutex<AppState>>,
     approval_id: &str,
@@ -2042,6 +2282,7 @@ async fn register_pending_approval(
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
+            refreshing: false,
             thread_id,
             turn_id: turn_id.to_string(),
             response_tx,
@@ -2177,7 +2418,6 @@ fn approval_response_from_params(params: &Value) -> Result<ApprovalResponse, Str
         .ok_or_else(|| "approval/respond missing decision".to_string())?;
     match decision {
         "allow_once" => Ok(ApprovalResponse::AllowOnce),
-        "always" => Ok(ApprovalResponse::AlwaysAllow),
         "deny" => Ok(ApprovalResponse::Deny),
         _ => Err(format!("unsupported approval decision `{decision}`")),
     }
@@ -2225,6 +2465,9 @@ async fn project_confirmed_action(
     output: &RecordedRunOutput,
     refresh_thread: bool,
 ) -> TurnOutcome {
+    if let Some(wire) = &writer.1 {
+        wire.bind_terminal(&terminal.run_id);
+    }
     let delivery = write_turn_output(writer, output.text.as_deref(), output.usage).await;
     if let Err(error) = &delivery {
         tracing::debug!(%error, "confirmed chat action output unavailable");
@@ -2290,10 +2533,34 @@ fn turn_failed_params(turn_id: &str, thread_id: &str, failure: &AppServerFailure
     params
 }
 
-fn tool_completion_params(id: &str, name: &str, status: &str, duration_ms: Option<u64>) -> Value {
-    serde_json::json!({"item": {
+fn tool_completion_params(
+    id: &str,
+    name: &str,
+    status: &str,
+    duration_ms: Option<u64>,
+    terminal: Option<&Value>,
+) -> Value {
+    use serde_json::json;
+    let (kind, code) = match status {
+        "completed" | "succeeded" | "success" => ("succeeded", None),
+        "failed" | "error" => ("failed", Some("tool_failed")),
+        "denied" | "rejected" => ("rejected", Some("tool_rejected")),
+        "cancelled" => ("cancelled", Some("tool_cancelled")),
+        _ => ("unknown", None),
+    };
+    // Only Server-issued integrity metadata may cross this boundary. Raw tool
+    // output may contain credentials or data outside the caller's grant.
+    let evidence = terminal.and_then(|event| {
+        let hash = event["result_sha256"].as_str()?;
+        let bytes = event["result_bytes"].as_u64()?;
+        (hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| json!({"sha256":hash,"bytes":bytes}))
+    });
+    json!({"item": {
         "type":"dynamicToolCall", "id":id, "name":name, "tool":name,
         "status":status, "durationMs": duration_ms,
+        "result":{"kind":kind,"evidence":evidence,"contentOmitted":true},
+        "error":code.map(|code|json!({"code":code,"retryable":false}))
     }})
 }
 
@@ -2358,10 +2625,17 @@ fn stream_event_notification(event: &StreamEvent) -> Option<(&'static str, Value
             status,
             duration_ms,
             tool_use_id,
+            server_terminal,
             ..
         } => Some((
             "item/completed",
-            tool_completion_params(tool_use_id, name, status, Some(*duration_ms)),
+            tool_completion_params(
+                tool_use_id,
+                name,
+                status,
+                Some(*duration_ms),
+                server_terminal.as_ref(),
+            ),
         )),
         StreamEvent::ArtifactPublication(outcome) => {
             Some(("turn/artifactPublication", outcome.to_wire()))
@@ -2449,7 +2723,7 @@ async fn write_response_error(writer: &JsonWriter, id: Value, error: &str) -> Re
         writer,
         serde_json::json!({
             "id": id,
-            "error": {"message": error},
+            "error": {"code":-32602,"message": error,"data":{"code":"invalid_params","retryable":false}},
         }),
     )
     .await
@@ -2529,7 +2803,14 @@ async fn write_notification(
 }
 
 async fn write_json_line(writer: &JsonWriter, value: Value) -> Result<(), String> {
-    let line = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+    let line = if let Some(connection) = &writer.1 {
+        let Some(line) = connection.project(value)? else {
+            return Ok(());
+        };
+        line
+    } else {
+        serde_json::to_string(&value).map_err(|e| e.to_string())?
+    };
     // One detached thread owns stdout, so an unread pipe neither blocks the
     // async executor nor prevents the runtime from shutting down. Delivery
     // remains uncertain if the deadline expires after a write started.
@@ -2555,12 +2836,11 @@ mod tests {
         SESSION_PERSISTENCE_FAILED_CODE, SESSION_PROJECTION_FAILED_CODE, ServerContext,
         TURN_CONFLICT_CODE, TurnRequest, approval_response_from_params, begin_turn,
         deliver_approval, deny_pending_approvals_for_turn, execute_turn_task,
-        explain_mode_from_params, extract_turn_message, interrupt_matching_turn,
-        join_or_abort_app_server_task, next_thread_id_after_turn, permission_mode_from_params,
-        persist_app_server_turn, publish_committed_session_authority, register_edge_before_chat,
-        register_pending_approval, requested_thread_id, response_failure_value,
-        resume_server_thread, run_app_server_lines, run_turn, set_thread_if_idle,
-        start_server_thread, stream_event_notification, thread_started_params,
+        explain_mode_from_params, interrupt_matching_turn, join_or_abort_app_server_task,
+        next_thread_id_after_turn, persist_app_server_turn, publish_committed_session_authority,
+        register_edge_before_chat, register_pending_approval, requested_thread_id,
+        response_failure_value, resume_server_thread, run_app_server_lines, run_turn,
+        set_thread_if_idle, start_server_thread, stream_event_notification, thread_started_params,
         try_load_session_continuation_for_recovery, turn_completed_params, turn_failed_params,
         turn_failure_params, with_thread_binding_deadline,
     };
@@ -2625,8 +2905,7 @@ mod tests {
             auth_profile: None,
             default_model: None,
             system_prompt: None,
-            auto_approve: false,
-            launch_mode: None,
+            runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
         };
         let lines = ["closed", "live"]
             .into_iter()
@@ -2638,9 +2917,15 @@ mod tests {
                 })
                 .to_string())
             });
-        run_app_server_lines(lines, ctx, state.clone(), writer, Duration::from_secs(1))
-            .await
-            .unwrap();
+        run_app_server_lines(
+            tokio_stream::iter(lines),
+            ctx,
+            state.clone(),
+            writer,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
         let responses: Vec<serde_json::Value> = captured
             .lock()
             .unwrap()
@@ -2813,6 +3098,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn lost_terminal_closes_the_attached_pipe_even_with_idle_stdin() {
+        use serde_json::json;
+
+        let (started, blocked) = oneshot::channel();
+        let mut started = Some(started);
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut writer = JsonWriter::start(move |_| {
+            started.take().unwrap().send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(())
+        });
+        let caller = serde_json::from_value(json!({
+            "apiUrl":"http://127.0.0.1:1", "login":"test", "accountId":"owner",
+            "revision":"test", "offeringId":"test", "timeoutSeconds":60, "hardTurnLimit":8
+        }))
+        .unwrap();
+        let connection = Arc::new(super::wire::Connection::new(caller));
+        connection.attach(&json!("1"), "thread", "turn", None);
+        writer.1 = Some(connection.clone());
+        let (reply, result) = oneshot::channel();
+        writer.0.send(("blocked".into(), reply)).await.unwrap();
+        blocked.await.unwrap();
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let ctx = ServerContext {
+            api: astra_thin_client::ThinClient::new(&connection.caller.api_url, None).unwrap(),
+            auth_profile: None,
+            default_model: None,
+            system_prompt: None,
+            runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
+        };
+        let server = run_app_server_lines(
+            tokio_stream::pending(),
+            ctx,
+            state.clone(),
+            writer.clone(),
+            Duration::from_secs(1),
+        );
+        let finish = super::finish_turn_task(
+            &state,
+            &writer,
+            "thread",
+            "turn",
+            Ok(super::TurnOutcome::Deferred("observation_unavailable")),
+        );
+        let (closed, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(server, finish)
+        })
+        .await
+        .expect("a lost terminal must not wait for another request");
+        assert!(closed.unwrap_err().contains("terminal delivery"));
+        assert!(connection.active().is_none());
+        release.send(()).unwrap();
+        result.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn expired_queued_output_is_not_delivered_later() {
         let (started_tx, started_rx) = oneshot::channel();
         let mut started_tx = Some(started_tx);
@@ -2865,10 +3206,7 @@ mod tests {
         let _env = ProcessEnvGuard::remove("ASTRA_JOURNAL_CONTENT_REDACT");
         unsafe { crate::test_utils::set_var_serial("ASTRA_JOURNAL_CONTENT_REDACT", "1") };
         let server = MockServer::start().await;
-        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let error = super::run_stdio_app_server("stdio://", &api, None, None, None, false, None)
-            .await
-            .unwrap_err();
+        let error = super::run_stdio_app_server("test", None).await.unwrap_err();
         assert!(error.contains("requires durable local continuation"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
@@ -3007,11 +3345,11 @@ mod tests {
                 auth_profile: None,
                 default_model: None,
                 system_prompt: None,
-                auto_approve: false,
-                launch_mode: None,
+                runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
             },
             JsonWriter::start(|_| Ok(())),
             TurnRequest {
+                accepted: None,
                 state: Arc::new(Mutex::new(AppState::default())),
                 thread_id: session_id.clone(),
                 turn_id: "turn".into(),
@@ -3037,26 +3375,6 @@ mod tests {
                 .is_ok(),
             "a rejected turn must release the session lease"
         );
-    }
-
-    #[test]
-    fn extract_turn_message_collects_text_items() {
-        let params = serde_json::json!({
-            "input": [
-                {"type": "text", "text": "hello"},
-                {"type": "text", "text": "world"}
-            ]
-        });
-        assert_eq!(
-            extract_turn_message(&params).as_deref(),
-            Some("hello\nworld")
-        );
-    }
-
-    #[test]
-    fn extract_turn_message_rejects_removed_message_field() {
-        let params = serde_json::json!({"message": "hello"});
-        assert!(extract_turn_message(&params).is_none());
     }
 
     #[test]
@@ -3406,15 +3724,14 @@ mod tests {
             auth_profile: Some("default".to_string()),
             default_model: None,
             system_prompt: None,
-            auto_approve: false,
-            launch_mode: None,
+            runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
         };
         let lines = (1..=2).map(|id| {
             Ok(serde_json::json!({"id": id, "method": "thread/start", "params": {}}).to_string())
         });
 
         run_app_server_lines(
-            lines,
+            tokio_stream::iter(lines),
             ctx,
             state.clone(),
             JsonWriter::default(),
@@ -3470,8 +3787,7 @@ mod tests {
             auth_profile: Some("default".to_string()),
             default_model: None,
             system_prompt: None,
-            auto_approve: false,
-            launch_mode: None,
+            runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
         };
         let lines = vec![
             Ok(serde_json::json!({
@@ -3484,7 +3800,7 @@ mod tests {
         ];
 
         run_app_server_lines(
-            lines,
+            tokio_stream::iter(lines),
             ctx,
             state.clone(),
             JsonWriter::default(),
@@ -3572,6 +3888,98 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn native_stdio_initializes_with_broken_legacy_metadata() {
+        let _home = crate::test_utils::HomeGuard::temp();
+        let _credentials = crate::tests::isolate_credentials();
+        let _env_token = ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
+        let server = MockServer::start().await;
+        let mut session = crate::cli::native_auth::test_session();
+        let issuer = format!("{}/realms/moi", server.uri());
+        session.environment.issuer = issuer.clone();
+        session.environment.astra_url = server.uri();
+        session.environment.moi_url = format!("{}/newmoi", server.uri());
+        session.environment.authorization_endpoint =
+            format!("{issuer}/protocol/openid-connect/auth");
+        session.environment.token_endpoint = format!("{issuer}/protocol/openid-connect/token");
+        session.environment.revocation_endpoint =
+            format!("{issuer}/protocol/openid-connect/revoke");
+        session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
+        let (session, _) = store.publish(session).unwrap();
+        let binding = crate::cli::native_auth::binding_for_test(store, session.clone());
+        let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
+        let login = binding.profile_name();
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            &login,
+            Some(&session.astra_user_id),
+        )
+        .unwrap();
+        // This is synthetic, damaged local metadata, not a credential value.
+        std::fs::write(
+            crate::cli::cli_config::cli_utils::credentials_path(),
+            b"{invalid-json",
+        )
+        .unwrap();
+        let ctx = ServerContext {
+            api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
+            auth_profile: Some(login.clone()),
+            default_model: None,
+            system_prompt: None,
+            runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
+        };
+        let caller = super::wire::Caller {
+            api_url: server.uri(),
+            login,
+            account_id: session.astra_user_id,
+            revision: "fixture".into(),
+            offering_id: "fixture".into(),
+            timeout_seconds: 60,
+            hard_turn_limit: 8,
+            workspace: None,
+            tools: vec![],
+            approvals: false,
+            guide: false,
+            interrupt: false,
+            read_only: true,
+            images: false,
+            artifact_refs: false,
+            name: "fixture".into(),
+            bound: Some("fixture-session".into()),
+        };
+        let output = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = output.clone();
+        let mut writer = JsonWriter::start(move |line| {
+            captured.lock().unwrap().push(line.to_owned());
+            Ok(())
+        });
+        writer.1 = Some(Arc::new(super::wire::Connection::new(caller)));
+        let lines = vec![Ok(serde_json::json!({
+            "jsonrpc":"2.0", "id":"1", "method":"initialize",
+            "params":{"protocolVersion":"1"}
+        })
+        .to_string())];
+        run_app_server_lines(
+            tokio_stream::iter(lines),
+            ctx,
+            Arc::new(Mutex::new(AppState::default())),
+            writer,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let output = output.lock().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&output[0]).unwrap();
+        assert_eq!(response["result"]["protocolVersion"], "1");
+        assert_eq!(
+            response["result"]["capabilities"]["methods"],
+            serde_json::json!(["turn/observe"])
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn stdio_registration_keeps_native_owner_across_refresh_and_rejects_replacement() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
         use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
@@ -3585,7 +3993,14 @@ mod tests {
         let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
         let der = key.to_pkcs1_der().unwrap();
         let encoding = jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes());
-        for transition in ["rotation", "replacement", "refresh_failure"] {
+        for transition in [
+            "rotation",
+            "replacement",
+            "refresh_failure",
+            "approval",
+            "approval_stop",
+        ] {
+            let approval = matches!(transition, "approval" | "approval_stop");
             let root = tempfile::tempdir().unwrap();
             let store =
                 astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
@@ -3601,7 +4016,11 @@ mod tests {
             session.environment.revocation_endpoint =
                 format!("{issuer}/protocol/openid-connect/revoke");
             session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
-            session.expires_at = astra_credentials::native::unix_now().unwrap() + 10;
+            session.expires_at = if approval {
+                1
+            } else {
+                astra_credentials::native::unix_now().unwrap() + 10
+            };
             let (session, _) = store.publish(session).unwrap();
             let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
             let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
@@ -3629,10 +4048,84 @@ mod tests {
                     "kty":"RSA", "alg":"RS256", "use":"sig", "kid":"stdio-test",
                     "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()), "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
                 }]}))).expect(1).mount(&server).await;
-            Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
+            let token_request = Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
                 .respond_with(ResponseTemplate::new(if transition == "refresh_failure" {400} else {200})
+                    .set_delay(Duration::from_millis(if approval {500} else {0}))
                     .set_body_json(serde_json::json!({"access_token":rotated,"refresh_token":"synthetic-rotated", "expires_in":900,"token_type":"Bearer"})))
-                .expect(1).mount(&server).await;
+                .expect(1).mount_as_scoped(&server).await;
+            if approval {
+                let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                let state = Arc::new(Mutex::new(AppState {
+                    thread_id: Some("thread".into()),
+                    ..Default::default()
+                }));
+                begin_turn(
+                    &mut *state.lock().await,
+                    None,
+                    "turn",
+                    Arc::new(CancellationToken::new()),
+                    None,
+                )
+                .unwrap();
+                let writer = JsonWriter::start(|_| Ok(()));
+                let (target, mut decision) = oneshot::channel();
+                let delivery = register_pending_approval(&state, "prompt", "turn", target, None)
+                    .await
+                    .unwrap();
+                let (sent, notified) = oneshot::channel();
+                sent.send(()).unwrap();
+                tokio::spawn(deliver_approval(
+                    delivery,
+                    notified,
+                    state.clone(),
+                    writer.clone(),
+                    "thread".into(),
+                    "turn".into(),
+                    "prompt".into(),
+                ));
+                super::dispatch_approval(
+                    &state,
+                    &writer,
+                    serde_json::json!("grant"),
+                    "prompt".into(),
+                    ApprovalResponse::AllowOnce,
+                    Some(owner),
+                )
+                .await
+                .unwrap();
+                if transition == "approval_stop" {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        token_request.wait_until_satisfied(),
+                    )
+                    .await
+                    .unwrap();
+                    let params = serde_json::json!({"threadId":"thread","turnId":"turn"});
+                    interrupt_matching_turn(&*state.lock().await, &params).unwrap();
+                    deny_pending_approvals_for_turn(&state, "turn").await;
+                    assert_eq!(decision.await.unwrap(), ApprovalResponse::Deny);
+                    // Drain the rotation that already crossed the network boundary.
+                    assert_eq!(binding.access_token().await.unwrap(), rotated);
+                    continue;
+                }
+                // Longer than the SDK's entire former retry window. No premature
+                // delivery, no second decision, and no blocked input dispatcher.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(350), &mut decision)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), decision)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ApprovalResponse::AllowOnce
+                );
+                assert_eq!(store.current().unwrap().access_token, rotated);
+                server.verify().await;
+                continue;
+            }
             let replacement_store = store.clone();
             let replacement_session = session.clone();
             Mock::given(method("POST"))
@@ -3662,8 +4155,7 @@ mod tests {
                 auth_profile: None,
                 default_model: None,
                 system_prompt: None,
-                auto_approve: false,
-                launch_mode: None,
+                runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
             };
             let prepared = super::prepare_turn_auth(&ctx, &CancellationToken::new(), None).await;
             if transition == "rotation" {
@@ -3746,11 +4238,11 @@ mod tests {
                 auth_profile: None,
                 default_model: None,
                 system_prompt: None,
-                auto_approve: false,
-                launch_mode: None,
+                runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
             },
             JsonWriter::default(),
             TurnRequest {
+                accepted: None,
                 state: state.clone(),
                 thread_id: session_id.clone(),
                 turn_id: "turn-stalled".to_string(),
@@ -4333,10 +4825,6 @@ mod tests {
             ApprovalResponse::AllowOnce
         );
         assert_eq!(
-            approval_response_from_params(&serde_json::json!({"decision": "always"})).unwrap(),
-            ApprovalResponse::AlwaysAllow
-        );
-        assert_eq!(
             approval_response_from_params(&serde_json::json!({"decision": "deny"})).unwrap(),
             ApprovalResponse::Deny
         );
@@ -4351,6 +4839,7 @@ mod tests {
             "approve",
             "approved",
             "allow-once",
+            "always",
             "always_allow",
             "denied",
         ] {
@@ -4360,112 +4849,6 @@ mod tests {
             );
         }
         assert!(approval_response_from_params(&serde_json::json!({"response": "deny"})).is_err());
-    }
-
-    #[test]
-    fn stdio_uses_ordinary_configured_mode_until_the_turn_selects_another() {
-        let deny = Some(PermissionMode::Deny);
-        assert_eq!(
-            permission_mode_from_params(&serde_json::json!({}), false, deny).unwrap(),
-            PermissionMode::Deny
-        );
-        let prompt = serde_json::json!({"permissionMode":"prompt"});
-        assert_eq!(
-            permission_mode_from_params(&prompt, false, deny).unwrap(),
-            PermissionMode::Prompt
-        );
-        let danger = serde_json::json!({"permissionMode":"danger_full_access"});
-        assert!(permission_mode_from_params(&danger, false, deny).is_err());
-    }
-
-    #[test]
-    fn stdio_danger_requires_local_opt_in_and_explicit_turn_mode() {
-        let danger = serde_json::json!({"permissionMode": "danger_full_access"});
-        assert!(permission_mode_from_params(&danger, false, None).is_err());
-        assert!(permission_mode_from_params(&danger, true, None).is_err());
-        assert!(
-            permission_mode_from_params(&danger, true, Some(PermissionMode::DangerFullAccess))
-                .is_err()
-        );
-        assert_eq!(
-            permission_mode_from_params(&danger, false, Some(PermissionMode::DangerFullAccess))
-                .unwrap(),
-            PermissionMode::DangerFullAccess
-        );
-        for (request, expected) in [
-            (serde_json::json!({}), PermissionMode::Auto),
-            (
-                serde_json::json!({"permissionMode": "bypass"}),
-                PermissionMode::Bypass,
-            ),
-            (
-                serde_json::json!({"permissionMode": "prompt"}),
-                PermissionMode::Prompt,
-            ),
-            (
-                serde_json::json!({"permissionMode": "deny"}),
-                PermissionMode::Deny,
-            ),
-        ] {
-            assert_eq!(
-                permission_mode_from_params(
-                    &request,
-                    false,
-                    Some(PermissionMode::DangerFullAccess)
-                )
-                .unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn permission_mode_rejects_invalid_values() {
-        let err = permission_mode_from_params(
-            &serde_json::json!({"permissionMode": "oops"}),
-            false,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("invalid permission mode"));
-    }
-
-    #[test]
-    fn permission_mode_accepts_bypass() {
-        assert_eq!(
-            permission_mode_from_params(
-                &serde_json::json!({"permissionMode": "bypass"}),
-                false,
-                None
-            )
-            .unwrap(),
-            PermissionMode::Bypass
-        );
-        assert!(
-            permission_mode_from_params(
-                &serde_json::json!({"permission_mode": "skip"}),
-                false,
-                None
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn permission_mode_validates_before_auto_approve_override() {
-        assert!(
-            permission_mode_from_params(&serde_json::json!({"permissionMode": "oops"}), true, None)
-                .is_err()
-        );
-        assert_eq!(
-            permission_mode_from_params(
-                &serde_json::json!({"permissionMode": "prompt"}),
-                true,
-                None
-            )
-            .unwrap(),
-            PermissionMode::Auto
-        );
     }
 
     #[test]

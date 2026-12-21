@@ -45,26 +45,49 @@ fn is_persistent_execution_surface(tool_name: &str) -> bool {
 }
 
 fn is_plan_read_only_bash(args: &Value) -> bool {
-    let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim) else {
+    let Some(command) = args.get("command").and_then(Value::as_str) else {
         return false;
     };
-    let command = command.strip_prefix("cd ").map_or(command, |rest| {
-        rest.split_once("&&")
-            .map(|(_, tail)| tail.trim())
-            .unwrap_or(rest)
-    });
-    matches!(
-        command.split_whitespace().next(),
-        Some("ls" | "pwd" | "grep" | "find" | "rg" | "cat" | "head" | "tail" | "wc")
-    ) || command.starts_with("git status")
-        || command.starts_with("git diff")
-        || command.starts_with("git log")
-        || command.starts_with("git show")
-        || command.starts_with("git blame")
-        || command.starts_with("cargo check")
-        || command.starts_with("cargo test")
-        || command.starts_with("make check")
-        || command.starts_with("make test")
+    // Preserve the shared policy's harmless fd forwarding, but leave file
+    // redirects and all other shell syntax for the strict parser to reject.
+    let command = crate::cloud_approval_policy::strip_benign_fd_redirects(command);
+    astra_sandbox::parse_plain_bash_commands(&command).is_some_and(|commands| {
+        commands
+            .iter()
+            .all(|words| is_plan_bash_argv_allowed(words))
+    })
+}
+
+fn is_plan_bash_argv_allowed(words: &[String]) -> bool {
+    // These exact validation commands are a historical Plan-mode exception.
+    // They can execute project code, so do not extend the exception to flags
+    // or additional targets that can change what runs or where it writes.
+    match words {
+        [tool, action]
+            if (tool == "cargo" && matches!(action.as_str(), "check" | "test"))
+                || (tool == "make" && matches!(action.as_str(), "check" | "test")) =>
+        {
+            true
+        }
+        [tool, ..]
+            if matches!(
+                tool.as_str(),
+                "ls" | "pwd"
+                    | "grep"
+                    | "find"
+                    | "rg"
+                    | "cat"
+                    | "head"
+                    | "tail"
+                    | "wc"
+                    | "cd"
+                    | "git"
+            ) =>
+        {
+            crate::cloud_approval_policy::bash_argv_approval_reason(words).is_none()
+        }
+        _ => false,
+    }
 }
 
 /// Returns true when a tool invocation must be blocked while plan authoring is
@@ -114,6 +137,117 @@ mod tests {
             assert!(
                 is_plan_mode_blocked_tool("bash", &json!({"command": command})),
                 "mutating bash command must be blocked in plan mode: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_rejects_mutating_compound_segments() {
+        for command in [
+            "ls .; git -C . status; touch plan-write.txt",
+            "ls .; git status --short; touch plan-write.txt",
+            "ls . && touch plan-write.txt",
+            "ls . || touch plan-write.txt",
+            "ls . | touch plan-write.txt",
+            "ls .\ntouch plan-write.txt",
+            "cd . && ls .; touch plan-write.txt",
+            "cargo check 2>&1 | head -50; touch plan-write.txt",
+            "touch plan-write.txt; ls .",
+        ] {
+            assert!(
+                is_plan_mode_blocked_tool("bash", &json!({"command": command})),
+                "mutating compound command must be blocked: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_checks_command_arguments_in_every_segment() {
+        for command in [
+            "ls .; find . -delete",
+            "find . -exec touch plan-write.txt '{}' '+'",
+            "ls . && rg --pre touch pattern",
+            "git diff --output=plan-write.txt",
+            "git -C . diff --output=plan-write.txt",
+            "git blame --output=plan-write.txt file.rs",
+            "cargo check --config 'build.rustc-wrapper=\"touch\"'",
+            "cargo test -- --logfile plan-write.txt",
+            "make check -f alternate.mk",
+            "make test other-target",
+            "cargo checkmate",
+            "make testing",
+            "git status-malicious",
+        ] {
+            assert!(
+                is_plan_mode_blocked_tool("bash", &json!({"command": command})),
+                "unsafe command arguments must be blocked: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_fails_closed_for_unclassified_legacy_forms() {
+        for command in [
+            "git -C . status",
+            "git blame file.rs",
+            "cargo check --locked",
+            "cargo test -p astra-turn-core",
+            "make check -j2",
+            "env",
+            "ps",
+            "sleep 1",
+            "echo hello",
+        ] {
+            assert!(
+                is_plan_mode_blocked_tool("bash", &json!({"command": command})),
+                "unclassified legacy form must be blocked: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_rejects_redirects_substitutions_and_unverifiable_syntax() {
+        for command in [
+            "ls > plan-write.txt",
+            "ls >> plan-write.txt",
+            "ls 2>&1 > plan-write.txt",
+            "ls 2>/dev/null; touch plan-write.txt",
+            "cat < input.txt",
+            "ls $(touch plan-write.txt)",
+            "ls `touch plan-write.txt`",
+            "ls <(touch plan-write.txt)",
+            "ls $HOME",
+            "ls & touch plan-write.txt",
+            "ls; (touch plan-write.txt)",
+            "ls &&",
+        ] {
+            assert!(
+                is_plan_mode_blocked_tool("bash", &json!({"command": command})),
+                "unverifiable shell syntax must be blocked: {command}"
+            );
+        }
+        assert!(is_plan_mode_blocked_tool("bash", &json!({})));
+        assert!(is_plan_mode_blocked_tool("bash", &json!({"command": ""})));
+        assert!(is_plan_mode_blocked_tool("bash", &json!({"command": 5})));
+    }
+
+    #[test]
+    fn plan_mode_allows_safe_compounds_and_existing_validation_commands() {
+        for command in [
+            "cd . && ls .; git status --short",
+            "git --no-pager diff | head -50",
+            "find . -name '*.rs' | head -50",
+            "grep '$(touch plan-write.txt)' file.txt",
+            "ls 'literal; touch plan-write.txt'",
+            "cargo check 2>&1 | head -50",
+            "cargo check 2>/dev/null | head -50",
+            "cargo test",
+            "make check",
+            "make test",
+        ] {
+            assert!(
+                !is_plan_mode_blocked_tool("bash", &json!({"command": command})),
+                "safe exploration or existing validation must remain available: {command}"
             );
         }
     }

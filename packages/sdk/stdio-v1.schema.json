@@ -1,0 +1,730 @@
+{
+  "frames": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "anyOf": [
+      {
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "result": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "id",
+          "result"
+        ],
+        "type": "object"
+      },
+      {
+        "properties": {
+          "error": {
+            "properties": {
+              "code": {
+                "type": "integer"
+              },
+              "data": {
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  },
+                  "retryable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "code",
+                  "retryable"
+                ],
+                "type": "object"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "data"
+            ],
+            "type": "object"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "id",
+          "error"
+        ],
+        "type": "object"
+      },
+      {
+        "if": {
+          "properties": {
+            "method": {
+              "const": "turn/completed"
+            }
+          }
+        },
+        "properties": {
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "jsonrpc",
+          "method",
+          "params"
+        ],
+        "then": {
+          "properties": {
+            "params": {
+              "properties": {
+                "actionId": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "basis": {
+                  "enum": [
+                    "run",
+                    "stopped_before_admission",
+                    "attempt_rejected"
+                  ]
+                },
+                "output": {
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "refreshThread": {
+                  "type": "boolean"
+                },
+                "requestId": {
+                  "maxLength": 512,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "threadId": {
+                  "type": "string"
+                },
+                "toolOutcomesConfirmed": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "actionId",
+                "threadId",
+                "requestId",
+                "basis",
+                "status",
+                "output",
+                "usage",
+                "artifacts",
+                "error",
+                "refreshThread",
+                "toolOutcomesConfirmed"
+              ]
+            }
+          }
+        },
+        "type": "object"
+      }
+    ],
+    "title": "Frame"
+  },
+  "profile": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "properties": {
+      "accountId": {
+        "type": "string"
+      },
+      "apiUrl": {
+        "type": "string"
+      },
+      "approvals": {
+        "default": false,
+        "type": "boolean"
+      },
+      "artifactRefs": {
+        "default": false,
+        "type": "boolean"
+      },
+      "guide": {
+        "default": false,
+        "type": "boolean"
+      },
+      "hardTurnLimit": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "images": {
+        "default": false,
+        "type": "boolean"
+      },
+      "interrupt": {
+        "default": false,
+        "type": "boolean"
+      },
+      "login": {
+        "type": "string"
+      },
+      "offeringId": {
+        "type": "string"
+      },
+      "readOnly": {
+        "default": false,
+        "type": "boolean"
+      },
+      "revision": {
+        "type": "string"
+      },
+      "timeoutSeconds": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "tools": {
+        "default": [],
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "workspace": {
+        "default": null,
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "apiUrl",
+      "login",
+      "accountId",
+      "revision",
+      "offeringId",
+      "timeoutSeconds",
+      "hardTurnLimit"
+    ],
+    "title": "Caller",
+    "type": "object"
+  },
+  "requests": {
+    "$defs": {
+      "Budget": {
+        "additionalProperties": false,
+        "properties": {
+          "hardTurnLimit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "timeoutSeconds": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Create": {
+        "additionalProperties": false,
+        "properties": {
+          "actionScope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionScope"
+        ],
+        "type": "object"
+      },
+      "Decision": {
+        "additionalProperties": false,
+        "properties": {
+          "actionId": {
+            "type": "string"
+          },
+          "actionScope": {
+            "type": "string"
+          },
+          "approvalId": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionScope",
+          "threadId",
+          "actionId",
+          "approvalId",
+          "decision"
+        ],
+        "type": "object"
+      },
+      "Guide": {
+        "additionalProperties": false,
+        "properties": {
+          "actionId": {
+            "type": "string"
+          },
+          "actionScope": {
+            "type": "string"
+          },
+          "intentId": {
+            "type": "string"
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionScope",
+          "threadId",
+          "actionId",
+          "intentId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "Init": {
+        "additionalProperties": false,
+        "properties": {
+          "approvals": {
+            "default": false,
+            "type": "boolean"
+          },
+          "protocolVersion": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocolVersion"
+        ],
+        "type": "object"
+      },
+      "Key": {
+        "additionalProperties": false,
+        "properties": {
+          "actionId": {
+            "type": "string"
+          },
+          "actionScope": {
+            "type": "string"
+          },
+          "outputSchema": true,
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionScope",
+          "threadId",
+          "actionId"
+        ],
+        "type": "object"
+      },
+      "Part": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "handle": {
+                "type": "string"
+              },
+              "type": {
+                "const": "artifactRef",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "handle"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "const": "text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "dataBase64": {
+                "type": "string"
+              },
+              "mediaType": {
+                "type": "string"
+              },
+              "type": {
+                "const": "image",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "mediaType",
+              "dataBase64"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Resume": {
+        "additionalProperties": false,
+        "properties": {
+          "actionScope": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionScope",
+          "threadId"
+        ],
+        "type": "object"
+      },
+      "Start": {
+        "additionalProperties": false,
+        "properties": {
+          "actionId": {
+            "type": "string"
+          },
+          "actionScope": {
+            "type": "string"
+          },
+          "allowTools": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "budget": {
+            "$ref": "#/$defs/Budget"
+          },
+          "input": {
+            "items": {
+              "$ref": "#/$defs/Part"
+            },
+            "type": "array"
+          },
+          "offeringId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outputSchema": true,
+          "permissionMode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actionScope",
+          "threadId",
+          "actionId",
+          "input"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "initialize",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Init"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "thread/start",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Create"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "thread/resume",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Resume"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "turn/start",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Start"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "turn/observe",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Key"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "turn/interrupt",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Key"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "turn/guide",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Guide"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "jsonrpc": {
+            "const": "2.0"
+          },
+          "method": {
+            "const": "approval/respond",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/$defs/Decision"
+          }
+        },
+        "required": [
+          "method",
+          "params",
+          "jsonrpc",
+          "id"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "Call"
+  }
+}
