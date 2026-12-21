@@ -474,11 +474,12 @@ async fn scoped_stdio_never_inherits_or_accepts_danger() {
                 }),
             )
             .await;
+            let expected_id = id.to_string();
             let reply = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let line = lines.next_line().await.unwrap().unwrap();
                     let frame: Value = serde_json::from_str(&line).unwrap();
-                    if frame["id"] == id.to_string() {
+                    if frame["id"].as_str() == Some(expected_id.as_str()) {
                         break frame;
                     }
                 }

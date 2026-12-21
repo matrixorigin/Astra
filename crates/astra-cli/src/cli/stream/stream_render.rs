@@ -10677,10 +10677,9 @@ mod tests {
             let decision = audit
                 .iter()
                 .filter_map(|event| event.metadata.as_ref())
-                .filter(|data| {
+                .rfind(|data| {
                     data["kind"] == "evaluated" && data["correlation_id"] == event["request_id"]
                 })
-                .next_back()
                 .expect("each result must join its final permission decision");
             assert_eq!(
                 decision["correlation_id"].as_str(),
@@ -14861,11 +14860,10 @@ mod tests {
         let decision = audit
             .iter()
             .filter_map(|event| event.metadata.as_ref())
-            .filter(|data| {
+            .rfind(|data| {
                 data["kind"] == "evaluated"
                     && data["correlation_id"].as_str() == Some(approved.request_id.as_str())
             })
-            .next_back()
             .expect("approved invocation has an audit decision");
         assert_eq!(decision["decision"], "allow");
         assert_eq!(decision["source"]["step"], "cloud_pre_approved");
