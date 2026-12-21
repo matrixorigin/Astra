@@ -543,6 +543,7 @@ fn obj_publication(params: &Value) -> Value {
 pub(super) struct Handshake {
     methods: Vec<&'static str>,
     scope: Option<String>,
+    owner: Option<CliOwnerAuthSnapshot>,
     approvals: bool,
     images: bool,
     thread: Option<String>,
@@ -718,6 +719,7 @@ impl Handshake {
             self.methods = methods.clone();
             caps["methods"] = json!(methods);
             self.scope = Some(scope.clone());
+            self.owner = Some(owner);
             self.thread = caller.bound.clone();
             return Ok(Dispatch::Reply(
                 json!({"protocolVersion":init.protocol_version,"callerRevision":caller.revision,"serverInfo":{"name":"astra-cli","version":env!("CARGO_PKG_VERSION")},"actionScope":scope,"capabilities":caps}),
@@ -741,9 +743,30 @@ impl Handshake {
         {
             return Err(Reject::invalid());
         }
-        ctx.scoped_auth(self.scope.as_deref().unwrap())
-            .await
-            .map_err(|_| credentials())?;
+        // Keep the dispatcher independent of token rotation. The attached
+        // worker obtains a scoped bearer before any Server operation.
+        let owner = self.owner.as_ref().ok_or_else(credentials)?;
+        if let Some(binding) = &owner.native_binding {
+            let session = binding
+                .snapshot_off_runtime()
+                .await
+                .map_err(|_| credentials())?;
+            if !owner.is_current() || session.astra_user_id != caller.account_id {
+                return Err(credentials());
+            }
+            // An approval can grant a local effect without another Server call.
+            if matches!(&call, Call::Approval(d) if d.decision == "allow_once")
+                && (session.refresh_pending
+                    || session.expires_at
+                        <= astra_credentials::native::unix_now().map_err(|_| credentials())?)
+            {
+                return Err(credentials());
+            }
+        } else {
+            ctx.scoped_auth(self.scope.as_deref().unwrap())
+                .await
+                .map_err(|_| credentials())?;
+        }
         match call {
             Call::Start(start) => {
                 let timeout = start

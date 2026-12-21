@@ -232,6 +232,12 @@ Release its slot with that final write before accepting another attachment.
 If terminal delivery fails or times out, close the pipe so the client can
 recover by action key without waiting for more input.
 
+After initialization, check the native login against the bound owner without
+waiting for token rotation in the input loop. Refresh the bearer in the
+worker before Server access. A live interrupt can acknowledge the original
+attachment while refresh is pending. Only a confirmed outcome settles Stop.
+Reject local approval grants while rotation is pending or the token has expired.
+
 Allow a single active attachment including observation. Return `turn_conflict`
 on a competing start, observation or thread change without queuing. Reject
 competing starts before fetching referenced artifacts. Validate handles

@@ -4,7 +4,7 @@
 use astra_credentials::native::{Environment, NativeSession, NativeStore};
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header, method, path},
@@ -111,7 +111,7 @@ impl Fixture {
         .unwrap();
     }
 
-    async fn initialize(&self, environment_bearer: bool) -> std::process::Output {
+    fn command(&self) -> tokio::process::Command {
         let root = self.home.path();
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
         command
@@ -130,6 +130,11 @@ impl Fixture {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        command
+    }
+
+    async fn initialize(&self, environment_bearer: bool) -> std::process::Output {
+        let mut command = self.command();
         if environment_bearer {
             command.env("ASTRA_ACCESS_TOKEN", OTHER_TOKEN);
         }
@@ -215,6 +220,91 @@ fn assert_initialized(output: &std::process::Output, origin: &str, account: &str
         assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
         assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
     }
+}
+
+#[tokio::test]
+async fn interrupt_is_acknowledged_while_native_refresh_is_pending() {
+    let server = MockServer::start().await;
+    let fixture = Fixture::new(&server.uri());
+    fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
+    let caller = fixture.home.path().join(".astra/callers/test.json");
+    let mut grant: Value = serde_json::from_slice(&std::fs::read(&caller).unwrap()).unwrap();
+    grant["interrupt"] = json!(true);
+    std::fs::write(caller, grant.to_string()).unwrap();
+    expect_initialized_requests(&server, NATIVE_TOKEN).await;
+    let thread = uuid::Uuid::new_v4().to_string();
+    Mock::given(method("POST"))
+        .and(path("/sessions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"session_id":thread})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let refresh = Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(10)))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let mut child = fixture.command().spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut send = async |id: &str, method: &str, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+    };
+    let mut reply = async |id: &str| {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let line = lines.next_line().await.unwrap().expect("stdio response");
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                assert_ne!(frame["method"], "turn/admitted");
+                if frame["id"] == id {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing response for {id}"))
+    };
+    send("init", "initialize", json!({"protocolVersion":"1"})).await;
+    let scope = reply("init").await["result"]["actionScope"].clone();
+    send("bind", "thread/start", json!({"actionScope":scope})).await;
+    assert_eq!(reply("bind").await["result"]["threadId"], thread);
+
+    // Expire only the synthetic bearer, preserving the authenticated login.
+    let auth = fixture.home.path().join(".moi/auth.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+    state["sessions"][fixture.session.environment.key()]["expires_at"] = json!(1);
+    std::fs::write(auth, state.to_string()).unwrap();
+    let key = json!({"threadId":thread, "actionScope":scope, "actionId":uuid::Uuid::new_v4()});
+    let mut start = key.clone();
+    start["input"] = json!([{"type":"text","text":"wait"}]);
+    send("start", "turn/start", start.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), refresh.wait_until_satisfied())
+        .await
+        .expect("credential refresh started");
+    start["actionId"] = json!(uuid::Uuid::new_v4());
+    send("second", "turn/start", start).await;
+    send("stop", "turn/interrupt", key.clone()).await;
+    assert_eq!(
+        reply("second").await["error"]["data"]["code"],
+        "turn_conflict"
+    );
+    assert_eq!(reply("stop").await["result"]["requestId"], "start");
+
+    // The fast control path must not outlive the original sign-in.
+    let mut replacement = fixture.session.clone();
+    replacement.astra_user_id = "new-owner".into();
+    fixture.store.publish(replacement).unwrap();
+    send("stale", "turn/interrupt", key).await;
+    assert_eq!(
+        reply("stale").await["error"]["data"]["code"],
+        "credentials_unavailable"
+    );
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]
