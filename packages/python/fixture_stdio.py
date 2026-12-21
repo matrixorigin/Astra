@@ -298,3 +298,8 @@ for line in sys.stdin:
         )
     else:
         raise ValueError(method)
+
+if profile == "ignore-eof":
+    import time
+
+    time.sleep(15)

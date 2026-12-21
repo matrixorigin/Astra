@@ -10,10 +10,11 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack, asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -34,7 +35,7 @@ from a2a.utils.errors import (
     UnsupportedOperationError,
 )
 from a2a.utils.proto_utils import validate_proto_required_fields
-from astra_stdio import LIMIT, Client, Rejected
+from astra_stdio import LIMIT, Client, Rejected, _finish_owned
 from google.protobuf.json_format import MessageToDict, ParseDict
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
@@ -185,53 +186,58 @@ def turn_request(params, caps):
     return request
 
 
-def _ensure_outbox_directory(root):
-    # Existing directories need only search permission along the path.
-    missing = []
-    path = root
-    while not path.exists():
-        if path.parent == path:
-            raise FileNotFoundError(path)
-        missing.append(path)
-        path = path.parent
-
-    for path in reversed(missing):
-        with ExitStack() as handles:
-            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            handles.callback(os.close, parent)
-            # Do not allow writes under the new name until its parent is synced.
-            os.mkdir(path.name, mode=0o500, dir_fd=parent)
-            try:
-                child = os.open(
-                    path.name,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                    dir_fd=parent,
-                )
-                handles.callback(os.close, child)
-                os.fsync(parent)
-                os.fchmod(child, 0o700)
-            except OSError:
-                os.rmdir(path.name, dir_fd=parent)
-                raise
-
-
 class Outbox:
     """Host delivery records only. A task is always projected from its action and receipt."""
 
     def __init__(self, directory):
         self.root = Path(directory)
-        _ensure_outbox_directory(self.root)
-        stat = self.root.stat()
-        if self.root.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
-            raise PermissionError("outbox must be private to the launcher")
+        missing = []
+        path = self.root
+        while not path.exists() and path != path.parent:
+            missing.append(path)
+            path = path.parent
+        for path in reversed(missing):
+            path.mkdir(mode=0o700, exist_ok=True)
         self.uncertain = False
-        self.lock = os.open(self.root, os.O_RDONLY)
+        self.lock = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            info = os.fstat(self.lock)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError("outbox must be private to the launcher")
+            if info.st_mode & 0o700 != 0o700:
+                raise PermissionError(
+                    "outbox must be readable, writable and searchable by its owner"
+                )
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.fsync(self.lock)  # Reconcile a prior uncertain rename before reading.
-        except OSError:
+            self._initialize(info)
+            # Persist initialization and reconcile uncertain renames.
+            os.fsync(self.lock)
+        except BaseException:
             os.close(self.lock)
             raise
+
+    def _initialize(self, info):
+        # A pre-created directory may never have been synced. Only publish
+        # evidence after the entire chain is durable, under the outbox lock.
+        root = self.root.resolve(strict=True)
+        identity = digest(os.fsencode(root) + f":{info.st_dev}:{info.st_ino}".encode())
+        marker = ".initialized-" + identity
+        try:
+            proof = os.stat(marker, dir_fd=self.lock, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(proof.st_mode):
+                raise ValueError("invalid outbox initialization marker")
+            return
+        for parent in root.parents:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        os.close(os.open(marker, flags, 0o600, dir_fd=self.lock))
 
     def write(self, name, record):
         if self.uncertain:
@@ -528,13 +534,7 @@ class Bridge(RequestHandler):
             write = asyncio.get_running_loop().run_in_executor(
                 None, self.outbox.write, key, data
             )
-            cancelled = None
-            while not write.done():
-                try:
-                    await asyncio.shield(write)
-                except asyncio.CancelledError as exc:
-                    cancelled = exc
-            write.result()
+            _, cancelled = await _finish_owned(write)
             item.unsaved_stop_error = None
             item.data = data
             self.index(item)
@@ -1025,7 +1025,9 @@ class Bridge(RequestHandler):
 
     async def close(self):
         self.begin_shutdown()
-        await asyncio.shield(self.shutdown)
+        _, cancelled = await _finish_owned(self.shutdown)
+        if cancelled:
+            raise cancelled
 
     async def _drain(self):
         # No new operations can enter. Existing ones may still launch a worker.

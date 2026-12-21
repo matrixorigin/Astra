@@ -72,17 +72,48 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return child
 
-        async with asyncio.timeout(5):
-            with patch("asyncio.create_subprocess_exec", spawn):
-                task = asyncio.create_task(client.discover())
-                await entered.wait()
-                task.cancel()
-                release.set()
+        try:
+            async with asyncio.timeout(5):
+                with patch("asyncio.create_subprocess_exec", spawn):
+                    task = asyncio.create_task(client.discover())
+                    await entered.wait()
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertIsNotNone(children[0].returncode)
+                self.assertIsNone(client.proc)
+                self.assertIsNone(client.current)
+        finally:
+            release.set()
+            for child in children:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+
+    async def test_repeated_cancellation_waits_for_forced_reap(self):
+        client = Client("ignore-eof", None, executable=FIXTURE)
+        await client._open()
+        child = client.proc
+        try:
+            async with asyncio.timeout(5):
+                closing = asyncio.create_task(client.close())
+                while not child.stdin.is_closing():
+                    await asyncio.sleep(0)
+                closing.cancel()
+                await asyncio.sleep(0)
+                closing.cancel()
                 with self.assertRaises(asyncio.CancelledError):
-                    await task
-            self.assertIsNotNone(children[0].returncode)
+                    await closing
+            self.assertIsNotNone(child.returncode)
+            self.assertTrue(client.reader.done())
             self.assertIsNone(client.proc)
-            self.assertIsNone(client.current)
+        finally:
+            if child.returncode is None:
+                child.kill()
+                await child.wait()
 
     async def test_frame_limit_in_utf8_bytes_before_commit(self):
         saved = []

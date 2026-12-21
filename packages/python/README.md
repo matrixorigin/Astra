@@ -198,12 +198,13 @@ Shutdown alone does not send Stop to the Run.
 
 If directory sync fails after replacing a record, the bridge stops accepting
 work because the replacement may already be visible. Restore storage and
-restart the bridge with the same outbox. The bridge syncs the outbox before
-loading saved identities. Existing ancestors need only search permission.
-When creating directories, the bridge must be able to open and sync each
-immediate parent where it adds an entry. Newly created directories stay
-read-only until their names are durable. If the process stops during initial
-creation, check for an empty read-only directory before retrying setup.
+restart the bridge with the same outbox. On first use, including for an
+existing directory without an initialization marker, the launcher must be
+able to open and sync the parent directory chain. The bridge records a
+private marker after those syncs succeed. Reopening the same initialized
+outbox needs only search permission on its ancestors. Moving the directory
+or losing the marker requires initialization again. A read-only outbox is
+rejected at startup. Verify ownership before restoring owner permissions.
 Reuse the original message ID. A task without admission evidence may remain
 pending. Duplicate identities in the outbox prevent startup.
 

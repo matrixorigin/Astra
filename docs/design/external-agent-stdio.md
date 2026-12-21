@@ -362,9 +362,10 @@ Run binding and explicit Stop intent monotonically. Retire pending delivery
 only after durably accepting a conclusive result. Release retained content
 per host policy. The outbox tracks delivery only.
 
-Create missing outbox directories from the top down. Sync each new entry
-through its parent before making the directory writable. On reopen, lock
-and sync the outbox itself without opening existing ancestors for reading.
+Lock the private, owner-writable outbox before use. For a new or unmarked
+directory, sync its ancestor chain before creating an initialization marker
+bound to the resolved path, device and inode. Sync the outbox itself on
+every open. A matching marker permits recovery through search-only parents.
 Keep the lock until all background writes finish, including on repeated
 cancellation. The bridge owns submissions and Stop handoffs independently of HTTP
 waiters. Use the existing attachment for live Stop. Detached Stop requests
@@ -461,7 +462,9 @@ Preserve order and wake a blocked reader on shutdown. After a delta gap discard 
 or recorded answer. On a required write
 timeout close and reconcile. The write may already have succeeded.
 
-Reap the subprocess on close. EOF grants no approval and implies no Stop.
+Repeated cancellation must not abandon an in-flight spawn or interrupt
+subprocess cleanup. Acquire the child handle and reap it before propagating
+cancellation. EOF grants no approval and implies no Stop.
 Exit zero on orderly shutdown and nonzero on startup or fatal transport
 failure. Neither exit code encodes the Run result.
 

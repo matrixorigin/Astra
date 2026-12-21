@@ -9,6 +9,17 @@ from copy import deepcopy
 LIMIT = 8 * 1024 * 1024
 
 
+async def _finish_owned(future):
+    """Take ownership of the result before propagating any caller cancellation."""
+    cancelled = None
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    return future.result(), cancelled
+
+
 class _PipeLoss(ConnectionError):
     """Only subprocess transport failures are eligible for reattachment."""
 
@@ -59,12 +70,9 @@ class Client:
             return
         # A cancellation during shutdown must not abandon the child or a
         # concurrent Stop commit when this client is reused.
-        cleanup = asyncio.create_task(self._reap())
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            await cleanup
-            raise
+        _, cancelled = await _finish_owned(asyncio.create_task(self._reap()))
+        if cancelled:
+            raise cancelled
 
     async def _reap(self):
         self.closing = True
@@ -284,11 +292,10 @@ class Client:
                 limit=LIMIT,
             )
         )
-        try:
-            await asyncio.shield(spawn)
-        finally:
-            self.proc = await spawn
-            self.reader = asyncio.create_task(self._read())
+        self.proc, cancelled = await _finish_owned(spawn)
+        self.reader = asyncio.create_task(self._read())
+        if cancelled:
+            raise cancelled
         hello = await self._rpc(
             "initialize", {"protocolVersion": "1", "approvals": bool(self.approve)}
         )

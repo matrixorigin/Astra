@@ -157,9 +157,10 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["artifacts"][0]["parts"][0]["text"], "turn/start")
 
     async def test_failure_before_replace_does_not_reserve_a_message(self):
+        before = set(Path(self.directory.name).iterdir())
         with patch("os.replace", side_effect=OSError("disk full")):
             self.assertIn("error", await self.rpc("SendMessage", post()))
-        self.assertFalse(list(Path(self.directory.name).iterdir()))
+        self.assertEqual(set(Path(self.directory.name).iterdir()), before)
         task = (await self.rpc("SendMessage", post()))["result"]["task"]
         self.assertEqual(task["artifacts"][0]["parts"][0]["text"], "turn/start")
 
@@ -193,7 +194,34 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         finally:
             parent.chmod(0o700)
 
-    def test_new_outbox_syncs_directory_entries_and_retries_failed_sync(self):
+    def test_precreated_outbox_syncs_parent_before_accepting_work(self):
+        parent = Path(self.directory.name)
+        root = parent / "precreated"
+        root.mkdir(mode=0o700)
+        sync = os.fsync
+
+        def fail_parent(fd):
+            if os.path.samestat(os.fstat(fd), parent.stat()):
+                raise OSError("parent sync failed")
+            sync(fd)
+
+        with patch("os.fsync", fail_parent):
+            with self.assertRaisesRegex(OSError, "parent sync failed"):
+                Outbox(root)
+            with self.assertRaisesRegex(OSError, "parent sync failed"):
+                Outbox(root)
+        Outbox(root).close()
+        with patch("os.fsync", fail_parent):
+            Outbox(root).close()
+
+    def test_incomplete_private_outbox_is_rejected_before_first_write(self):
+        root = Path(self.directory.name) / "interrupted"
+        root.mkdir(mode=0o500)
+        with self.assertRaisesRegex(PermissionError, "writable"):
+            Outbox(root)
+        self.assertEqual(root.stat().st_mode & 0o777, 0o500)
+
+    def test_new_outbox_syncs_each_directory_entry(self):
         parent = Path(self.directory.name)
         root = parent / "sessions" / "outbox"
         sync = os.fsync
@@ -201,21 +229,13 @@ class Contract(unittest.IsolatedAsyncioTestCase):
 
         def record(fd):
             synced.append(os.fstat(fd).st_ino)
-            if len(synced) == 2:
-                raise OSError("parent sync failed")
             sync(fd)
-
-        with (
-            patch("os.fsync", record),
-            self.assertRaisesRegex(OSError, "parent sync failed"),
-        ):
-            Outbox(root)
-        self.assertEqual(synced, [parent.stat().st_ino, root.parent.stat().st_ino])
-        self.assertFalse(root.exists())
 
         with patch("os.fsync", record):
             Outbox(root).close()
-        self.assertEqual(synced[2:], [root.parent.stat().st_ino, root.stat().st_ino])
+        self.assertIn(root.parent.stat().st_ino, synced)
+        self.assertIn(parent.stat().st_ino, synced)
+        self.assertEqual(synced[-1], root.stat().st_ino)
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
 
     async def test_repeated_cancellation_cannot_release_a_writing_outbox(self):
@@ -242,13 +262,19 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             closing = asyncio.create_task(bridge.close())  # Cancels the worker again.
             try:
+                while bridge.shutdown is None:
+                    await asyncio.sleep(0)
+                closing.cancel()
+                await asyncio.sleep(0)
+                closing.cancel()
                 await asyncio.wait({closing}, timeout=0.1)
                 self.assertFalse(closing.done())
                 with self.assertRaises(BlockingIOError):
                     Outbox(self.directory.name)
             finally:
                 release.set()
-                await closing
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
             self.assertTrue(worker.cancelled())
             self.assertTrue(item.data["pending"]["stopPending"])
             self.assertTrue(
