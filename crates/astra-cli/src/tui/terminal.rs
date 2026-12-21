@@ -515,20 +515,42 @@ impl TerminalGuard {
         Ok(self.resize_pending.load(Ordering::Acquire))
     }
 
-    /// Draw a focused workspace without moving or clearing the inline chat.
-    /// Committed lines stay in the normal history queue until chat is visible.
+    /// Draw a focused workspace without moving or clearing the normal-screen chat.
+    /// Committed lines stay in the normal history queue until the next handoff.
     pub(crate) fn draw_workspace(
         &mut self,
+        draw_fn: impl FnOnce(&mut custom_terminal::Frame),
+    ) -> io::Result<()> {
+        self.draw_owned_screen(None, draw_fn)
+    }
+
+    /// Draw on the session-owned alternate screen. Compact chat uses a
+    /// bottom-aligned viewport; primary workspaces use the full screen. The
+    /// normal screen is entered only for committed-history handoffs, so
+    /// transient composer rows never participate in normal-screen reflow.
+    fn draw_owned_screen(
+        &mut self,
+        compact_height: Option<u16>,
         draw_fn: impl FnOnce(&mut custom_terminal::Frame),
     ) -> io::Result<()> {
         if self.defer_draw_for_resize()? {
             return Ok(());
         }
         stdout().sync_update(|_| {
+            if self.workspace.is_some() && self.pending_history_has_ready_lines() {
+                // Committed output owns a brief normal-screen handoff. This
+                // keeps native history bounded without ever repainting the
+                // transient composer there. A resized normal screen is first
+                // reconciled by the existing input owner.
+                self.restore_inline_screen()?;
+                if self.defer_draw_for_resize()? {
+                    return Ok(());
+                }
+            }
             if self.workspace.is_none() {
-                // Leave only scrollback on the normal screen. Its cursor then
-                // tracks the start of the footer across native terminal reflow.
-                // The composer draft itself stays in the pane.
+                // Leave only committed output on the normal screen. Its cursor
+                // then tracks the next history row across native reflow. The
+                // composer draft itself stays in the pane.
                 let size = self.terminal.last_known_screen_size;
                 let top = self.terminal.viewport_area.top();
                 if top >= size.height {
@@ -541,6 +563,7 @@ impl TerminalGuard {
                     self.terminal
                         .set_viewport_area(ratatui::layout::Rect::new(0, bottom, size.width, 0));
                 }
+                self.flush_ready_history()?;
                 let top = self.terminal.viewport_area.top();
                 let clear_from = self.clear_viewport_from.take().map_or(top, |y| y.min(top));
                 self.terminal
@@ -562,7 +585,13 @@ impl TerminalGuard {
             }
             let terminal = &mut self.terminal;
             let size = terminal.last_known_screen_size;
-            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+            let area = compact_height.map_or_else(
+                || ratatui::layout::Rect::new(0, 0, size.width, size.height),
+                |height| {
+                    let height = height.min(size.height);
+                    ratatui::layout::Rect::new(0, size.height - height, size.width, height)
+                },
+            );
             if self.clear_viewport_from.take().is_some() || terminal.viewport_area != area {
                 terminal.clear_after_position(ratatui::layout::Position::ORIGIN)?;
                 terminal.set_viewport_area(area);
@@ -598,46 +627,15 @@ impl TerminalGuard {
         Ok(())
     }
 
-    /// Draw the viewport — matches Codex tui.rs::draw() sequence:
-    /// 1. update_inline_viewport (scroll if height changed, clear if viewport moved)
-    /// 2. flush_pending_history (insert above viewport)
-    /// 3. invalidate_viewport only when needed (viewport moved or Zellij flush)
-    /// 4. terminal.draw (diff buffer + ClearToEnd handles stale content per-row)
+    /// Draw compact chat on the session-owned alternate screen. Committed
+    /// history is flushed to the normal screen at handoff and shutdown rather
+    /// than sharing a reflow-prone viewport with the live composer.
     pub fn draw(
         &mut self,
         height: u16,
         draw_fn: impl FnOnce(&mut custom_terminal::Frame),
     ) -> io::Result<()> {
-        // A runtime overlay may arrive while the input owner is still reading
-        // a workspace cursor report. Keep that report on its own screen.
-        if self.defer_draw_for_resize()? {
-            return Ok(());
-        }
-        self.restore_inline_screen()?;
-        if self.defer_draw_for_resize()? {
-            return Ok(());
-        }
-        stdout().sync_update(|_| {
-            let terminal = &mut self.terminal;
-
-            Self::update_inline_viewport(terminal, height, self.clear_viewport_from.take())?;
-            if Self::flush_pending_history(terminal, &mut self.pending_history, self.is_zellij)? {
-                terminal.invalidate_viewport();
-            }
-
-            terminal.draw(draw_fn)
-        })??;
-
-        // The frame scheduler intentionally coalesces ordinary redraws. A
-        // large final response needs one additional wake for each bounded
-        // scrollback batch, otherwise the tail would wait until an unrelated
-        // keypress or runtime event arrives.
-        if self.pending_history_has_ready_lines()
-            && let Some(requester) = self.history_drain_requester.as_ref()
-        {
-            requester.schedule_frame();
-        }
-        Ok(())
+        self.draw_owned_screen(Some(height), draw_fn)
     }
 
     /// Use spare rows before scrolling history. A shorter inline frame
@@ -706,6 +704,24 @@ impl TerminalGuard {
             })
     }
 
+    /// Flush every currently ready batch to the normal screen at an ownership
+    /// boundary. An assistant layout still being prepared remains queued for
+    /// the next handoff or final shutdown rather than blocking the draw loop.
+    fn flush_ready_history(&mut self) -> io::Result<bool> {
+        let mut flushed = false;
+        while self.pending_history_has_ready_lines() {
+            flushed |= Self::flush_pending_history(
+                &mut self.terminal,
+                &mut self.pending_history,
+                self.is_zellij,
+            )?;
+        }
+        if flushed {
+            self.terminal.invalidate_viewport();
+        }
+        Ok(flushed)
+    }
+
     /// Take input ownership for an external command or final scrollback drain.
     pub(crate) async fn prepare_inline_handoff(
         &mut self,
@@ -717,6 +733,9 @@ impl TerminalGuard {
             let (size, cursor, interrupted) =
                 tokio::task::spawn_blocking(super::event::read_resize_cursor).await??;
             self.reconcile_resize(cursor, size, interrupted)?;
+        }
+        if !self.defer_draw_for_resize()? {
+            self.flush_ready_history()?;
         }
         Ok(())
     }

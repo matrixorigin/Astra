@@ -228,20 +228,20 @@ drain, independently of the statistics footer. A still-live tool prevents premat
 settlement. The notice does not imply a model context limit, and Ctrl+O does not
 provide the complete reply while it is still streaming.
 
-Inline terminal resize reconciles the viewport with the terminal's cursor
-position before clearing and repainting. The existing crossterm input owner
-pauses its reusable event stream with an acknowledged worker handoff for a
-bounded cursor query on the blocking pool and preserves unrelated input. A
-size watchdog recovers missed resize signals, and invalid cursor coordinates
-use the missing-reply fallback. Cursor replies are associated with the queried dimensions; intervening
-resizes invalidate them. Scheduled frames wait for this reconciliation and
-cannot advance the remembered screen size; viewport growth erases
-transient UI before scrolling. Resize must preserve native history and must
-not purge scrollback. A terminal can move old composer rows into its scrollback
-before Astra receives the resize. Astra redraws the live composer and preserves
-those terminal-owned rows. Ctrl+O shows the transcript independently of the
-terminal's scrollback. Terminals that do not answer cursor queries fall back to
-height-clamping corrections; width-reflow recovery requires a cursor reply.
+Compact chat and primary workspaces draw every transient frame on the
+session-owned alternate screen. Compact chat uses a bottom-aligned viewport;
+primary workspaces use the full screen. Alternate-screen resize consumes only
+the latest dimensions and does not issue cursor-position queries, so terminal
+reflow cannot move composer/footer rows into normal-screen scrollback. Ctrl+O
+shows the transcript independently of native scrollback.
+
+The normal screen retains pre-launch shell output and committed conversation
+history. Ready committed cells cross to that screen during synchronized history
+handoffs; remaining rows are appended in order on exit. If a handoff follows a
+normal-screen resize, the existing crossterm input owner performs the bounded
+cursor reconciliation before committed rows are written. No transient frame is
+repainted there, and no resize or replay path emits `CSI 3 J`. Multiline drafts
+remain in the `BottomPane` throughout screen transitions.
 
 The agent navigator and typed run transcript are the active inspection surfaces.
 The disconnected task-detail overlay and its TaskCell refresh hooks are retired;
