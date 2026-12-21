@@ -261,7 +261,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   useEffect(
     () =>
       subscribeChatLifecycleChange((event) => {
-        if (event.action === "create") return;
+        if (event.action === "create" || event.action === "move") return;
         if (event.action === "clearArchived") {
           if (isArchived) {
             router.replace(chatListHref);
@@ -294,6 +294,19 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   );
 
   // ── handlers kept at component level ───────────────────────────────────────
+  function handleMoved({ chat, project }: ChatDetail) {
+    // Keep the live transcript and unsent draft mounted across a move.
+    setDetail(current => ({
+      ...current,
+      chat: { ...current.chat, projectId: chat.projectId },
+      project,
+    }));
+    const url = new URL(window.location.href);
+    const prefix = chat.projectId ? `/projects/${encodeURIComponent(chat.projectId)}` : "";
+    url.pathname = `${prefix}/chats/${encodeURIComponent(chat.id)}`;
+    window.history.replaceState(null, "", url);
+  }
+
   // ── render ─────────────────────────────────────────────────────────────────
   return (
     <div className="astra-chat-view relative flex h-full min-h-0 overflow-hidden bg-bg">
@@ -575,7 +588,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
           chatId={detail.chat.id}
           currentProjectId={detail.chat.projectId}
           onOpenChange={setMoveOpen}
-          onMoved={stream.refresh}
+          onMoved={handleMoved}
         />
       </div>
       <WorkSurfacePanel

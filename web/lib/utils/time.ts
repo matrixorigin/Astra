@@ -1,4 +1,5 @@
-import { formatDistanceToNow, formatDistanceToNowStrict } from 'date-fns';
+import { formatDistance, formatDistanceToNowStrict, getDefaultOptions } from 'date-fns';
+import { enUS } from 'date-fns/locale/en-US';
 
 export function relativeTime(value?: string | null) {
   if (!value) {
@@ -10,7 +11,23 @@ export function relativeTime(value?: string | null) {
     return 'unknown';
   }
 
-  return `${formatDistanceToNow(date, { addSuffix: true })}`;
+  const now = new Date();
+  const elapsed = date.getTime() - now.getTime();
+  const minutes = Math.round(Math.abs(elapsed) / 60_000);
+  const offsetChange = Math.abs(date.getTimezoneOffset() - now.getTimezoneOffset());
+
+  // date-fns normally counts wall-clock minutes. Use elapsed time until
+  // both clocks have passed a day, so a fallback cannot turn 24h into 23h.
+  if (offsetChange && minutes < 24 * 60 + offsetChange) {
+    const locale = getDefaultOptions().locale ?? enUS;
+    const options = { addSuffix: true, comparison: elapsed < 0 ? -1 : 1 } as const;
+    if (minutes === 0) return locale.formatDistance('lessThanXMinutes', 1, options);
+    if (minutes < 45) return locale.formatDistance('xMinutes', minutes, options);
+    if (minutes < 24 * 60) return locale.formatDistance('aboutXHours', Math.round(minutes / 60), options);
+    return locale.formatDistance('xDays', 1, options);
+  }
+
+  return formatDistance(date, now, { addSuffix: true });
 }
 
 export function compactRelativeTime(value?: string | null) {

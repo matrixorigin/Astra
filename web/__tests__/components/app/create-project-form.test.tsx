@@ -1,0 +1,70 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { CreateProjectForm } from '@/components/app/create-project-form';
+import { createProject } from '@/lib/api/projects';
+
+const router = vi.hoisted(() => ({ back: vi.fn(), replace: vi.fn() }));
+vi.mock('next/navigation', () => ({ useRouter: () => router }));
+vi.mock('@/lib/api/projects', () => ({ createProject: vi.fn() }));
+
+const created = {
+  project: {
+    id: 'p1', name: 'Notes', description: null, updatedAt: '2026-01-01T00:00:00Z',
+    starred: false, visibility: 'private' as const,
+  },
+};
+
+function submit() {
+  const view = render(<CreateProjectForm />);
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Notes' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+  return view;
+}
+
+beforeEach(() => vi.resetAllMocks());
+
+it.each(['cancel', 'unmount'])('does not redirect after leaving via %s', async (action) => {
+  const pending = Promise.withResolvers<typeof created>();
+  vi.mocked(createProject).mockReturnValueOnce(pending.promise);
+  const view = submit();
+  if (action === 'cancel') {
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(router.back).toHaveBeenCalledOnce();
+  } else {
+    view.unmount();
+  }
+  await act(async () => { pending.resolve(created); });
+  expect(createProject).toHaveBeenCalledOnce();
+  expect(router.replace).not.toHaveBeenCalled();
+});
+
+it('ignores a late rejection after cancel and allows a manual retry if still mounted', async () => {
+  const pending = Promise.withResolvers<typeof created>();
+  vi.mocked(createProject).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(created);
+  submit();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await act(async () => { pending.reject(new Error('Stale error')); });
+
+  expect(screen.queryByText('Stale error')).not.toBeInTheDocument();
+  expect(screen.getByLabelText('Name')).toHaveValue('Notes');
+  expect(createProject).toHaveBeenCalledOnce();
+  expect(router.replace).not.toHaveBeenCalled();
+  const retry = screen.getByRole('button', { name: 'Create project' });
+  expect(retry).toBeEnabled();
+  await act(async () => { fireEvent.click(retry); });
+  expect(screen.getByRole('button', { name: 'Creating...' })).toBeDisabled();
+  expect(screen.getByLabelText('Name')).toHaveAttribute('readonly');
+  expect(createProject).toHaveBeenCalledTimes(2);
+  expect(router.replace).toHaveBeenCalledOnce();
+  expect(router.replace).toHaveBeenCalledWith('/projects/p1');
+});
+
+it('keeps the draft on failure and navigates once on a successful retry', async () => {
+  vi.mocked(createProject).mockRejectedValueOnce(new Error('Try again')).mockResolvedValueOnce(created);
+  submit();
+  await screen.findByText('Try again');
+  expect(screen.getByLabelText('Name')).toHaveValue('Notes');
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create project' })); });
+  expect(createProject).toHaveBeenCalledTimes(2);
+  expect(router.replace).toHaveBeenCalledOnce();
+  expect(router.replace).toHaveBeenCalledWith('/projects/p1');
+});

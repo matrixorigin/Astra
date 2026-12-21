@@ -21,11 +21,16 @@ import type {
 import { relativeTime } from '@/lib/utils/time';
 import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 
+type FileError = 'unconfirmed' | 'refresh-error';
+
 export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const refreshGeneration = useRef(0);
+  const instructionRevision = useRef(0);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [detail, setDetail] = useState(initial);
-  const [instructionsOpen, setInstructionsOpen] = useState(false);
+  const [instructionsAtOpen, setInstructionsAtOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
     useState<WorkspaceSelection | null>(null);
@@ -35,6 +40,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const [edgeWorkspacesError, setEdgeWorkspacesError] = useState<string | null>(
     null,
   );
+  const [fileStatus, setFileStatus] = useState<'idle' | 'pending' | FileError>('idle');
 
   const refreshEdgeWorkspaces = useCallback(async () => {
     setEdgeWorkspacesLoading(true);
@@ -52,17 +58,36 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    setDetail(await getProject(detail.project.id));
+  const refresh = useCallback(async (fileFailure?: FileError) => {
+    if (fileFailure) setFileStatus('pending');
+    const generation = ++refreshGeneration.current;
+    const revision = instructionRevision.current;
+    try {
+      const next = await getProject(detail.project.id);
+      if (generation !== refreshGeneration.current) return;
+      // A save owns only instructions. Concurrent reads still own the chat and file lists.
+      if (revision === instructionRevision.current) {
+        setDetail(next);
+      } else {
+        setDetail(current => ({
+          ...next,
+          project: { ...next.project, instructions: current.project.instructions },
+        }));
+      }
+      setRefreshFailed(false);
+    } catch {
+      if (generation !== refreshGeneration.current) return;
+      if (fileFailure) setFileStatus(fileFailure);
+      else setRefreshFailed(true);
+    } finally {
+      if (fileFailure) setFileStatus(status => status === 'pending' ? 'idle' : status);
+    }
   }, [detail.project.id]);
 
   useEffect(() => {
     void refresh();
+    return subscribeChatLifecycleChange(() => { void refresh(); });
   }, [refresh]);
-
-  useEffect(() => subscribeChatLifecycleChange(() => {
-    void refresh();
-  }), [refresh]);
 
   useEffect(() => {
     void refreshEdgeWorkspaces();
@@ -74,6 +99,12 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
         <button type="button" onClick={() => router.back()} className="mb-5 text-sm text-text-secondary hover:text-text">
           ← All projects
         </button>
+        {refreshFailed && (
+          <div role="alert" className="mb-4 text-sm text-danger">
+            Could not refresh this project. Showing the last available details.
+            <Button size="sm" variant="ghost" onClick={() => void refresh()}>Retry</Button>
+          </div>
+        )}
         <PageHeader
           title={detail.project.name}
           description={detail.project.description ?? undefined}
@@ -157,7 +188,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
               <IconButton
                 icon={detail.project.instructions ? Edit3 : Plus}
                 label={detail.project.instructions ? 'Edit instructions' : 'Add instructions'}
-                onClick={() => setInstructionsOpen(true)}
+                onClick={() => setInstructionsAtOpen(detail.project.instructions ?? '')}
               />
             }
           >
@@ -168,22 +199,46 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
 
           <KnowledgeCard
             title="Files"
-            action={<IconButton icon={FilePlus2} label="Upload file" onClick={() => fileInputRef.current?.click()} />}
+            action={
+              <IconButton
+                icon={FilePlus2}
+                label="Upload file"
+                disabled={fileStatus === 'pending'}
+                onClick={() => fileInputRef.current?.click()}
+              />
+            }
           >
             <input
               ref={fileInputRef}
               type="file"
               className="hidden"
+              disabled={fileStatus === 'pending'}
               onChange={async (event) => {
-                const file = event.target.files?.[0];
+                const file = event.currentTarget.files?.[0];
                 if (!file) {
                   return;
                 }
-                await uploadProjectFile(detail.project.id, file);
-                await refresh();
-                event.target.value = '';
+                event.currentTarget.value = '';
+                setFileStatus('pending');
+                try {
+                  await uploadProjectFile(detail.project.id, file);
+                } catch {
+                  setFileStatus('unconfirmed');
+                  return;
+                }
+                await refresh('refresh-error');
               }}
             />
+            {fileStatus === 'unconfirmed' || fileStatus === 'refresh-error' ? (
+              <div role="alert" className="mb-2 text-sm text-danger">
+                {fileStatus === 'unconfirmed'
+                  ? 'Could not confirm the upload. Check the file list before trying again.'
+                  : 'File uploaded, but the file list could not be refreshed.'}
+                <Button size="sm" variant="ghost" onClick={() => void refresh(fileStatus)}>
+                  Refresh files
+                </Button>
+              </div>
+            ) : null}
             {detail.files.length ? (
               <div className="space-y-2">
                 {detail.files.map((file) => <KnowledgeItem key={file.id} file={file} />)}
@@ -196,12 +251,18 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
       </aside>
 
       <InstructionsModal
-        open={instructionsOpen}
-        initialValue={detail.project.instructions ?? ''}
-        onOpenChange={setInstructionsOpen}
+        open={instructionsAtOpen !== null}
+        initialValue={instructionsAtOpen ?? ''}
+        onOpenChange={(open) => {
+          if (!open) setInstructionsAtOpen(null);
+        }}
         onSave={async (instructions) => {
           const next = await updateProject(detail.project.id, { instructions });
-          setDetail(next);
+          instructionRevision.current++;
+          setDetail(current => ({
+            ...current,
+            project: { ...current.project, instructions: next.project.instructions },
+          }));
         }}
       />
     </div>

@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Sidebar } from "@/components/app/sidebar";
+import { getChat } from "@/lib/api/chats";
 import { getSidebarData } from "@/lib/api/sidebar";
+import type { ChatDetail } from "@/lib/api/types";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 
 vi.mock("next/link", () => ({
@@ -16,35 +18,12 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/chats",
 }));
 
-vi.mock("lucide-react", () => {
-  const Icon = () => null;
-  return {
-    Box: Icon,
-    ChevronLeft: Icon,
-    ChevronRight: Icon,
-    Info: Icon,
-    MessageSquare: Icon,
-    MoreHorizontal: Icon,
-    Trash2: Icon,
-  };
-});
-
 vi.mock("@/components/app/chat-actions-menu", () => ({
   ChatActionsMenu: () => null,
 }));
 
-vi.mock("@/components/app/tui-entity-mark", () => ({
-  TuiEntityMark: () => null,
-}));
-
 vi.mock("@/components/app/user-badge", () => ({
   UserBadge: () => null,
-}));
-
-vi.mock("@/components/ui/icon-button", () => ({
-  IconButton: ({ label, onClick }: { label: string; onClick: () => void }) => (
-    <button type="button" aria-label={label} onClick={onClick} />
-  ),
 }));
 
 vi.mock("@/components/ui/modal", () => ({
@@ -62,10 +41,6 @@ vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
   }),
 }));
 
-vi.mock("@/hooks/use-sidebar", () => ({
-  useSidebar: () => ({ collapsed: false, toggle: vi.fn() }),
-}));
-
 vi.mock("@/lib/api/sidebar", () => ({
   getSidebarData: vi.fn().mockResolvedValue({
     recentProjectGroups: [],
@@ -80,13 +55,30 @@ vi.mock("@/lib/api/chats", () => ({
   getChat: vi.fn(),
 }));
 
-test("keeps Chat and Work as separate desktop entrypoints", () => {
-  render(<Sidebar onSearch={vi.fn()} />);
+test("keeps desktop actions and navigation accessible when the sidebar collapses", async () => {
+  const onSearch = vi.fn();
+  render(<Sidebar onSearch={onSearch} />);
+  await screen.findByText("No recent chats");
 
-  expect(screen.getByRole("link", { name: "New Work" })).toHaveAttribute("href", "/works");
-  expect(screen.getByRole("link", { name: "New chat" })).toHaveAttribute("href", "/");
-  expect(screen.getByRole("link", { name: "Chats" })).toHaveAttribute("href", "/chats");
-  expect(screen.getByRole("link", { name: "Work" })).toHaveAttribute("href", "/works");
+  function checkLinks() {
+    expect(screen.getByRole("link", { name: "New Work" })).toHaveAttribute("href", "/works");
+    expect(screen.getByRole("link", { name: "New chat" })).toHaveAttribute("href", "/");
+    expect(screen.getByRole("link", { name: "Now" })).toHaveAttribute("href", "/now");
+    expect(screen.getByRole("link", { name: "Work" })).toHaveAttribute("href", "/works");
+    expect(screen.getByRole("link", { name: "Chats" })).toHaveAttribute("href", "/chats");
+    expect(screen.getByRole("link", { name: "Projects" })).toHaveAttribute("href", "/projects");
+  }
+
+  try {
+    checkLinks();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeInTheDocument();
+    checkLinks();
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    expect(onSearch).toHaveBeenCalledTimes(1);
+  } finally {
+    window.localStorage.removeItem("astra.sidebar.collapsed");
+  }
 });
 
 test("idle sidebars do not poll and visible invalidations share one refresh", async () => {
@@ -140,4 +132,71 @@ test("offers a manual retry after the first sidebar read fails", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("No recent chats")).toBeVisible();
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+
+test.each(["older response", "older failure", "early failure", "slow network"])("bounds session lookup and preserves runtime details under %s", async (completion) => {
+  vi.useFakeTimers();
+  const chat = vi.mocked(getChat);
+  chat.mockReset();
+  const time = "2026-12-19T00:00:00Z";
+  vi.mocked(getSidebarData).mockResolvedValueOnce({
+    recentProjectGroups: [],
+    recentOtherChats: [{
+      kind: "chat", id: "chat-session", title: "Session chat",
+      href: "/chats/chat-session", updatedAt: time,
+    }],
+    untitled: [],
+    archivedChats: [],
+    user: { id: "u", name: "User", plan: "free" },
+  });
+
+  const detail = (backendSessionId: string | null): ChatDetail => ({
+    chat: {
+      id: "chat-session", title: "Session chat", projectId: null, createdAt: time, updatedAt: time,
+    },
+    session: { chatId: "chat-session", backendSessionId, persisted: true, messageCount: 0 },
+    messages: [],
+  });
+
+  let resolveOld!: (value: ChatDetail) => void;
+  let rejectOld!: (reason: Error) => void;
+  let resolveReady!: (value: ChatDetail) => void;
+  chat.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    resolveOld = resolve;
+    rejectOld = reject;
+  })).mockImplementationOnce(() => new Promise((resolve) => { resolveReady = resolve; }));
+
+  const rendered = render(<Sidebar onSearch={vi.fn()} />);
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole("button", { name: "Show session info for Session chat" }));
+    expect(chat).toHaveBeenCalledOnce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(chat).toHaveBeenCalledTimes(2);
+    if (completion === "slow network") {
+      chat.mockImplementation(() => new Promise(() => {}));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(chat).toHaveBeenCalledTimes(10);
+    }
+    if (completion === "early failure") {
+      await act(async () => { rejectOld(new Error("stale session error")); });
+    }
+    await act(async () => { resolveReady(detail("runtime-ready")); });
+    expect(screen.getByText("runtime-ready")).toBeVisible();
+
+    await act(async () => {
+      if (completion === "older failure") rejectOld(new Error("stale session error"));
+      else if (completion === "older response") resolveOld(detail(null));
+    });
+    expect(screen.getByText("runtime-ready")).toBeVisible();
+    expect(screen.queryByText("Not created yet")).not.toBeInTheDocument();
+    expect(screen.queryByText("stale session error")).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(chat).toHaveBeenCalledTimes(completion === "slow network" ? 10 : 2);
+  } finally {
+    rendered.unmount();
+    chat.mockReset();
+    vi.useRealTimers();
+  }
 });

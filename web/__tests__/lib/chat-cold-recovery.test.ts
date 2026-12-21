@@ -1328,3 +1328,77 @@ it("clears multiple archived chats without resolving the admitted session again"
   expect(getRuntimeClient).not.toHaveBeenCalled();
   expect(requireRuntimeClient).not.toHaveBeenCalled();
 });
+
+it.each(["restore", "rebind"])("rechecks queued archived chats before deleting them after a concurrent %s", async (change) => {
+  const runtime = setup();
+  const sessions = ["a", "b"].map(id => ({
+    ...session, session_id: id, status: "archived", metadata: { source: "web_v1", web_chat_id: `web-${id}` },
+  }));
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  const first = deferred<void>();
+  runtime.sdk.deleteSession.mockReturnValueOnce(first.promise);
+  const clearing = DELETEArchived({ nextUrl: new URL("http://web.test/api/chats?archived=true") } as never);
+  await vi.waitFor(() => expect(runtime.sdk.deleteSession).toHaveBeenCalledExactlyOnceWith("a"));
+
+  if (change === "restore") {
+    const update = metadataWriter(runtime);
+    const response = await PATCHDetail({ json: async () => ({ archived: false }) } as never,
+      { params: Promise.resolve({ chatId: "web-b" }) });
+    expect(response.status).toBe(200);
+    expect(update).toHaveBeenCalledExactlyOnceWith("b", { status: "active" });
+  } else {
+    runtime.sdk.listRuntimeSessions.mockResolvedValue({
+      sessions: sessions.map(item => ({ ...item, session_id: `next-${item.session_id}` })),
+    });
+    await listChats("owner", { archived: true }, runtime);
+    expect(getChat("owner", "web-b")?.session?.backendSessionId).toBe("next-b");
+  }
+
+  first.resolve();
+  const response = await clearing;
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ deleted: 1 });
+  expect(runtime.sdk.deleteSession).toHaveBeenCalledExactlyOnceWith("a");
+  if (change === "restore") {
+    expect(getChat("owner", "web-a")).toBeNull();
+    expect(getChat("owner", "web-b")?.chat.archivedAt).toBeNull();
+  } else {
+    expect(getChat("owner", "web-a")?.session?.backendSessionId).toBe("next-a");
+    expect(getChat("owner", "web-b")?.session?.backendSessionId).toBe("next-b");
+  }
+});
+
+it("keeps only the unconfirmed archive entries when a later delete fails", async () => {
+  const runtime = setup();
+  const sessions = ["a", "b", "c"].map(id => ({
+    ...session, session_id: id, status: "archived", metadata: { source: "web_v1", web_chat_id: `web-${id}` },
+  }));
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  runtime.sdk.deleteSession.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("offline"));
+  const response = await DELETEArchived({ nextUrl: new URL("http://web.test/api/chats?archived=true") } as never);
+  expect(response.ok).toBe(false);
+  expect(runtime.sdk.deleteSession.mock.calls.map(([id]) => id)).toEqual(["a", "b"]);
+  expect(getChat("owner", "web-a")).toBeNull();
+  expect(getChat("owner", "web-b")?.chat.archivedAt).toBeTruthy();
+  expect(getChat("owner", "web-c")?.chat.archivedAt).toBeTruthy();
+});
+
+it("preserves a new session bound to the same chat during a single deletion", async () => {
+  const runtime = setup();
+  const row = { ...session, session_id: "old", metadata: { source: "web_v1", web_chat_id: "chat" } };
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [row] });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  await listChats("owner", {}, runtime);
+  const pending = deferred<void>();
+  runtime.sdk.deleteSession.mockReturnValueOnce(pending.promise);
+  const deleting = deleteChat("owner", "chat", runtime);
+  await vi.waitFor(() => expect(runtime.sdk.deleteSession).toHaveBeenCalledExactlyOnceWith("old"));
+
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [{ ...row, session_id: "new" }] });
+  await listChats("owner", {}, runtime);
+  pending.resolve();
+  await expect(deleting).resolves.toBe(true);
+  expect(getChat("owner", "chat")?.session?.backendSessionId).toBe("new");
+});

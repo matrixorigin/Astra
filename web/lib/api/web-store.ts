@@ -1531,13 +1531,24 @@ export async function deleteChat(
   if (!chat) {
     return false;
   }
+  const sessionId = backendSessionIdForChat(chat);
   await deleteBackendSession(chat, client);
-  discardChatStreamProjection(chat);
-  store.chats = store.chats.filter((item) => item.id !== chatId);
-  if (chat.projectId) {
-    touchProjectInStore(store, chat.projectId);
-  }
+  discardDeletedChats(store, new Map([[chatId, sessionId]]));
   return true;
+}
+
+function discardDeletedChats(store: Store, deleted: ReadonlyMap<string, string>) {
+  if (!deleted.size) return;
+  const touchedProjectIds = new Set<string>();
+  store.chats = store.chats.filter((chat) => {
+    if (deleted.get(chat.id) !== backendSessionIdForChat(chat)) return true;
+    discardChatStreamProjection(chat);
+    if (chat.projectId) touchedProjectIds.add(chat.projectId);
+    return false;
+  });
+  for (const projectId of touchedProjectIds) {
+    touchProjectInStore(store, projectId);
+  }
 }
 
 export async function deleteArchivedChats(
@@ -1546,22 +1557,24 @@ export async function deleteArchivedChats(
 ): Promise<number> {
   await syncBackendSessions(ownerUserId, client);
   const store = getStore(ownerUserId);
-  const archivedChats = store.chats.filter((chat) => chat.archivedAt);
-  for (const chat of archivedChats) {
-    await deleteBackendSession(chat, client);
+  const candidates = store.chats.flatMap((chat, index) => chat.archivedAt
+    ? [{ id: chat.id, sessionId: backendSessionIdForChat(chat), index }]
+    : []);
+  const deleted = new Map<string, string>();
+  try {
+    for (const { id, sessionId, index } of candidates) {
+      // A concurrent sync may reorder rows, restore a chat or rebind its session.
+      const row = store.chats[index];
+      const current = row?.id === id ? row : store.chats.find((chat) => chat.id === id);
+      if (!current?.archivedAt || backendSessionIdForChat(current) !== sessionId) continue;
+      await deleteBackendSession(current, client);
+      deleted.set(id, sessionId);
+    }
+  } finally {
+    // Backend deletes are independent. Keep confirmed progress even on partial failure.
+    discardDeletedChats(store, deleted);
   }
-  for (const chat of archivedChats) discardChatStreamProjection(chat);
-  const archivedIds = new Set(archivedChats.map((chat) => chat.id));
-  store.chats = store.chats.filter((chat) => !archivedIds.has(chat.id));
-  const touchedProjectIds = new Set(
-    archivedChats
-      .map((chat) => chat.projectId)
-      .filter((projectId): projectId is string => Boolean(projectId)),
-  );
-  for (const projectId of touchedProjectIds) {
-    touchProjectInStore(store, projectId);
-  }
-  return archivedChats.length;
+  return deleted.size;
 }
 
 export async function getSidebar(
@@ -1712,6 +1725,7 @@ export function searchData(ownerUserId: string, query: string): SearchResponse {
           .toLowerCase()
           .includes(q),
     )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 8)
     .map((project) => ({
       id: project.id,
@@ -1727,6 +1741,7 @@ export function searchData(ownerUserId: string, query: string): SearchResponse {
           .toLowerCase()
           .includes(q),
     )
+    .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt))
     .slice(0, 12)
     .map((chat) => ({
       id: chat.id,
