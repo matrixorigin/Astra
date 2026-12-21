@@ -1174,7 +1174,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let mut registry = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
             let terminal_facts =
-                (stored_status == "failed").then(|| BackgroundShellTerminalFacts {
+                (stored_status == "failed").then_some(BackgroundShellTerminalFacts {
                     unobserved: false,
                     outcome_unknown: true,
                     cleanup_unconfirmed: false,
