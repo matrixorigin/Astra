@@ -23,8 +23,9 @@ assistant layouts are read without synchronous full-message layout or replacing
 the final scrollback cache; unprepared cells use a separate bounded live-layout
 preview. Physical wrapping happens before tail clipping, and redundant trailing
 separators are removed so short viewports retain the latest nonempty result. An
-omission notice marks hidden earlier rows. Ctrl+O opens the full scrollable,
-searchable transcript independently of native terminal scrollback. Committed
+omission notice marks hidden earlier rows. Ctrl+O opens the searchable transcript.
+In attached sessions, L opens a separate snapshot of local history, including
+slash-command receipts and inline errors. Esc returns to the durable transcript. Committed
 cells cross to the normal screen only at bounded history handoffs and shutdown;
 transient composer/footer rows never participate in normal-screen reflow.
 

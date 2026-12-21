@@ -799,6 +799,7 @@ type ExpandedActivityCache = (
 pub(crate) struct TranscriptView {
     title: String,
     report: bool,
+    local_attachment: Option<(String, u64)>,
     snapshot: TranscriptSnapshot,
     lines: Vec<Arc<Line<'static>>>,
     row_items: Vec<Option<TranscriptItemId>>,
@@ -843,6 +844,7 @@ impl TranscriptView {
         let mut view = Self {
             title: "Transcript".to_string(),
             report: false,
+            local_attachment: None,
             snapshot,
             lines: Vec::new(),
             row_items: Vec::new(),
@@ -864,6 +866,20 @@ impl TranscriptView {
         view.rebuild_lines();
         view.cursor = view.lines.len().saturating_sub(1);
         view.scroll = view.max_scroll();
+        view
+    }
+
+    // Keep local-only commands out of the durable transcript and its exports.
+    pub(crate) fn local_scrollback(
+        snapshot: TranscriptSnapshot,
+        height: u16,
+        width: u16,
+        session: String,
+        epoch: u64,
+    ) -> Self {
+        let mut view =
+            Self::from_snapshot(snapshot, height, width).with_title("Local history · snapshot");
+        view.local_attachment = Some((session, epoch));
         view
     }
 
@@ -1835,6 +1851,10 @@ impl TranscriptView {
     }
 
     fn return_to_conversation_navigator(&mut self) {
+        if self.local_attachment.is_some() {
+            self.completed = true;
+            return;
+        }
         self.pending_action = Some(ViewActionRequest {
             action: BottomPaneViewAction::ReturnToConversationNavigator,
             disposition: ViewActionDisposition::KeepOpen,
@@ -2176,12 +2196,23 @@ impl BottomPaneView for TranscriptView {
     }
 
     fn refresh_transcript_snapshot(&mut self, snapshot: TranscriptSnapshot, width: u16) -> bool {
+        if self.local_attachment.is_some() {
+            return false;
+        }
         self.replace_snapshot(snapshot, width);
         true
     }
 
+    fn visible_in_attachment(&self, session_id: Option<&str>, epoch: u64) -> bool {
+        self.local_attachment
+            .as_ref()
+            .is_none_or(|(owner, attached)| {
+                Some(owner.as_str()) == session_id && *attached == epoch
+            })
+    }
+
     fn uses_local_root_transcript_snapshot(&self) -> bool {
-        true
+        self.local_attachment.is_none()
     }
 
     fn handle_paste(&mut self, text: &str) -> bool {
@@ -2193,11 +2224,12 @@ impl BottomPaneView for TranscriptView {
     }
 
     fn is_root_transcript_view(&self) -> bool {
-        !self.report
+        !self.report && self.local_attachment.is_none()
     }
 
     fn conversation_tab_id(&self) -> Option<ConversationTabId> {
-        (!self.report).then_some(ConversationTabId::Root)
+        self.is_root_transcript_view()
+            .then_some(ConversationTabId::Root)
     }
 
     fn owns_primary_canvas(&self) -> bool {

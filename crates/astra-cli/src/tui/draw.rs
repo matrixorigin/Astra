@@ -463,8 +463,8 @@ fn truncate_state_line(text: &str, max_width: usize) -> String {
 }
 
 /// Project only the recent committed tail into the compact alternate screen.
-/// The canonical cells stay in `ChatWidget`; Ctrl+O opens the same history in
-/// the full transcript for scrolling, search, and selection. Bounding both
+/// Ctrl+O opens the transcript. Attached sessions also expose their local
+/// history there with L. Bounding both
 /// cells and rows avoids rebuilding an entire restored session every frame.
 fn committed_history_preview(
     chat_widget: &chat_widget::ChatWidget,
@@ -485,19 +485,19 @@ fn committed_history_preview(
             .map(|next| next.as_ref())
             .or_else(|| chat_widget.active_cell());
         let separator_rows = super::history_cell::separator_rows_after(cell.as_ref(), next);
-        let (lines, assistant_omitted) =
+        let (rows, assistant_omitted) =
             if let Some(assistant) = cell.as_any_ref().downcast_ref::<AssistantCell>() {
-                let (lines, omitted) = assistant.compact_history_lines(width, max_rows);
-                (
-                    crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(lines),
-                    omitted,
-                )
+                assistant.compact_history_rows(width, max_rows)
             } else {
-                (history_cell_lines_for_buffer(cell.as_ref(), width), false)
+                (
+                    history_cell_lines_for_buffer(cell.as_ref(), width)
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                    false,
+                )
             };
-        // Paragraph clips overwide lines. Wrap first so row accounting and the
-        // final paint use the same physical rows and no suffix disappears.
-        let lines = wrap_history_lines(lines, width);
+        let lines = wrap_history_lines(rows, width);
         content_omitted |= assistant_omitted;
         total_rows = total_rows.saturating_add(lines.len() + separator_rows);
         chunks.push((lines, separator_rows));
@@ -515,14 +515,60 @@ fn committed_history_preview(
     fit_history_lines(lines, max_rows, width, first_index > 0 || content_omitted)
 }
 
-fn wrap_history_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+/// Keep syntax styles and every space when splitting a fenced row.
+fn wrap_history_code(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    let text = line.to_string();
+    let mut spans = line.spans.iter();
+    let mut current = spans.next();
+    let mut offset = 0;
+    let mut rows = vec![Line::default().style(line.style)];
+    super::wrapping::walk_data_line(&text, usize::from(width), |original, part, row, first| {
+        if first {
+            while let Some(span) = current
+                && offset >= span.content.len()
+            {
+                offset -= span.content.len();
+                current = spans.next();
+            }
+            offset += original.len();
+        }
+        if row == rows.len() {
+            rows.push(Line::default().style(line.style));
+        }
+        let style = current.map(|span| span.style).unwrap_or_default();
+        if let Some(last) = rows[row]
+            .spans
+            .last_mut()
+            .filter(|span| span.style == style)
+        {
+            last.content.to_mut().push_str(part);
+        } else {
+            rows[row]
+                .spans
+                .push(ratatui::text::Span::styled(part.to_owned(), style));
+        }
+        true
+    });
+    rows
+}
+
+fn wrap_history_lines(
+    lines: Vec<super::markdown_render::MarkdownRow>,
+    width: u16,
+) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
     lines
         .into_iter()
-        .flat_map(|line| {
-            if line.spans.iter().all(|span| span.content.trim().is_empty()) {
+        .flat_map(|row| {
+            let line = super::render::line_utils::sanitize_line_for_buffer_with_links(&row.line);
+            if row.verbatim && line.width() > usize::from(width) {
+                return wrap_history_code(&line, width);
+            }
+            if line.width() <= usize::from(width)
+                || line.spans.iter().all(|span| span.content.trim().is_empty())
+            {
                 return vec![line];
             }
             super::wrapping::word_wrap_line(
@@ -531,7 +577,7 @@ fn wrap_history_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static
                     .word_splitter(textwrap::WordSplitter::NoHyphenation),
             )
             .into_iter()
-            .map(|wrapped| super::render::line_utils::line_to_static(&wrapped))
+            .map(|wrapped| super::render::line_utils::sanitize_line_for_buffer_with_links(&wrapped))
             .collect()
         })
         .collect()
@@ -1404,9 +1450,54 @@ mod compact_surface_tests {
     }
 
     #[test]
+    fn committed_preview_preserves_registered_markdown_links() {
+        let _links = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut widget = super::chat_widget::ChatWidget::new(String::new());
+        widget.commit_work_response("Read [Astra](https://example.com).");
+        let cell = widget.history()[0]
+            .as_any_ref()
+            .downcast_ref::<super::AssistantCell>()
+            .unwrap();
+        cell.prepare_scrollback_layout(40);
+        let lines = super::committed_history_preview(&widget, 40, 24);
+        let rendered = lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            rendered.contains("\x1b]8;;https://example.com\x1b\\Astra"),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn committed_preview_keeps_spaces_across_code_wraps() {
+        let code = "    let column_a =      column_b +      column_c;";
+        let mut widget = super::chat_widget::ChatWidget::new(String::new());
+        widget.commit_work_response(format!("```\n{code}\n```"));
+        let cell = widget.history()[0]
+            .as_any_ref()
+            .downcast_ref::<super::AssistantCell>()
+            .unwrap();
+        for prepared in [false, true] {
+            if prepared {
+                cell.prepare_scrollback_layout(24);
+            }
+            let lines = super::committed_history_preview(&widget, 24, 32);
+            let text = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(text.contains(code), "{prepared}: {text:?}");
+        }
+    }
+
+    #[test]
     fn history_preview_wraps_instead_of_clipping_overwide_lines() {
         let prose = "Result · Explain on · report after each turn (html)";
-        let lines = super::wrap_history_lines(vec![Line::from(prose)], 40);
+        let lines = super::wrap_history_lines(vec![Line::from(prose).into()], 40);
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| line.width() <= 40));
         let text = lines
@@ -1417,7 +1508,7 @@ mod compact_surface_tests {
         assert!(text.contains("(html)"), "{text}");
 
         let code = "x".repeat(107);
-        let lines = super::wrap_history_lines(vec![Line::from(code.clone())], 40);
+        let lines = super::wrap_history_lines(vec![Line::from(code.clone()).into()], 40);
         assert!(lines.len() >= 3);
         assert!(lines.iter().all(|line| line.width() <= 40));
         let reconstructed = lines

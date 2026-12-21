@@ -540,11 +540,11 @@ impl AssistantCell {
             return true;
         }
         let inner_width = (width as usize).saturating_sub(2).max(20);
-        astra_core::sync_poison::recover_mutex_lock(&self.render_cache)
-            .as_ref()
-            .is_some_and(|cache| {
+        self.render_cache.try_lock().is_ok_and(|cache| {
+            cache.as_ref().is_some_and(|cache| {
                 Self::layout_matches(cache, source, inner_width, self.render_revision)
             })
+        })
     }
 
     /// Perform the expensive final Markdown layout. `TerminalGuard` invokes
@@ -743,11 +743,11 @@ impl AssistantCell {
     /// copied. Otherwise use the independent bounded live-layout cache rather
     /// than preparing or replacing the full scrollback layout on the UI thread.
     /// Returns the visible lines and whether prepared rows were omitted.
-    pub(crate) fn compact_history_lines(
+    pub(crate) fn compact_history_rows(
         &self,
         width: u16,
         maximum: usize,
-    ) -> (Vec<Line<'static>>, bool) {
+    ) -> (Vec<MarkdownRow>, bool) {
         debug_assert!(!self.live, "settled history previews are immutable");
         if maximum == 0 {
             return (Vec::new(), false);
@@ -759,30 +759,6 @@ impl AssistantCell {
         } else {
             self.source.as_str()
         };
-        if self.has_scrollback_layout(width) {
-            let mut headers = match (think_inner, think_closed) {
-                (Some(think), true) => thought_header_lines(
-                    think.trim().lines().count().max(1),
-                    approx_tokens(think.chars().count() as u64),
-                ),
-                _ => Vec::new(),
-            };
-            if !body_source.trim().is_empty() {
-                headers.push(self.settled_speaker_line(width));
-            }
-            let (_, body_total) = self.scrollback_body_rows(body_source, width, 0, 0);
-            let total = headers.len().saturating_add(body_total);
-            let start = total.saturating_sub(maximum);
-            let (rows, _, _) = self.scrollback_rows_chunk(width, start, maximum);
-            return (
-                rows.into_iter().map(|row| row.line).collect(),
-                total > maximum,
-            );
-        }
-
-        // The full layout is not ready. Keep this preview bounded by the same
-        // source window and cache used by live replies, without touching the
-        // final scrollback cache or its width-specific layout.
         let mut lines = match (think_inner, think_closed) {
             (Some(think), true) => thought_header_lines(
                 think.trim().lines().count().max(1),
@@ -793,13 +769,40 @@ impl AssistantCell {
         if !body_source.trim().is_empty() {
             lines.push(self.settled_speaker_line(width));
         }
+        // Probe and copy under the same nonblocking guard. The layout worker
+        // can be rendering a different width while a resize is in progress.
+        let inner_width = usize::from(width).saturating_sub(2).max(20);
+        if let Ok(cache) = self.render_cache.try_lock()
+            && let Some(layout) = cache.as_ref().filter(|layout| {
+                Self::layout_matches(layout, body_source, inner_width, self.render_revision)
+            })
+        {
+            let total = lines.len() + layout.rows.len();
+            let start = total.saturating_sub(maximum);
+            let body_start = start.saturating_sub(lines.len());
+            let mut rows: Vec<_> = lines
+                .into_iter()
+                .skip(start)
+                .map(MarkdownRow::from)
+                .collect();
+            rows.extend(
+                layout.rows[body_start..]
+                    .iter()
+                    .cloned()
+                    .map(prefix_settled_row),
+            );
+            return (rows, total > maximum);
+        }
+
+        // A cold or busy full layout must not stall input.
+        let mut lines: Vec<_> = lines.into_iter().map(MarkdownRow::from).collect();
         let remaining = maximum.saturating_sub(lines.len());
         let rows = self.live_markdown_tail_rows(
             body_source,
             usize::from(width.saturating_sub(2)),
             remaining,
         );
-        lines.extend(rows.into_iter().map(|row| prefix_settled_row(row).line));
+        lines.extend(rows.into_iter().map(prefix_settled_row));
         lines.truncate(maximum);
         // The lightweight renderer already includes its own omission notice.
         (lines, false)
@@ -2138,6 +2141,28 @@ mod tests {
     }
 
     #[test]
+    fn compact_history_remains_available_during_scrollback_layout() {
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("ready tail"));
+        let cache = cell.render_cache.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let preview = std::sync::Arc::clone(&cell);
+        let worker = std::thread::spawn(move || {
+            let (lines, _) = preview.compact_history_rows(80, 4);
+            let _ = send.send(line_text(
+                &lines.into_iter().map(|r| r.line).collect::<Vec<_>>(),
+            ));
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        assert!(
+            result
+                .expect("preview waited for layout")
+                .contains("ready tail")
+        );
+    }
+
+    #[test]
     fn compact_history_preview_is_bounded_and_preserves_scrollback_layout() {
         let source = (0..1_200)
             .map(|index| format!("line-{index}"))
@@ -2145,21 +2170,25 @@ mod tests {
             .join("\n\n");
         let cell = AssistantCell::from_markdown(source);
 
-        let (lines, _) = cell.compact_history_lines(80, 4);
+        let (lines, _) = cell.compact_history_rows(80, 4);
         assert!(lines.len() <= 4);
-        assert!(line_text(&lines).contains("line-1199"));
+        assert!(
+            line_text(&lines.into_iter().map(|r| r.line).collect::<Vec<_>>()).contains("line-1199")
+        );
         assert!(
             !cell.has_scrollback_layout(80),
             "an unprepared preview synchronously built the full layout"
         );
 
         cell.prepare_scrollback_layout(80);
-        let (lines, omitted) = cell.compact_history_lines(80, 4);
+        let (lines, omitted) = cell.compact_history_rows(80, 4);
         assert!(omitted);
         assert!(lines.len() <= 4);
-        assert!(line_text(&lines).contains("line-1199"));
+        assert!(
+            line_text(&lines.into_iter().map(|r| r.line).collect::<Vec<_>>()).contains("line-1199")
+        );
 
-        let _ = cell.compact_history_lines(40, 4);
+        let _ = cell.compact_history_rows(40, 4);
         assert!(
             cell.has_scrollback_layout(80),
             "the lightweight preview replaced the prepared width-80 layout"
