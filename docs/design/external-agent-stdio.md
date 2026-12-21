@@ -362,6 +362,8 @@ Run binding and explicit Stop intent monotonically. Retire pending delivery
 only after durably accepting a conclusive result. Release retained content
 per host policy. The outbox tracks delivery only.
 
+Require a direct outbox path without symlinks or `..` components, including
+on reopen. A marker for the target cannot prove an alias survived a crash.
 Lock the private, owner-writable outbox before use. For a new or unmarked
 directory, sync its ancestor chain before creating an initialization marker
 bound to the resolved path, device and inode. Sync the outbox itself on

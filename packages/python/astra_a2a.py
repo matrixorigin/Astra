@@ -190,14 +190,19 @@ class Outbox:
     """Host delivery records only. A task is always projected from its action and receipt."""
 
     def __init__(self, directory):
-        self.root = Path(directory)
-        missing = []
-        path = self.root
-        while not path.exists() and path != path.parent:
-            missing.append(path)
-            path = path.parent
-        for path in reversed(missing):
-            path.mkdir(mode=0o700, exist_ok=True)
+        # The initialization marker proves durability only for this direct
+        # directory chain. Never follow an alias, even on a marked reopen.
+        self.root = Path(directory).absolute()
+        if ".." in self.root.parts:
+            raise ValueError("use a direct outbox path without '..'")
+        for path in (*reversed(self.root.parents), self.root):
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                path.mkdir(mode=0o700, exist_ok=True)
+                mode = path.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                raise ValueError("use the real outbox path without symlinks")
         self.uncertain = False
         self.lock = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -219,7 +224,7 @@ class Outbox:
     def _initialize(self, info):
         # A pre-created directory may never have been synced. Only publish
         # evidence after the entire chain is durable, under the outbox lock.
-        root = self.root.resolve(strict=True)
+        root = self.root
         identity = digest(os.fsencode(root) + f":{info.st_dev}:{info.st_ino}".encode())
         marker = ".initialized-" + identity
         try:

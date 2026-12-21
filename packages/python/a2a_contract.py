@@ -194,6 +194,25 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         finally:
             parent.chmod(0o700)
 
+    def test_outbox_rejects_symlink_before_creation_or_marker_reuse(self):
+        parent = Path(self.directory.name)
+        target = parent / "target"
+        target.mkdir()
+        alias = parent / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        root = target / "outbox"
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            Outbox(alias / "outbox").close()
+        self.assertFalse(root.exists())
+        with self.assertRaisesRegex(ValueError, "direct outbox path"):
+            Outbox(parent / "missing" / ".." / "outbox").close()
+        self.assertFalse((parent / "missing").exists())
+
+        Outbox(root).close()
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            Outbox(alias / "outbox").close()
+        Outbox(root).close()
+
     def test_precreated_outbox_syncs_parent_before_accepting_work(self):
         parent = Path(self.directory.name)
         root = parent / "precreated"

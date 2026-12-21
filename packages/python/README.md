@@ -198,7 +198,10 @@ Shutdown alone does not send Stop to the Run.
 
 If directory sync fails after replacing a record, the bridge stops accepting
 work because the replacement may already be visible. Restore storage and
-restart the bridge with the same outbox. On first use, including for an
+restart the bridge with the same outbox. Configure the real directory path
+without symlinks or `..` components. If you previously used an alias, point
+the launcher at the existing target to preserve message history.
+On first use, including for an
 existing directory without an initialization marker, the launcher must be
 able to open and sync the parent directory chain. The bridge records a
 private marker after those syncs succeed. Reopening the same initialized
