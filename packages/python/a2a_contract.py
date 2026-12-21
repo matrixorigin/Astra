@@ -1049,7 +1049,15 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         bridge = self.app.state.bridge
         original = bridge._drive
         entered, release = asyncio.Event(), asyncio.Event()
+        commit_gate = threading.Event()
+        write = bridge.outbox.write
         attempts = []
+
+        def delay_second_stop(name, data):
+            if name == b and data["pending"]["stopPending"]:
+                if not commit_gate.wait(5):
+                    raise OSError("test stop commit gate timed out")
+            write(name, data)
 
         async def drive(item, request, thread):
             attempts.append(item.key["actionId"])
@@ -1062,6 +1070,7 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(8):
             with (
                 patch.object(bridge, "_drive", drive),
+                patch.object(bridge.outbox, "write", delay_second_stop),
                 patch("astra_a2a.STOP_WAIT", 0.15),
             ):
                 await self.rpc("CancelTask", {"id": a})
@@ -1069,11 +1078,13 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 owner = bridge.items[a].worker
                 await self.rpc("CancelTask", {"id": a})
                 self.assertIs(bridge.items[a].worker, owner)
-                response = await self.rpc("CancelTask", {"id": b})
-                if "error" in response:
+                try:
+                    response = await self.rpc("CancelTask", {"id": b})
                     info = response["error"]["data"][0]["metadata"]
                     self.assertEqual(info["taskId"], b)
                     self.assertEqual(info["retryable"], "true")
+                finally:
+                    commit_gate.set()
                 # The HTTP deadline can expire before the shielded durable Stop
                 # commit completes. Wait for that commit before joining its worker.
                 commit = bridge.items[b].stop_commit
