@@ -297,6 +297,25 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(TimeoutError, "prompt unavailable"):
             await client.run({"input": [{"type": "text", "text": "hello"}]})
 
+    async def test_unavailable_approval_keeps_the_admitted_action(self):
+        for profile, reason in (
+            ("busy", "credentials_busy"),
+            ("replaced", "credentials_unavailable"),
+        ):
+            saved = []
+
+            async def save(record):
+                saved.append(record)
+
+            async def approve(_):
+                return True
+
+            client = Client(profile, save, approve=approve, executable=FIXTURE)
+            result = await client.run({"input": [{"type": "text", "text": "hello"}]})
+            self.assertEqual(result, {"pending": saved[-1], "reason": reason})
+            self.assertTrue(result["pending"]["admitted"])
+            self.assertEqual(result["pending"]["key"], saved[0]["key"])
+
     async def test_approval_rejection_is_not_ignored(self):
         async def save(record):
             pass
@@ -456,7 +475,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             opened.assert_awaited_once_with(None)
 
     async def test_attachment(self):
-        for profile in ("prompt", "recover", "stale"):
+        for profile in ("prompt", "recover", "stale", "rotate"):
             saved = []
 
             async def save(record, saved=saved):

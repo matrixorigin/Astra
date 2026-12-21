@@ -137,6 +137,24 @@ fn capture_legacy_auth_binding(
 }
 
 impl LegacyAuthBinding {
+    /// Validate this exact login without waiting for rotation or a file lock.
+    pub(crate) fn try_validate(&self) -> Result<(), astra_credentials::native::AccessMiss> {
+        use astra_credentials::native::AccessMiss;
+        let mut pair = self
+            .pair
+            .try_lock()
+            .map_err(|_| AccessMiss::CredentialBusy)?;
+        match self.try_validated_token(&mut pair) {
+            Ok(Some(_)) => Ok(()),
+            Err(astra_credentials::CredentialError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                Err(AccessMiss::CredentialBusy)
+            }
+            _ => Err(AccessMiss::Unavailable),
+        }
+    }
+
     fn try_validated_token(
         &self,
         pair: &mut TokenPair,

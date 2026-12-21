@@ -184,18 +184,27 @@ class Client:
         task.add_done_callback(finished)
 
     async def _respond(self, aid, allow):
-        try:
-            await self._rpc(
-                "approval/respond",
-                dict(
-                    self.current["key"],
-                    approvalId=aid,
-                    decision="allow_once" if allow is True else "deny",
-                ),
-            )
-        except Rejected as exc:
-            if exc.error.get("data", {}).get("code") != "approval_closed":
-                raise
+        params = dict(
+            self.current["key"],
+            approvalId=aid,
+            decision="allow_once" if allow is True else "deny",
+        )
+        # Only an explicit pre-delivery rejection permits retry on this pipe.
+        for attempt in range(3):
+            try:
+                await self._rpc("approval/respond", params)
+                return
+            except Rejected as exc:
+                data = exc.error.get("data", {})
+                if data.get("code") == "approval_closed":
+                    return
+                if (
+                    data.get("code") != "credentials_busy"
+                    or data.get("retryable") is not True
+                    or attempt == 2
+                ):
+                    raise
+                await asyncio.sleep(0.1 * 2**attempt)
 
     async def _next(self):
         # Only user decisions run concurrently. Keep RPCs on the consumer.
@@ -484,6 +493,15 @@ class Client:
                             if not isinstance(reason, str) or not reason:
                                 reason = "observation_unavailable"
                             break
+                except Rejected as exc:
+                    code = exc.error.get("data", {}).get("code")
+                    if (
+                        record
+                        and exc.method == "approval/respond"
+                        and code in ("credentials_busy", "credentials_unavailable")
+                    ):
+                        return {"pending": record, "reason": code}
+                    raise
                 except _PipeLoss as exc:
                     reason = (
                         "rpc_timeout"

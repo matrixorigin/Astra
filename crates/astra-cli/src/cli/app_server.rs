@@ -570,6 +570,20 @@ async fn dispatch_lines(
                 params["turnId"] = params["actionId"].clone();
             }
         }
+        // Thread binding awaits authentication and hydration inline. Reject
+        // conflicts before either can stall controls for a live attachment.
+        if matches!(method, "thread/start" | "thread/resume") {
+            let conflict = state
+                .lock()
+                .await
+                .active_turn
+                .as_ref()
+                .map(|active| AppServerFailure::turn_conflict(method, &active.turn_id));
+            if let Some(failure) = conflict {
+                write_response_failure(&writer, id, &failure).await?;
+                continue;
+            }
+        }
         match method {
             "thread/start" => {
                 let requested = match requested_thread_id(&params) {

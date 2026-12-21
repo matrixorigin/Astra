@@ -1121,10 +1121,13 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(frames), 1)
 
     async def test_definitive_start_rejection_settles(self):
-        await self.close()
-        await self.open("start-denied")
-        task = (await self.rpc("SendMessage", post()))["result"]["task"]
-        self.assertEqual(task["status"]["state"], "TASK_STATE_REJECTED")
+        for profile in ("start-denied", "start-busy", "start-replaced"):
+            await self.close()
+            await self.open(
+                profile, directory=self.enterContext(tempfile.TemporaryDirectory())
+            )
+            task = (await self.rpc("SendMessage", post()))["result"]["task"]
+            self.assertEqual(task["status"]["state"], "TASK_STATE_REJECTED")
 
     async def test_history_orders_first_confirmations_across_retry_and_restart(self):
         key = await self.waiting("initial")

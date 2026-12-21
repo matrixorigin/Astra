@@ -484,5 +484,9 @@ async `approve(approval, signal)` handler returning `true` can approve once in p
 Listen for the AbortSignal to dismiss closed prompts. The SDK continues
 processing events while a decision is pending and ignores late answers.
 If the approval has already closed, the client keeps observing the task.
-Other approval errors propagate. Use independent clients for concurrent sessions. The request, frame and
+For an explicit retryable
+`credentials_busy` rejection, the SDK retries the same decision twice at most
+on that connection without prompting again. If still busy or credentials are
+unavailable, `run` returns the pending action and the reason. Resume by action
+key after restoring access. Other approval errors propagate. Use independent clients for concurrent sessions. The request, frame and
 profile schemas are exported as `@astra/sdk/stdio-v1.schema.json`.

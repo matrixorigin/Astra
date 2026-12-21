@@ -2077,6 +2077,7 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
         ("allow_once", false),
         ("allow_once", true),
         ("deny", false),
+        ("relogin", false),
         ("interrupt", false),
     ] {
         let mock = start_mock(if action == "interrupt" {
@@ -2183,6 +2184,58 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
                 .all(|tool| tool["function"]["name"] != "ask_user")
         );
         let approval_id = approval["id"].as_str().unwrap();
+        if action == "relogin" || (action == "allow_once" && !lose_callback_ack) {
+            let dir = home.path().join(".astra");
+            let lock = std::fs::File::open(dir.join("credentials.json.lock")).unwrap();
+            let replaced = action == "relogin";
+            if replaced {
+                astra_credentials::CredentialStore::with_path(dir.join("credentials.json"))
+                    .mutate(|file| {
+                        file.profiles
+                            .get_mut(FIXTURE_PROFILE)
+                            .unwrap()
+                            .auth_generation = Some("new-login".into())
+                    })
+                    .unwrap();
+            } else {
+                lock.lock().unwrap();
+            }
+            send(
+                &mut stdin,
+                21,
+                "approval/respond",
+                json!({"approvalId":approval_id, "decision":"allow_once"}),
+            )
+            .await;
+            let response = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    assert_ne!(frame["method"], "approval/closed");
+                    if frame["id"] == "21" {
+                        break frame;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let error = &response["error"]["data"];
+            assert_eq!(
+                error["code"],
+                if replaced {
+                    "credentials_unavailable"
+                } else {
+                    "credentials_busy"
+                }
+            );
+            assert_eq!(error["retryable"], !replaced);
+            assert!(!home.path().join("mock-output-mock-agent.txt").exists());
+            if replaced {
+                child.kill().await.unwrap();
+                continue;
+            }
+            // Release contention and answer the very same outstanding prompt.
+        }
         if action == "interrupt" {
             send(
                 &mut stdin,

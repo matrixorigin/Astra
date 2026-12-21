@@ -223,29 +223,58 @@ fn assert_initialized(output: &std::process::Output, origin: &str, account: &str
 }
 
 #[tokio::test]
-async fn interrupt_is_acknowledged_while_native_refresh_is_pending() {
+async fn native_refresh_does_not_delay_competing_bind_or_stop() {
+    exercise_control_dispatch(true).await;
+}
+
+#[tokio::test]
+async fn legacy_relogin_does_not_inherit_the_attachment() {
+    exercise_control_dispatch(false).await;
+}
+
+async fn exercise_control_dispatch(native: bool) {
     let server = MockServer::start().await;
     let fixture = Fixture::new(&server.uri());
-    fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
+    let root = fixture.home.path();
+    if native {
+        fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
+        expect_initialized_requests(&server, NATIVE_TOKEN).await;
+    } else {
+        fixture.legacy("selected", LEGACY_ACCOUNT, LEGACY_TOKEN, true);
+        fixture.caller(&server.uri(), "selected", LEGACY_ACCOUNT);
+        expect_initialized_requests(&server, LEGACY_TOKEN).await;
+    }
     let caller = fixture.home.path().join(".astra/callers/test.json");
     let mut grant: Value = serde_json::from_slice(&std::fs::read(&caller).unwrap()).unwrap();
     grant["interrupt"] = json!(true);
     std::fs::write(caller, grant.to_string()).unwrap();
-    expect_initialized_requests(&server, NATIVE_TOKEN).await;
     let thread = uuid::Uuid::new_v4().to_string();
-    Mock::given(method("POST"))
-        .and(path("/sessions"))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"session_id":thread})))
+    let action = uuid::Uuid::new_v4();
+    Mock::given(method("GET"))
+        .and(path(format!("/sessions/{thread}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"session_id":thread,"status":"active"})),
+        )
         .expect(1)
         .mount(&server)
         .await;
-    let refresh = Mock::given(method("GET"))
-        .and(path("/realms/moi/protocol/openid-connect/certs"))
-        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(10)))
-        .expect(1)
+    let stalled = if native {
+        "/realms/moi/protocol/openid-connect/certs".to_owned()
+    } else {
+        format!("/chat/runs/{action}/stream")
+    };
+    let blocked = Mock::given(method("GET"))
+        .and(path(stalled))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(15)))
+        .expect(1..)
         .mount_as_scoped(&server)
         .await;
-    let mut child = fixture.command().spawn().unwrap();
+    let mut child = fixture
+        .command()
+        .args(["--bound-thread", &thread])
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut send = async |id: &str, method: &str, params: Value| {
@@ -271,34 +300,59 @@ async fn interrupt_is_acknowledged_while_native_refresh_is_pending() {
     };
     send("init", "initialize", json!({"protocolVersion":"1"})).await;
     let scope = reply("init").await["result"]["actionScope"].clone();
-    send("bind", "thread/start", json!({"actionScope":scope})).await;
+    let resume = json!({"actionScope":scope, "threadId":thread});
+    send("bind", "thread/resume", resume.clone()).await;
     assert_eq!(reply("bind").await["result"]["threadId"], thread);
-
-    // Expire only the synthetic bearer, preserving the authenticated login.
-    let auth = fixture.home.path().join(".moi/auth.json");
-    let mut state: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
-    state["sessions"][fixture.session.environment.key()]["expires_at"] = json!(1);
-    std::fs::write(auth, state.to_string()).unwrap();
-    let key = json!({"threadId":thread, "actionScope":scope, "actionId":uuid::Uuid::new_v4()});
+    let key = json!({"threadId":thread, "actionScope":scope, "actionId":action});
     let mut start = key.clone();
     start["input"] = json!([{"type":"text","text":"wait"}]);
-    send("start", "turn/start", start.clone()).await;
-    tokio::time::timeout(Duration::from_secs(5), refresh.wait_until_satisfied())
+    if native {
+        // Keep the original login, but force the worker into issuer I/O.
+        let auth = root.join(".moi/auth.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+        state["sessions"][fixture.session.environment.key()]["expires_at"] = json!(1);
+        std::fs::write(auth, state.to_string()).unwrap();
+        send("start", "turn/start", start.clone()).await;
+    } else {
+        send("start", "turn/observe", key.clone()).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), blocked.wait_until_satisfied())
         .await
-        .expect("credential refresh started");
+        .expect("worker reached the delayed endpoint");
+
+    let lock = std::fs::File::open(root.join(if native {
+        ".moi/auth.lock"
+    } else {
+        ".astra/credentials.json.lock"
+    }))
+    .unwrap();
+    lock.lock().unwrap();
+    send("busy", "turn/interrupt", key.clone()).await;
+    let busy = reply("busy").await;
+    assert_eq!(busy["error"]["data"]["code"], "credentials_busy", "{busy}");
+    assert_eq!(busy["error"]["data"]["retryable"], true);
+    drop(lock);
+
     start["actionId"] = json!(uuid::Uuid::new_v4());
     send("second", "turn/start", start).await;
-    send("stop", "turn/interrupt", key.clone()).await;
-    assert_eq!(
-        reply("second").await["error"]["data"]["code"],
-        "turn_conflict"
-    );
-    assert_eq!(reply("stop").await["result"]["requestId"], "start");
-
-    // The fast control path must not outlive the original sign-in.
-    let mut replacement = fixture.session.clone();
-    replacement.astra_user_id = "new-owner".into();
-    fixture.store.publish(replacement).unwrap();
+    send("rebind", "thread/resume", resume).await;
+    for id in ["second", "rebind"] {
+        assert_eq!(reply(id).await["error"]["data"]["code"], "turn_conflict");
+    }
+    if native {
+        send("stop", "turn/interrupt", key.clone()).await;
+        assert_eq!(reply("stop").await["result"]["requestId"], "start");
+        let mut replacement = fixture.session.clone();
+        replacement.astra_user_id = "new-owner".into();
+        fixture.store.publish(replacement).unwrap();
+    } else {
+        astra_credentials::CredentialStore::with_path(root.join(".astra/credentials.json"))
+            .mutate(|file| {
+                file.profiles.get_mut("selected").unwrap().auth_generation =
+                    Some("new-login".into())
+            })
+            .unwrap();
+    }
     send("stale", "turn/interrupt", key).await;
     assert_eq!(
         reply("stale").await["error"]["data"]["code"],

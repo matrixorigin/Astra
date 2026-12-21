@@ -53,8 +53,11 @@ async `approve(approval)` at construction and send `permissionMode="prompt"`
 in the request to enable single-use approvals. Only literal `True` grants
 permission. If guidance or Stop closes an approval before the callback returns,
 the SDK cancels the callback task and continues observing the action.
-Use a cancellation-safe callback to dismiss the prompt. Other approval
-errors propagate.
+Use a cancellation-safe callback to dismiss the prompt. For an explicit retryable
+`credentials_busy` rejection, the SDK retries the same decision twice at most
+on that connection without prompting again. If still busy or credentials are
+unavailable, `run` returns the pending action and the reason. Resume by action
+key after restoring access. Other approval errors propagate.
 Call `await client.guide(text, intent_id)` or `await client.interrupt()`
 while attached. To bound a local wait, use `asyncio.wait` with a running task.
 Cancelling a local task closes the pipe without requesting Stop.

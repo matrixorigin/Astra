@@ -568,7 +568,7 @@ impl Reject {
         Self(-32000, "unsupported_input", Some(index))
     }
     pub fn response(&self, id: Value) -> Value {
-        let mut data = json!({"code":self.1,"retryable":false});
+        let mut data = json!({"code":self.1,"retryable":self.1 == "credentials_busy"});
         if let Some(index) = self.2 {
             data["partIndex"] = json!(index);
         }
@@ -743,30 +743,54 @@ impl Handshake {
         {
             return Err(Reject::invalid());
         }
-        // Keep the dispatcher independent of token rotation. The attached
-        // worker obtains a scoped bearer before any Server operation.
+        // Only the login bound at initialize may control this attachment.
+        // An account-derived scope alone survives logout and re-login.
+        use astra_credentials::native::AccessMiss;
         let owner = self.owner.as_ref().ok_or_else(credentials)?;
-        if let Some(binding) = &owner.native_binding {
-            let session = binding
-                .snapshot_off_runtime()
-                .await
-                .map_err(|_| credentials())?;
-            if !owner.is_current() || session.astra_user_id != caller.account_id {
-                return Err(credentials());
+        let validate = || {
+            if !owner.is_current() {
+                return Err(AccessMiss::AccountChanged);
             }
-            // An approval can grant a local effect without another Server call.
-            if matches!(&call, Call::Approval(d) if d.decision == "allow_once")
-                && (session.refresh_pending
-                    || session.expires_at
-                        <= astra_credentials::native::unix_now().map_err(|_| credentials())?)
-            {
-                return Err(credentials());
+            if let Some(binding) = &owner.native_binding {
+                let session = binding.try_snapshot().map_err(|e| e.access_miss())?;
+                if session.astra_user_id != caller.account_id {
+                    return Err(AccessMiss::AccountChanged);
+                }
+                // Only a grant can authorize a local effect without a Server call.
+                if matches!(&call, Call::Approval(d) if d.decision == "allow_once")
+                    && (session.refresh_pending
+                        || session.expires_at
+                            <= astra_credentials::native::unix_now()
+                                .map_err(|_| AccessMiss::Unavailable)?)
+                {
+                    return Err(AccessMiss::RefreshDeferred);
+                }
+                Ok(())
+            } else {
+                owner
+                    .legacy_binding
+                    .as_ref()
+                    .ok_or(AccessMiss::Unavailable)?
+                    .try_validate()
             }
-        } else {
-            ctx.scoped_auth(self.scope.as_deref().unwrap())
-                .await
-                .map_err(|_| credentials())?;
+        };
+        // Let a concurrent local reader finish. Never wait for a refresh
+        // or join the credential store's blocking lock queue.
+        let mut result = validate();
+        for millis in [1, 4, 10] {
+            if result != Err(AccessMiss::CredentialBusy) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            result = validate();
         }
+        result.map_err(|miss| {
+            if miss.is_transient() {
+                Reject(-32000, "credentials_busy", None)
+            } else {
+                credentials()
+            }
+        })?;
         match call {
             Call::Start(start) => {
                 let timeout = start

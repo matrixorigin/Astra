@@ -823,6 +823,8 @@ class Bridge(RequestHandler):
                     "artifact_too_large",
                     "unsupported_output_schema",
                     "turn_conflict",
+                    "credentials_busy",
+                    "credentials_unavailable",
                 }
             ):
                 receipt = {

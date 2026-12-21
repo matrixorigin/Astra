@@ -232,15 +232,23 @@ Release its slot with that final write before accepting another attachment.
 If terminal delivery fails or times out, close the pipe so the client can
 recover by action key without waiting for more input.
 
-After initialization, check the native login against the bound owner without
-waiting for token rotation in the input loop. Refresh the bearer in the
-worker before Server access. A live interrupt can acknowledge the original
-attachment while refresh is pending. Only a confirmed outcome settles Stop.
-Reject local approval grants while rotation is pending or the token has expired.
+After initialization, validate each request against the original native or
+legacy login. Signing in again to the same account does not transfer a live
+attachment. Use nonblocking credential reads. On lock contention, retry after
+1, 4 and 10 ms, then reject before delivery with retryable `credentials_busy`.
+Refresh the bearer in the worker before Server access. A live interrupt can
+acknowledge the original attachment during native refresh. Only a confirmed
+outcome settles Stop. Withhold local approval grants while native rotation is
+pending or the token has expired.
+
+A definite credential rejection of the initial `turn/start` settles that
+submission attempt as rejected. Never apply this rule to an approval or
+observation of an existing action.
 
 Allow a single active attachment including observation. Return `turn_conflict`
 on a competing start, observation or thread change without queuing. Reject
-competing starts before fetching referenced artifacts. Validate handles
+thread changes before authentication refresh or hydration and competing
+starts before fetching referenced artifacts. Validate handles
 locally, then fetch on the attached turn under its admission deadline.
 An interrupt cancels the fetch and confirms Stop by action key. A failed
 fetch before dispatch closes the attachment with `attempt_rejected`. Service
@@ -455,7 +463,8 @@ close independently. No second task or message content crosses the pipe.
 | --- | --- |
 | Wait timed out | Return pending with the original key. Keep the healthy reader running. |
 | `action_not_visible`, `observation_unavailable`, incomplete replay or lost pipe | Reattach with bounded backoff. Use the same interrupt if Stop is pending, otherwise observe. On exhaustion return pending. A miss never clears prior evidence. |
-| `credentials_unavailable` or binding changed | Retain pending. Withhold data and controls until the original authority is restored. |
+| Retryable `credentials_busy` on approval | Retry the same decision on the same pipe at most twice. Retain the pending action if still busy. |
+| `credentials_unavailable` or binding changed during execution | Retain pending. Withhold data and controls until the original authority is restored. |
 | `chat_action_admitted` or verified binding | Preserve admission and follow that action. Never resubmit. |
 | `idempotency_mismatch` | Reject the conflicting input. Only the original owner may reconcile the winning request. Never deliver its answer or send Stop on behalf of the conflict. |
 | Confirmed outcome with incomplete evidence | Recover the projection or report the gap. Never repeat a tool. |

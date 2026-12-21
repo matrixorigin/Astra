@@ -67,15 +67,27 @@ for line in sys.stdin:
             root
             / f"{uuid.UUID(thread.removeprefix('thread-'))}-{uuid.UUID(key['actionId'])}.json"
         )
-        if profile == "start-denied" or (
-            profile == "observe-denied" and method == "turn/observe"
-        ):
+        rejection = (
+            {
+                "start-denied": "scope_denied",
+                "start-busy": "credentials_busy",
+                "start-replaced": "credentials_unavailable",
+            }.get(profile)
+            if method == "turn/start"
+            else None
+        )
+        if profile == "observe-denied" and method == "turn/observe":
+            rejection = "scope_denied"
+        if rejection:
             emit(
                 id=rid,
                 error={
                     "code": -32000,
                     "message": "denied",
-                    "data": {"code": "scope_denied"},
+                    "data": {
+                        "code": rejection,
+                        "retryable": rejection == "credentials_busy",
+                    },
                 },
             )
             continue
@@ -294,7 +306,14 @@ for line in sys.stdin:
                 )
                 break
             continue
-        if profile in ("prompt", "stale", "denied") or profile.startswith("burst-"):
+        if profile in (
+            "prompt",
+            "stale",
+            "denied",
+            "rotate",
+            "busy",
+            "replaced",
+        ) or profile.startswith("burst-"):
             emit(
                 method="approval/requested",
                 params=dict(key, approval={"id": "approval"}),
@@ -304,6 +323,30 @@ for line in sys.stdin:
                 reply["method"] == "approval/respond"
                 and reply["params"]["decision"] == "allow_once"
             )
+            if profile in ("rotate", "busy", "replaced"):
+                attempts = 3 if profile == "busy" else 1
+                for attempt in range(attempts):
+                    busy = profile != "replaced"
+                    code = "credentials_busy" if busy else "credentials_unavailable"
+                    emit(
+                        id=reply["id"],
+                        error={
+                            "code": -32000,
+                            "message": code,
+                            "data": {"code": code, "retryable": busy},
+                        },
+                    )
+                    if profile == "rotate" or attempt + 1 < attempts:
+                        retry = json.loads(sys.stdin.readline())
+                        assert retry["id"] != reply["id"]
+                        assert (
+                            retry["method"] == reply["method"]
+                            and retry["params"] == reply["params"]
+                        )
+                        reply = retry
+                if profile != "rotate":
+                    assert not sys.stdin.readline()
+                    break
             if "-after-" in profile:
                 print("\n".join(map(json.dumps, frames)), flush=True)
             if profile in ("stale", "denied"):

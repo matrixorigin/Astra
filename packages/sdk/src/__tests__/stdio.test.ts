@@ -70,7 +70,7 @@ it.each([1, 0, -1])('checks the encoded UTF-8 frame at limit offset %i', async o
   }
 });
 
-it.each(['prompt', 'recover', 'stale'])('handles %s with a stable action key', async profile => {
+it.each(['prompt', 'recover', 'stale', 'rotate'])('handles %s with a stable action key', async profile => {
   const saved: Pending[] = [];
   const client = new StdioClient({
     profile,
@@ -88,7 +88,22 @@ it.each(['prompt', 'recover', 'stale'])('handles %s with a stable action key', a
   expect(saved.at(-1)).toMatchObject({ admitted: true, runId: 'run' });
 });
 
-it('propagates approval rejections other than approval_closed', async () => {
+it.each([['busy', 'credentials_busy'], ['replaced', 'credentials_unavailable']])(
+  'keeps the admitted action when approval credentials are %s', async (profile, reason) => {
+    const saved: Pending[] = [];
+    const approve = vi.fn(async () => true);
+    const client = new StdioClient({
+      profile, executable, approve,
+      async save(record) { saved.push(record); },
+    });
+    const result = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } });
+    expect(result).toEqual({ pending: saved.at(-1), reason });
+    expect(saved.at(-1)).toMatchObject({ admitted: true, key: saved[0].key });
+    expect(approve).toHaveBeenCalledOnce();
+  },
+);
+
+it('propagates approval scope denials', async () => {
   const client = new StdioClient({
     profile: 'denied',
     executable,

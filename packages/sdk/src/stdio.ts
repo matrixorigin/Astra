@@ -273,10 +273,18 @@ class Pipe {
     for (;;) {
       const answer = this.takeDecision();
       if (answer) {
-        try {
-          await this.rpc('approval/respond', { ...key, ...answer });
-        } catch (error) {
-          if (!(error instanceof Rejected) || error.error.data?.code !== 'approval_closed') throw error;
+        // Only an explicit pre-delivery rejection permits retry on this pipe.
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await this.rpc('approval/respond', { ...key, ...answer });
+            break;
+          } catch (error) {
+            if (!(error instanceof Rejected)) throw error;
+            const data = error.error.data;
+            if (data?.code === 'approval_closed') break;
+            if (data?.code !== 'credentials_busy' || data.retryable !== true || attempt === 2) throw error;
+            await delay(100 * 2 ** attempt);
+          }
         }
         continue;
       }
@@ -396,6 +404,12 @@ export class StdioClient {
             }
           }
         } catch (error) {
+          if (record && error instanceof Rejected && error.method === 'approval/respond') {
+            const code = error.error.data?.code;
+            if (code === 'credentials_busy' || code === 'credentials_unavailable') {
+              return { pending: record, reason: code };
+            }
+          }
           if (!(error instanceof PipeLoss) || !record) throw error;
           reason = error.reason;
         } finally {
