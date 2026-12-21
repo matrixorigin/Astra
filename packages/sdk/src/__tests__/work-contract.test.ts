@@ -259,6 +259,66 @@ test("listWorks sends a stable keyset cursor and decodes server-owned attention"
   expect(init.cache).toBe("no-store");
 });
 
+test("listWorks binds every page to its exclusive creation cursor", async () => {
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const terminalReplay = { ...workCatalogPage, next_cursor: null };
+  const fetchMock = vi.fn().mockImplementation(() => response(200, terminalReplay));
+  globalThis.fetch = fetchMock;
+
+  for (const cursor of [
+    { created_at: "2026-08-01T02:00:00.0000020000Z", work_id: "work-2" },
+    { created_at: "2026-08-01T02:00:00.000002999999Z", work_id: "work-2" },
+    { created_at: "2026-08-01T02:00:00.000002Z", work_id: "work-1" },
+    workCatalogPage.next_cursor,
+  ]) {
+    await expect(client.listWorks({ cursor })).rejects.toThrow("requested cursor");
+  }
+  for (const cursor of [
+    { created_at: "2026-08-01T02:00:00.000002000Z", work_id: "work-3" },
+    { created_at: "2026-08-01T02:00:00.000003Z", work_id: "work-1" },
+  ]) {
+    await expect(client.listWorks({ cursor })).resolves.toEqual(terminalReplay);
+  }
+});
+
+test("listWorks checks the sent limit and cursor even if options are changed in flight", async () => {
+  const fetchMock = vi.fn().mockImplementation(() => response(200, workCatalogPage));
+  globalThis.fetch = fetchMock;
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const options = {
+    cursor: { created_at: "2026-08-01T03:00:00Z", work_id: "work-3" },
+    limit: 1,
+  };
+  const limited = client.listWorks(options);
+  options.limit = 2;
+  await expect(limited).rejects.toThrow("requested limit");
+
+  options.cursor = { created_at: "2026-08-01T02:00:00.000002Z", work_id: "work-2" };
+  const replay = client.listWorks(options);
+  options.cursor.created_at = "2026-08-01T03:00:00Z";
+  await expect(replay).rejects.toThrow("requested cursor");
+  expect(fetchMock.mock.calls[1]?.[0]).toContain("before_created_at=2026-08-01T02%3A00%3A00.000002Z");
+
+  const valid = client.listWorks(options);
+  options.limit = 1;
+  options.cursor.created_at = "2026-08-01T02:00:00.000002Z";
+  await expect(valid).resolves.toEqual(workCatalogPage);
+});
+
+test("Work catalog compares equivalent fractional timestamps and accepts an empty final page", async () => {
+  const sameInstant = structuredClone(workCatalogPage);
+  sameInstant.entries[0]!.created_at = "2026-08-01T02:00:00.0000010000Z";
+  expect(decodeWorkCatalogPageV1(sameInstant)).toEqual(sameInstant);
+  sameInstant.entries.reverse();
+  expect(() => decodeWorkCatalogPageV1(sameInstant)).toThrow("canonical creation order");
+
+  const empty = { schema_version: 1, entries: [], next_cursor: null };
+  globalThis.fetch = vi.fn().mockResolvedValue(response(200, empty));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  await expect(client.listWorks({ cursor: workCatalogPage.next_cursor, limit: 1 }))
+    .resolves.toEqual(empty);
+});
+
 test("Work catalog rejects invalid ordering and unbounded input", async () => {
   const unboundedDecisions = structuredClone(workCatalogPage);
   unboundedDecisions.entries[0]!.pending_decision_count = 9;
@@ -1084,32 +1144,34 @@ test("branch retention uses a branch-scoped pinned command and seals transition 
   ).toThrow("unsupported field set");
 });
 
-test("archived branch history is cursor-bounded and canonically ordered", async () => {
-  const page = {
-    schema_version: 1,
-    work_id: "work-1",
-    work_revision: 9,
-    branches: [
-      {
-        branch_id: "branch-2",
-        branch_revision: 3,
-        origin_branch_id: "branch-1",
-        archived_at: "2026-08-02T02:00:00.000000Z",
-        created_at: "2026-08-01T02:00:00.000000Z",
-      },
-      {
-        branch_id: "branch-1",
-        branch_revision: 4,
-        origin_branch_id: null,
-        archived_at: "2026-08-02T01:00:00.000000Z",
-        created_at: "2026-07-31T02:00:00.000000Z",
-      },
-    ],
-    next_cursor: {
-      archived_at: "2026-08-02T01:00:00.000000Z",
-      branch_id: "branch-1",
+const archivedBranchPage = {
+  schema_version: 1,
+  work_id: "work-1",
+  work_revision: 9,
+  branches: [
+    {
+      branch_id: "branch-2",
+      branch_revision: 3,
+      origin_branch_id: "branch-1",
+      archived_at: "2026-08-02T02:00:00.000000Z",
+      created_at: "2026-08-01T02:00:00.000000Z",
     },
-  } as const;
+    {
+      branch_id: "branch-1",
+      branch_revision: 4,
+      origin_branch_id: null,
+      archived_at: "2026-08-02T01:00:00.000000Z",
+      created_at: "2026-07-31T02:00:00.000000Z",
+    },
+  ],
+  next_cursor: {
+    archived_at: "2026-08-02T01:00:00.000000Z",
+    branch_id: "branch-1",
+  },
+} as const;
+
+test("archived branch history is cursor-bounded and canonically ordered", async () => {
+  const page = archivedBranchPage;
   const fetchMock = vi.fn().mockResolvedValue(response(200, page));
   globalThis.fetch = fetchMock;
   const client = new AstraClient({ baseUrl: "https://astra.example" });
@@ -1142,6 +1204,70 @@ test("archived branch history is cursor-bounded and canonically ordered", async 
       next_cursor: { ...page.next_cursor, branch_id: "branch-2" },
     }),
   ).toThrow("does not seal the last branch");
+});
+
+test("archived history rejects a repeated terminal page and accepts an empty tail", async () => {
+  const terminalReplay = { ...archivedBranchPage, next_cursor: null };
+  const empty = { ...archivedBranchPage, branches: [], next_cursor: null };
+  globalThis.fetch = vi.fn()
+    .mockResolvedValueOnce(response(200, archivedBranchPage))
+    .mockResolvedValueOnce(response(200, terminalReplay))
+    .mockResolvedValueOnce(response(200, empty));
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const first = await client.listArchivedWorkBranches("work-1");
+  const options = { before: first.next_cursor!, limit: 2 };
+  await expect(client.listArchivedWorkBranches("work-1", options)).rejects.toThrow("requested cursor");
+  await expect(client.listArchivedWorkBranches("work-1", options)).resolves.toEqual(empty);
+});
+
+test.each([
+  ["2026-08-02T01:00:00Z", "branch-2", false],
+  ["2026-08-02T01:00:00.0000000000Z", "branch-2", false],
+  ["2026-08-02T01:00:00Z", "branch-1", true],
+  ["2026-08-02T01:00:00.000001Z", "branch-0", false],
+  ["2026-08-02T00:59:59.999999Z", "branch-9", true],
+] as const)("archived history binds %s and %s to the sent cursor", async (archived_at, branch_id, valid) => {
+  const page = {
+    ...archivedBranchPage,
+    branches: [{ ...archivedBranchPage.branches[1], archived_at, branch_id }],
+    next_cursor: null,
+  };
+  const fetchMock = vi.fn().mockResolvedValue(response(200, page));
+  globalThis.fetch = fetchMock;
+  const before = { archived_at: "2026-08-02T01:00:00.0000009999Z", branch_id: "branch-2" };
+  const pending = new AstraClient({ baseUrl: "https://astra.example" })
+    .listArchivedWorkBranches("work-1", { before, limit: 1 });
+  before.archived_at = "2026-08-03T00:00:00Z";
+  before.branch_id = "branch-9";
+  if (valid) await expect(pending).resolves.toEqual(page);
+  else await expect(pending).rejects.toThrow("requested cursor");
+  expect(fetchMock.mock.calls[0]?.[0]).toContain("before_branch_id=branch-2");
+});
+
+test("archived history enforces the sent limit and canonical fractional ordering", async () => {
+  const fetchMock = vi.fn().mockImplementation(() => response(200, archivedBranchPage));
+  globalThis.fetch = fetchMock;
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const options = { limit: 1 };
+  const limited = client.listArchivedWorkBranches("work-1", options);
+  options.limit = 2;
+  await expect(limited).rejects.toThrow("requested limit");
+  const valid = client.listArchivedWorkBranches("work-1", options);
+  options.limit = 1;
+  await expect(valid).resolves.toEqual(archivedBranchPage);
+
+  const sameInstant = {
+    ...archivedBranchPage,
+    branches: [
+      { ...archivedBranchPage.branches[0], archived_at: "2026-08-02T01:00:00.0000000000Z" },
+      archivedBranchPage.branches[1],
+    ],
+    next_cursor: null,
+  };
+  expect(decodeWorkArchivedBranchPageV1(sameInstant)).toEqual(sameInstant);
+  expect(() => decodeWorkArchivedBranchPageV1({
+    ...sameInstant, branches: [...sameInstant.branches].reverse(),
+  })).toThrow("canonical archive order");
 });
 
 const transcriptHead = {
@@ -1612,6 +1738,25 @@ test("listWorkEvents accepts an empty final poll at the event head", async () =>
   await expect(client.listWorkEvents("work-1", { afterEventSeq: 3 })).resolves.toEqual(page);
 });
 
+test("listWorkEvents enforces the limit actually sent, not a later mutation", async () => {
+  const page = pagedWorkEventResponse(2, 4, 1, [3, 4]);
+  const fetchMock = vi.fn().mockImplementation(() => response(200, page));
+  globalThis.fetch = fetchMock;
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const options = { afterEventSeq: 2, limit: 1 };
+  const limited = client.listWorkEvents("work-1", options);
+  options.limit = 2;
+  options.afterEventSeq = 3;
+  await expect(limited).rejects.toThrow("requested limit");
+  expect(fetchMock.mock.calls[0]?.[0]).toContain("after_event_seq=2&limit=1");
+
+  options.afterEventSeq = 2;
+  const valid = client.listWorkEvents("work-1", options);
+  options.limit = 1;
+  options.afterEventSeq = 3;
+  await expect(valid).resolves.toEqual(page);
+});
+
 test("listWorkEvents rejects a stale page returned for the next poll", async () => {
   const page = pagedWorkEventResponse(2, 4, 1, [3]);
   const fetchMock = vi.fn()
@@ -1822,6 +1967,38 @@ test("getWorkTaskGraph reads one revision-pinned bounded branch page", async () 
     ASTRA_WORK_API_MAJOR,
   );
   expect(JSON.stringify(page)).not.toContain("session");
+});
+
+test.each([
+  { itemLimit: 1, dependencyLimit: 2 },
+  { itemLimit: 2, dependencyLimit: 1 },
+])("getWorkTaskGraph enforces the independent sent limits %o", async (limits) => {
+  const page = structuredClone(taskGraphPage);
+  page.items.total = page.basis.graph_item_count = 3;
+  page.dependencies.total = page.basis.graph_edge_count = 2;
+  page.items.limit = page.dependencies.limit = 2;
+  page.items.entries.unshift({ ...page.items.entries[0]!, item_id: "implementation" });
+  page.dependencies.entries.push({ ...page.dependencies.entries[0]!, successor_item_id: "second" });
+  page.next_cursor = { graph_revision: 2, item_offset: 2, dependency_offset: 2 };
+  const fetchMock = vi.fn().mockImplementation(() => response(200, page));
+  globalThis.fetch = fetchMock;
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const options = { ...limits };
+  const limited = client.getWorkTaskGraph("work-1", "branch-1", options);
+  options.itemLimit = options.dependencyLimit = 2;
+  await expect(limited).rejects.toThrow("limit");
+  await expect(client.getWorkTaskGraph("work-1", "branch-1", options)).resolves.toEqual(page);
+});
+
+test("getWorkTaskGraph snapshots its pinned cursor", async () => {
+  const fetchMock = vi.fn().mockImplementation(() => response(200, taskGraphPage));
+  globalThis.fetch = fetchMock;
+  const client = new AstraClient({ baseUrl: "https://astra.example" });
+  const cursor = { ...taskGraphPage.cursor };
+  const pending = client.getWorkTaskGraph("work-1", "branch-1", { cursor });
+  Object.assign(cursor, taskGraphPage.next_cursor);
+  await expect(pending).resolves.toEqual(taskGraphPage);
+  expect(fetchMock.mock.calls[0]?.[0]).toContain("graph_revision=2&item_offset=0&dependency_offset=0");
 });
 
 test("shared Rust/TypeScript Task Graph v2 fixture preserves typed delivery", () => {

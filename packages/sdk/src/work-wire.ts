@@ -1,6 +1,7 @@
 import type {
   WorkBranchOverviewV1,
   WorkDeliverySummaryV1,
+  WorkArchivedBranchCursorV1,
   WorkArchivedBranchPageV1,
   WorkContentHash,
   WorkGraphSummaryV1,
@@ -542,7 +543,41 @@ function utcTimestampSortKey(value: string): string {
     /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/u,
   );
   if (!match) throw new TypeError("timestamp was not validated before ordering");
-  return `${match[1]}.${(match[2] ?? "").padEnd(9, "0")}`;
+  // Equivalent fractions must compare equally, regardless of their width.
+  const fraction = (match[2] ?? "").replace(/0+$/u, "");
+  return `${match[1]}.${fraction}`;
+}
+
+/** Work keyset queries bind DATETIME(6), so sub-microsecond cursor digits are truncated. */
+export function workCursorTimestamp(value: string): string {
+  return value.replace(/(\.\d{6})\d+(Z)$/u, "$1$2");
+}
+
+function isOlderTimestampedId(
+  time: string,
+  id: string,
+  boundaryTime: string,
+  boundaryId: string,
+): boolean {
+  const key = utcTimestampSortKey(time);
+  const boundary = utcTimestampSortKey(boundaryTime);
+  return key < boundary || (key === boundary && id < boundaryId);
+}
+
+/** Work pages descend by creation time, then Work ID. */
+export function isOlderWorkCatalogEntry(
+  entry: WorkCatalogCursorV1,
+  before: WorkCatalogCursorV1,
+): boolean {
+  return isOlderTimestampedId(entry.created_at, entry.work_id, before.created_at, before.work_id);
+}
+
+/** Archived branches descend by archive time, then branch ID. */
+export function isOlderArchivedBranch(
+  entry: WorkArchivedBranchCursorV1,
+  before: WorkArchivedBranchCursorV1,
+): boolean {
+  return isOlderTimestampedId(entry.archived_at, entry.branch_id, before.archived_at, before.branch_id);
 }
 
 function nullableTimestamp(value: unknown, path: string): string | null {
@@ -1207,14 +1242,7 @@ export function decodeWorkCatalogPageV1(value: unknown): WorkCatalogPageV1 {
   }
   const entries = object.entries.map(decodeWorkCatalogEntry);
   for (let index = 1; index < entries.length; index += 1) {
-    const previous = entries[index - 1]!;
-    const current = entries[index]!;
-    const previousTime = utcTimestampSortKey(previous.created_at);
-    const currentTime = utcTimestampSortKey(current.created_at);
-    if (
-      previousTime < currentTime ||
-      (previousTime === currentTime && previous.work_id <= current.work_id)
-    ) {
+    if (!isOlderWorkCatalogEntry(entries[index]!, entries[index - 1]!)) {
       throw new TypeError(`${path}.entries are not in canonical creation order`);
     }
   }
@@ -1879,14 +1907,7 @@ export function decodeWorkArchivedBranchPageV1(
     };
   });
   for (let index = 1; index < branches.length; index += 1) {
-    const previous = branches[index - 1]!;
-    const current = branches[index]!;
-    const previousTime = utcTimestampSortKey(previous.archived_at);
-    const currentTime = utcTimestampSortKey(current.archived_at);
-    if (
-      previousTime < currentTime ||
-      (previousTime === currentTime && previous.branch_id <= current.branch_id)
-    ) {
+    if (!isOlderArchivedBranch(branches[index]!, branches[index - 1]!)) {
       throw new TypeError(`${path}.branches are not in canonical archive order`);
     }
   }
