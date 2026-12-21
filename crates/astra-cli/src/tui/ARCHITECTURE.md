@@ -17,10 +17,16 @@ Normal screen                         Alternate screen (session-owned)
 ```
 
 The alternate screen covers the normal screen while the session is active.
-Ctrl+O opens the full transcript independently of native terminal scrollback.
-Committed cells cross to the normal screen only at bounded history handoffs and
-shutdown; transient composer/footer rows never participate in normal-screen
-reflow.
+Compact chat gives live output its natural height first, then uses leftover rows
+for a bounded tail of committed HistoryCells above the composer. Prepared
+assistant layouts are read without synchronous full-message layout or replacing
+the final scrollback cache; unprepared cells use a separate bounded live-layout
+preview. Physical wrapping happens before tail clipping, and redundant trailing
+separators are removed so short viewports retain the latest nonempty result. An
+omission notice marks hidden earlier rows. Ctrl+O opens the full scrollable,
+searchable transcript independently of native terminal scrollback. Committed
+cells cross to the normal screen only at bounded history handoffs and shutdown;
+transient composer/footer rows never participate in normal-screen reflow.
 
 ## Core model
 

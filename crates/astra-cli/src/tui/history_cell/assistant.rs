@@ -705,16 +705,24 @@ impl AssistantCell {
         if omitted {
             use unicode_width::UnicodeWidthStr;
 
-            let notice = [
-                // Say both why the row exists and what the user is looking
-                // at. The live renderer is intentionally bounded, so this
-                // must never read like a completed transcript.
-                "… live preview · earlier text hidden",
-                "… live preview · earlier hidden",
-                "… live · text hidden",
-                "… live preview",
-                "…",
-            ]
+            let notice = if self.live {
+                [
+                    // A mutable preview must not read like a completed transcript.
+                    "… live preview · earlier text hidden",
+                    "… live preview · earlier hidden",
+                    "… live · text hidden",
+                    "… live preview",
+                    "…",
+                ]
+            } else {
+                [
+                    "… earlier text hidden",
+                    "… earlier hidden",
+                    "… text hidden",
+                    "… earlier",
+                    "…",
+                ]
+            }
             .into_iter()
             .find(|notice| notice.width() <= notice_width)
             .unwrap_or("");
@@ -728,6 +736,73 @@ impl AssistantCell {
             out.push(MarkdownRow::from(Line::default()));
         }
         out
+    }
+
+    /// Bounded settled-history preview for the compact alternate viewport.
+    /// A prepared scrollback layout is read in place and only its tail is
+    /// copied. Otherwise use the independent bounded live-layout cache rather
+    /// than preparing or replacing the full scrollback layout on the UI thread.
+    /// Returns the visible lines and whether prepared rows were omitted.
+    pub(crate) fn compact_history_lines(
+        &self,
+        width: u16,
+        maximum: usize,
+    ) -> (Vec<Line<'static>>, bool) {
+        debug_assert!(!self.live, "settled history previews are immutable");
+        if maximum == 0 {
+            return (Vec::new(), false);
+        }
+
+        let (think_inner, think_closed, body) = self.split_think();
+        let body_source = if think_inner.is_some() && think_closed {
+            body.trim_start_matches('\n')
+        } else {
+            self.source.as_str()
+        };
+        if self.has_scrollback_layout(width) {
+            let mut headers = match (think_inner, think_closed) {
+                (Some(think), true) => thought_header_lines(
+                    think.trim().lines().count().max(1),
+                    approx_tokens(think.chars().count() as u64),
+                ),
+                _ => Vec::new(),
+            };
+            if !body_source.trim().is_empty() {
+                headers.push(self.settled_speaker_line(width));
+            }
+            let (_, body_total) = self.scrollback_body_rows(body_source, width, 0, 0);
+            let total = headers.len().saturating_add(body_total);
+            let start = total.saturating_sub(maximum);
+            let (rows, _, _) = self.scrollback_rows_chunk(width, start, maximum);
+            return (
+                rows.into_iter().map(|row| row.line).collect(),
+                total > maximum,
+            );
+        }
+
+        // The full layout is not ready. Keep this preview bounded by the same
+        // source window and cache used by live replies, without touching the
+        // final scrollback cache or its width-specific layout.
+        let mut lines = match (think_inner, think_closed) {
+            (Some(think), true) => thought_header_lines(
+                think.trim().lines().count().max(1),
+                approx_tokens(think.chars().count() as u64),
+            ),
+            _ => Vec::new(),
+        };
+        if !body_source.trim().is_empty() {
+            lines.push(self.settled_speaker_line(width));
+        }
+        let remaining = maximum.saturating_sub(lines.len());
+        let rows = self.live_markdown_tail_rows(
+            body_source,
+            usize::from(width.saturating_sub(2)),
+            remaining,
+        );
+        lines.extend(rows.into_iter().map(|row| prefix_settled_row(row).line));
+        lines.truncate(maximum);
+        // The lightweight renderer already includes its own omission notice.
+        (lines, false)
     }
 
     /// Materialize only a bounded portion of a final reply for native
@@ -2060,6 +2135,39 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn compact_history_preview_is_bounded_and_preserves_scrollback_layout() {
+        let source = (0..1_200)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let cell = AssistantCell::from_markdown(source);
+
+        let (lines, _) = cell.compact_history_lines(80, 4);
+        assert!(lines.len() <= 4);
+        assert!(line_text(&lines).contains("line-1199"));
+        assert!(
+            !cell.has_scrollback_layout(80),
+            "an unprepared preview synchronously built the full layout"
+        );
+
+        cell.prepare_scrollback_layout(80);
+        let (lines, omitted) = cell.compact_history_lines(80, 4);
+        assert!(omitted);
+        assert!(lines.len() <= 4);
+        assert!(line_text(&lines).contains("line-1199"));
+
+        let _ = cell.compact_history_lines(40, 4);
+        assert!(
+            cell.has_scrollback_layout(80),
+            "the lightweight preview replaced the prepared width-80 layout"
+        );
+        assert!(
+            !cell.has_scrollback_layout(40),
+            "the lightweight preview synchronously prepared a width-40 layout"
+        );
     }
 
     // ── Snapshots ────────────────────────────────────────────────

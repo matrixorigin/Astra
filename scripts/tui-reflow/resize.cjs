@@ -13,9 +13,10 @@ const binary = path.resolve(process.env.ASTRA_TEST_BINARY || '../../target/debug
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function journey(sizes, { draft = false, rapid = false, displacedCursor = false,
-  historyRows = 0, drag = false, missingReply = false } = {}) {
+  historyRows = 0, drag = false, missingReply = false, commitHistory = false,
+  postResizeCommit = false, gracefulExit = false } = {}) {
   const checkTranscriptReturn = draft && sizes.length === 0 && !rapid;
-  const checkContextReturn = !draft && sizes.length === 0 && !rapid;
+  const checkContextReturn = !draft && sizes.length === 0 && !rapid && !commitHistory;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'astra-reflow-'));
   const terminal = new Terminal({ cols: 100, rows: 30, scrollback: 2000, allowProposedApi: true });
   const child = spawn('python3', ['-u', path.join(__dirname, 'pty_bridge.py'), binary, root, String(historyRows)], {
@@ -109,6 +110,20 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     await delay(200);
     await waitFor(() => Date.now() - lastOutput >= 200);
   }
+  const expectedNormalHistory = [];
+  const visibleLines = (buffer = terminal.buffer.active) =>
+    lines(buffer).slice(buffer.baseY, buffer.baseY + terminal.rows);
+  async function submitAndCheck(command, expected, label) {
+    send({ input: '\x1b[200~' + command + '\x1b[201~\r' });
+    await waitFor(() => terminal.buffer.active.type === 'alternate' &&
+      visibleLines(terminal.buffer.alternate).some(line => line.includes(expected)) &&
+      lines(terminal.buffer.normal).some(line => line.includes(expected)));
+    await settle();
+    assert(visibleLines(terminal.buffer.alternate).some(line => line.includes(expected)),
+      'committed output is not visible in the alternate screen: ' + label);
+    expectedNormalHistory.push(expected);
+    check(label);
+  }
   function liveDraft() {
     const buffer = terminal.buffer.active;
     const screen = lines().slice(buffer.baseY);
@@ -120,7 +135,6 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
   function checkHistory(label) {
     const normal = lines(terminal.buffer.normal);
     const alternate = lines(terminal.buffer.alternate);
-    const all = [...normal, ...alternate];
     const context = label + '\n--- normal ---\n' + normal.join('\n') +
       '\n--- alternate ---\n' + alternate.join('\n');
     const flattened = normal.join('').replace(/\s/g, '');
@@ -132,10 +146,8 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       assert(flattened.includes('REFLOW-' + String(row).padStart(2, '0') + 'wide-line'.repeat(21)),
         'wrapped history was lost or damaged: ' + context);
     }
-    if (terminal.buffer.active.type === 'normal') {
-      assert.equal(all.filter(line => line.includes('Workspace trusted')).length, 1,
-        'committed startup history was lost or duplicated: ' + context);
-    }
+    assert.equal(normal.filter(line => line.includes('Workspace trusted')).length, 1,
+      'committed startup history was lost or duplicated: ' + context);
     assert(!Buffer.concat(output).includes(Buffer.from('\x1b[3J')), 'resize purged native scrollback');
   }
   function check(label) {
@@ -196,6 +208,42 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       await settle();
     }
     check('initial 100x30');
+    if (commitHistory) {
+      await submitAndCheck('/explain', 'Explain on', 'committed history visible at 100x30');
+      for (const cols of [40, 30]) {
+        await resize(cols, 24);
+        await settle();
+        const text = visibleLines().join(' ').replace(/\s+/g, ' ');
+        assert(text.includes('Result · Explain on · report after each turn (html)'),
+          'narrow preview clipped the committed result: ' + text);
+        console.log('PASS', `wrapped committed history at ${cols}x24`);
+      }
+      await resize(73, 32);
+      await settle();
+      check('committed history resize to 73x32');
+      await submitAndCheck('/explain off', 'Explain off', 'committed history after resize');
+
+      send({ input: '\x0f' });
+      await waitFor(() => lines().some(line => line.includes('· Transcript')) &&
+        lines().some(line => line.includes('Explain on')) &&
+        lines().some(line => line.includes('Explain off')));
+      send({ input: '\x0f' });
+      await waitFor(() => visibleLines().some(line => line.includes('Message Astra')) &&
+        visibleLines().some(line => line.includes('Explain off')));
+      await settle();
+      check('transcript returns to compact committed history');
+      for (const rows of [12, 10, 8, 7, 6]) {
+        await resize(100, rows);
+        await settle();
+        const visible = visibleLines();
+        assert(visible.some(line => line.includes('Explain off')),
+          'latest committed result is hidden at 100x' + rows + ':\n' + visible.join('\n'));
+        assert(visible.some(line => line.includes('Message Astra')),
+          'composer is hidden at 100x' + rows);
+        console.log('PASS', `latest committed history at 100x${rows}`);
+      }
+      return;
+    }
     if (missingReply) {
       dropCursorReplies = true;
       await resize(68, 28);
@@ -205,6 +253,9 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       send({ input: '\x0c' });
       await settle();
       check('missing cursor reply after Ctrl+L');
+      if (postResizeCommit) {
+        await submitAndCheck('/explain', 'Explain on', 'committed history after missing CPR');
+      }
       return;
     }
     if (checkTranscriptReturn) {
@@ -320,7 +371,8 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
         const label = `${cols}x${rows}`;
         const redraw = Buffer.concat(output.slice(outputBeforeResize)).toString();
         const screenClears = redraw.match(/\x1b\[J/g) ?? [];
-        assert.equal(screenClears.length, 1, 'resize must clear the old viewport once: ' + label);
+        assert.equal(screenClears.length, 1, 'resize must clear the old viewport once: ' + label +
+          '\nraw redraw: ' + JSON.stringify(redraw));
         if (historyRows > 0) {
           // An emulator can move old composer rows into native history before
           // replying. Assert the live input and committed output we can keep.
@@ -350,10 +402,31 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     if (rapid || drag) console.error(JSON.stringify(trace, null, 2));
     throw error;
   } finally {
-    if (child.exitCode === null) send({ stop: true });
-    await exited;
+    if (child.exitCode === null) {
+      if (gracefulExit && !testError) send({ input: '\x1b[200~/exit\x1b[201~\r' });
+      else send({ stop: true });
+    }
+    let exitTimer;
+    const exitResult = await Promise.race([
+      exited,
+      new Promise((_, reject) => {
+        exitTimer = setTimeout(() => reject(new Error('Astra did not exit within 15s')), 15000);
+      }),
+    ]).finally(() => clearTimeout(exitTimer));
     await writes;
-    if (!testError) checkHistory('committed history after exit');
+    if (!testError) {
+      if (gracefulExit) {
+        assert.equal(exitResult[0], 0, 'normal /exit failed');
+        assert.equal(terminal.buffer.active.type, 'normal',
+          'normal /exit did not restore the normal screen');
+        const normal = lines(terminal.buffer.normal);
+        for (const expected of expectedNormalHistory) {
+          assert.equal(normal.filter(line => line.includes(expected)).length, 1,
+            'committed output was lost or duplicated after /exit: ' + expected + '\n' + normal.join('\n'));
+        }
+      }
+      checkHistory('committed history after exit');
+    }
     terminal.dispose();
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -362,8 +435,8 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
 (async () => {
   assert(fs.existsSync(binary), 'build astra or set ASTRA_TEST_BINARY');
   const selected = process.env.ASTRA_REFLOW_CASE;
-  assert(!selected || ['rapid-drag', 'missing-cpr'].includes(selected),
-    'ASTRA_REFLOW_CASE must be rapid-drag or missing-cpr');
+  assert(!selected || ['rapid-drag', 'missing-cpr', 'committed-history', 'short-height', 'draft-resize'].includes(selected),
+    'ASTRA_REFLOW_CASE must be rapid-drag, missing-cpr, committed-history, short-height, or draft-resize');
   const continuousDragSizes = [
     ...Array.from({ length: 29 }, (_, i) => [98 - 2 * i, 30 - Math.floor(i / 3)]),
     ...Array.from({ length: 32 }, (_, i) => [44 + 2 * i, 21 + Math.floor(i / 3)]),
@@ -371,9 +444,20 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
   if (!selected || selected === 'rapid-drag') {
     await journey(continuousDragSizes, { drag: true });
   }
+  if (selected === 'short-height') {
+    await journey([[100, 15], [100, 30], [100, 10]], { gracefulExit: true });
+    return;
+  }
+  if (selected === 'draft-resize') {
+    await journey([[40, 30], [160, 30], [40, 15], [100, 30]], { draft: true });
+    return;
+  }
   if (!selected || selected === 'missing-cpr') {
-    await journey([], { missingReply: true });
+    await journey([], { missingReply: true, postResizeCommit: true, gracefulExit: true });
     await journey([], { draft: true, missingReply: true });
+  }
+  if (!selected || selected === 'committed-history') {
+    await journey([], { commitHistory: true, gracefulExit: true });
   }
   if (selected) return;
   await journey([[40, 30], [160, 30], [100, 30], [40, 30], [160, 30]]);

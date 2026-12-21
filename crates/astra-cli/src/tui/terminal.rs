@@ -398,11 +398,14 @@ impl TerminalGuard {
     ) -> io::Result<()> {
         let size = self.terminal.size()?;
         if let Some(workspace) = &mut self.workspace {
-            workspace.resized = true;
+            let geometry_changed = size != self.terminal.last_known_screen_size;
+            workspace.resized |= geometry_changed;
             let pending = interrupted || (size.width, size.height) != queried_size;
             self.resize_pending.store(pending, Ordering::Release);
-            if !pending {
+            if !pending && geometry_changed {
                 // The workspace is always anchored at the top of its own screen.
+                // SIGWINCH and the size watchdog can reconcile the same geometry
+                // more than once; do not clear an already-reconciled frame again.
                 self.clear_viewport_from = Some(0);
                 self.terminal.resize(size)?;
             }
@@ -537,7 +540,9 @@ impl TerminalGuard {
             return Ok(());
         }
         stdout().sync_update(|_| {
-            if self.workspace.is_some() && self.pending_history_has_ready_lines() {
+            if self.workspace.is_some()
+                && pending_history_has_ready_lines(&mut self.pending_history)
+            {
                 // Committed output owns a brief normal-screen handoff. This
                 // keeps native history bounded without ever repainting the
                 // transient composer there. A resized normal screen is first
@@ -563,15 +568,26 @@ impl TerminalGuard {
                     self.terminal
                         .set_viewport_area(ratatui::layout::Rect::new(0, bottom, size.width, 0));
                 }
-                self.flush_ready_history()?;
                 let top = self.terminal.viewport_area.top();
                 let clear_from = self.clear_viewport_from.take().map_or(top, |y| y.min(top));
+                // Clear the previous transient footprint before appending new
+                // committed rows; reversing this order erases those rows.
                 self.terminal
                     .clear_after_position(ratatui::layout::Position::new(0, clear_from))?;
                 if clear_from != top {
                     self.terminal
                         .set_cursor_position(ratatui::layout::Position::new(0, top))?;
                 }
+                self.flush_ready_history()?;
+                // The history writer restores the previous cursor for inline
+                // repainting. Before leaving the normal screen, move both the
+                // real and saved cursor to the committed-history boundary;
+                // otherwise a later height shrink may discard committed rows
+                // below the stale transient cursor.
+                let history_top = self.terminal.viewport_area.top();
+                let cursor_y = history_top.min(size.height.saturating_sub(1));
+                self.terminal
+                    .set_cursor_position(ratatui::layout::Position::new(0, cursor_y))?;
                 pop_keyboard_enhancement_if_owned_fallible()?;
                 execute!(self.terminal.backend_mut(), EnterAlternateScreen)?;
                 self.alternate_screen.store(true, Ordering::Release);
@@ -690,34 +706,26 @@ impl TerminalGuard {
         )
     }
 
-    fn pending_history_has_ready_lines(&self) -> bool {
-        self.pending_history
-            .front()
-            .is_some_and(|pending| match pending {
-                PendingHistory::Lines { lines, .. } => !lines.is_empty(),
-                PendingHistory::Assistant(queued) => {
-                    !queued.layout_preparing.load(Ordering::Acquire)
-                        && (!queued.ready.is_empty()
-                            || !queued.rendered_complete
-                            || queued.pending_separators > 0)
-                }
-            })
-    }
-
-    /// Flush every currently ready batch to the normal screen at an ownership
-    /// boundary. An assistant layout still being prepared remains queued for
-    /// the next handoff or final shutdown rather than blocking the draw loop.
+    /// Flush at most one bounded batch to the normal screen at an ownership
+    /// boundary. Remaining ready work schedules another frame; an assistant
+    /// layout still being prepared is woken by its blocking-layout guard.
     fn flush_ready_history(&mut self) -> io::Result<bool> {
-        let mut flushed = false;
-        while self.pending_history_has_ready_lines() {
-            flushed |= Self::flush_pending_history(
+        let flushed = if pending_history_has_ready_lines(&mut self.pending_history) {
+            Self::flush_pending_history(
                 &mut self.terminal,
                 &mut self.pending_history,
                 self.is_zellij,
-            )?;
-        }
+            )?
+        } else {
+            false
+        };
         if flushed {
             self.terminal.invalidate_viewport();
+        }
+        if pending_history_has_ready_lines(&mut self.pending_history)
+            && let Some(requester) = self.history_drain_requester.as_ref()
+        {
+            requester.schedule_frame();
         }
         Ok(flushed)
     }
@@ -832,6 +840,29 @@ impl TerminalGuard {
         self.terminal.invalidate_viewport();
 
         Ok(result)
+    }
+}
+
+fn pending_history_has_ready_lines(pending: &mut VecDeque<PendingHistory>) -> bool {
+    loop {
+        let Some(front) = pending.front() else {
+            return false;
+        };
+        let exhausted = match front {
+            PendingHistory::Lines { lines, .. } => lines.is_empty(),
+            PendingHistory::Assistant(queued) => {
+                if queued.layout_preparing.load(Ordering::Acquire) {
+                    return false;
+                }
+                queued.ready.is_empty()
+                    && queued.rendered_complete
+                    && queued.pending_separators == 0
+            }
+        };
+        if !exhausted {
+            return true;
+        }
+        pending.pop_front();
     }
 }
 
@@ -1010,8 +1041,8 @@ mod tests {
 
     use super::{
         MAX_HISTORY_CHARS_PER_DRAW, MAX_HISTORY_LINES_PER_DRAW, PendingHistory,
-        QueuedAssistantHistory, take_pending_history_batch, update_session_title,
-        write_session_title,
+        QueuedAssistantHistory, pending_history_has_ready_lines, take_pending_history_batch,
+        update_session_title, write_session_title,
     };
     use crate::tui::history_cell::{HistoryCell, assistant::AssistantCell};
 
@@ -1763,6 +1794,67 @@ mod tests {
             .kind(),
             std::io::ErrorKind::BrokenPipe
         );
+    }
+
+    fn pending_lines(count: usize, prefix: &str) -> PendingHistory {
+        PendingHistory::Lines {
+            lines: (0..count)
+                .map(|index| Line::from(format!("{prefix}-{index}")).into())
+                .collect(),
+            trusted_links: false,
+        }
+    }
+
+    #[test]
+    fn ready_history_skips_exhausted_batches_at_exact_boundaries() {
+        for count in [15, 16, 17, 32] {
+            let mut pending = VecDeque::from([
+                pending_lines(count, "row"),
+                pending_lines(1, "next-message"),
+            ]);
+            let mut emitted = Vec::new();
+            for _ in 0..8 {
+                if !pending_history_has_ready_lines(&mut pending) {
+                    break;
+                }
+                let (mut batch, _) = take_pending_history_batch(&mut pending);
+                assert!(!batch.is_empty(), "ready queue produced no work");
+                assert!(batch.len() <= MAX_HISTORY_LINES_PER_DRAW);
+                emitted.append(&mut batch);
+            }
+            assert_eq!(emitted.len(), count + 1, "count={count}");
+            assert!(
+                emitted
+                    .iter()
+                    .any(|row| row.line.spans[0].content.starts_with("next-message"))
+            );
+            assert!(!pending_history_has_ready_lines(&mut pending));
+            assert!(
+                pending.is_empty(),
+                "exhausted entries retained: count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_history_preserves_an_assistant_whose_layout_is_pending() {
+        let mut pending = queued_assistant("pending layout", 80);
+        let PendingHistory::Assistant(queued) = &pending[0] else {
+            unreachable!()
+        };
+        queued
+            .layout_preparing
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(!pending_history_has_ready_lines(&mut pending));
+        assert_eq!(pending.len(), 1, "waiting layout was discarded");
+
+        let PendingHistory::Assistant(queued) = &pending[0] else {
+            unreachable!()
+        };
+        queued
+            .layout_preparing
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(pending_history_has_ready_lines(&mut pending));
     }
 
     #[test]
