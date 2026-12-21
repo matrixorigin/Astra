@@ -393,6 +393,17 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
     {
         return Err("ASTRA_LOCAL_STATE_ROOT must be an absolute path".into());
     }
+    for name in ["ASTRA_CLI_CREDENTIALS_DIR", "HOME", "TMPDIR"] {
+        if std::env::var_os(name).is_some_and(|root| !std::path::Path::new(&root).is_absolute()) {
+            return Err(format!("{name} must be an absolute path"));
+        }
+    }
+    if !astra_core::local_state::local_state_root().is_absolute() {
+        return Err("resolved local state root must be an absolute path".into());
+    }
+    if !std::env::temp_dir().is_absolute() {
+        return Err("resolved temporary directory must be an absolute path".into());
+    }
     if astra_services::session_journal::journal_content_redact_enabled() {
         return Err("stdio requires durable local continuation".into());
     }
@@ -1383,7 +1394,7 @@ async fn run_turn(
     let mut pm = PermissionManager::with_load_policy(
         permission_mode,
         &std::env::current_dir().unwrap_or_default(),
-        &PermissionLoadPolicy::HeadlessSafe,
+        &PermissionLoadPolicy::ScopedExternal,
     );
 
     pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
@@ -1887,28 +1898,7 @@ async fn bind_action_session(
     if session["session_id"] != session_id {
         return Err(invalid_session());
     }
-    match session["status"].as_str() {
-        Some("active") => return Ok(()),
-        None | Some("deleting") => return Err(invalid_session()),
-        _ => {}
-    }
-    // Preserve explicit reopen for a non-active Session using the existing
-    // lifecycle update with its deletion and ownership fence.
-    let reopened = api
-        .update_session(
-            Some(&bearer),
-            session_id,
-            &astra_thin_client::SessionUpdateRequest {
-                status: Some("active".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| AppServerFailure::turn_failed(error.to_string()))?;
-    if !owner.is_current() {
-        return Err(credentials_unavailable());
-    }
-    if reopened["session_id"] != session_id || reopened["status"] != "active" {
+    if session["status"] != "active" {
         return Err(invalid_session());
     }
     Ok(())

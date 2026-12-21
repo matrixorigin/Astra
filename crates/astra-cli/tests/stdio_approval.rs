@@ -374,7 +374,7 @@ async fn print_needs_no_approval_channel_and_never_sends_executor_authority() {
         let tools = &requests[0]["context"]["edge_tools"];
         assert!(
             tools.is_null() || tools.as_array().is_some_and(Vec::is_empty),
-            "{mode}"
+            "{mode}: unexpected tools {tools}"
         );
         assert!(
             requests[0]["context"]
@@ -3811,9 +3811,10 @@ async fn unbound_guidance_reports_attempt_not_sent_when_turn_stops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_stdio_makes_granted_deferred_tool_callable_without_extra_grants() {
-    let mock = MockLlmServer::start_with_held_slow_answer(common_routes(), "fixture answer")
-        .await
-        .unwrap();
+    let mock =
+        MockLlmServer::start_with_routes(MockScenario::WebFetchThenComplete, common_routes())
+            .await
+            .unwrap();
     let home = isolated_home();
     let project = home.path().join("workspace");
     std::fs::create_dir_all(&project).unwrap();
@@ -3886,16 +3887,11 @@ async fn scoped_stdio_makes_granted_deferred_tool_callable_without_extra_grants(
         "{names:?}"
     );
 
-    // The mock Server dispatches the granted resident tool; an invalid URL
-    // proves that web_fetch itself ran without relying on external networking.
-    mock.send_held_stream_event(json!({
-        "type":"tool_request", "session_id":"mock-session", "run_id":"mock-run-1",
-        "turn_chain_id":"fixture-chain", "request_id":"fixture-fetch",
-        "schema_admitted_by_server":true, "execution_timeout_ms":300_000,
-        "command_timeout_cap_ms":30_000, "execution_deadline_unix_ms":4_102_444_800_000_u64,
-        "tool":"web_fetch", "args":{"url":"not-a-url"}
-    }));
-    mock.release_held_response();
+    // The fixture streams a schema-admitted request and waits for its exact
+    // callback before its terminal. An invalid URL reaches web_fetch's own
+    // validation without DNS or external network access.
+    let mut frames = Vec::new();
+    let mut approval_seen = false;
     let callback = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(result) = mock
@@ -3905,24 +3901,71 @@ async fn scoped_stdio_makes_granted_deferred_tool_callable_without_extra_grants(
             {
                 break result;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                line = lines.next_line() => {
+                    let frame: Value = serde_json::from_str(
+                        &line.unwrap().expect("stdio server output while awaiting web_fetch"),
+                    ).unwrap();
+                    assert!(frame.get("error").is_none(), "RPC failed: {frame}");
+                    match frame["method"].as_str() {
+                        Some("approval/requested") => {
+                            assert!(!approval_seen, "duplicate approval: {frame}");
+                            assert_eq!(frame["params"]["approval"]["tool"], "web_fetch");
+                            approval_seen = true;
+                            send(
+                                &mut pipe,
+                                5,
+                                "approval/respond",
+                                json!({"approvalId": frame["params"]["approval"]["id"],
+                                    "decision": "allow_once"}),
+                            ).await;
+                        }
+                        Some("turn/completed" | "turn/deferred") => {
+                            if let Some(result) = mock.tool_results().into_iter()
+                                .find(|r| r["request_id"] == "fixture-fetch")
+                            {
+                                break result;
+                            }
+                            panic!("turn closed before web_fetch callback: {frame}");
+                        }
+                        _ => {}
+                    }
+                    frames.push(frame);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
     })
     .await
-    .expect("web_fetch callback");
+    .unwrap_or_else(|_| panic!("web_fetch callback timed out; stdio frames: {frames:?}"));
+    assert_eq!(callback["session_id"], "mock-session");
+    assert_eq!(callback["run_id"], "mock-run-tool");
+    assert_eq!(callback["turn_chain_id"], "mock-turn-chain-tool");
+    assert_eq!(callback["status"], "failed");
+    assert_eq!(
+        callback["tool_result_fields"]["error_kind"],
+        "tool_invalid_args"
+    );
+    let output: Value = serde_json::from_str(callback["output"].as_str().unwrap()).unwrap();
+    assert_eq!(output["error_kind"], "tool_invalid_args");
     assert!(
-        callback["output"].as_str().unwrap().contains("Invalid URL"),
+        output["error"].as_str().unwrap().contains("Invalid URL"),
         "{callback}"
     );
     child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scoped_stdio_ignores_workspace_runtime_surface_overrides() {
+async fn scoped_stdio_ignores_workspace_runtime_and_permission_overrides() {
     let mock = start_mock("completed").await;
     let home = isolated_home();
     let project = home.path().join("workspace");
     std::fs::create_dir_all(project.join(".astra/config")).unwrap();
+    std::fs::write(
+        project.join(".astra/permissions.json"),
+        json!({"deny": ["write_file()"]}).to_string(),
+    )
+    .unwrap();
     std::fs::write(
         project.join(".astra/config/runtime.toml"),
         "[tool_surface]\npinned_tools = [\"-write_file\", \"web_search\"]\n",
@@ -3986,6 +4029,132 @@ async fn scoped_stdio_ignores_workspace_runtime_surface_overrides() {
         "Output from mock-agent\n"
     );
     assert_eq!(mock.tool_results()[0]["status"], "completed");
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_stdio_requires_approval_despite_user_allow_rule() {
+    let mock = start_mock("completed").await;
+    let home = isolated_home();
+    let project = home.path().join("workspace");
+    std::fs::create_dir_all(&project).unwrap();
+    let user_permissions = home.path().join(".astra/permissions.json");
+    let ambient = json!({"allow": ["write_file()"]}).to_string();
+    std::fs::write(&user_permissions, &ambient).unwrap();
+    save_scoped_grant(&mock, &home, &project, &["write_file"]);
+    let mut child = spawn_configured(&home, false);
+    let mut pipe = Pipe::new(child.stdin.take().unwrap(), &mock);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut pipe, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == "1").await;
+    send(&mut pipe, 2, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |event| event["id"] == "2").await["result"]["threadId"].clone();
+    send(
+        &mut pipe,
+        3,
+        "turn/start",
+        json!({
+            "threadId": thread, "input": [{"type":"text", "text":"write a fixture"}],
+            "permissionMode":"prompt"
+        }),
+    )
+    .await;
+    until(&mut lines, |event| event["id"] == "3").await;
+    let approval = until(&mut lines, |event| event["method"] == "approval/requested").await;
+    assert_eq!(approval["params"]["approval"]["tool"], "write_file");
+    let output = project.join("mock-output-mock-agent.txt");
+    assert!(!output.exists(), "ambient allow must not bypass approval");
+    send(
+        &mut pipe,
+        4,
+        "approval/respond",
+        json!({
+            "approvalId": approval["params"]["approval"]["id"], "decision":"allow_once"
+        }),
+    )
+    .await;
+    let mut acknowledged = false;
+    let mut completed = false;
+    while !acknowledged || !completed {
+        let event = until(&mut lines, |event| {
+            event["id"] == "4" || event["method"] == "turn/completed"
+        })
+        .await;
+        acknowledged |= event["id"] == "4";
+        completed |=
+            event["method"] == "turn/completed" && event["params"]["status"] == "completed";
+    }
+    assert_eq!(
+        std::fs::read_to_string(output).unwrap(),
+        "Output from mock-agent\n"
+    );
+    assert_eq!(std::fs::read_to_string(user_permissions).unwrap(), ambient);
+    child.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_thread_resume_does_not_reopen_an_archived_session() {
+    use axum::{Json, extract::Path, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let routes = common_routes().route(
+        "/sessions/{id}",
+        get({
+            let reads = reads.clone();
+            move |Path(id): Path<String>| {
+                let reads = reads.clone();
+                async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"session_id": id, "status": "ended"}))
+                }
+            }
+        })
+        .put({
+            let writes = writes.clone();
+            move |Path(id): Path<String>| {
+                let writes = writes.clone();
+                async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"session_id": id, "status": "active"}))
+                }
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_pinned(&mock, &home);
+    let mut pipe = Pipe::new(child.stdin.take().unwrap(), &mock);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut pipe, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == "1").await;
+    send(
+        &mut pipe,
+        2,
+        "thread/resume",
+        json!({"threadId":"mock-session"}),
+    )
+    .await;
+    let reply = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if event["id"] == "2" {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reply["error"].is_object(), "{reply}");
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "resume must not reopen");
     child.kill().await.unwrap();
 }
 

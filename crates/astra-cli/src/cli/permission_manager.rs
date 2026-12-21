@@ -754,6 +754,9 @@ pub enum PermissionLoadPolicy {
     /// can still TIGHTEN restrictions for sub-runs, just not
     /// loosen them.
     HeadlessSafe,
+    /// Scoped external callers inherit user deny rules only. Project settings
+    /// and persistent allow rules cannot expand or narrow the caller grant.
+    ScopedExternal,
     /// Test / debug entry point: full apply, no trust check.
     TrustAll,
 }
@@ -767,20 +770,17 @@ impl PermissionLoadPolicy {
     }
 
     /// Whether project-level `deny_*` rules should be honoured.
-    /// All variants except a hypothetical "completely untrusted"
-    /// answer yes — denying is always safe.
     #[must_use]
     pub fn applies_project_deny(&self) -> bool {
-        true
+        !matches!(self, Self::ScopedExternal)
+    }
+
+    fn applies_user_allow(&self) -> bool {
+        !matches!(self, Self::ScopedExternal)
     }
 }
 
-/// Filter a parsed [`PermissionSettings`] through a load policy.
-///
-/// Returns the effective settings the manager should keep
-/// in-memory. Allow rules are stripped for non-trusted policies;
-/// deny rules and other safety opt-ins are preserved (deny is
-/// always safe to apply).
+/// Filter a parsed project [`PermissionSettings`] through a load policy.
 #[must_use]
 pub(crate) fn apply_load_policy(
     raw: PermissionSettings,
@@ -791,8 +791,21 @@ pub(crate) fn apply_load_policy(
         effective.allow.clear();
         effective.allow_sensitive_path_writes = false;
     }
-    // Deny rules always survive.
+    if !policy.applies_project_deny() {
+        effective.deny.clear();
+    }
     effective
+}
+
+fn apply_user_load_policy(
+    mut settings: PermissionSettings,
+    policy: &PermissionLoadPolicy,
+) -> PermissionSettings {
+    if !policy.applies_user_allow() {
+        settings.allow.clear();
+        settings.allow_sensitive_path_writes = false;
+    }
+    settings
 }
 
 fn load_policy_for_workspace_trust(trust: &WorkspaceTrustEvaluation) -> PermissionLoadPolicy {
@@ -1663,7 +1676,14 @@ impl PermissionManager {
         policy: PermissionLoadPolicy,
         workspace_trust: Option<WorkspaceTrustEvaluation>,
     ) -> Self {
-        let project_outcome = PermissionSettings::try_load(project_root);
+        let project_outcome = if matches!(policy, PermissionLoadPolicy::ScopedExternal) {
+            PermissionSettingsLoadOutcome {
+                settings: PermissionSettings::default(),
+                error: None,
+            }
+        } else {
+            PermissionSettings::try_load(project_root)
+        };
         let user_outcome = PermissionSettings::try_load_user();
         let mut load_errors = Vec::new();
         if let Some(err) = project_outcome.error {
@@ -1672,13 +1692,11 @@ impl PermissionManager {
         if let Some(err) = user_outcome.error {
             load_errors.push(err);
         }
-        // Apply the trust-aware filter to the project file. User-level
-        // rules come from the user's own home dir and are always
-        // honoured (they don't carry workspace-trust risk).
+        // Scoped external turns keep user deny rules but ignore ambient allows.
         let settings = apply_load_policy(project_outcome.settings, &policy);
         let cached_allow = settings.parsed_allow_rules();
         let cached_deny = settings.parsed_deny_rules();
-        let user_settings = user_outcome.settings;
+        let user_settings = apply_user_load_policy(user_outcome.settings, &policy);
         let cached_user_allow = user_settings.parsed_allow_rules();
         let cached_user_deny = user_settings.parsed_deny_rules();
         Self {
@@ -2116,7 +2134,7 @@ impl PermissionManager {
     }
 
     fn replace_user_settings(&mut self, settings: PermissionSettings) {
-        self.user_settings = settings;
+        self.user_settings = apply_user_load_policy(settings, &self.load_policy);
         self.cached_user_allow = self.user_settings.parsed_allow_rules();
         self.cached_user_deny = self.user_settings.parsed_deny_rules();
         self.publish_permission_policy();
@@ -2183,7 +2201,14 @@ impl PermissionManager {
             return;
         };
 
-        let outcome = PermissionSettings::try_load(&root);
+        let outcome = if matches!(policy, PermissionLoadPolicy::ScopedExternal) {
+            PermissionSettingsLoadOutcome {
+                settings: PermissionSettings::default(),
+                error: None,
+            }
+        } else {
+            PermissionSettings::try_load(&root)
+        };
         if let Some(err) = outcome.error {
             tracing::warn!("permission_manager: {} after workspace trust change", err);
             self.load_errors.push(err);
@@ -2290,6 +2315,11 @@ impl PermissionManager {
     pub(crate) fn add_allow_rule(&mut self, rule: &str) {
         use astra_turn_core::permission::audit::PersistTarget;
 
+        if !self.load_policy.applies_user_allow() {
+            self.last_save_error =
+                Some("persistent approvals are unavailable for scoped callers".into());
+            return;
+        }
         let rule_text = normalize_permission_rule_text(rule);
         if self.settings.allow.contains(&rule_text) {
             return;
@@ -2364,6 +2394,11 @@ impl PermissionManager {
     fn add_user_allow_rule_with_home(&mut self, rule: &str, home: Option<&Path>) {
         use astra_turn_core::permission::audit::PersistTarget;
 
+        if !self.load_policy.applies_user_allow() {
+            self.last_save_error =
+                Some("persistent approvals are unavailable for scoped callers".into());
+            return;
+        }
         let rule_text = normalize_permission_rule_text(rule);
         if self.user_settings.allow.contains(&rule_text) {
             return;
@@ -4104,6 +4139,49 @@ mod tests {
     }
 
     // ── Issue #326 P5b: PermissionLoadPolicy ──────────────────────────
+
+    #[test]
+    fn scoped_external_skips_project_and_ignores_user_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_config = dir.path().join(".astra/permissions.json");
+        std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        std::fs::write(&project_config, "{ invalid project config").unwrap();
+        let mut pm = PermissionManager::with_load_policy(
+            PermissionMode::Prompt,
+            dir.path(),
+            &PermissionLoadPolicy::ScopedExternal,
+        );
+        assert!(pm.settings.allow.is_empty() && pm.settings.deny.is_empty());
+        assert!(!pm.load_errors().iter().any(|error| {
+            error
+                .to_string()
+                .contains(&project_config.display().to_string())
+        }));
+
+        let mut user = PermissionSettings::default();
+        user.allow.push("write_file()".into());
+        pm.replace_user_settings(user);
+        let args = serde_json::json!({"path": dir.path().join("fixture.txt"), "content":"test"});
+        assert!(!pm.check_allow_rules("write_file", &args));
+        assert!(matches!(
+            pm.check_nonblocking("write_file", &args),
+            GateOutcome::NeedApproval { .. }
+        ));
+        pm.add_allow_rule("write_file()");
+        assert!(pm.last_save_error().is_some());
+        assert_eq!(
+            std::fs::read_to_string(project_config).unwrap(),
+            "{ invalid project config"
+        );
+
+        let mut user = PermissionSettings::default();
+        user.deny.push("write_file()".into());
+        pm.replace_user_settings(user);
+        assert!(matches!(
+            pm.check_nonblocking("write_file", &args),
+            GateOutcome::Deny(_)
+        ));
+    }
 
     #[test]
     fn load_policy_headless_safe_drops_project_allow_keeps_deny() {

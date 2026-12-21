@@ -354,7 +354,7 @@ async fn scoped_stdio_rejects_launch_authority_flags_before_loading_a_profile() 
 }
 
 #[tokio::test]
-async fn scoped_stdio_rejects_relative_state_root_before_changing_directory() {
+async fn scoped_stdio_rejects_relative_roots_before_changing_directory() {
     let home = tempfile::Builder::new()
         .prefix("stdio-relative-root-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -363,21 +363,29 @@ async fn scoped_stdio_rejects_relative_state_root_before_changing_directory() {
     std::fs::create_dir(&state).unwrap();
     let settings = state.join("settings.json");
     std::fs::write(&settings, b"sentinel").unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
-        .env_clear()
-        .env("HOME", home.path())
-        .env("TMPDIR", home.path())
-        .env("ASTRA_LOCAL_STATE_ROOT", "state")
-        .current_dir(home.path())
-        .args(["serve", "stdio", "--caller-profile", "test"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("ASTRA_LOCAL_STATE_ROOT must be an absolute path")
-    );
-    assert_eq!(std::fs::read(settings).unwrap(), b"sentinel");
+    for name in [
+        "ASTRA_LOCAL_STATE_ROOT",
+        "ASTRA_CLI_CREDENTIALS_DIR",
+        "HOME",
+        "TMPDIR",
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env(name, "state")
+            .current_dir(home.path())
+            .args(["serve", "stdio", "--caller-profile", "test"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert!(!output.status.success(), "{name}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{name} must be an absolute path")),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&settings).unwrap(), b"sentinel");
+    }
 }

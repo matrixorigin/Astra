@@ -43273,7 +43273,10 @@ async fn exercise_pattern_delegation_mcp_skill() {
     );
     let child = test_pattern_delegation_child(&service).await;
     let astra_services::runs::DurableExecutionRestrictions::V1 { allow_tools, .. } =
-        child.execution_restrictions().unwrap().unwrap();
+        child.execution_restrictions().unwrap().unwrap()
+    else {
+        panic!("ordinary delegation must preserve V1 restrictions");
+    };
     assert_eq!(
         allow_tools.unwrap().into_iter().collect::<HashSet<_>>(),
         HashSet::from([DISCOVERY.into(), "skill".into()])
@@ -43354,7 +43357,10 @@ async fn exercise_pattern_delegation_without_mcp() {
         allow_skills,
         allow_skill_sources,
         ..
-    } = child.execution_restrictions().unwrap().unwrap();
+    } = child.execution_restrictions().unwrap().unwrap()
+    else {
+        panic!("ordinary delegation must preserve V1 restrictions");
+    };
     assert_eq!(allow_tools, Some(vec!["read_file".into()]));
     assert_eq!(enabled_tools, Some(vec![]));
     assert_eq!(allow_skills, Some(vec![]));
