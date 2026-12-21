@@ -5,6 +5,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 
+// Synthetic payload with an expiry in 2100 for ordinary approvals.
+const FIXTURE_TOKEN: &str = "header.eyJleHAiOjQxMDI0NDQ4MDB9.signature";
 const FIXTURE_PROFILE: &str = "stdio-e2e";
 const FIXTURE_ACCOUNT_ID: &str = "stdio-fixture-owner";
 
@@ -13,7 +15,7 @@ const DISPLAY_ROOT_ANSWER: &str = "Based on the saved result.\n\n## Answer\nThe 
 
 fn isolated_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
-    save_fixture_login(&home, FIXTURE_ACCOUNT_ID, "stdio-e2e-token");
+    save_fixture_login(&home, FIXTURE_ACCOUNT_ID, FIXTURE_TOKEN);
     home
 }
 
@@ -775,7 +777,7 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
                     |State(received): State<Arc<Mutex<Vec<Value>>>>,
                      headers: HeaderMap,
                      Json(body): Json<Value>| async move {
-                        assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                        assert_eq!(headers["authorization"], format!("Bearer {FIXTURE_TOKEN}"));
                         let mut received = received.lock().await;
                         let duplicate = body["input"]["content"] == "Original after conflict."
                             || received.iter().any(|previous: &Value| {
@@ -1300,7 +1302,7 @@ async fn observed_turn_recovers_guidance_binding_and_dispositions() {
                 move |headers: HeaderMap, Json(body): Json<Value>| {
                     let received = received.clone();
                     async move {
-                        assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                        assert_eq!(headers["authorization"], format!("Bearer {FIXTURE_TOKEN}"));
                         received.lock().await.push(body.clone());
                         Json(json!({
                             "run_id":"recovered-run", "intent_id":body["intent_id"],
@@ -1392,7 +1394,7 @@ async fn guidance_requests_preserve_stdio_order_when_first_post_is_delayed() {
                 let first_started = first_started.clone();
                 let release_first = release_first.clone();
                 async move {
-                    assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                    assert_eq!(headers["authorization"], format!("Bearer {FIXTURE_TOKEN}"));
                     let intent_id = body["intent_id"].as_str().unwrap().to_owned();
                     attempts.lock().await.push(intent_id.clone());
                     if intent_id == first_intent {
@@ -1676,7 +1678,7 @@ async fn unconfirmed_guidance_exact_retry_survives_turn_settlement() {
             move |headers: HeaderMap, Json(body): Json<Value>| {
                 let calls = calls.clone();
                 async move {
-                    assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                    assert_eq!(headers["authorization"], format!("Bearer {FIXTURE_TOKEN}"));
                     let mut calls = calls.lock().await;
                     calls.push(body.clone());
                     if calls.len() == 1 {
@@ -2082,6 +2084,9 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
         ("deny", false),
         ("relogin", false),
         ("expired", false),
+        ("opaque", false),
+        ("rotating", false),
+        ("unconfirmed", false),
         ("rotate", false),
         ("interrupt", false),
     ] {
@@ -2098,7 +2103,10 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
         let store = astra_credentials::CredentialStore::with_path(
             home.path().join(".astra/credentials.json"),
         );
-        if matches!(action, "expired" | "rotate") {
+        if matches!(
+            action,
+            "expired" | "opaque" | "rotate" | "rotating" | "unconfirmed"
+        ) {
             store
                 .mutate(|file| {
                     file.profiles
@@ -2202,22 +2210,43 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
                 .all(|tool| tool["function"]["name"] != "ask_user")
         );
         let approval_id = approval["id"].as_str().unwrap();
-        if matches!(action, "expired" | "rotate") {
+        if matches!(action, "expired" | "opaque" | "rotate") {
             // Change only the bearer, keeping the original login generation.
             store
                 .mutate(|file| {
                     let profile = file.profiles.get_mut(FIXTURE_PROFILE).unwrap();
-                    profile.access_token = Some("header.eyJleHAiOjF9.signature".into());
+                    profile.access_token = Some(
+                        if action == "opaque" {
+                            "opaque"
+                        } else {
+                            "header.eyJleHAiOjF9.signature"
+                        }
+                        .into(),
+                    );
                     profile.refresh_token = (action == "rotate").then(|| "fixture-refresh".into());
                 })
                 .unwrap();
         }
-        if matches!(action, "relogin" | "expired") || (action == "allow_once" && !lose_callback_ack)
+        if matches!(
+            action,
+            "relogin" | "expired" | "opaque" | "rotating" | "unconfirmed"
+        ) || (action == "allow_once" && !lose_callback_ack)
         {
             let dir = home.path().join(".astra");
             let lock = std::fs::File::open(dir.join("credentials.json.lock")).unwrap();
-            let busy = action == "allow_once";
-            if busy {
+            let busy = matches!(action, "allow_once" | "rotating");
+            let _rotation = (action == "rotating")
+                .then(|| store.try_lock_refresh(FIXTURE_PROFILE).unwrap().unwrap());
+            if matches!(action, "rotating" | "unconfirmed") {
+                store
+                    .mutate(|file| {
+                        file.profiles
+                            .get_mut(FIXTURE_PROFILE)
+                            .unwrap()
+                            .refresh_pending = true
+                    })
+                    .unwrap();
+            } else if busy {
                 lock.lock().unwrap();
             } else if action == "relogin" {
                 store
@@ -2263,10 +2292,24 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
                 child.kill().await.unwrap();
                 continue;
             }
+            if action == "rotating" {
+                store
+                    .mutate(|file| {
+                        file.profiles
+                            .get_mut(FIXTURE_PROFILE)
+                            .unwrap()
+                            .refresh_pending = false
+                    })
+                    .unwrap();
+            }
             // Release contention and answer the very same outstanding prompt.
         }
         let rotated = action == "rotate";
-        let action = if rotated { "allow_once" } else { action };
+        let action = if rotated || action == "rotating" {
+            "allow_once"
+        } else {
+            action
+        };
         if action == "interrupt" {
             send(
                 &mut stdin,
@@ -2988,7 +3031,7 @@ async fn scoped_stdio_restores_first_message_and_reports_local_projection_failur
         let action_completed = Arc::new(AtomicBool::new(false));
         let routes = common_routes()
             .route("/sessions/{id}", get(|Path(id): Path<String>, headers: HeaderMap| async move {
-                assert_eq!(headers["authorization"], "Bearer stdio-e2e-token");
+                assert_eq!(headers["authorization"], format!("Bearer {FIXTURE_TOKEN}"));
                 assert_eq!(id, "mock-session");
                 Json(json!({"session_id": id, "status": "active", "event_count": 0}))
             }))
@@ -3585,7 +3628,7 @@ async fn piped_prompt_without_approval_transport_fails_before_server_admission()
             .env("XDG_CONFIG_HOME", home.path().join(".config"))
             .env("XDG_CACHE_HOME", home.path().join(".cache"))
             .env("XDG_DATA_HOME", home.path().join(".local/share"))
-            .env("ASTRA_ACCESS_TOKEN", "stdio-e2e-token")
+            .env("ASTRA_ACCESS_TOKEN", FIXTURE_TOKEN)
             .env("ASTRA_API_URL", &mock.base_url)
             .env("ASTRA_CLI_CREDENTIALS_DIR", home.path().join(".astra"))
             .env("NO_COLOR", "1")

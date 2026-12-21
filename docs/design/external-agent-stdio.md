@@ -246,6 +246,12 @@ the 25-second approval deadline. Stop, denial or withdrawal of this particular
 prompt releases the waiting RPC with `approval_closed`. A superseding prompt
 does not cancel the turn. A rotation already sent to the issuer settles
 independently and cannot revive a withdrawn decision.
+A cached legacy token without a usable expiry requires a successful issuer
+refresh before a grant. Only confirmed lock contention or an active rotation
+reports `credentials_busy`. An unconfirmed rotation cannot authorize a tool.
+Missing or replaced native logins reject `initialize` with
+`credentials_unavailable`, including on reattachment. Persist a newly requested
+Stop even when initialization fails.
 An unsuccessful refresh never grants access. A pending action preserves
 observation and Stop, not permission to replay a decision after disconnect.
 

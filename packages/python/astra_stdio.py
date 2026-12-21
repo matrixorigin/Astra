@@ -429,18 +429,19 @@ class Client:
                             raise
                         except (ConnectionError, TimeoutError) as exc:
                             raise _PipeLoss("reattachment interrupted") from exc
+                        finally:
+                            # A signal can request Stop, never revoke a saved one.
+                            if (
+                                stop_requested is not None
+                                and stop_requested.is_set()
+                                and not record["stopPending"]
+                            ):
+                                await self._save(record, stopPending=True)
                         if (
                             scope != key["actionScope"]
                             or self.revision != record["revision"]
                         ):
                             raise ValueError("authority changed")
-                        # A signal can request Stop, never revoke a saved one.
-                        if (
-                            stop_requested is not None
-                            and stop_requested.is_set()
-                            and not record["stopPending"]
-                        ):
-                            await self._save(record, stopPending=True)
                         async with self._saving:
                             # The bridge reconciles rejected Stops in its outbox.
                             if _stop_decision is not None:

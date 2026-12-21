@@ -452,13 +452,12 @@ async fn mismatched_native_callers_never_fall_back_or_contact_a_server() {
             fixture.store.publish(replacement).unwrap();
         }
         let output = fixture.initialize(scenario == "environment").await;
-        let response = serde_json::from_slice::<Value>(&output.stdout).ok();
-        assert!(
-            !output.status.success()
-                || response.as_ref().is_some_and(|frame| {
-                    frame["error"]["data"]["code"] == "credentials_unavailable"
-                }),
-            "{scenario} unexpectedly admitted: {response:?}"
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["id"], "init", "{scenario}");
+        assert_eq!(
+            response["error"]["data"],
+            json!({"code":"credentials_unavailable","retryable":false}),
+            "{scenario}"
         );
         for token in [NATIVE_TOKEN, LEGACY_TOKEN, OTHER_TOKEN] {
             assert!(!String::from_utf8_lossy(&output.stdout).contains(token));

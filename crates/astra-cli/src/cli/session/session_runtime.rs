@@ -1855,7 +1855,13 @@ impl AdmittedAuth {
     ) -> Result<String, AccessMiss> {
         match self {
             Self::Owner(owner) if owner.is_current() => {
-                let result = owner_access_token_result(api, owner, rejected, wait).await;
+                let result = owner_access_token_result(
+                    api,
+                    owner,
+                    rejected,
+                    OwnerTokenUse::Request { wait },
+                )
+                .await;
                 if owner.is_current() {
                     result
                 } else {
@@ -2098,9 +2104,14 @@ pub(crate) async fn owner_access_token(
     owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     rejected_access_token: Option<&str>,
 ) -> Option<String> {
-    owner_access_token_result(api, owner, rejected_access_token, true)
-        .await
-        .ok()
+    owner_access_token_result(
+        api,
+        owner,
+        rejected_access_token,
+        OwnerTokenUse::Request { wait: true },
+    )
+    .await
+    .ok()
 }
 
 fn legacy_credential_error(error: astra_credentials::CredentialError) -> AccessMiss {
@@ -2194,12 +2205,48 @@ pub(crate) async fn legacy_refresh_miss(profile: String) -> Option<AccessMiss> {
     }
 }
 
+pub(crate) async fn authorize_grant(
+    api: &astra_thin_client::ThinClient,
+    owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+) -> Result<(), AccessMiss> {
+    let token = owner_access_token_result(api, owner, None, OwnerTokenUse::Grant).await?;
+    if let Some(binding) = &owner.native_binding {
+        let session = binding.try_snapshot().map_err(|e| e.access_miss())?;
+        if session.refresh_pending
+            || session.access_token != token
+            || !astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
+        {
+            return Err(AccessMiss::Unavailable);
+        }
+        Ok(())
+    } else {
+        let binding = owner
+            .legacy_binding
+            .as_ref()
+            .ok_or(AccessMiss::Unavailable)?;
+        match binding.check_binding(false, Some(&token)) {
+            Err(AccessMiss::RefreshInProgress) => Err(legacy_refresh_miss(
+                owner.profile_name.clone().ok_or(AccessMiss::Unavailable)?,
+            )
+            .await
+            .unwrap_or(AccessMiss::Unavailable)),
+            other => other,
+        }
+    }
+}
+
+enum OwnerTokenUse {
+    Request { wait: bool },
+    Grant,
+}
+
 async fn owner_access_token_result(
     api: &astra_thin_client::ThinClient,
     owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
     rejected_access_token: Option<&str>,
-    wait: bool,
+    usage: OwnerTokenUse,
 ) -> Result<String, AccessMiss> {
+    let wait = matches!(usage, OwnerTokenUse::Request { wait: true });
     let account = owner
         .server_account_id
         .as_deref()
@@ -2255,10 +2302,16 @@ async fn owner_access_token_result(
         expected.refresh_token.clone(),
     );
     if let Some(token) = crate::cli::cli_config::cli_utils::bound_profile_access_token(expected)
-        && !access_token_needs_refresh(token, chrono::Utc::now().timestamp())
         && rejected_access_token != Some(token)
     {
-        return Ok(token.to_owned());
+        // Only a fresh issuer response can establish an opaque grant token.
+        let fresh = match jwt_expiry_epoch(token) {
+            Some(exp) => exp > chrono::Utc::now().timestamp() + ACCESS_TOKEN_REFRESH_SKEW_SECS,
+            None => matches!(usage, OwnerTokenUse::Request { .. }),
+        };
+        if fresh {
+            return Ok(token.to_owned());
+        }
     }
     // Keep the checked owner guard through the request. Do not follow the
     // ambient profile or reopen a race between validation and rotation.
@@ -5881,7 +5934,13 @@ mod admitted_owner_tests {
             observed.legacy_binding.as_ref().unwrap()
         ));
         assert_eq!(
-            super::owner_access_token_result(&api, &owner, None, false).await,
+            super::owner_access_token_result(
+                &api,
+                &owner,
+                None,
+                super::OwnerTokenUse::Request { wait: false }
+            )
+            .await,
             Ok("new-access".into())
         );
         let concurrent = super::try_refresh_token(&api, "default", &original, None)
@@ -5938,7 +5997,13 @@ mod admitted_owner_tests {
                 String::from_utf8_lossy(&result.stderr)
             );
             assert_eq!(
-                super::owner_access_token_result(&api, &owner, None, false).await,
+                super::owner_access_token_result(
+                    &api,
+                    &owner,
+                    None,
+                    super::OwnerTokenUse::Request { wait: false }
+                )
+                .await,
                 Err(super::AccessMiss::AccountChanged),
                 "old owner inherited {mode}"
             );

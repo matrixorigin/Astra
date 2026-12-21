@@ -413,14 +413,22 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         return Err("stdio requires durable local continuation".into());
     }
     let caller = wire::Caller::load(name, bound)?;
-    crate::entrypoint::bind_stdio_caller_auth(&caller.api_url, &caller.login, &caller.account_id)?;
+
     use crate::cli::cli_config::cli_utils::{
         CliProfileIdentityAdmission, configure_cli_profile_identity,
     };
-    configure_cli_profile_identity(
-        Some(&caller.login),
-        CliProfileIdentityAdmission::RequireBoundAccount,
-    )?;
+    let login_available = crate::entrypoint::bind_stdio_caller_auth(
+        &caller.api_url,
+        &caller.login,
+        &caller.account_id,
+    )
+    .and_then(|_| {
+        configure_cli_profile_identity(
+            Some(&caller.login),
+            CliProfileIdentityAdmission::RequireBoundAccount,
+        )
+    })
+    .is_ok();
     // Resolve user settings, environment and the CLI overlay in a private cwd;
     // neither the launch directory nor the granted workspace is a config source.
     let private = tempfile::tempdir().map_err(|_| "Cannot create isolated working directory")?;
@@ -443,10 +451,8 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         system_prompt: None,
         runtime_config,
     };
-    let writer = JsonWriter(
-        JsonWriter::default().0,
-        Some(Arc::new(wire::Connection::new(caller))),
-    );
+    let connection = wire::Connection::new(caller, login_available);
+    let writer = JsonWriter(JsonWriter::default().0, Some(Arc::new(connection)));
     // A blocked stdin read must not keep a broken attachment alive. Use a
     // detached reader, like stdout, with bounded read-ahead.
     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -917,30 +923,6 @@ async fn dispatch_lines(
     Ok(())
 }
 
-async fn authorize_grant(
-    api: &astra_thin_client::ThinClient,
-    owner: &CliOwnerAuthSnapshot,
-) -> bool {
-    if session_runtime::owner_access_token(api, owner, None)
-        .await
-        .is_none()
-    {
-        return false;
-    }
-    // Recheck the original binding after any issuer I/O. Never follow a new login.
-    if let Some(binding) = &owner.native_binding {
-        binding.try_snapshot().is_ok_and(|session| {
-            !session.refresh_pending
-                && astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
-        })
-    } else {
-        owner
-            .legacy_binding
-            .as_ref()
-            .is_some_and(|binding| binding.try_validate(false).is_ok())
-    }
-}
-
 async fn dispatch_approval(
     state: &Arc<Mutex<AppState>>,
     writer: &JsonWriter,
@@ -982,24 +964,31 @@ async fn dispatch_approval(
     let state = state.clone();
     let writer = writer.clone();
     tokio::spawn(async move {
+        use astra_credentials::native::AccessMiss;
         let authorized = tokio::select! {
             biased;
-            _ = cancel.cancelled() => false,
-            _ = closed => false,
-            result = tokio::time::timeout_at(deadline, authorize_grant(&api, &owner)) => result.unwrap_or(false),
+            _ = cancel.cancelled() => Err(AccessMiss::Unavailable),
+            _ = closed => Err(AccessMiss::Unavailable),
+            result = tokio::time::timeout_at(deadline, session_runtime::authorize_grant(&api, &owner)) => result.unwrap_or(Err(AccessMiss::Unavailable)),
         };
         let mut guard = state.lock().await;
+        let current = owner.is_current();
         if !cancel.is_cancelled()
-            && (!authorized || !owner.is_current())
+            && (authorized.is_err() || !current)
             && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
         {
+            let code = if current
+                && matches!(
+                    authorized,
+                    Err(AccessMiss::CredentialBusy | AccessMiss::RefreshInProgress)
+                ) {
+                "credentials_busy"
+            } else {
+                ACTION_CREDENTIALS_UNAVAILABLE
+            };
             prompt.grant_waiter = None;
             drop(guard);
-            let _ = write_json_line(
-                &writer,
-                wire::Reject(-32000, ACTION_CREDENTIALS_UNAVAILABLE, None).response(id),
-            )
-            .await;
+            let _ = write_json_line(&writer, wire::Reject(-32000, code, None).response(id)).await;
             return;
         }
         let pending = if cancel.is_cancelled() {
@@ -3136,7 +3125,7 @@ mod tests {
             "revision":"test", "offeringId":"test", "timeoutSeconds":60, "hardTurnLimit":8
         }))
         .unwrap();
-        let connection = Arc::new(super::wire::Connection::new(caller));
+        let connection = Arc::new(super::wire::Connection::new(caller, true));
         connection.attach(&json!("1"), "thread", "turn", None);
         writer.1 = Some(connection.clone());
         let (reply, result) = oneshot::channel();
@@ -3976,7 +3965,7 @@ mod tests {
             captured.lock().unwrap().push(line.to_owned());
             Ok(())
         });
-        writer.1 = Some(Arc::new(super::wire::Connection::new(caller)));
+        writer.1 = Some(Arc::new(super::wire::Connection::new(caller, true)));
         let lines = vec![Ok(serde_json::json!({
             "jsonrpc":"2.0", "id":"1", "method":"initialize",
             "params":{"protocolVersion":"1"}

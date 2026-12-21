@@ -326,14 +326,16 @@ struct Attachment {
 }
 #[derive(Debug)]
 pub(super) struct Connection {
+    login_available: bool,
     pub caller: Caller,
     pub terminal_lost: tokio_util::sync::CancellationToken,
     pending: StdMutex<Pending>,
 }
 impl Connection {
-    pub fn new(caller: Caller) -> Self {
+    pub fn new(caller: Caller, login_available: bool) -> Self {
         Self {
             caller,
+            login_available,
             terminal_lost: Default::default(),
             pending: Default::default(),
         }
@@ -635,6 +637,9 @@ impl Handshake {
             })?;
         let credentials = || Reject(-32000, "credentials_unavailable", None);
         if let Call::Init(init) = call {
+            if !wire.login_available {
+                return Err(credentials());
+            }
             let (token, Some(owner)) = ctx.auth_snapshot().await.map_err(|_| credentials())? else {
                 return Err(credentials());
             };

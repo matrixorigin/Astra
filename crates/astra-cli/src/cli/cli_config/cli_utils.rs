@@ -143,11 +143,26 @@ impl LegacyAuthBinding {
         &self,
         control_only: bool,
     ) -> Result<(), astra_credentials::native::AccessMiss> {
+        self.check_binding(control_only, None)
+    }
+
+    pub(crate) fn check_binding(
+        &self,
+        control_only: bool,
+        token: Option<&str>,
+    ) -> Result<(), astra_credentials::native::AccessMiss> {
         use astra_credentials::native::AccessMiss;
         match self.try_bound_profile() {
             Ok(Some(_)) if control_only => Ok(()),
             Ok(Some(profile)) if profile.refresh_pending => Err(AccessMiss::RefreshInProgress),
-            Ok(Some(profile)) if profile.access_token.is_some() => Ok(()),
+            Ok(Some(profile))
+                if profile
+                    .access_token
+                    .as_deref()
+                    .is_some_and(|current| token.is_none_or(|t| t == current)) =>
+            {
+                Ok(())
+            }
             Err(astra_credentials::CredentialError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::WouldBlock =>
             {

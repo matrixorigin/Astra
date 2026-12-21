@@ -339,6 +339,20 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             [record["key"]["threadId"]] * 2,
         )
 
+        signal = asyncio.Event()
+        original = client._open
+
+        async def signal_during_open(thread):
+            signal.set()
+            return await original(thread)
+
+        with patch.object(client, "_open", signal_during_open):
+            self.assertEqual(
+                await client.run(pending=record, stop_requested=signal, retries=0),
+                {"pending": stop, "reason": "credentials_unavailable"},
+            )
+        self.assertEqual(saved[-1], stop)
+
         # Opening the same thread for new work has no pending action to recover.
         with self.assertRaises(Rejected) as caught:
             await client.run(record["request"], thread=record["key"]["threadId"])
