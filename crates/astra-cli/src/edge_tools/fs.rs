@@ -3901,7 +3901,6 @@ mod tests {
                     .complete_content_digest(&root.join("regular"))
                     .is_none()
             );
-            runtime.block_on(executor.record_shell_reads(vec![root.join("pipe")]));
             assert!(executor.recently_read_files(2).is_empty());
         });
     }
@@ -5584,7 +5583,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_read_evidence_skips_oversized_targets_and_still_tracks_small_files() {
+    async fn shell_output_does_not_certify_mixed_targets_or_later_disk_contents() {
         let dir = tempfile::tempdir().unwrap();
         let big = dir.path().join("big");
         std::fs::File::create(&big)
@@ -5603,10 +5602,21 @@ mod tests {
             .execute_with_metadata("bash", &json!({"command":"head -c 0 big && cat small"}))
             .await;
         assert!(!result.is_error && result.output.contains("shown"));
-        assert_eq!(
-            executor.recently_read_files(2),
-            vec![small.canonicalize().unwrap()]
-        );
+        assert!(executor.file_state.lock().unwrap().is_empty());
+        let changed = executor
+            .execute_with_metadata(
+                "bash",
+                &json!({
+                    "command":"cat small && printf changed > small"
+                }),
+            )
+            .await;
+        assert!(!changed.is_error && changed.output.contains("shown"));
+        assert!(executor.check_staleness(&small).is_err());
+        // Evidence is bound to the visible output, not the post-command file.
+        std::fs::write(&small, "shown").unwrap();
+        assert!(executor.check_staleness(&small).is_ok());
+        assert!(executor.complete_content_digest(&small).is_none());
     }
 
     #[tokio::test]

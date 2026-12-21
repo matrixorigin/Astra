@@ -94,10 +94,13 @@ successful command must never wait for a pipe peer. Metadata and counts
 shell read targets can establish freshness for anchored edits only. Whole-file
 replacement requires separate evidence of the complete current contents.
 Redacted reads and edits of visible fragments cannot grant that authority.
-Empty stdout skips shell evidence collection. For other successful commands,
-the CLI considers up to 16 paths with a shared 256 KiB content budget and
-waits up to 100 ms for the optional background read. Skipped evidence does
-not change the command result. Use `read_file` for explicit source reads.
+Shell read tracking does no filesystem I/O. For a single inferred target
+with nonempty stdout, it retains only a digest of the returned output.
+A later edit checks for an exact match with the current file. The CLI does
+not collapse `..` across potentially symlinked directories. Different path
+spellings may therefore require an explicit read. Mixed, partial
+or filtered output cannot certify unseen bytes. Use `read_file` for explicit
+source reads or `str_replace` with an exact anchor for a local change.
 
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;

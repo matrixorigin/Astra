@@ -3661,39 +3661,33 @@ impl ToolExecutor {
         self.run_shell_output_with_program("bash", "-c", command, timeout_secs, true, cancel_token)
     }
 
-    /// A shell target is a freshness hint for anchored edits. Even a successful
-    /// command can filter, redirect or truncate its output, so the path alone
-    /// never proves that the complete file was delivered.
-    async fn register_bash_read_targets(
-        &self,
-        command: &str,
-        workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
-    ) {
-        let intent = astra_runtime::bash_intent::analyze_bash_command(command);
-        // `intent.read_targets` is already filtered: `analyze_bash_command`
-        // only harvests paths from non-mutating segments, so a mixed command
-        // like `cat a.rs && echo >> b.rs` yields `["a.rs"]` — safe to register.
-        // Generic shell reads retain the CLI's authorized external/symlink
-        // semantics. Source-preimage inspection is intentionally narrower and
-        // must not be used as a read-registration permission filter.
-        #[cfg(unix)]
-        let execution_dir = workdir.verified_path().ok();
-        #[cfg(not(unix))]
-        let execution_dir = Some(workdir.path().to_path_buf());
-        const MAX_SHELL_READ_TARGETS: usize = 16;
-        let mut paths = Vec::new();
-        for rel in intent.read_targets.into_iter().take(MAX_SHELL_READ_TARGETS) {
-            let path = std::path::Path::new(&rel);
-            let abs = if path.is_absolute() {
-                path.to_path_buf()
-            } else if let Some(directory) = &execution_dir {
-                directory.join(path)
-            } else {
-                continue;
-            };
-            paths.push(abs);
+    /// A compound output cannot be split reliably between multiple files.
+    /// Reuse the completed command's cwd label and model-visible output.
+    fn record_bash_output(&self, command: &str, outcome: &super::ToolExecutionOutcome) {
+        let Some(fields) = &outcome.tool_result_fields else {
+            return;
+        };
+        if fields.get("exit_code").and_then(Value::as_i64) != Some(0)
+            || fields.get("stdout_empty") == Some(&Value::Bool(true))
+            || outcome.output.is_empty()
+        {
+            return;
         }
-        self.record_shell_reads(paths).await;
+        let intent = astra_runtime::bash_intent::analyze_bash_command(command);
+        let [target] = intent.read_targets.as_slice() else {
+            return;
+        };
+        let Some(directory) = fields
+            .get("bash_workdir")
+            .and_then(|cwd| cwd.get("resolved"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        self.record_shell_output(
+            std::path::Path::new(directory).join(target),
+            &outcome.output,
+        );
     }
 
     fn validate_bash_path_boundary(
@@ -4442,12 +4436,7 @@ impl ToolExecutor {
                 invocation.foreground_wait_epoch,
             )
             .await;
-        if outcome.tool_result_fields.as_ref().is_some_and(|fields| {
-            fields.get("exit_code").and_then(Value::as_i64) == Some(0)
-                && fields.get("stdout_empty") != Some(&Value::Bool(true))
-        }) {
-            self.register_bash_read_targets(&command, &workdir).await;
-        }
+        self.record_bash_output(&command, &outcome);
         outcome
     }
 
@@ -6673,7 +6662,7 @@ mod tests {
             a
         );
         // Direct invariant: b.rs was in a mutating segment (echo-append), so
-        // register_bash_read_targets must NOT have marked it as read —
+        // record_bash_output must NOT have marked it as read —
         // staleness gate should still block edits on b.rs.
         assert!(
             executor.check_staleness(&b).is_err(),
@@ -6683,7 +6672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_sed_n_range_read_registers_file() {
+    async fn bash_range_allows_an_anchored_edit_without_certifying_the_whole_file() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("mod.rs");
         std::fs::write(
@@ -6702,7 +6691,21 @@ mod tests {
             )
             .await
             .output;
-        assert!(executor.check_staleness(&file_path).is_ok());
+        assert!(executor.check_staleness(&file_path).is_err());
+        let edit = executor
+            .execute_with_metadata(
+                "str_replace",
+                &serde_json::json!({
+                    "path":"mod.rs", "old_str":"line 10\n", "new_str":"updated\n"
+                }),
+            )
+            .await;
+        assert!(!edit.is_error, "{}", edit.output);
+        assert!(
+            std::fs::read_to_string(file_path)
+                .unwrap()
+                .ends_with("line 50\n")
+        );
     }
 
     #[test]
