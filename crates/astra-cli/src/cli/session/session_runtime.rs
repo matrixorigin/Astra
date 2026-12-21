@@ -2211,14 +2211,7 @@ pub(crate) async fn authorize_grant(
 ) -> Result<(), AccessMiss> {
     let token = owner_access_token_result(api, owner, None, OwnerTokenUse::Grant).await?;
     if let Some(binding) = &owner.native_binding {
-        let session = binding.try_snapshot().map_err(|e| e.access_miss())?;
-        if session.refresh_pending
-            || session.access_token != token
-            || !astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
-        {
-            return Err(AccessMiss::Unavailable);
-        }
-        Ok(())
+        binding.validate_grant(&token).await
     } else {
         let binding = owner
             .legacy_binding
@@ -2229,7 +2222,7 @@ pub(crate) async fn authorize_grant(
                 owner.profile_name.clone().ok_or(AccessMiss::Unavailable)?,
             )
             .await
-            .unwrap_or(AccessMiss::Unavailable)),
+            .unwrap_or(AccessMiss::CredentialBusy)),
             other => other,
         }
     }
@@ -5943,6 +5936,12 @@ mod admitted_owner_tests {
             .await,
             Ok("new-access".into())
         );
+        let binding = owner.legacy_binding.as_ref().unwrap();
+        assert_eq!(
+            binding.check_binding(false, Some("previous-access")),
+            Err(super::AccessMiss::CredentialBusy)
+        );
+        assert_eq!(binding.check_binding(false, Some("new-access")), Ok(()));
         let concurrent = super::try_refresh_token(&api, "default", &original, None)
             .await
             .expect("a concurrent reader should use the confirmed rotation");

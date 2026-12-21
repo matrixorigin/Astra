@@ -390,6 +390,15 @@ class Client:
         record = deepcopy(pending)
         self.current = {}
         reason = "pipe_lost"
+
+        async def capture_stop():
+            if (
+                stop_requested is not None
+                and stop_requested.is_set()
+                and not record["stopPending"]
+            ):
+                await self._save(record, stopPending=True)
+
         try:
             for attempt in range(retries + 1):
                 try:
@@ -430,13 +439,7 @@ class Client:
                         except (ConnectionError, TimeoutError) as exc:
                             raise _PipeLoss("reattachment interrupted") from exc
                         finally:
-                            # A signal can request Stop, never revoke a saved one.
-                            if (
-                                stop_requested is not None
-                                and stop_requested.is_set()
-                                and not record["stopPending"]
-                            ):
-                                await self._save(record, stopPending=True)
+                            await capture_stop()
                         if (
                             scope != key["actionScope"]
                             or self.revision != record["revision"]
@@ -511,7 +514,8 @@ class Client:
                     ):
                         raise
                     if exc.method == "approval/respond":
-                        return {"pending": record, "reason": code}
+                        reason = code
+                        break
                     if exc.method not in (
                         "initialize",
                         "turn/observe",
@@ -519,7 +523,8 @@ class Client:
                     ):
                         raise
                     if code != "credentials_busy" or data.get("retryable") is not True:
-                        return {"pending": record, "reason": code}
+                        reason = code
+                        break
                     reason = code
                 except _PipeLoss as exc:
                     reason = (
@@ -536,6 +541,9 @@ class Client:
                     await self.close()
                 if attempt < retries:
                     await asyncio.sleep(0.1 * 2**attempt)
+            # Closing the child can itself take seconds. Commit any signal
+            # received during teardown before handing the pending record back.
+            await capture_stop()
             return {"pending": record, "reason": reason}
         finally:
             self.current = None

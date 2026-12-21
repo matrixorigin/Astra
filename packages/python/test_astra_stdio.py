@@ -353,6 +353,31 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(saved[-1], stop)
 
+        original_close = client.close
+
+        async def signal_during_close():
+            signal.set()
+            await original_close()
+
+        async def lost_pipe(thread):
+            raise ConnectionError("attachment lost")
+
+        for opening, reason in (
+            (original, "credentials_unavailable"),
+            (lost_pipe, "pipe_lost"),
+        ):
+            signal.clear()
+            saved.clear()
+            with (
+                patch.object(client, "_open", opening),
+                patch.object(client, "close", signal_during_close),
+            ):
+                result = await client.run(
+                    pending=record, stop_requested=signal, retries=0
+                )
+            self.assertEqual(result, {"pending": stop, "reason": reason})
+            self.assertEqual(saved, [stop])
+
         # Opening the same thread for new work has no pending action to recover.
         with self.assertRaises(Rejected) as caught:
             await client.run(record["request"], thread=record["key"]["threadId"])

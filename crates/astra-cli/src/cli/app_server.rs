@@ -414,21 +414,7 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
     }
     let caller = wire::Caller::load(name, bound)?;
 
-    use crate::cli::cli_config::cli_utils::{
-        CliProfileIdentityAdmission, configure_cli_profile_identity,
-    };
-    let login_available = crate::entrypoint::bind_stdio_caller_auth(
-        &caller.api_url,
-        &caller.login,
-        &caller.account_id,
-    )
-    .and_then(|_| {
-        configure_cli_profile_identity(
-            Some(&caller.login),
-            CliProfileIdentityAdmission::RequireBoundAccount,
-        )
-    })
-    .is_ok();
+    let login = caller.bind_login();
     // Resolve user settings, environment and the CLI overlay in a private cwd;
     // neither the launch directory nor the granted workspace is a config source.
     let private = tempfile::tempdir().map_err(|_| "Cannot create isolated working directory")?;
@@ -451,7 +437,7 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         system_prompt: None,
         runtime_config,
     };
-    let connection = wire::Connection::new(caller, login_available);
+    let connection = wire::Connection::new(caller, login);
     let writer = JsonWriter(JsonWriter::default().0, Some(Arc::new(connection)));
     // A blocked stdin read must not keep a broken attachment alive. Use a
     // detached reader, like stdout, with bounded read-ahead.
@@ -3125,7 +3111,7 @@ mod tests {
             "revision":"test", "offeringId":"test", "timeoutSeconds":60, "hardTurnLimit":8
         }))
         .unwrap();
-        let connection = Arc::new(super::wire::Connection::new(caller, true));
+        let connection = Arc::new(super::wire::Connection::new(caller, Ok(())));
         connection.attach(&json!("1"), "thread", "turn", None);
         writer.1 = Some(connection.clone());
         let (reply, result) = oneshot::channel();
@@ -3965,7 +3951,7 @@ mod tests {
             captured.lock().unwrap().push(line.to_owned());
             Ok(())
         });
-        writer.1 = Some(Arc::new(super::wire::Connection::new(caller, true)));
+        writer.1 = Some(Arc::new(super::wire::Connection::new(caller, Ok(()))));
         let lines = vec![Ok(serde_json::json!({
             "jsonrpc":"2.0", "id":"1", "method":"initialize",
             "params":{"protocolVersion":"1"}

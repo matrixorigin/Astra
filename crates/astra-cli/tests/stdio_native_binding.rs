@@ -270,6 +270,11 @@ async fn exercise_control_dispatch(native: bool) {
         .expect(1..)
         .mount_as_scoped(&server)
         .await;
+    let startup_lock = native.then(|| {
+        let lock = std::fs::File::open(root.join(".moi/auth.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    });
     let mut child = fixture
         .command()
         .args(["--bound-thread", &thread])
@@ -298,6 +303,14 @@ async fn exercise_control_dispatch(native: bool) {
         .await
         .unwrap_or_else(|_| panic!("missing response for {id}"))
     };
+    if let Some(lock) = startup_lock {
+        send("locked", "initialize", json!({"protocolVersion":"1"})).await;
+        assert_eq!(
+            reply("locked").await["error"]["data"],
+            json!({"code":"credentials_busy","retryable":true})
+        );
+        drop(lock);
+    }
     send("init", "initialize", json!({"protocolVersion":"1"})).await;
     let scope = reply("init").await["result"]["actionScope"].clone();
     let resume = json!({"actionScope":scope, "threadId":thread});

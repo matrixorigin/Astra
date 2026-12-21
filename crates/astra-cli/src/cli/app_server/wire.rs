@@ -1,5 +1,6 @@
 //! The only public stdio contract. Internal turn events are projected at the pipe boundary.
 use super::*;
+use astra_credentials::native::AccessMiss;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,6 +41,14 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
+    pub(super) fn bind_login(&self) -> Result<(), AccessMiss> {
+        crate::cli::native_auth::bind_stdio_caller_auth(
+            &self.api_url,
+            &self.login,
+            &self.account_id,
+        )
+    }
+
     pub(super) fn load(name: &str, bound: Option<String>) -> Result<Self, String> {
         if name.is_empty()
             || name.len() > 80
@@ -326,16 +335,16 @@ struct Attachment {
 }
 #[derive(Debug)]
 pub(super) struct Connection {
-    login_available: bool,
+    login: Result<(), AccessMiss>,
     pub caller: Caller,
     pub terminal_lost: tokio_util::sync::CancellationToken,
     pending: StdMutex<Pending>,
 }
 impl Connection {
-    pub fn new(caller: Caller, login_available: bool) -> Self {
+    pub fn new(caller: Caller, login: Result<(), AccessMiss>) -> Self {
         Self {
             caller,
-            login_available,
+            login,
             terminal_lost: Default::default(),
             pending: Default::default(),
         }
@@ -637,9 +646,14 @@ impl Handshake {
             })?;
         let credentials = || Reject(-32000, "credentials_unavailable", None);
         if let Call::Init(init) = call {
-            if !wire.login_available {
-                return Err(credentials());
-            }
+            let login = match wire.login {
+                Err(AccessMiss::CredentialBusy) => caller.bind_login(),
+                result => result,
+            };
+            login.map_err(|miss| match miss {
+                AccessMiss::CredentialBusy => Reject(-32000, "credentials_busy", None),
+                _ => credentials(),
+            })?;
             let (token, Some(owner)) = ctx.auth_snapshot().await.map_err(|_| credentials())? else {
                 return Err(credentials());
             };
@@ -751,7 +765,6 @@ impl Handshake {
         }
         // Only the login bound at initialize may control this attachment.
         // An account-derived scope alone survives logout and re-login.
-        use astra_credentials::native::AccessMiss;
         let owner = self.owner.as_ref().ok_or_else(credentials)?;
         let validate = || {
             if !owner.is_current() {

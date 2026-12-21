@@ -155,14 +155,13 @@ impl LegacyAuthBinding {
         match self.try_bound_profile() {
             Ok(Some(_)) if control_only => Ok(()),
             Ok(Some(profile)) if profile.refresh_pending => Err(AccessMiss::RefreshInProgress),
-            Ok(Some(profile))
-                if profile
-                    .access_token
-                    .as_deref()
-                    .is_some_and(|current| token.is_none_or(|t| t == current)) =>
-            {
-                Ok(())
-            }
+            Ok(Some(profile)) => match bound_profile_access_token(&profile) {
+                Some(current) if token.is_some_and(|t| t != current) => {
+                    Err(AccessMiss::CredentialBusy)
+                }
+                Some(_) => Ok(()),
+                None => Err(AccessMiss::Unavailable),
+            },
             Err(astra_credentials::CredentialError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::WouldBlock =>
             {
