@@ -87,6 +87,11 @@ leaves a local warning with recovery guidance. This never retries a user turn
 or tool invocation, and normal turns require no extra registration. Native
 connections continue to own their WebSocket lease.
 
+File tools, edit preimages, and content digests require regular files. Shell
+commands may interact with streams under normal permissions. Recording a
+successful command must never wait for a pipe peer. Metadata and counts
+(`stat`, `file`, `wc`) do not establish read-before-edit evidence.
+
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and

@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
+use astra_tools::fs_ops::file_content_sha256;
 use sha2::{Digest, Sha256};
 
 use super::ToolExecutor;
@@ -66,20 +67,6 @@ pub(crate) struct FileState {
     /// only a fast hint: filesystems and external tools can preserve or
     /// coarsen mtimes, so content identity is the correctness boundary.
     pub(super) content_sha256: Option<[u8; 32]>,
-}
-
-fn file_content_sha256(path: &Path) -> io::Result<[u8; 32]> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher.finalize().into())
 }
 
 fn content_sha256(content: &[u8]) -> [u8; 32] {
@@ -243,13 +230,19 @@ impl ToolExecutor {
             .as_ref()
             .map(|content| content_sha256(content.as_bytes()))
             .or_else(|| file_content_sha256(path).ok());
+        // A speculative shell target may be absent, unreadable, or a stream.
+        // Never mark it as read without evidence of its contents.
+        if content_sha256.is_none() {
+            self.remove_file_state(path);
+            return false;
+        }
         let cached_content = content.filter(|c| c.len() <= MAX_CACHED_FILE_BYTES);
         let key = self.file_state_key(path);
         let mut overlapped = false;
         if let Ok(mut state) = self.file_state.lock() {
             let prev = state.get(&key);
-            let same_content = content_sha256.is_some()
-                && prev.is_some_and(|previous| previous.content_sha256 == content_sha256);
+            let same_content =
+                prev.is_some_and(|previous| previous.content_sha256 == content_sha256);
             let mut delivered_line_ranges = if same_content {
                 prev.map(|previous| previous.delivered_line_ranges.clone())
                     .unwrap_or_default()
@@ -268,15 +261,8 @@ impl ToolExecutor {
                         .any(|previous| previous.overlaps(delivered_range));
                 insert_delivered_line_range(&mut delivered_line_ranges, delivered_range);
             }
-            let full_content_known = if is_partial {
-                prev.is_some_and(|previous| {
-                    previous.full_content_known
-                        && previous.content_sha256.is_some()
-                        && previous.content_sha256 == content_sha256
-                })
-            } else {
-                content_sha256.is_some()
-            };
+            let full_content_known = !is_partial
+                || (same_content && prev.is_some_and(|previous| previous.full_content_known));
             state.insert(
                 key,
                 FileState {

@@ -5,8 +5,8 @@ use super::{SANDBOX_DENIED_PREFIX, ToolExecutor, code_intel, tool_output_limit, 
 use astra_runtime::tool_sandbox::validate_path;
 use astra_tools::fs_ops::{
     LARGE_FILE_GUIDANCE, PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
-    normalize_read_file_line_range, read_to_string_lossy, unified_diff_raw,
-    validate_read_file_args,
+    normalize_read_file_line_range, open_regular_file, read_regular_file, read_regular_text,
+    read_to_string_lossy, unified_diff_raw, validate_read_file_args,
 };
 use astra_turn_core::file_edit_journal::EditType;
 use serde_json::{Value, json};
@@ -428,7 +428,7 @@ impl ToolExecutor {
                     )
                     .into());
                 }
-                match fs::read(&path) {
+                match read_regular_file(&path) {
                     Ok(bytes) => {
                         use base64::Engine;
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -723,7 +723,7 @@ impl ToolExecutor {
                 return json!({"success": false, "error": error.into_string_output()}).to_string();
             }
         };
-        let prior_bytes = match fs::read(&target) {
+        let prior_bytes = match read_regular_file(&target) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -850,7 +850,7 @@ impl ToolExecutor {
             .unwrap_or(false);
 
         let target = self.bind_file_mutation_target(&path)?;
-        let original_bytes = fs::read(&target)
+        let original_bytes = read_regular_file(&target)
             .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
         let content = std::str::from_utf8(&original_bytes)
             .map_err(|_| {
@@ -1013,7 +1013,7 @@ impl ToolExecutor {
             Ok(parent) => parent,
             Err(error) => return format!("Error: Cannot bind file directory: {error}"),
         };
-        let before_content = match fs::read(&path) {
+        let before_content = match read_regular_file(&path) {
             Ok(content) => content,
             Err(error) => return format!("Error reading file before delete: {error}"),
         };
@@ -1430,11 +1430,11 @@ impl ToolExecutor {
                 Ok(target) => target,
                 Err(error) => return error.into_tool_result(),
             };
-            bound_groups.push((spelling, path, target, edits));
+            bound_groups.push((spelling, target, edits));
         }
         let mut candidates = Vec::with_capacity(bound_groups.len());
-        for (spelling, _, target, edits) in &bound_groups {
-            let content = match fs::read_to_string(target) {
+        for (spelling, target, edits) in bound_groups {
+            let content = match read_regular_text(&target) {
                 Ok(content) => content,
                 Err(error) => {
                     return astra_tools::ToolResult::error(format!(
@@ -1449,18 +1449,23 @@ impl ToolExecutor {
                 "allow_structural_change": args.get("allow_structural_change").and_then(Value::as_bool).unwrap_or(false),
             });
             let candidate = match astra_tools::fs_ops::PreparedMultiEdit::from_authorized_preimage(
-                target.clone(),
-                content,
-                &scoped,
+                target, content, &scoped,
             ) {
                 Ok(candidate) => candidate,
                 Err(error) => return error,
             };
-            candidates.push(candidate);
+            candidates.push((spelling, candidate));
         }
+        self.apply_batch_candidates(candidates)
+    }
+
+    fn apply_batch_candidates(
+        &self,
+        candidates: Vec<(String, astra_tools::fs_ops::PreparedMultiEdit)>,
+    ) -> astra_tools::ToolResult {
         // Candidate construction for the complete group precedes binding
         // revalidation; preparation of a later file cannot hide alias changes.
-        for ((spelling, _, _, _), candidate) in bound_groups.iter().zip(&candidates) {
+        for (spelling, candidate) in &candidates {
             let path = match self.resolve_checked_result(spelling) {
                 Ok(path) => path,
                 Err(error) => return error.into_tool_result(),
@@ -1472,11 +1477,12 @@ impl ToolExecutor {
                 return error.into_tool_result();
             }
         }
-        let prepared =
-            match astra_tools::fs_ops::PreparedMultiPathEdit::from_authorized_edits(candidates) {
-                Ok(prepared) => prepared,
-                Err(error) => return error,
-            };
+        let prepared = match astra_tools::fs_ops::PreparedMultiPathEdit::from_authorized_edits(
+            candidates.into_iter().map(|(_, edit)| edit).collect(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return error,
+        };
         prepared.apply_with_committed(|edit| {
             self.record_committed_file_edit(
                 edit.publication(),
@@ -1518,7 +1524,7 @@ impl ToolExecutor {
             .unwrap_or(false);
 
         let target = self.bind_file_mutation_target(&path)?;
-        let original_bytes = fs::read(&target)
+        let original_bytes = read_regular_file(&target)
             .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
         let content = std::str::from_utf8(&original_bytes)
             .map_err(|_| {
@@ -1778,7 +1784,7 @@ fn append_str_replace_cli_unified_diff(out: &mut String, before: &str, after: &s
 /// mid-line; callers doing line analysis should be aware of the tail.
 fn read_capped_to_string_lossy(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     use std::io::Read;
-    let file = fs::File::open(path)?;
+    let file = open_regular_file(path)?;
     let mut reader = std::io::BufReader::new(file).take(max_bytes as u64);
     let mut bytes = Vec::with_capacity(max_bytes.min(1 << 20)); // cap alloc at 1MB initial
     reader.read_to_end(&mut bytes)?;
@@ -3846,15 +3852,97 @@ mod tests {
         assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 2);
     }
 
+    // A Tokio timeout on the executor thread cannot detect a blocking open.
+    #[cfg(unix)]
+    fn with_unconnected_pipe(
+        check: impl FnOnce(&std::path::Path, ToolExecutor, tokio::runtime::Runtime) + Send + 'static,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.path().join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            check(dir.path(), test_executor_in(dir.path()), runtime);
+            tx.send(()).unwrap();
+        });
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+        {
+            panic!("file evidence must not wait for a FIFO writer");
+        }
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_metadata_does_not_reopen_a_fifo_or_grant_edit_authority() {
+        with_unconnected_pipe(|root, executor, runtime| {
+            std::fs::write(root.join("regular"), "original").unwrap();
+            let result = runtime.block_on(
+                executor.execute_with_metadata("bash", &json!({"command":"stat pipe regular"})),
+            );
+            assert!(!result.is_error, "{}", result.output);
+            assert!(!executor.was_fully_read(&root.join("regular")));
+            executor.register_external_read(&root.join("pipe"));
+            assert!(executor.recently_read_files(2).is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tools_reject_a_cached_file_replaced_by_a_pipe() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        with_unconnected_pipe(|root, executor, runtime| {
+            let path = root.join("target");
+            let pipe = root.join("pipe");
+            std::fs::write(&path, "before").unwrap();
+            assert!(
+                executor
+                    .read_file(&json!({"path":"target"}))
+                    .contains("before")
+            );
+            std::fs::remove_file(&path).unwrap();
+            symlink(&pipe, &path).unwrap();
+            assert!(executor.check_staleness(&path).is_err());
+            for (name, args) in [
+                ("read_file", json!({"path":"target"})),
+                ("write_file", json!({"path":"target","delete":true})),
+                ("write_file", json!({"path":"target","content":"after"})),
+                (
+                    "str_replace",
+                    json!({"path":"target","old_str":"before","new_str":"after"}),
+                ),
+                (
+                    "str_replace",
+                    json!({"edits":[{"path":"target","old_str":"before","new_str":"after"}]}),
+                ),
+            ] {
+                let result = runtime.block_on(executor.execute_with_metadata(name, &args));
+                assert!(result.is_error, "{name}: {}", result.output);
+                assert!(
+                    result.output.contains("special file"),
+                    "{name}: {}",
+                    result.output
+                );
+            }
+            assert!(pipe.symlink_metadata().unwrap().file_type().is_fifo());
+            assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 0);
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_multi_path_rechecks_alias_after_all_preimages_are_captured() {
-        use std::os::unix::{
-            ffi::OsStrExt,
-            fs::{OpenOptionsExt, symlink},
-        };
-        use std::sync::{Arc, mpsc};
-        use std::time::{Duration, Instant};
+        use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.txt");
         let other = directory.path().join("other.txt");
@@ -3864,61 +3952,26 @@ mod tests {
             std::fs::write(path, "before\n").unwrap();
         }
         symlink(&first, &alias).unwrap();
-        let executor = Arc::new(test_executor_in(directory.path()));
+        let executor = test_executor_in(directory.path());
         for path in [&first, &other, &second] {
             assert!(executor.read_file(&json!({"path":path})).contains("before"));
         }
-        std::fs::remove_file(&second).unwrap();
-        let fifo_path = std::ffi::CString::new(second.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-        let worker = executor.clone();
-        let (sender, receiver) = mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+        let candidates = [&alias, &second]
+            .into_iter()
+            .map(|path| {
+                let target = executor.bind_file_mutation_target(path).unwrap();
+                let args = json!({"path":path, "edits":[{"old_str":"before","new_str":"after"}]});
+                let content = std::fs::read_to_string(&target).unwrap();
+                let edit = astra_tools::fs_ops::PreparedMultiEdit::from_authorized_preimage(
+                    target, content, &args,
+                )
                 .unwrap();
-            let outcome = runtime.block_on(worker.execute_with_metadata(
-                "str_replace",
-                &json!({"edits":[
-                    {"path":"alias.txt","old_str":"before","new_str":"after"},
-                    {"path":"second.txt","old_str":"before","new_str":"after"}
-                ]}),
-            ));
-            sender.send(outcome).unwrap();
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut writer = loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&second)
-            {
-                Ok(writer) => break writer,
-                Err(error)
-                    if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("batch did not reach the second preimage: {error}"),
-            }
-        };
-        // The second reader is now open, proving the first candidate exists.
-        // Restore a regular file before later staleness/prehash reads, so the
-        // test cannot pass by blocking on an unrelated second FIFO open.
+                (path.file_name().unwrap().to_str().unwrap().to_owned(), edit)
+            })
+            .collect();
         std::fs::remove_file(&alias).unwrap();
         symlink(&other, &alias).unwrap();
-        std::fs::remove_file(&second).unwrap();
-        std::fs::write(&second, "before\n").unwrap();
-        assert!(
-            executor
-                .read_file(&json!({"path":second}))
-                .contains("before")
-        );
-        writer.write_all(b"before\n").unwrap();
-        drop(writer);
-        let outcome = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-        handle.join().unwrap();
+        let outcome = executor.apply_batch_candidates(candidates);
         assert!(outcome.is_error, "{}", outcome.output);
         assert!(
             outcome.output.contains("binding changed"),

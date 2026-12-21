@@ -3690,9 +3690,7 @@ impl ToolExecutor {
             } else {
                 continue;
             };
-            if abs.exists() {
-                self.register_external_read(&abs);
-            }
+            self.register_external_read(&abs);
         }
     }
 
