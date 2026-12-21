@@ -374,18 +374,6 @@ impl ToolExecutor {
         ))
     }
 
-    /// Register a file as "read" from an external source (e.g. skill execution
-    /// that loaded and returned the file content). This prevents the
-    /// read-before-write guard from rejecting subsequent edits to the file.
-    pub fn register_external_read(&self, path: &Path) {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.effective_project_root().join(path)
-        };
-        self.record_read(&abs, false);
-    }
-
     /// Check if a file was read as a full view (not partial/outline).
     pub(super) fn was_fully_read(&self, path: &Path) -> bool {
         let key = self.file_state_key(path);

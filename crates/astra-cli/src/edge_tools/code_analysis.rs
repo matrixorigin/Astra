@@ -33,7 +33,7 @@ impl ToolExecutor {
             return format!("Error: No such file: {}", path.display());
         }
 
-        let content = match fs::read_to_string(&path) {
+        let content = match astra_tools::fs_ops::read_regular_text(&path) {
             Ok(c) => c,
             Err(e) => return format!("Error: Failed to read file: {e}"),
         };
@@ -173,7 +173,7 @@ impl ToolExecutor {
                     continue;
                 }
             };
-            let content = match fs::read_to_string(&file_path) {
+            let content = match astra_tools::fs_ops::read_regular_text(&file_path) {
                 Ok(c) => c,
                 Err(_) => {
                     result.extend(matches.iter().map(|(_, line)| *line));
@@ -256,7 +256,7 @@ impl ToolExecutor {
                 Some(l) => l,
                 None => continue,
             };
-            let content = match fs::read_to_string(file_path) {
+            let content = match astra_tools::fs_ops::read_regular_text(file_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -799,7 +799,7 @@ impl ToolExecutor {
             };
             if ctx_path.exists()
                 && let Some(ctx_lang) = code_intel::detect_language(&ctx_path)
-                && let Ok(ctx_content) = fs::read_to_string(&ctx_path)
+                && let Ok(ctx_content) = astra_tools::fs_ops::read_regular_text(&ctx_path)
             {
                 let imports = code_intel::extract_imports(&ctx_content, ctx_lang);
                 // Find imports that reference the target symbol
@@ -829,7 +829,7 @@ impl ToolExecutor {
                 Some(l) => l,
                 None => return hits,
             };
-            let content = match fs::read_to_string(path) {
+            let content = match astra_tools::fs_ops::read_regular_text(path) {
                 Ok(c) => c,
                 Err(_) => return hits,
             };
@@ -1225,7 +1225,7 @@ impl ToolExecutor {
 
         for (rel_path, line_nums) in &by_file {
             let abs_path = search_dir.join(rel_path);
-            let content = match fs::read_to_string(&abs_path) {
+            let content = match astra_tools::fs_ops::read_regular_text(&abs_path) {
                 Ok(c) => c,
                 Err(e) => {
                     output.push_str(&format!("  ⚠ {}: read error: {}\n", rel_path, e));
@@ -1355,7 +1355,7 @@ impl ToolExecutor {
                 Some(l) => l,
                 None => continue,
             };
-            let content = match fs::read_to_string(file_path) {
+            let content = match astra_tools::fs_ops::read_regular_text(file_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -1549,7 +1549,7 @@ impl ToolExecutor {
             }
         };
 
-        let source = match std::fs::read_to_string(&file) {
+        let source = match astra_tools::fs_ops::read_regular_text(&file) {
             Ok(s) => s,
             Err(e) => return format!("Error: {e}"),
         };
@@ -1620,7 +1620,7 @@ impl ToolExecutor {
 
         let mut all_impls: Vec<code_intel::ImplRelation> = Vec::new();
         for file in &files {
-            if let Ok(source) = std::fs::read_to_string(file) {
+            if let Ok(source) = astra_tools::fs_ops::read_regular_text(file) {
                 let rel_path = file
                     .strip_prefix(&workspace_root)
                     .unwrap_or(file)
@@ -1692,7 +1692,7 @@ impl ToolExecutor {
             Some(l) => l,
             None => return "Error: unsupported language".to_string(),
         };
-        let source = match std::fs::read_to_string(&file) {
+        let source = match astra_tools::fs_ops::read_regular_text(&file) {
             Ok(s) => s,
             Err(e) => return format!("Error: {e}"),
         };
@@ -1882,7 +1882,7 @@ impl ToolExecutor {
                 Some(l) => l,
                 None => continue,
             };
-            let content = match fs::read_to_string(file_path) {
+            let content = match astra_tools::fs_ops::read_regular_text(file_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -1990,7 +1990,7 @@ impl ToolExecutor {
             }
         };
 
-        let content = match std::fs::read_to_string(&path) {
+        let content = match astra_tools::fs_ops::read_regular_text(&path) {
             Ok(c) => c,
             Err(e) => return format!("Error reading file: {e}"),
         };

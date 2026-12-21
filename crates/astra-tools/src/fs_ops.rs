@@ -914,7 +914,16 @@ async fn read_file_inner(
 /// Preserve authorized symlinks, but reject special files before opening them
 /// and verify the actual handle in case the path changed during open.
 pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
-    fn check(meta: std::fs::Metadata) -> std::io::Result<()> {
+    open_regular_file_with_metadata(path, &std::fs::metadata(path)?)
+}
+
+/// Workspace scans already have metadata for each entry. The handle check
+/// remains mandatory even when the caller just inspected the path.
+pub(crate) fn open_regular_file_with_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<std::fs::File> {
+    fn check(meta: &std::fs::Metadata) -> std::io::Result<()> {
         if meta.is_file() {
             return Ok(());
         }
@@ -927,7 +936,11 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         ))
     }
 
-    check(std::fs::metadata(path)?)?;
+    check(metadata)?;
+    #[cfg(all(test, unix))]
+    if let Some(replacement) = tests::REPLACE_BEFORE_OPEN.take() {
+        std::fs::rename(replacement, path)?;
+    }
     let mut options = std::fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -936,7 +949,7 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path)?;
-    check(file.metadata()?)?;
+    check(&file.metadata()?)?;
     Ok(file)
 }
 
@@ -3514,6 +3527,37 @@ pub fn unified_diff_raw(old_content: &str, new_content: &str, path: &Path) -> St
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static REPLACE_BEFORE_OPEN: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_swapped_for_fifo_between_metadata_and_open() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("target");
+        let pipe = dir.path().join("pipe");
+        std::fs::write(&path, "ordinary").unwrap();
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        // No writer exists. A blocking open would hang before handle validation.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = path.clone();
+        let worker = std::thread::spawn(move || {
+            REPLACE_BEFORE_OPEN.set(Some(pipe));
+            tx.send(open_regular_file(&target)).unwrap();
+        });
+        let error = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open waited for a FIFO writer")
+            .unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(path.metadata().unwrap().file_type().is_fifo());
+    }
 
     #[cfg(unix)]
     #[test]

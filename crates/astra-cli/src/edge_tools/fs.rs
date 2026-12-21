@@ -1456,13 +1456,10 @@ impl ToolExecutor {
             };
             candidates.push((spelling, candidate));
         }
-        self.apply_batch_candidates(candidates)
-    }
-
-    fn apply_batch_candidates(
-        &self,
-        candidates: Vec<(String, astra_tools::fs_ops::PreparedMultiEdit)>,
-    ) -> astra_tools::ToolResult {
+        #[cfg(all(test, unix))]
+        if let Some(swap) = tests::AFTER_BATCH_CAPTURE.take() {
+            swap();
+        }
         // Candidate construction for the complete group precedes binding
         // revalidation; preparation of a later file cannot hide alias changes.
         for (spelling, candidate) in &candidates {
@@ -3858,13 +3855,7 @@ mod tests {
         check: impl FnOnce(&std::path::Path, ToolExecutor, tokio::runtime::Runtime) + Send + 'static,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(dir.path().join("pipe"))
-                .status()
-                .unwrap()
-                .success()
-        );
+        nix::unistd::mkfifo(&dir.path().join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3892,7 +3883,7 @@ mod tests {
             );
             assert!(!result.is_error, "{}", result.output);
             assert!(!executor.was_fully_read(&root.join("regular")));
-            executor.register_external_read(&root.join("pipe"));
+            executor.record_read(&root.join("pipe"), true);
             assert!(executor.recently_read_files(2).is_empty());
         });
     }
@@ -3940,8 +3931,13 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn cli_multi_path_rechecks_alias_after_all_preimages_are_captured() {
+    thread_local! {
+        pub(super) static AFTER_BATCH_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_multi_path_rechecks_alias_after_all_preimages_are_captured() {
         use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.txt");
@@ -3956,22 +3952,20 @@ mod tests {
         for path in [&first, &other, &second] {
             assert!(executor.read_file(&json!({"path":path})).contains("before"));
         }
-        let candidates = [&alias, &second]
-            .into_iter()
-            .map(|path| {
-                let target = executor.bind_file_mutation_target(path).unwrap();
-                let args = json!({"path":path, "edits":[{"old_str":"before","new_str":"after"}]});
-                let content = std::fs::read_to_string(&target).unwrap();
-                let edit = astra_tools::fs_ops::PreparedMultiEdit::from_authorized_preimage(
-                    target, content, &args,
-                )
-                .unwrap();
-                (path.file_name().unwrap().to_str().unwrap().to_owned(), edit)
-            })
-            .collect();
-        std::fs::remove_file(&alias).unwrap();
-        symlink(&other, &alias).unwrap();
-        let outcome = executor.apply_batch_candidates(candidates);
+        let replacement = other.clone();
+        AFTER_BATCH_CAPTURE.set(Some(Box::new(move || {
+            std::fs::remove_file(&alias).unwrap();
+            symlink(replacement, alias).unwrap();
+        })));
+        let outcome = executor
+            .execute_with_metadata(
+                "str_replace",
+                &json!({"edits":[
+                    {"path":"alias.txt","old_str":"before","new_str":"after"},
+                    {"path":"second.txt","old_str":"before","new_str":"after"}
+                ]}),
+            )
+            .await;
         assert!(outcome.is_error, "{}", outcome.output);
         assert!(
             outcome.output.contains("binding changed"),
@@ -5537,56 +5531,48 @@ mod tests {
         }
     }
 
-    /// Scenario: register_external_read allows subsequent writes without
-    /// explicit read_file. This is the key improvement for skill execution.
-    #[test]
-    fn register_external_read_enables_subsequent_write() {
+    #[tokio::test]
+    async fn shell_targets_alone_cannot_authorize_whole_file_overwrite() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let skill_path = dir.path().join(".astra/skills/say-hello/SKILL.md");
-        std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &skill_path,
-            "---\nname: say-hello\n---\n# say-hello\nFollow these steps:\n",
-        )
-        .unwrap();
-
-        // Simulate: skill execution loaded and returned the file content.
-        // The skill runner calls register_external_read.
-        exe.register_external_read(std::path::Path::new(".astra/skills/say-hello/SKILL.md"));
-
-        // Now write_file should succeed without explicit read_file
-        let result = exe.write_file(&json!({
-            "path": ".astra/skills/say-hello/SKILL.md",
-            "content": "---\nname: say-hello\n---\n# say-hello\nUpdated steps:\n"
-        }));
+        let executor = test_executor_in(dir.path());
+        let file = dir.path().join("target.txt");
+        let original = "one\ntwo\n";
+        std::fs::write(&file, original).unwrap();
+        for command in [
+            "head -c 0 target.txt",
+            "head -n 1 target.txt",
+            "sed -n '2p' target.txt",
+            "cat target.txt | head -n 1",
+        ] {
+            let result = executor
+                .execute_with_metadata("bash", &json!({"command":command}))
+                .await;
+            assert!(!result.is_error, "{command}: {}", result.output);
+            let result = executor
+                .execute_with_metadata(
+                    "write_file",
+                    &json!({"path":"target.txt","content":"replacement"}),
+                )
+                .await;
+            assert!(
+                result.is_error,
+                "{command} authorized overwrite: {}",
+                result.output
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
         assert!(
-            result.contains("\"success\":true") || result.contains("\"success\": true"),
-            "write should succeed after register_external_read, got: {result}"
+            executor
+                .read_file(&json!({"path":"target.txt"}))
+                .contains("two")
         );
-    }
-
-    /// Scenario: register_external_read also enables str_replace.
-    #[test]
-    fn register_external_read_enables_subsequent_str_replace() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let path = dir.path().join("ext_read.txt");
-        std::fs::write(&path, "hello world").unwrap();
-
-        exe.register_external_read(std::path::Path::new("ext_read.txt"));
-
-        let result = exe.str_replace(&json!({
-            "path": "ext_read.txt",
-            "old_str": "hello",
-            "new_str": "goodbye"
-        }));
-        assert!(
-            result.contains("Replaced"),
-            "str_replace should work after external read, got: {result}"
-        );
+        let result = executor
+            .execute_with_metadata(
+                "write_file",
+                &json!({"path":"target.txt","content":"replacement"}),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.output);
     }
 
     /// Scenario: multi_edit blocked on unread file.
@@ -5723,46 +5709,6 @@ mod tests {
         let on_disk = std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
         assert!(on_disk.contains("version: \"0.2.0\""));
         assert!(on_disk.contains("1. Greet user warmly"));
-    }
-
-    /// Scenario: the improved flow with register_external_read.
-    /// Skill execution registers the read, so the LLM can edit immediately.
-    #[test]
-    fn improved_session_flow_with_external_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let skill_dir = dir.path().join(".astra/skills/say-hello");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: say-hello\nversion: \"0.1.0\"\n---\n# say-hello\n\n1. Say hello\n",
-        )
-        .unwrap();
-
-        // Skill execution loads the file and registers it
-        exe.register_external_read(std::path::Path::new(".astra/skills/say-hello/SKILL.md"));
-
-        // LLM can now edit immediately — no read_file needed!
-        let r1 = exe.str_replace(&json!({
-            "path": ".astra/skills/say-hello/SKILL.md",
-            "old_str": "version: \"0.1.0\"",
-            "new_str": "version: \"0.2.0\""
-        }));
-        assert!(
-            r1.contains("Replaced"),
-            "should succeed after external read, got: {r1}"
-        );
-
-        // And write_file also works
-        let r2 = exe.write_file(&json!({
-            "path": ".astra/skills/say-hello/SKILL.md",
-            "content": "---\nname: say-hello\nversion: \"0.3.0\"\n---\n# say-hello\n\nNew content\n"
-        }));
-        assert!(
-            r2.contains("\"success\":true") || r2.contains("\"success\": true"),
-            "write_file should also work, got: {r2}"
-        );
     }
 
     /// Verify that error messages contain actionable "→ Action required" text

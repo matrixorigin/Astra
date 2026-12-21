@@ -3282,7 +3282,7 @@ fn load_search_ignore_rules(workspace_root: &Path) -> Result<Vec<SearchIgnoreRul
         return Ok(Vec::new());
     }
 
-    let contents = std::fs::read_to_string(&ignore_path)
+    let contents = crate::fs_ops::read_regular_text(&ignore_path)
         .map_err(|e| format!("Error: failed to read {}: {e}", ignore_path.display()))?;
     let mut rules = Vec::new();
 
@@ -3980,7 +3980,7 @@ async fn run_grep_multiline_locally(
         }
 
         let absolute_path = request.workspace_root.join(&relative_path);
-        let Ok(contents) = std::fs::read_to_string(&absolute_path) else {
+        let Ok(contents) = crate::fs_ops::read_regular_text(&absolute_path) else {
             continue;
         };
 

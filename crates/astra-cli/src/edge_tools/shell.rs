@@ -3661,10 +3661,9 @@ impl ToolExecutor {
         self.run_shell_output_with_program("bash", "-c", command, timeout_secs, true, cancel_token)
     }
 
-    /// Register file paths that were read by a successful bash command so
-    /// the read-before-edit gate accepts subsequent writes. Safe to call
-    /// speculatively — unknown or non-existent paths are silently ignored
-    /// by the underlying `register_external_read`.
+    /// A shell target is a freshness hint for anchored edits. Even a successful
+    /// command can filter, redirect or truncate its output, so the path alone
+    /// never proves that the complete file was delivered.
     fn register_bash_read_targets(
         &self,
         command: &str,
@@ -3690,7 +3689,7 @@ impl ToolExecutor {
             } else {
                 continue;
             };
-            self.register_external_read(&abs);
+            self.record_read(&abs, true);
         }
     }
 

@@ -90,7 +90,9 @@ connections continue to own their WebSocket lease.
 File tools, edit preimages, and content digests require regular files. Shell
 commands may interact with streams under normal permissions. Recording a
 successful command must never wait for a pipe peer. Metadata and counts
-(`stat`, `file`, `wc`) do not establish read-before-edit evidence.
+(`stat`, `file`, `wc`) do not establish read-before-edit evidence. Inferred
+shell read targets can establish freshness for anchored edits only. Whole-file
+replacement requires separate evidence of the complete current contents.
 
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;
