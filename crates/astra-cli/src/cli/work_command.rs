@@ -28,12 +28,122 @@ pub(crate) async fn execute_work_command(
     Ok(ExitCode::Success)
 }
 
-async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalWorkStartOptions {
+    pub workspace: std::path::PathBuf,
+    pub goal: String,
+    pub permission_mode: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalWorkStart {
+    pub session_id: String,
+    pub goal: String,
+    pub permission_mode: String,
+}
+
+fn work_goal(args: &WorkStartArgs) -> String {
     let mut goal = args.goal.join(" ");
     if !args.done_when.is_empty() {
         goal.push_str("\n\nDone when:\n- ");
         goal.push_str(&args.done_when.join("\n- "));
     }
+    goal
+}
+
+/// Resolve all local-only inputs before authentication or Work creation. The
+/// caller enters this canonical directory and then uses the ordinary Chat
+/// runtime, so local files and approvals stay on the CLI/User Runner boundary.
+pub(crate) fn resolve_local_work_start(
+    args: &WorkStartArgs,
+) -> Result<LocalWorkStartOptions, String> {
+    let requested = args
+        .workspace
+        .as_ref()
+        .ok_or_else(|| "local Work start requires --workspace <PATH>".to_string())?;
+    let workspace = requested.canonicalize().map_err(|error| {
+        format!(
+            "Work workspace is not accessible: {}: {error}",
+            requested.display()
+        )
+    })?;
+    if !workspace.is_dir() {
+        return Err(format!(
+            "Work workspace is not a directory: {}",
+            workspace.display()
+        ));
+    }
+    let requested_mode = args
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .ok_or_else(|| {
+            "local Work start requires an explicit --permission-mode; prompt approvals are not available in a headless process".to_string()
+        })?;
+    let permission_mode = requested_mode
+        .parse::<crate::cli::permission_manager::PermissionMode>()
+        .map_err(|_| format!("unsupported Work permission mode: {requested_mode}"))?
+        .to_string();
+    if permission_mode == "prompt" {
+        return Err(
+            "local Work start cannot wait for interactive approvals; choose --permission-mode deny, plan, accept_edits, auto, or bypass after reviewing the grant"
+                .to_string(),
+        );
+    }
+    Ok(LocalWorkStartOptions {
+        workspace,
+        goal: work_goal(args),
+        permission_mode,
+    })
+}
+
+/// Create and promote one Session, then let the ordinary Chat entrypoint own
+/// local tool execution. No Work turn is admitted here: emitting the identity
+/// before the Chat handoff would detach the Server-owned loop from local tools.
+pub(crate) async fn start_local_work(
+    api: &ThinClient,
+    token: &str,
+    options: LocalWorkStartOptions,
+) -> Result<LocalWorkStart, String> {
+    let LocalWorkStartOptions {
+        goal,
+        permission_mode,
+        ..
+    } = options;
+    let request = astra_thin_client::SessionCreateRequest {
+        title: Some("Work".into()),
+        metadata: Some(serde_json::Map::from_iter([(
+            "created_by".into(),
+            json!("cli_work_start"),
+        )])),
+        ..Default::default()
+    };
+    let session_id = crate::cli::slash::slash_state::create_server_session(api, token, request)
+        .await
+        .map_err(|error| format!("Could not create a durable Session for Work: {error}"))?;
+    let observation = api
+        .post_work_session_binding(
+            token,
+            &session_id,
+            &WorkCreateRequestV1 {
+                request_id: request_id("start"),
+                goal: goal.clone(),
+            },
+        )
+        .await
+        .map_err(|error| format!("Start Work failed: {error}"))?;
+    let (work_id, branch_id) = work_identity(&observation, None)?;
+    eprintln!("Work {work_id} · branch {branch_id}");
+    Ok(LocalWorkStart {
+        session_id,
+        goal,
+        permission_mode,
+    })
+}
+
+async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
+    let goal = work_goal(&args);
     let observation = api
         .post_work(
             token,
@@ -712,12 +822,119 @@ Done when:
             &api,
             "token",
             WorkStartArgs {
+                workspace: None,
+                permission_mode: None,
                 done_when: vec!["The user accepts the result".to_string()],
                 goal: vec!["Ship".into(), "the".into(), "feature".into()],
             },
         )
         .await
         .expect("Start Work journey");
+    }
+
+    #[test]
+    fn local_work_start_validates_workspace_and_headless_permission_before_network() {
+        let root = tempfile::tempdir().expect("workspace fixture");
+        let mut args = WorkStartArgs {
+            workspace: Some(root.path().join("missing")),
+            permission_mode: Some("auto".into()),
+            done_when: vec!["All tests pass".into()],
+            goal: vec!["Run".into(), "the".into(), "tests".into()],
+        };
+        let error = resolve_local_work_start(&args).expect_err("missing workspace must fail");
+        assert!(error.contains("not accessible"), "{error}");
+
+        args.workspace = Some(root.path().to_path_buf());
+        args.permission_mode = None;
+        let error = resolve_local_work_start(&args).expect_err("permission context is required");
+        assert!(error.contains("explicit --permission-mode"), "{error}");
+
+        args.permission_mode = Some("prompt".into());
+        let error = resolve_local_work_start(&args).expect_err("headless prompt must fail");
+        assert!(
+            error.contains("cannot wait for interactive approvals"),
+            "{error}"
+        );
+
+        args.permission_mode = Some("auto".into());
+        let options = resolve_local_work_start(&args).expect("valid local Work options");
+        assert_eq!(options.workspace, root.path().canonicalize().unwrap());
+        assert_eq!(options.permission_mode, "auto");
+        assert_eq!(
+            options.goal,
+            "Run the tests\n\nDone when:\n- All tests pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_work_start_binds_session_for_chat_handoff() {
+        let root = tempfile::tempdir().expect("workspace fixture");
+        let options = resolve_local_work_start(&WorkStartArgs {
+            workspace: Some(root.path().to_path_buf()),
+            permission_mode: Some("deny".into()),
+            done_when: vec!["All tests pass".into()],
+            goal: vec!["Run".into(), "the".into(), "tests".into()],
+        })
+        .expect("local options");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "session_id": "session-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/works/session-bindings/session-1"))
+            .and(body_partial_json(json!({
+                "goal": "Run the tests\n\nDone when:\n- All tests pass"
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(observation()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = ThinClient::new(&server.uri(), None).expect("client");
+        let local = start_local_work(&api, "token", options)
+            .await
+            .expect("Session-backed Work start");
+        assert_eq!(local.session_id, "session-1");
+        assert_eq!(local.goal, "Run the tests\n\nDone when:\n- All tests pass");
+        assert_eq!(local.permission_mode, "deny");
+    }
+
+    #[tokio::test]
+    async fn local_work_start_does_not_hand_off_after_binding_failure() {
+        let root = tempfile::tempdir().expect("workspace fixture");
+        let options = resolve_local_work_start(&WorkStartArgs {
+            workspace: Some(root.path().to_path_buf()),
+            permission_mode: Some("auto".into()),
+            done_when: Vec::new(),
+            goal: vec!["Run tests".into()],
+        })
+        .expect("local options");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "session_id": "session-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/works/session-bindings/session-1"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("workspace binding failed"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = ThinClient::new(&server.uri(), None).expect("client");
+        let error = start_local_work(&api, "token", options)
+            .await
+            .expect_err("binding failure must prevent Chat handoff");
+        assert!(error.contains("Start Work failed"), "{error}");
     }
 
     #[tokio::test]

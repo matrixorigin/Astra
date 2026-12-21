@@ -2422,6 +2422,35 @@ async fn execute_cli_command_impl(
             )
         }
 
+        Some(Command::Work(crate::cli::cli_config::cli_args::WorkSubcommand::Start(args)))
+            if args.workspace.is_some() =>
+        {
+            let options = crate::cli::work_command::resolve_local_work_start(&args)?;
+            std::env::set_current_dir(&options.workspace).map_err(|error| {
+                format!(
+                    "Unable to enter Work workspace {}: {error}",
+                    options.workspace.display()
+                )
+            })?;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            let local = crate::cli::work_command::start_local_work(api, &token, options).await?;
+            let mut chat_args =
+                crate::cli::cli_config::cli_args::ChatArgs::one_shot_message(local.goal);
+            chat_args.session_id = Some(local.session_id);
+            chat_args.model = global_model;
+            chat_args.permission_mode = Some(local.permission_mode);
+            execute_cli_command(
+                Some(Command::Chat(chat_args)),
+                profile,
+                None,
+                auto_approve,
+                system_prompt,
+                api,
+                no_instructions,
+                cli_context,
+            )
+            .await
+        }
         Some(Command::Work(command)) => {
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             crate::cli::work_command::execute_work_command(command, &token, api).await

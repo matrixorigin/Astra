@@ -590,6 +590,12 @@ pub(crate) enum WorkSubcommand {
 
 #[derive(Args, Debug)]
 pub(crate) struct WorkStartArgs {
+    /// Run through the CLI local-tool runtime rooted at this workspace
+    #[arg(long, value_name = "PATH")]
+    pub workspace: Option<PathBuf>,
+    /// Explicit non-interactive permission policy required with --workspace
+    #[arg(long = "permission-mode", value_parser = parse_permission_mode_arg)]
+    pub permission_mode: Option<String>,
     /// Explicit user-authored Done-when criterion; may be repeated
     #[arg(long = "done-when")]
     pub done_when: Vec<String>,
