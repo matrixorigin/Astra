@@ -538,7 +538,7 @@ fn pending_user_intent_title(intent: &PendingUserIntent, task_status: &TaskStatu
             "Message added to the conversation".to_string()
         }
         (PendingUserIntentTarget::ActiveRun, astra_turn_types::UserIntentStatus::Returned) => {
-            "Unsent message · Alt+U to restore".to_string()
+            "Unsent message · Alt+U to review".to_string()
         }
     }
 }
@@ -1319,6 +1319,7 @@ impl BottomPane {
             return;
         };
         intent.status = astra_turn_types::UserIntentStatus::AcceptedRemote;
+        self.root_guidance_check_notices.remove(intent_id);
         for view in &mut self.view_stack {
             view.update_root_guidance_status(
                 intent_id,

@@ -353,6 +353,22 @@ impl PtyAstra {
         }
     }
 
+    // Model separate human keystrokes, not a single unbracketed paste.
+    // A PTY read returns on the first paint and cannot delimit an input burst.
+    async fn write_distinct_key(&mut self, bytes: &[u8]) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.write(bytes);
+    }
+
+    async fn drain_input_burst(&mut self) {
+        // Drain all frames through the trailing Enter guard, including frames
+        // that may have been queued before the last write.
+        let end = Instant::now() + Duration::from_millis(150);
+        while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+            self.receive(remaining);
+        }
+    }
+
     fn receive(&mut self, timeout: Duration) {
         match self.output_rx.recv_timeout(timeout) {
             Ok(chunk) => {
@@ -1093,7 +1109,7 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
         "Restore this message to the composer?",
         UI_TRANSITION_TIMEOUT,
     );
-    astra.write(b"y");
+    astra.write_distinct_key(b"y").await;
     astra.write(b"\x1b");
     astra.wait_for_screen("first message recovered", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("↳ needs correction")
@@ -1111,7 +1127,7 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
         "Restore this message to the composer?",
         UI_TRANSITION_TIMEOUT,
     );
-    astra.write(b"y");
+    astra.write_distinct_key(b"y").await;
     astra.write(b"\x1b");
     astra.wait_for_screen("later message recovered", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("› later pending")
@@ -1714,7 +1730,7 @@ async fn rejected_plan_guidance_can_be_recovered_without_exiting_plan_mode() {
             "Restore this message to the composer?",
             UI_TRANSITION_TIMEOUT,
         );
-        astra.write(b"y");
+        astra.write_distinct_key(b"y").await;
         astra.write(b"\x1b");
         astra.wait_for_screen("recovered plan draft", UI_TRANSITION_TIMEOUT, |screen| {
             screen
@@ -2696,7 +2712,7 @@ async fn check_unknown_root_message(
             "Restore this message to the composer?",
             UI_TRANSITION_TIMEOUT,
         );
-        astra.write(b"y");
+        astra.write_distinct_key(b"y").await;
         astra.write(b"\x1b");
         astra.wait_for_screen(
             "returned message in composer",
@@ -2947,7 +2963,7 @@ async fn check_mixed_unknown_and_returned_messages(disposition: &'static str, ke
             // A is selected first and is no longer recoverable. Only B may be
             // restored after an explicit selection change.
             astra.write(b"r");
-            astra.receive(Duration::from_millis(100));
+            astra.drain_input_burst().await;
             assert!(astra.current_screen().contains("/messages"));
             astra.write(b"\x1b[B");
         }
@@ -2960,7 +2976,7 @@ async fn check_mixed_unknown_and_returned_messages(disposition: &'static str, ke
         );
         // A is selected first. Restore must not apply to an uncertain message.
         astra.write(b"r");
-        astra.receive(Duration::from_millis(100));
+        astra.drain_input_burst().await;
         assert!(astra.current_screen().contains("/messages"));
         astra.write(b"\r");
         astra.wait_for("No server receipt was found", UI_TRANSITION_TIMEOUT);
@@ -2974,7 +2990,11 @@ async fn check_mixed_unknown_and_returned_messages(disposition: &'static str, ke
         "Restore this message to the composer?",
         UI_TRANSITION_TIMEOUT,
     );
-    astra.write(b"y");
+    astra.write_distinct_key(b"y").await;
+    astra.wait_for(
+        "Unsent message restored to the composer",
+        UI_TRANSITION_TIMEOUT,
+    );
     astra.write(b"\x1b");
     astra.wait_for_screen(
         "only B is restored and nothing sends automatically",
@@ -3183,19 +3203,19 @@ async fn message_confirmation_blocks_key_splices_and_skips_discarded_reconciliat
     astra.write(b"\x1bu");
     astra.wait_for("Local only", UI_TRANSITION_TIMEOUT);
     astra.write(b"r\r");
-    astra.receive(Duration::from_millis(100));
+    astra.drain_input_burst().await;
     assert!(
         !astra
             .current_screen()
             .contains("Restore this message to the composer?")
     );
     assert!(received.try_recv().is_err(), "r+Enter submitted the draft");
-    astra.write(b"r");
+    astra.write_distinct_key(b"r").await;
     astra.wait_for(
         "Restore this message to the composer?",
         UI_TRANSITION_TIMEOUT,
     );
-    astra.write(b"y\r");
+    astra.write_distinct_key(b"y\r").await;
     astra.wait_for(
         "No messages waiting for delivery or recovery",
         UI_TRANSITION_TIMEOUT,

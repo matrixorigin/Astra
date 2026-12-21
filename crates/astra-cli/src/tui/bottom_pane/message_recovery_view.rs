@@ -284,6 +284,9 @@ impl MessageRecoveryView {
             let fast_input = self.paste_burst.plain_input(now).is_some();
             let decision = self.paste_burst.on_char(c, now);
             if fast_input || matches!(decision, BurstDecision::Buffered) {
+                // This view has no editor tick to flush the detector. Drop the
+                // bytes immediately, keeping only the trailing-key guard.
+                self.paste_burst.cancel(now);
                 self.confirmation = None;
                 self.reject_input("Input not inserted · read-only");
                 return true;
@@ -341,9 +344,10 @@ impl MessageRecoveryView {
                 .copied()
                 .find(|intent| intent.intent_id == old_row.intent.intent_id)
             {
-                let mut row = old_row.clone();
-                row.intent = intent.clone();
-                refreshed.push(row);
+                refreshed.push(MessageRow {
+                    intent: intent.clone(),
+                    notice: old_row.notice.clone(),
+                });
             } else if old_row.intent.status == astra_turn_types::UserIntentStatus::Applied
                 && Self::intent_visible_in(&old_row.intent, session_id, epoch)
             {
@@ -586,7 +590,7 @@ impl BottomPaneView for MessageRecoveryView {
                 KeyCode::Char('c') | KeyCode::Char('C') => self.request_check(),
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.request_copy(),
                 KeyCode::Char('d') | KeyCode::Char('D') => self.request_discard(),
-                KeyCode::Esc | KeyCode::Left | KeyCode::Char('q') => self.completed = true,
+                KeyCode::Esc | KeyCode::Left => self.completed = true,
                 _ => {}
             },
             Mode::Detail => match key.code {
@@ -608,7 +612,6 @@ impl BottomPaneView for MessageRecoveryView {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.request_copy(),
                 KeyCode::Char('d') | KeyCode::Char('D') => self.request_discard(),
                 KeyCode::Esc | KeyCode::Left => self.mode = Mode::List,
-                KeyCode::Char('q') => self.completed = true,
                 _ => self.reject_input("Input not inserted · read-only"),
             },
         }
@@ -723,7 +726,7 @@ impl BottomPaneView for MessageRecoveryView {
                     "↑↓ scroll · C check · Y copy · D discard · Esc list"
                 }
                 (Mode::Detail, _, true, false) => "↑↓ scroll · Y copy · D discard · Esc list",
-                (Mode::Detail, _, _, _) => "↑↓ scroll · Esc list · Q close",
+                (Mode::Detail, _, _, _) => "↑↓ scroll · Esc list",
             }
             .into(),
         )
@@ -1008,6 +1011,32 @@ mod tests {
         );
         assert!(view.is_complete());
         assert!(view.take_action_request().is_none());
+    }
+
+    #[test]
+    fn read_only_input_cannot_close_the_view_or_block_later_actions() {
+        let mut view = MessageRecoveryView::new(vec![intent(
+            "unknown",
+            "original text",
+            astra_turn_types::UserIntentStatus::AcceptedLocal,
+            PendingUserIntentCustody::Unconfirmed,
+        )]);
+        let start = std::time::Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        for (index, c) in "query".chars().enumerate() {
+            view.handle_key_at(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                at(index as u64),
+            );
+            assert!(!view.is_complete());
+        }
+        view.handle_key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), at(6));
+        assert!(view.take_action_request().is_none());
+        view.handle_key_at(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+            at(250),
+        );
+        assert!(render(&view, 7).contains("Discard this local message?"));
     }
 
     #[test]

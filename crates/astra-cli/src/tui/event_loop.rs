@@ -7386,7 +7386,7 @@ fn drain_agent_workbench_outcomes(
                     let preview = history_cell::recovered_guidance::guidance_preview(&intent.text);
                     chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
                         format!(
-                            "Earlier message was not used: {preview} · Alt+U restores unsent messages"
+                            "Earlier message was not used: {preview} · Alt+U to review unsent messages"
                         ),
                     ));
                 } else {
@@ -14159,6 +14159,8 @@ pub(crate) async fn run_tui_session(
                                                                             terminal_height,
                                                                         )
                                                                         .await;
+                                                                        // A local action may commit a receipt without a subsequent stream event.
+                                                                        flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                         guidance_dispatch_needed = true;
                                                                     }
                                                                     BottomPaneAction::ViewCompleted {
@@ -15468,6 +15470,7 @@ pub(crate) async fn run_tui_session(
                             }
                             BottomPaneAction::ViewAction(action) => {
                                 let terminal_size = guard.terminal.size().ok();
+                                let width = terminal_size.map(|size| size.width).unwrap_or(80);
                                 dispatch_bottom_pane_view_action(
                                     action,
                                     &mut background_registry,
@@ -15488,10 +15491,12 @@ pub(crate) async fn run_tui_session(
                                     &mut chat_widget,
                                     &mut bottom_pane,
                                     &frame_requester,
-                                    terminal_size.map(|size| size.width).unwrap_or(80),
+                                    width,
                                     terminal_size.map(|size| size.height).unwrap_or(0),
                                 )
                                 .await;
+                                // A local action may commit a receipt without a subsequent stream event.
+                                flush_chat_widget(&mut guard, &mut chat_widget, width);
                             }
                             BottomPaneAction::ViewCompleted { result, reopen } => {
                                 let mut followup_session_rebound = false;
