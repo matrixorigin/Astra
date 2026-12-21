@@ -234,7 +234,10 @@ recover by action key without waiting for more input.
 
 Allow a single active attachment including observation. Return `turn_conflict`
 on a competing start, observation or thread change without queuing. Reject
-competing starts before fetching referenced artifacts. Service
+competing starts before fetching referenced artifacts. Validate handles
+locally, then fetch on the attached turn under its admission deadline.
+An interrupt cancels the fetch and confirms Stop by action key. A failed
+fetch before dispatch closes the attachment with `attempt_rejected`. Service
 controls while streaming. Independent Sessions can use separate processes or
 Server Run APIs. Existing execution leases and Server fences still apply.
 
@@ -322,7 +325,13 @@ and index **before** projection. Preserve `eventIndex` when supplied. Keep all
 projections of one fact and always close each new attachment. A new
 `item/agentMessage/snapshot` replaces the preview. Apply
 `item/agentMessage/delta` only to the matching `model_item_id`. Never
-append replayed previews to the recorded answer.
+append replayed previews to the recorded answer. Evicting a delta before
+a retained snapshot does not invalidate that snapshot.
+
+A drained pause carries the observed `eventIndex`. On indexed `run_resumed`,
+emit `turn/status` with `status: "resumed"`, the bound Run and `eventIndex`.
+The bridge retires a saved pause only for a newer resume of the same Run.
+Reconnecting alone does not change the task state.
 
 ### What closes the action
 

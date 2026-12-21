@@ -101,6 +101,16 @@ for line in sys.stdin:
             if receipt.get("runId"):
                 emit(method="turn/admitted", params=key)
                 emit(method="turn/runBound", params=dict(key, runId="run"))
+            if "resumeIndex" in receipt:
+                emit(
+                    method="turn/status",
+                    params=dict(
+                        key,
+                        runId="run",
+                        status="resumed",
+                        eventIndex=receipt["resumeIndex"],
+                    ),
+                )
             if "status" in receipt:
                 emit(method="turn/completed", params={**key, **receipt})
             elif method == "turn/interrupt":
@@ -184,6 +194,22 @@ for line in sys.stdin:
                 }
                 for i in range(count)
             ]
+
+            def preview(kind, **update):
+                frames.append(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/" + kind,
+                        "params": dict(
+                            key, runId="run", model_item_id="answer", **update
+                        ),
+                    }
+                )
+
+            if "-queued-snapshot-" in profile:
+                preview("snapshot", text="repaired")
+                if "-gap-" in profile:
+                    preview("delta", delta="lost")
             if "-tools" in profile:
                 for i in range(int(profile.split("-tools")[1])):
                     for op in ("started", "completed"):
@@ -206,20 +232,10 @@ for line in sys.stdin:
             if "-snapshot-" in profile:
                 # The approval RPC holds the consumer while reliable events
                 # evict previews. Only a snapshot makes later deltas usable.
-                for kind, update in (
-                    ("delta", {"delta": "unusable"}),
-                    ("snapshot", {"text": "repaired"}),
-                    ("delta", {"delta": " resumed"}),
-                ):
-                    frames.append(
-                        {
-                            "jsonrpc": "2.0",
-                            "method": "item/agentMessage/" + kind,
-                            "params": dict(
-                                key, runId="run", model_item_id="answer", **update
-                            ),
-                        }
-                    )
+                if "-queued-" not in profile:
+                    preview("delta", delta="unusable")
+                    preview("snapshot", text="repaired")
+                preview("delta", delta=" resumed")
             if "-after-" not in profile:
                 print("\n".join(map(json.dumps, frames)), flush=True)
         if "outputSchema" in params:

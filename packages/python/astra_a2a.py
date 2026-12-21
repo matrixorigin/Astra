@@ -468,7 +468,7 @@ class Delivery:
                 or ("acknowledged" if fact["acknowledged"] else "pending")
                 for mid, fact in self.data["guidance"].items()
             }
-        if self.pending_reason and not receipt:
+        if self.pending_reason and state not in TERMINAL:
             info["pendingReason"] = self.pending_reason
         if self.progress:
             info["event"] = self.progress
@@ -624,6 +624,8 @@ class Bridge(RequestHandler):
             ):
                 return False
             data = dict(old, **changes, updated=time.time_ns())
+            if data.get("receipt") is None:
+                data.pop("receipt", None)
             key = data["pending"]["key"]["actionId"]
             # A timeout and shutdown can both cancel the owner. The executor
             # cannot cancel a running rename, so retain both locks until it ends.
@@ -633,6 +635,8 @@ class Bridge(RequestHandler):
             _, cancelled = await _finish_owned(write)
             item.unsaved_stop_error = None
             item.data = data
+            if "receipt" in changes:
+                item.pending_reason = None
             self.index(item)
             if guidance:
                 self.guidance[mid] = item
@@ -747,6 +751,20 @@ class Bridge(RequestHandler):
 
         async def event(frame):
             method = frame["method"]
+            params = frame["params"]
+            if method == "turn/status" and params.get("status") == "resumed":
+                # Observation can replay earlier pause/resume cycles of this Run.
+                receipt = item.data.get("receipt", {})
+                index = params.get("eventIndex")
+                if (
+                    receipt.get("status") == "paused"
+                    and params.get("runId")
+                    and params["runId"] == receipt.get("runId")
+                    and type(index) is int
+                    and index > receipt.get("eventIndex", -1)
+                ):
+                    await self.store(item, receipt=None)
+                return
             if method in ("turn/userIntentApplied", "turn/userIntentReturned"):
                 mid = item.intents.get(frame["params"]["intentId"])
                 if mid is not None:

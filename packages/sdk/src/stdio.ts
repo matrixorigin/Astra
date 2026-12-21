@@ -16,7 +16,7 @@ export interface Start {
 }
 export type Pending = { profile: string; revision: string; key: Key; request: Start; stopPending: boolean; admitted: boolean; runId?: string };
 export type Receipt = Omit<Key, 'actionScope'> & {
-  status: string; requestId: string; basis: string; runId?: string;
+  status: string; requestId: string; basis: string; runId?: string; eventIndex?: number;
   output: ({ type: 'text'; text: string } | { type: 'json'; value: unknown })[] | null;
   outputError?: { code: string };
   toolOutcomesConfirmed: boolean;
@@ -52,6 +52,11 @@ function validateReceipt(record: Pending, p: ObjectFrame) {
         (p.basis === 'stopped_before_admission' && p.status === 'cancelled')) return;
   }
   throw new Error('contradictory receipt');
+}
+
+function replacesPreview({ method, params }: ObjectFrame): boolean {
+  return method === 'item/agentMessage/snapshot' ||
+    (method === 'item/completed' && params.item?.type === 'agentMessage');
 }
 
 const limit = 8 * 1024 * 1024;
@@ -136,9 +141,17 @@ class Pipe {
     // apply backpressure until the consumer makes room.
     if (this.queue.length >= 32 || this.size + size > 2 * limit) {
       if (this.previews) {
+        // A retained snapshot repairs only deltas preceding it.
+        for (let i = this.queue.length - 1; i >= 0; i--) {
+          const queued = this.queue[i]!.frame;
+          if (replacesPreview(queued)) break;
+          if (queued.method === 'item/agentMessage/delta') {
+            this.previewGap = true;
+            break;
+          }
+        }
         this.queue = this.queue.filter(entry => entry.frame.method !== 'item/agentMessage/delta');
         this.previews = 0;
-        this.previewGap = true;
         this.size = this.queue.reduce((total, entry) => total + entry.size, 0);
       }
       while (this.queue.length >= 32 || this.size + size > 2 * limit) {
@@ -153,10 +166,7 @@ class Pipe {
         if (this.ended) return;
       }
     }
-    if (method === 'item/agentMessage/snapshot' ||
-        (method === 'item/completed' && params.item?.type === 'agentMessage')) {
-      this.previewGap = false;
-    }
+    if (replacesPreview(frame)) this.previewGap = false;
     if (method === 'item/agentMessage/delta') this.previews++;
     this.queue.push({ frame, size });
     this.size += size;

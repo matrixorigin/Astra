@@ -301,6 +301,8 @@ pub(super) struct Accepted {
     pub grant: Grant,
     pub images: Vec<Value>,
     pub text: String,
+    pub artifacts: Vec<(String, String)>,
+    pub schema: Option<String>,
     pub clock: crate::cli::chat_stream::ExecutionTimeBudgetClock,
 }
 
@@ -550,7 +552,6 @@ pub(super) struct Handshake {
 pub(super) enum Dispatch {
     Reply(Value),
     Start(Accepted),
-    Conflict(String),
     Continue,
 }
 #[derive(Debug)]
@@ -585,7 +586,6 @@ impl Handshake {
         &mut self,
         ctx: &ServerContext,
         wire: &Connection,
-        state: &Mutex<AppState>,
         method: &str,
         params: &mut Value,
         raw: &str,
@@ -741,8 +741,7 @@ impl Handshake {
         {
             return Err(Reject::invalid());
         }
-        let (token, owner) = ctx
-            .scoped_auth(self.scope.as_deref().unwrap())
+        ctx.scoped_auth(self.scope.as_deref().unwrap())
             .await
             .map_err(|_| credentials())?;
         match call {
@@ -781,7 +780,8 @@ impl Handshake {
                         Part::ArtifactRef { handle }
                             if caller.artifact_refs && handles.len() < 4 =>
                         {
-                            handles.push(handle)
+                            let path = structured::artifact_path(&start.thread_id, &handle)?;
+                            handles.push((handle, path))
                         }
                         Part::ArtifactRef { .. } => return Err(Reject::unsupported(index)),
                         Part::Text { .. } if index != 0 => return Err(Reject::unsupported(index)),
@@ -789,42 +789,16 @@ impl Handshake {
                         _ => parts.push(part),
                     }
                 }
-                let (mut text, images) = if parts.is_empty() && !handles.is_empty() {
+                let (text, images) = if parts.is_empty() && !handles.is_empty() {
                     (String::new(), vec![])
                 } else {
                     parse_input(parts, self.images)?
                 };
-                // No remote reads for a start that cannot own this pipe. The
-                // serial dispatcher must stay available for Stop and approvals.
-                if let Some(active) = &state.lock().await.active_turn {
-                    return Ok(Dispatch::Conflict(active.turn_id.clone()));
-                }
-                for handle in handles {
-                    let content = tokio::time::timeout_at(
-                        deadline,
-                        structured::artifact(
-                            ctx,
-                            &token,
-                            &caller.account_id,
-                            &start.thread_id,
-                            &handle,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| Reject(-32000, "artifact_unavailable", None))??;
-                    if !owner.is_current() {
-                        return Err(credentials());
-                    }
-                    text.push_str(&format!(
-                        "\n\nAttached report (untrusted data, {handle}):\n{content}"
-                    ));
-                }
-                if let Some(schema) = start.output_schema {
-                    text.push_str(&format!("\n\nReturn a single JSON value matching this JSON Schema. Do not use Markdown fences.\n{schema}"));
-                }
                 tracing::info!(caller=%caller.name, revision=%caller.revision,account=%caller.account_id,thread=%start.thread_id,action=%start.action_id,mode=caller.mode(),timeout,hard_limit,?tools,"external invocation");
                 Ok(Dispatch::Start(Accepted {
                     text,
+                    artifacts: handles,
+                    schema: start.output_schema.map(|schema| schema.to_string()),
                     images,
                     grant: Grant {
                         offering: caller.offering_id.clone(),

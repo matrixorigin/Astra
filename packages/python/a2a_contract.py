@@ -1298,6 +1298,45 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["status"]["state"], "TASK_STATE_WORKING")
         self.assertNotIn("artifacts", final)
 
+    async def test_external_resume_supersedes_only_an_older_pause(self):
+        key = await self.waiting("resume")
+        path = next(Path(self.peer).glob(f"*-{key}.json"))
+        await self.close()
+        path.write_text(
+            json.dumps(
+                dict(runId="run", basis="run", status="paused", eventIndex=7, output=[])
+            )
+        )
+        await self.open()
+        paused = (await self.rpc("SendMessage", post("resume", text="wait")))["result"][
+            "task"
+        ]
+        self.assertEqual(paused["status"]["state"], "TASK_STATE_INPUT_REQUIRED")
+
+        for index, state in [
+            (5, "TASK_STATE_INPUT_REQUIRED"),
+            (8, "TASK_STATE_WORKING"),
+        ]:
+            path.write_text(json.dumps(dict(runId="run", resumeIndex=index)))
+            frames = await self.rpc("SubscribeToTask", {"id": key})
+            states = [
+                f["result"]["statusUpdate"]["status"]["state"]
+                for f in frames
+                if "statusUpdate" in f["result"]
+            ]
+            self.assertEqual(states[-1], state)
+            if index == 5:
+                self.assertNotIn("TASK_STATE_WORKING", states)
+        task = (await self.rpc("GetTask", {"id": key}))["result"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_WORKING")
+        self.assertEqual(
+            task["metadata"]["astra"]["pendingReason"], "observation_unavailable"
+        )
+        await self.close()
+        await self.open()
+        task = (await self.rpc("GetTask", {"id": key}))["result"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_WORKING")
+
     async def test_replayed_run_outcomes_and_context_ownership(self):
         outcomes = {
             "completed": "TASK_STATE_COMPLETED",

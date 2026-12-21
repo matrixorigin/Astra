@@ -177,22 +177,26 @@ pub(super) fn project(schema: Option<&Value>, text: String, params: &mut Value) 
     json!([{"type":"text","text":text}])
 }
 
+pub(super) fn artifact_path(thread: &str, handle: &str) -> Result<String, Reject> {
+    astra_runtime::server::explain_snapshot_id(handle)
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|id| astra_thin_client::paths::session_artifact(thread, id))
+        .ok_or(Reject(-32000, "artifact_unavailable", None))
+}
+
 pub(super) async fn artifact(
     ctx: &ServerContext,
     token: &str,
     user: &str,
     thread: &str,
     handle: &str,
+    path: &str,
 ) -> Result<String, Reject> {
-    use astra_runtime::server::{explain_snapshot_id, verified_explain_snapshot};
+    use astra_runtime::server::verified_explain_snapshot;
     let unavailable = || Reject(-32000, "artifact_unavailable", None);
-    let id = explain_snapshot_id(handle)
-        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(unavailable)?;
-    let path = astra_thin_client::paths::session_artifact(thread, id).ok_or_else(unavailable)?;
     let record = ctx
         .api
-        .get_bearer_path_query_json::<astra_services::StoredSessionArtifact>(token, &path, &[])
+        .get_bearer_path_query_json::<astra_services::StoredSessionArtifact>(token, path, &[])
         .await
         .map_err(|_| unavailable())?;
     let bytes = verified_explain_snapshot(&record, handle, user, thread).ok_or_else(unavailable)?;

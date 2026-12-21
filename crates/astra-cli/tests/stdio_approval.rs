@@ -1093,6 +1093,80 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
     let _ = drain.await;
 }
 
+fn spawn_with_artifacts(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process::Child {
+    save_scoped_grant(mock, home, home.path(), &[]);
+    let path = home.path().join(".astra/callers/test.json");
+    let mut grant: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    grant["artifactRefs"] = json!(true);
+    std::fs::write(path, grant.to_string()).unwrap();
+    spawn_configured(home, false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_cancels_first_artifact_fetch_before_chat_admission() {
+    use axum::{
+        Json,
+        extract::Path,
+        routing::{delete, get},
+    };
+    let fetching = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = fetching.clone();
+    let routes = common_routes()
+        .route("/sessions/{session}/artifacts/{artifact}", get(move || async move {
+            signal.notify_one();
+            std::future::pending::<String>().await
+        }))
+        .route("/chat/runs/{action}/stream", get(|Path(action): Path<String>| async move {
+            let absent = json!({"type":"error","error_code":"chat_action_not_visible","http_status":404});
+            ([(astra_server_types::CHAT_ACTION_HEADER, action)], format!("data: {absent}\n\n"))
+        }))
+        .route("/chat/actions/{action}", delete(|Path(action): Path<String>| async move {
+            Json(json!({"action_id":action,"session_id":"mock-session","stopped_before_admission":true}))
+        }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::UnboundStream, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_with_artifacts(&mock, &home);
+    let mut stdin = Pipe::new(child.stdin.take().unwrap(), &mock);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |event| event["id"] == "1").await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |event| event["id"] == "2").await["result"]["threadId"].clone();
+    let action = uuid::Uuid::new_v4();
+    send(&mut stdin, 3, "turn/start", json!({"threadId":thread,"actionId":action,
+        "input":[{"type":"artifactRef","handle":format!("artifact://session/explain-analyze/{}", "a".repeat(64))}]})).await;
+    tokio::time::timeout(Duration::from_secs(5), fetching.notified())
+        .await
+        .expect("artifact fetch started");
+    send(
+        &mut stdin,
+        4,
+        "turn/interrupt",
+        json!({"threadId":thread,"actionId":action}),
+    )
+    .await;
+    let mut ack = false;
+    let terminal = tokio::time::timeout(
+        Duration::from_secs(3),
+        until(&mut lines, |event| {
+            if event["id"] == "4" {
+                assert_eq!(event["result"]["requestId"], "3");
+                ack = true;
+            }
+            assert_ne!(event["method"], "turn/admitted");
+            event["method"] == "turn/completed"
+        }),
+    )
+    .await
+    .expect("interrupt must not wait for artifact retrieval");
+    assert!(ack);
+    assert_eq!(terminal["params"]["basis"], "stopped_before_admission");
+    assert!(mock.received_requests().is_empty());
+    child.kill().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_bypasses_conflicting_start_with_stalled_artifact() {
     let routes = common_routes().route(
@@ -1103,12 +1177,7 @@ async fn interrupt_bypasses_conflicting_start_with_stalled_artifact() {
         .await
         .unwrap();
     let home = isolated_home();
-    save_scoped_grant(&mock, &home, home.path(), &[]);
-    let path = home.path().join(".astra/callers/test.json");
-    let mut grant: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    grant["artifactRefs"] = json!(true);
-    std::fs::write(path, grant.to_string()).unwrap();
-    let mut child = spawn_configured(&home, false);
+    let mut child = spawn_with_artifacts(&mock, &home);
     let mut stdin = Pipe::new(child.stdin.take().unwrap(), &mock);
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     send(&mut stdin, 1, "initialize", json!({})).await;
@@ -2493,6 +2562,53 @@ async fn observation_keeps_the_live_run_binding_for_guidance() {
         assert_eq!(posts.load(Ordering::SeqCst), 1);
         child.kill().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observed_pause_and_resume_preserve_run_event_order() {
+    use axum::{extract::Path, routing::get};
+    let routes = common_routes().route(
+        "/chat/runs/{action}/stream",
+        get(|Path(action): Path<String>| async move {
+            let events = [
+                json!({"type":"session_info","run_id":"run","session_id":"mock-session"}),
+                json!({"type":"run_paused","run_id":"run","index":0}),
+                json!({"type":"run_resumed","run_id":"run","index":1}),
+                json!({"type":"run_paused","run_id":"run","index":2}),
+            ];
+            let mut body: String = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect();
+            body.push_str("id: 3\ndata: [DONE]\n\n");
+            ([(astra_server_types::CHAT_ACTION_HEADER, action)], body)
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let mut child = spawn_pinned(&mock, &home);
+    let mut pipe = Pipe::new(child.stdin.take().unwrap(), &mock);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    initialize_chat_action_scope(&mut pipe, &mut lines).await;
+    send(
+        &mut pipe,
+        1,
+        "turn/observe",
+        json!({"threadId":"mock-session","actionId":uuid::Uuid::new_v4()}),
+    )
+    .await;
+    let resumed = until(&mut lines, |e| {
+        e["method"] == "turn/status" && e["params"]["status"] == "resumed"
+    })
+    .await;
+    assert_eq!(resumed["params"]["eventIndex"], 1);
+    assert_eq!(resumed["params"]["runId"], "run");
+    let paused = until(&mut lines, |e| e["method"] == "turn/completed").await;
+    assert_eq!(paused["params"]["status"], "paused");
+    assert_eq!(paused["params"]["eventIndex"], 2);
+    child.kill().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

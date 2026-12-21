@@ -24,6 +24,13 @@ class _PipeLoss(ConnectionError):
     """Only subprocess transport failures are eligible for reattachment."""
 
 
+def _replaces_preview(frame):
+    return frame["method"] == "item/agentMessage/snapshot" or (
+        frame["method"] == "item/completed"
+        and frame["params"].get("item", {}).get("type") == "agentMessage"
+    )
+
+
 def _validate_receipt(record, receipt):
     basis, status, run = (receipt.get(k) for k in ("basis", "status", "runId"))
     if basis == "run":
@@ -124,13 +131,19 @@ class Client:
         # notifications stay ordered, even when the burst exceeds the queue.
         if len(self.queue) >= 32 or self.queued_bytes + size > 2 * LIMIT:
             if self.previews:
+                # A retained snapshot repairs only deltas preceding it.
+                for queued, _ in reversed(self.queue):
+                    if _replaces_preview(queued):
+                        break
+                    if queued["method"] == "item/agentMessage/delta":
+                        self.preview_gap = True
+                        break
                 self.queue = deque(
                     entry
                     for entry in self.queue
                     if entry[0]["method"] != "item/agentMessage/delta"
                 )
                 self.previews = 0
-                self.preview_gap = True
                 self.queued_bytes = sum(entry[1] for entry in self.queue)
             while len(self.queue) >= 32 or self.queued_bytes + size > 2 * LIMIT:
                 # A callback may be waiting for a reply behind this burst.
@@ -143,10 +156,7 @@ class Client:
                 await self.space.wait()
                 if self.closing:
                     return
-        if method == "item/agentMessage/snapshot" or (
-            method == "item/completed"
-            and frame["params"].get("item", {}).get("type") == "agentMessage"
-        ):
+        if _replaces_preview(frame):
             self.preview_gap = False
         if method == "item/agentMessage/delta":
             self.previews += 1

@@ -163,6 +163,10 @@ If the SSE stream closes while a task is pending, use `GetTask` or
 A delegated root Run settles the A2A task as `TASK_STATE_COMPLETED` with
 `metadata.astra.runStatus="delegated"`. This confirms the handoff only.
 Downstream work has its own outcome. A paused Run keeps the context active.
+After an external resume, use `GetTask` or `SubscribeToTask` to follow the
+same task. A newer resume event for that Run clears the saved pause and
+restores `TASK_STATE_WORKING`. If observation stops, check
+`metadata.astra.pendingReason` and reconnect with the same task ID.
 
 `metadata.astra.guidance` maps each guidance message ID to `pending`,
 `acknowledged`, `applied` or `returned`. An acknowledgment confirms receipt.

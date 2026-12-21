@@ -16,7 +16,7 @@ beforeEach(() => {
   };
 });
 
-it.each(['31', '32', '33', '80', '80-mixed', '24-mixed-tools5', '0-mixed-tools65', '0-mixed-after-tools65', '24-mixed-after-tools1024', '25-mixed-after-snapshot-tools4'])('keeps approvals and completion after %s deltas', async count => {
+it.each(['31', '32', '33', '80', '80-mixed', '24-mixed-tools5', '0-mixed-tools65', '0-mixed-after-tools65', '24-mixed-after-tools1024', '25-mixed-after-snapshot-tools4', '23-mixed-after-queued-snapshot-tools5', '22-mixed-after-queued-snapshot-gap-tools5'])('keeps approvals and completion after %s deltas', async count => {
   const deltas: string[] = [];
   const tools: string[] = [];
   const approve = vi.fn(async () => true);
@@ -35,7 +35,8 @@ it.each(['31', '32', '33', '80', '80-mixed', '24-mixed-tools5', '0-mixed-tools65
   expect(approve).toHaveBeenCalledOnce();
   const calls = Number(count.split('-tools')[1] ?? 0);
   expect(tools).toEqual(Array.from({length: calls}, (_, i) => ['item/started' + i, 'item/completed' + i]).flat());
-  if (count.includes('-snapshot-')) expect(deltas).toEqual(['repaired', ' resumed']);
+  if (count.includes('-gap-')) expect(deltas).toEqual(['repaired']);
+  else if (count.includes('-snapshot-')) expect(deltas).toEqual(['repaired', ' resumed']);
   else if (count.includes('-mixed')) expect(deltas.every(d => d === 'x')).toBe(true);
   else expect(deltas.join('')).toBe('x'.repeat(Number(count)));
 });

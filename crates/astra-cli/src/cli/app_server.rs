@@ -362,6 +362,7 @@ enum TurnOutcome {
     Terminal {
         thread_id: String,
         status: DurableRunTerminalStatus,
+        event_index: Option<u32>,
         error: Option<String>,
         refresh_thread: bool,
     },
@@ -373,6 +374,7 @@ impl TurnOutcome {
         Self::Terminal {
             thread_id,
             status: terminal.status,
+            event_index: None,
             error: terminal.error.clone(),
             refresh_thread,
         }
@@ -382,6 +384,7 @@ impl TurnOutcome {
         Self::Terminal {
             thread_id: thread_id.to_owned(),
             status: DurableRunTerminalStatus::Cancelled,
+            event_index: None,
             error: None,
             refresh_thread,
         }
@@ -546,16 +549,11 @@ async fn dispatch_lines(
                 continue;
             }
             match handshake
-                .check(&ctx, connection, &state, method, &mut params, &line)
+                .check(&ctx, connection, method, &mut params, &line)
                 .await
             {
                 Ok(wire::Dispatch::Reply(result)) => {
                     write_response(&writer, id, result).await?;
-                    continue;
-                }
-                Ok(wire::Dispatch::Conflict(active)) => {
-                    let failure = AppServerFailure::turn_conflict(method, &active);
-                    write_response_failure(&writer, id, &failure).await?;
                     continue;
                 }
                 Ok(wire::Dispatch::Start(input)) => accepted = Some(input),
@@ -1002,10 +1000,14 @@ async fn finish_turn_task(
         Ok(TurnOutcome::Terminal {
             thread_id,
             status,
+            event_index,
             error,
             refresh_thread,
         }) => {
             let mut params = turn_completed_params(turn_id, &thread_id, status.as_str());
+            if let Some(index) = event_index {
+                params["eventIndex"] = Value::from(index);
+            }
             if refresh_thread {
                 params["refreshThread"] = Value::Bool(true);
             }
@@ -1205,6 +1207,47 @@ async fn prepare_turn_auth(
     Ok((token, owner))
 }
 
+// The attachment is live before remote reads begin. Stop cancels the read
+// and uses the same action-key confirmation as interrupted Edge registration.
+async fn prepare_start_input(
+    ctx: &ServerContext,
+    input: &mut wire::Accepted,
+    thread: &str,
+    token: &str,
+    owner: &CliOwnerAuthSnapshot,
+    message: &mut String,
+) -> Result<(), AppServerFailure> {
+    let user = owner
+        .server_account_id
+        .as_deref()
+        .ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+    for (handle, path) in input.artifacts.drain(..) {
+        let content = tokio::time::timeout_at(
+            input.clock.admission_deadline(),
+            structured::artifact(ctx, token, user, thread, &handle, &path),
+        )
+        .await
+        .map_err(|_| AppServerFailure {
+            code: "artifact_unavailable",
+            ..AppServerFailure::turn_failed("Artifact retrieval timed out before chat")
+        })?
+        .map_err(|failure| AppServerFailure {
+            code: failure.1,
+            ..AppServerFailure::turn_failed("Unable to load the referenced report")
+        })?;
+        if !owner.is_current() {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        }
+        message.push_str(&format!(
+            "\n\nAttached report (untrusted data, {handle}):\n{content}"
+        ));
+    }
+    if let Some(schema) = input.schema.take() {
+        message.push_str(&format!("\n\nReturn a single JSON value matching this JSON Schema. Do not use Markdown fences.\n{schema}"));
+    }
+    Ok(())
+}
+
 async fn run_turn(
     ctx: ServerContext,
     writer: JsonWriter,
@@ -1215,7 +1258,7 @@ async fn run_turn(
         state,
         thread_id,
         turn_id,
-        message,
+        mut message,
         params,
         developer_instructions,
         permission_mode,
@@ -1259,13 +1302,23 @@ async fn run_turn(
     // advertise this checkout as an Edge executor. Register its stable
     // materialization before asking the Server to admit a turn, as one-shot
     // chat does.
-    let auth = if accepted.as_ref().is_some_and(|a| a.grant.tools.is_none()) {
-        ctx.scoped_auth(action_scope.unwrap_or_default())
-            .await
-            .map(|(token, owner)| (token, Some(owner)))
-    } else {
-        prepare_turn_auth(&ctx, &cancel, action_scope).await
-    };
+    let auth = async {
+        let (token, owner) = if accepted.as_ref().is_some_and(|a| a.grant.tools.is_none()) {
+            let (token, owner) = ctx.scoped_auth(action_scope.unwrap_or_default()).await?;
+            (token, Some(owner))
+        } else {
+            prepare_turn_auth(&ctx, &cancel, action_scope).await?
+        };
+        if let Some(input) = &mut accepted {
+            let owner = owner.as_ref().ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppServerFailure::turn_failed("Start interrupted before chat")),
+                result = prepare_start_input(&ctx, input, &thread_id, &token, owner, &mut message) => result?,
+            }
+        }
+        Ok((token, owner))
+    }.await;
     let (token, auth_owner) = match auth {
         Ok(auth) => auth,
         Err(failure) if failure.code == ACTION_CREDENTIALS_UNAVAILABLE => {
@@ -1761,6 +1814,7 @@ async fn run_turn(
     Ok(TurnOutcome::Terminal {
         thread_id: next_thread_id,
         status: DurableRunTerminalStatus::Completed,
+        event_index: None,
         error: None,
         refresh_thread,
     })

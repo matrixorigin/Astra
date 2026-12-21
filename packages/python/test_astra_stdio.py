@@ -173,6 +173,8 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             "0-mixed-after-tools65",
             "24-mixed-after-tools1024",
             "25-mixed-after-snapshot-tools4",
+            "23-mixed-after-queued-snapshot-tools5",
+            "22-mixed-after-queued-snapshot-gap-tools5",
         ):
             with self.subTest(case=case):
                 deltas.clear()
@@ -196,7 +198,9 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                             for op in ("item/started", "item/completed")
                         ],
                     )
-                if "-snapshot-" in case:
+                if "-gap-" in case:
+                    self.assertEqual(deltas, ["repaired"])
+                elif "-snapshot-" in case:
                     self.assertEqual(deltas, ["repaired", " resumed"])
                 elif "-mixed" in case:
                     self.assertTrue(all(d == "x" for d in deltas))

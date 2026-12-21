@@ -151,6 +151,7 @@ impl Observation<'_> {
                                 .finish(
                                     writer,
                                     DurableRunTerminalStatus::Paused,
+                                    cursor.checked_sub(1),
                                     error,
                                     answer,
                                     usage,
@@ -407,6 +408,15 @@ impl Observation<'_> {
                         answer = None;
                         usage = None;
                         paused = None;
+                        write_notification(
+                            writer,
+                            "turn/status",
+                            json!({
+                                "threadId":self.thread_id, "turnId":self.action_id,
+                                "status":"resumed", "eventIndex":position,
+                            }),
+                        )
+                        .await?;
                     }
                     Some("run_paused" | "run_interrupted") if position.is_some() => {
                         paused = Some(event["message"].as_str().map(str::to_owned));
@@ -436,7 +446,14 @@ impl Observation<'_> {
                                 super::warn_unconfirmed_tool_outcomes(writer, self.action_id).await;
                             }
                             return self
-                                .finish(writer, terminal.status, terminal.error, answer, usage)
+                                .finish(
+                                    writer,
+                                    terminal.status,
+                                    position,
+                                    terminal.error,
+                                    answer,
+                                    usage,
+                                )
                                 .await;
                         } else {
                             break;
@@ -490,6 +507,7 @@ impl Observation<'_> {
         &self,
         writer: &JsonWriter,
         status: DurableRunTerminalStatus,
+        event_index: Option<u32>,
         error: Option<String>,
         answer: Option<String>,
         usage: Option<(u64, u64)>,
@@ -500,6 +518,7 @@ impl Observation<'_> {
         Ok(TurnOutcome::Terminal {
             thread_id: self.thread_id.to_owned(),
             status,
+            event_index,
             error,
             refresh_thread: true,
         })
