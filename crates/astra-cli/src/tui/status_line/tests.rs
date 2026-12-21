@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 use super::{BackgroundTaskCounts, StatusContext, StatusLine};
+use crate::tui::bottom_pane::background_task_view::BackgroundTaskStatus;
 use crate::tui::status_line::line::PermissionMode;
 use crate::tui::theme::current as current_theme;
 
@@ -13,7 +14,17 @@ fn ctx() -> StatusContext {
 #[test]
 fn shell_footer_distinguishes_observed_failure_from_unsettled_outcome() {
     use crate::tui::bottom_pane::background_task_view::{BackgroundTaskRow, LiveControlState};
-    let row = |id| BackgroundTaskRow::shell(id, "failed", 0, "check", None, None, None);
+    let row = |id| {
+        BackgroundTaskRow::shell(
+            id,
+            BackgroundTaskStatus::Failed,
+            0,
+            "check",
+            None,
+            None,
+            None,
+        )
+    };
     let rows = [
         row("observed").with_terminal_attention(false, false),
         row("new").with_terminal_attention(true, false),
@@ -32,7 +43,7 @@ fn shell_footer_distinguishes_observed_failure_from_unsettled_outcome() {
 fn dismissed_shell_does_not_count_status_line_warnings() {
     let row = crate::tui::bottom_pane::background_task_view::BackgroundTaskRow::shell(
         "cancelled",
-        "unavailable",
+        BackgroundTaskStatus::Unavailable,
         0,
         "check",
         None,
@@ -67,11 +78,35 @@ fn restored_agent_counts_do_not_claim_live_work_or_hide_other_attention() {
         agent("old-issues", "completed_with_issues")
             .with_live_control(LiveControlState::StaleHandle),
         agent("live", "running"),
-        BackgroundTaskRow::shell("failed", "failed", 0, "check", None, None, None)
-            .with_terminal_attention(true, false),
-        BackgroundTaskRow::shell("unknown", "running", 0, "check", None, None, None)
-            .with_terminal_attention(false, true),
-        BackgroundTaskRow::shell("unavailable", "unavailable", 0, "check", None, None, None),
+        BackgroundTaskRow::shell(
+            "failed",
+            BackgroundTaskStatus::Failed,
+            0,
+            "check",
+            None,
+            None,
+            None,
+        )
+        .with_terminal_attention(true, false),
+        BackgroundTaskRow::shell(
+            "unknown",
+            BackgroundTaskStatus::Running,
+            0,
+            "check",
+            None,
+            None,
+            None,
+        )
+        .with_terminal_attention(false, true),
+        BackgroundTaskRow::shell(
+            "unavailable",
+            BackgroundTaskStatus::Unavailable,
+            0,
+            "check",
+            None,
+            None,
+            None,
+        ),
     ];
     let counts = BackgroundTaskCounts::from_rows(&rows);
     assert_eq!(counts.local_agents, 1);
@@ -935,7 +970,7 @@ fn bg_counts_from_rows_uses_typed_active_projection() {
         row(
             "stopped",
             BackgroundTaskKind::Shell,
-            "killed",
+            "cancelled",
             6_000,
             "old shell",
         ),

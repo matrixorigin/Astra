@@ -9,8 +9,8 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::types::{
-    BackgroundTaskRow, BackgroundTaskStatusExt, DETAIL_TAIL_LINES, LiveControlState,
-    format_elapsed, format_timestamp_ms, pluralize_with_count,
+    BackgroundTaskRow, BackgroundTaskStatusExt, DETAIL_TAIL_LINES, format_elapsed,
+    format_timestamp_ms, pluralize_with_count,
 };
 
 pub(crate) fn render_detail(
@@ -36,7 +36,7 @@ pub(crate) fn render_detail(
     }
     timing_parts.push(format!("elapsed {}", format_elapsed(row.elapsed_ms)));
 
-    let stale = row.live_control == LiveControlState::StaleHandle;
+    let stale = row.has_stale_nonterminal_status();
     let mut status = if stale {
         format!("stale · {}", row.status.label())
     } else {
@@ -97,6 +97,12 @@ pub(crate) fn render_detail(
         ]));
     }
     let mut actionable_lines = Vec::new();
+    for notice in row.notices() {
+        actionable_lines.push(Line::from(vec![
+            Span::styled("  warning ", dim),
+            Span::raw(notice.detail_label()),
+        ]));
+    }
     if row.can_dismiss() {
         actionable_lines.push(Line::from(vec![
             Span::styled("  action ", dim),
@@ -174,8 +180,10 @@ pub(crate) fn render_detail(
         .take(DETAIL_TAIL_LINES)
         .collect::<Vec<_>>();
     let body_height = usize::from(area.height);
+    // Keep at least one scrollable metadata row above the output. A full
+    // eight-line tail must not hide warnings or dismissal on short screens.
     let tail_capacity = body_height
-        .saturating_sub(3)
+        .saturating_sub(4)
         .min(DETAIL_TAIL_LINES)
         .min(tail_lines.len());
     let tail_budget = if tail_capacity > 0 {
