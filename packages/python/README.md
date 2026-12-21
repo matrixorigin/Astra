@@ -192,13 +192,15 @@ owns submission and Stop delivery even if the HTTP caller disconnects.
 Shutdown blocks new work and begins draining before Uvicorn waits for HTTP
 handlers. An interrupted blocking request can recover using the original
 task ID. The launcher allows HTTP handlers 10 seconds to finish. Outstanding
-storage operations can take longer. Shutdown reaps local workers and releases
-the outbox lock without sending Stop to the Run.
+storage operations can take longer. Shutdown retains the outbox lock until
+all write threads finish, even if a timeout has already cancelled a worker.
+Shutdown alone does not send Stop to the Run.
 
 If directory sync fails after replacing a record, the bridge stops accepting
 work because the replacement may already be visible. Restore storage and
-restart the bridge with the same outbox. It syncs the directory before
-loading the saved identities. Reuse the original message ID. A task without
+restart the bridge with the same outbox. At startup the bridge syncs the
+directory and its ancestors before loading saved identities. The launcher
+must be able to open and sync those directories. Reuse the original message ID. A task without
 admission evidence may remain pending. Duplicate identities in the outbox
 prevent startup.
 

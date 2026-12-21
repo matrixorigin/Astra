@@ -1,4 +1,5 @@
 /** Node-only Astra stdio v1 client. Import from @astra/sdk/stdio. */
+import type { ArtifactPublicationV1 } from './types';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -18,6 +19,15 @@ export type Receipt = Omit<Key, 'actionScope'> & {
   status: string; requestId: string; basis: string; runId?: string;
   output: ({ type: 'text'; text: string } | { type: 'json'; value: unknown })[] | null;
   outputError?: { code: string };
+  toolOutcomesConfirmed: boolean;
+  refreshThread: boolean;
+  committed?: boolean;
+  commitUnknown?: boolean;
+  projectionRepairRequired?: boolean;
+  sessionId?: string;
+  artifacts: ArtifactPublicationV1[] | null;
+  usage: { inputTokens: number; outputTokens: number } | null;
+  error: { code: string; message: string; retryable: boolean } | null;
 };
 export interface Options {
   profile: string;
@@ -309,11 +319,13 @@ export class StdioClient {
     Promise<Receipt | { pending: Pending; reason: string }> {
     if (this.busy) throw new Error('busy');
     if (!Number.isInteger(retries) || retries < 0 || retries > 6) throw new RangeError('expected 0 to 6 retries');
+    // The caller may reuse its form while the subprocess is starting.
+    input = structuredClone(input);
     if ('request' in input) {
       JSON.stringify(input.request.outputSchema, checkNumber);
       JSON.stringify(input.request.budget, checkNumber);
     }
-    let record = 'pending' in input ? structuredClone(input.pending) : undefined;
+    let record = 'pending' in input ? input.pending : undefined;
     this.busy = true;
     this.saved = Promise.resolve();
     const { profile, approve, event } = this.options;
@@ -332,7 +344,7 @@ export class StdioClient {
             const { threadId } = await pipe.rpc(thread ? 'thread/resume' : 'thread/start', { actionScope, threadId: thread });
             if (!threadId || (thread && thread !== threadId)) throw new Error('thread changed');
             const key = { actionScope, threadId, actionId: randomUUID() };
-            record = { profile, revision: hello.callerRevision, key, admitted: false, stopPending: false, request: structuredClone(input.request) };
+            record = { profile, revision: hello.callerRevision, key, admitted: false, stopPending: false, request: input.request };
             method = 'turn/start';
           } else {
             if (record?.profile !== profile || record.revision !== hello.callerRevision || record.key.actionScope !== actionScope) throw new Error('authority changed');

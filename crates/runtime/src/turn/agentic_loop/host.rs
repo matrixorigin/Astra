@@ -1704,6 +1704,19 @@ pub struct RequestConstraints {
 }
 
 impl RequestConstraints {
+    pub(crate) fn model_only(
+        delegated_model_requirements: astra_turn_types::DelegationIntentRequirements,
+    ) -> Self {
+        Self {
+            memory_disabled: true,
+            delegated_model_requirements,
+            allowed_tools: Some(HashSet::new()),
+            enabled_tools: Some(HashSet::new()),
+            allowed_skills: Some(HashSet::new()),
+            allowed_skill_sources: Some(HashSet::new()),
+        }
+    }
+
     pub(crate) fn memory_restricted(profile: &serde_json::Map<String, Value>) -> bool {
         astra_turn_core::chat_turn_edge_profile::restricted_tool_names(profile)
             .any(|name| name == "memory")
@@ -1744,14 +1757,7 @@ impl RequestConstraints {
             ..
         } = restrictions
         else {
-            return Ok(Self {
-                memory_disabled: true,
-                delegated_model_requirements,
-                allowed_tools: Some(HashSet::new()),
-                enabled_tools: Some(HashSet::new()),
-                allowed_skills: Some(HashSet::new()),
-                allowed_skill_sources: Some(HashSet::new()),
-            });
+            return Ok(Self::model_only(delegated_model_requirements));
         };
         Ok(Self {
             memory_disabled: Self::memory_restricted(edge_profile),

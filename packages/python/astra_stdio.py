@@ -352,8 +352,9 @@ class Client:
             )
         if not 0 <= retries <= 6:
             raise ValueError("expected 0 to 6 retries")
-        self.current = {}
+        request = deepcopy(request)
         record = deepcopy(pending)
+        self.current = {}
         reason = "pipe_lost"
         try:
             for attempt in range(retries + 1):
@@ -379,7 +380,7 @@ class Client:
                             "profile": self.profile,
                             "revision": self.revision,
                             "key": key,
-                            "request": deepcopy(request),
+                            "request": request,
                             "admitted": False,
                             "stopPending": False,
                         }

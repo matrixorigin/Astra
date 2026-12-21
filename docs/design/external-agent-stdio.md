@@ -123,7 +123,10 @@ unless separately granted and enforceable.
 
 Persist mode, effective restrictions, memory policy and cutoffs in existing
 versioned Run admission facts. [Execution resume](../../crates/runtime/src/server/run/lifecycle/execution_resume.rs)
-must restore them or decline execution. Gate the switch on every eligible
+must restore them or decline execution. A model-only checkpoint can retain
+internal Server tool schemas. Recovery verifies the empty tool and skill
+grants and disabled memory before applying them to the restored catalogs.
+Gate the switch on every eligible
 worker enforcing this rule. Authorized observation and Stop remain available
 independently of execution eligibility.
 
@@ -348,7 +351,8 @@ cannot settle a submission.
 
 ## Recovery and flow control
 
-Encode the complete `turn/start` frame, including its request ID and binding.
+Snapshot the request before the first asynchronous handshake. Encode the
+complete `turn/start` frame, including its request ID and binding.
 Check the encoded byte limit before recording a send attempt and send the
 same bytes after the save. Before writing any `turn/start` bytes the host saves the caller binding,
 `actionScope`, `threadId`, fresh `actionId`, frozen request or protected
@@ -358,7 +362,9 @@ Run binding and explicit Stop intent monotonically. Retire pending delivery
 only after durably accepting a conclusive result. Release retained content
 per host policy. The outbox tracks delivery only.
 
-The bridge owns submissions and Stop handoffs independently of HTTP
+At startup sync the outbox directory and its parents before accepting work.
+Keep the lock until all background writes finish, including on repeated
+cancellation. The bridge owns submissions and Stop handoffs independently of HTTP
 waiters. Use the existing attachment for live Stop. Detached Stop requests
 share a dedicated subprocess slot outside the 16 normal worker slots.
 An unconfirmed Stop remains pending after the HTTP confirmation window.

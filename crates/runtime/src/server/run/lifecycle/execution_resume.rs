@@ -505,11 +505,7 @@ impl AgenticRunLifecycleService {
                 || interactive
                 || interaction_mode != RequestedTurnInteractionMode::Deny
                 || bindings.workspace.kind != WorkspaceBindingKind::None
-                || handoff.authenticated_edge_discovery.is_some()
-                || !handoff.edge_provider_tool_schemas.is_empty()
-                || !handoff.tool_schemas.is_empty()
-                || !handoff.deferred_tool_schemas.is_empty()
-                || !handoff.client_pipeline_skills.is_empty()
+                || !handoff.preserves_model_only_scope(&constraints)
                 || handoff.execution_deadline.is_none_or(|d| {
                     d.deadline_unix_ms > execution_deadline_unix_ms
                         || d.work_deadline_unix_ms > execution_work_deadline_unix_ms

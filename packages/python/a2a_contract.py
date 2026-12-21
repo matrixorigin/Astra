@@ -174,6 +174,70 @@ class Contract(unittest.IsolatedAsyncioTestCase):
 
         return patch("os.fsync", fail_dir)
 
+    def test_new_outbox_syncs_directory_entries_and_retries_failed_sync(self):
+        parent = Path(self.directory.name)
+        root = parent / "sessions" / "outbox"
+        sync = os.fsync
+        synced = set()
+
+        def record(fd):
+            synced.add(os.fstat(fd).st_ino)
+            if os.fstat(fd).st_ino == parent.stat().st_ino:
+                raise OSError("ancestor sync failed")
+            sync(fd)
+
+        with (
+            patch("os.fsync", record),
+            self.assertRaisesRegex(OSError, "ancestor sync failed"),
+        ):
+            Outbox(root)
+        self.assertTrue({root.stat().st_ino, root.parent.stat().st_ino} <= synced)
+        with (
+            patch("os.fsync", record),
+            self.assertRaisesRegex(OSError, "ancestor sync failed"),
+        ):
+            Outbox(root)
+        Outbox(root).close()
+
+    async def test_repeated_cancellation_cannot_release_a_writing_outbox(self):
+        key = await self.waiting("blocked")
+        await self.close()
+        await self.open()
+        bridge = self.app.state.bridge
+        item = bridge.items[key]
+        entered, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        write = bridge.outbox.write
+
+        def blocked(name, data):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise OSError("write gate timed out")
+            write(name, data)
+
+        with patch.object(bridge.outbox, "write", blocked):
+            worker = asyncio.create_task(bridge.store(item, stop=True))
+            bridge.controls.add(worker)
+            await asyncio.wait_for(entered.wait(), 3)
+            worker.cancel()  # The detached Stop deadline expires first.
+            await asyncio.sleep(0)
+            closing = asyncio.create_task(bridge.close())  # Cancels the worker again.
+            try:
+                await asyncio.wait({closing}, timeout=0.1)
+                self.assertFalse(closing.done())
+                with self.assertRaises(BlockingIOError):
+                    Outbox(self.directory.name)
+            finally:
+                release.set()
+                await closing
+            self.assertTrue(worker.cancelled())
+            self.assertTrue(item.data["pending"]["stopPending"])
+            self.assertTrue(
+                json.loads((Path(self.directory.name) / (key + ".json")).read_bytes())[
+                    "pending"
+                ]["stopPending"]
+            )
+
     async def test_directory_sync_failure_preserves_action_identity(self):
         with self.fail_directory_sync():
             self.assertIn("error", await self.rpc("SendMessage", post()))

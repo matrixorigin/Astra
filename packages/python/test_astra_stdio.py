@@ -39,6 +39,26 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(client.proc)
         self.assertEqual((await client.discover())["scope"], "scope")
 
+    async def test_request_snapshot_precedes_handshake(self):
+        saved = []
+
+        async def save(record):
+            saved.append(record)
+
+        client = Client("bridge", save, executable=FIXTURE)
+        request = {"input": [{"type": "text", "text": "original"}], "allowTools": []}
+        open_pipe = client._open
+
+        async def reuse_form(thread):
+            request["input"][0]["text"] = "changed"
+            request["allowTools"].append("read_file")
+            return await open_pipe(thread)
+
+        with patch.object(client, "_open", reuse_form):
+            await client.run(request)
+        self.assertEqual(saved[0]["request"]["input"][0]["text"], "original")
+        self.assertEqual(saved[0]["request"]["allowTools"], [])
+
     async def test_cancel_during_spawn_reaps_child(self):
         client = Client("bridge", None, executable=FIXTURE)
         entered, release = asyncio.Event(), asyncio.Event()

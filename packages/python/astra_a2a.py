@@ -199,6 +199,14 @@ class Outbox:
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.fsync(self.lock)  # Reconcile a prior uncertain rename before reading.
+            # mkdir may have created several entries. Repeat on reopen since
+            # a failed startup can leave visible but unsynced directories.
+            for parent in self.root.resolve().parents:
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         except OSError:
             os.close(self.lock)
             raise
@@ -493,18 +501,27 @@ class Bridge(RequestHandler):
                 return False
             data = dict(old, **changes, updated=time.time_ns())
             key = data["pending"]["key"]["actionId"]
-            write = asyncio.create_task(asyncio.to_thread(self.outbox.write, key, data))
-            try:
-                await asyncio.shield(write)
-            finally:
-                await write
-                item.unsaved_stop_error = None
-                item.data = data
-                self.index(item)
-                if guidance:
-                    self.guidance[mid] = item
-                    item.intents[str(uuid.uuid5(uuid.UUID(key), mid))] = mid
-                item.notify()
+            # A timeout and shutdown can both cancel the owner. The executor
+            # cannot cancel a running rename, so retain both locks until it ends.
+            write = asyncio.get_running_loop().run_in_executor(
+                None, self.outbox.write, key, data
+            )
+            cancelled = None
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            write.result()
+            item.unsaved_stop_error = None
+            item.data = data
+            self.index(item)
+            if guidance:
+                self.guidance[mid] = item
+                item.intents[str(uuid.uuid5(uuid.UUID(key), mid))] = mid
+            item.notify()
+            if cancelled:
+                raise cancelled
             return True
 
     def check_open(self):

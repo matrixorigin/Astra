@@ -202,3 +202,17 @@ it('propagates a failed host decision without reattaching', async () => {
   });
   await expect(client.run({ request: prompt })).rejects.toBe(error);
 });
+
+it('freezes the request before the first asynchronous handshake', async () => {
+  const saved: Pending[] = [];
+  const client = new StdioClient({
+    profile: 'bridge', executable, async save(record) { saved.push(record); },
+  });
+  const allowTools: string[] = [];
+  const request: Start = { input: [{ type: 'text', text: 'original' }], allowTools };
+  const result = client.run({ request });
+  request.input[0] = { type: 'text', text: 'changed' };
+  allowTools.push('read_file');
+  await result;
+  expect(saved[0].request).toEqual({ input: [{ type: 'text', text: 'original' }], allowTools: [] });
+});
