@@ -96,8 +96,10 @@ replacement requires separate evidence of the complete current contents.
 Redacted reads and edits of visible fragments cannot grant that authority.
 Shell read tracking does no filesystem I/O. For a single inferred target
 with nonempty stdout, it retains only a digest of the returned output.
-A later edit checks for an exact match with the current file. The CLI does
-not collapse `..` across potentially symlinked directories. Different path
+Batch edits look up the original spelling and the canonical key, then require
+an exact digest match against the sandbox-approved file. The CLI does not
+collapse `..` across symlinked directories. Cache eviction follows observation
+order, independent of file modification times. Different path
 spellings may therefore require an explicit read. Mixed, partial
 or filtered output cannot certify unseen bytes. Use `read_file` for explicit
 source reads or `str_replace` with an exact anchor for a local change.

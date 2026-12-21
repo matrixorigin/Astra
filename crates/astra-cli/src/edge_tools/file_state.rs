@@ -1,7 +1,7 @@
 //! File state tracking for staleness detection and content caching.
 //!
 //! Tracks captured content identity after each read/write/edit to prevent
-//! overwriting unseen edits. Mtime is only a cache hint and ordering key.
+//! overwriting unseen edits. Mtime is only a cache hint.
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::ToolExecutor;
 
 /// Maximum number of entries in the file state cache. When exceeded, the
-/// entry with the oldest timestamp is evicted.
+/// least recently recorded entry is evicted.
 const MAX_FILE_STATE_ENTRIES: usize = 200;
 
 /// Maximum size of a single file's cached content (256 KB).
@@ -46,7 +46,8 @@ impl DeliveredLineRange {
 #[derive(Default)]
 pub(crate) struct FileState {
     /// mtime (milliseconds) at the time of last read/write.
-    pub(super) timestamp_ms: u128,
+    mtime_ms: u128,
+    recorded_order: u64,
     /// True if the last operation was a read (not a write/edit).
     /// Read-before-write validation only accepts a preceding read.
     pub(super) from_read: bool,
@@ -71,6 +72,13 @@ pub(crate) struct FileState {
     /// Unverified output for a single inferred shell path. Only a later
     /// exact byte match can establish freshness, never overwrite authority.
     shell_output_sha256: Option<[u8; 32]>,
+}
+
+// File mtimes can tie, predate the session, or be absent for shell output.
+fn next_recorded_order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn content_sha256(content: &[u8]) -> [u8; 32] {
@@ -211,7 +219,9 @@ impl ToolExecutor {
     pub(super) fn record_shell_output(&self, path: PathBuf, output: &str) {
         let digest = content_sha256(output.as_bytes());
         if let Ok(mut state) = self.file_state.lock() {
-            state.entry(path).or_default().shell_output_sha256 = Some(digest);
+            let entry = state.entry(path).or_default();
+            entry.shell_output_sha256 = Some(digest);
+            entry.recorded_order = next_recorded_order();
             enforce_limits(&mut state);
         }
     }
@@ -284,7 +294,8 @@ impl ToolExecutor {
             state.insert(
                 key,
                 FileState {
-                    timestamp_ms: ts,
+                    mtime_ms: ts,
+                    recorded_order: next_recorded_order(),
                     from_read: true,
                     full_content_known,
                     delivered_line_ranges,
@@ -319,7 +330,8 @@ impl ToolExecutor {
             state.insert(
                 key,
                 FileState {
-                    timestamp_ms: ts,
+                    mtime_ms: ts,
+                    recorded_order: next_recorded_order(),
                     from_read: false,
                     full_content_known: complete && content_sha256.is_some(),
                     delivered_line_ranges: Vec::new(),
@@ -365,6 +377,10 @@ impl ToolExecutor {
     /// The error message includes the concrete file path and the exact tool call
     /// the model should make next, so the LLM can act without extra reasoning.
     pub(super) fn check_staleness(&self, path: &Path) -> Result<(), String> {
+        self.check_staleness_for(path, path)
+    }
+
+    pub(super) fn check_staleness_for(&self, path: &Path, spelling: &Path) -> Result<(), String> {
         let rel = self.project_relative_display(path);
         let bytes = match fs::metadata(path) {
             Ok(meta) => meta.len(),
@@ -388,8 +404,10 @@ impl ToolExecutor {
         // here, under the edit's normal path and content validation.
         if observed == Some(current_sha256)
             || canonical.and_then(|file| file.shell_output_sha256) == Some(current_sha256)
-            || (path != key
-                && state.get(path).and_then(|file| file.shell_output_sha256)
+            || (spelling != key
+                && state
+                    .get(spelling)
+                    .and_then(|file| file.shell_output_sha256)
                     == Some(current_sha256))
         {
             return Ok(());
@@ -430,7 +448,7 @@ impl ToolExecutor {
         let (expected_sha256, content) = {
             let state = self.file_state.lock().ok()?;
             let entry = state.get(&key)?;
-            if entry.timestamp_ms != current_ts {
+            if entry.mtime_ms != current_ts {
                 return None;
             }
             (entry.content_sha256?, entry.cached_content.clone()?)
@@ -460,7 +478,7 @@ impl ToolExecutor {
     pub fn recently_read_files(&self, max: usize) -> Vec<PathBuf> {
         if let Ok(state) = self.file_state.lock() {
             let mut entries: Vec<_> = state.iter().filter(|(_, fs)| fs.from_read).collect();
-            entries.sort_by_key(|x| std::cmp::Reverse(x.1.timestamp_ms));
+            entries.sort_by_key(|x| std::cmp::Reverse(x.1.recorded_order));
             entries
                 .into_iter()
                 .take(max)
@@ -479,7 +497,7 @@ fn enforce_limits(state: &mut HashMap<PathBuf, FileState>) {
     if state.len() > MAX_FILE_STATE_ENTRIES {
         if let Some(oldest_key) = state
             .iter()
-            .min_by_key(|(_, fs)| fs.timestamp_ms)
+            .min_by_key(|(_, fs)| fs.recorded_order)
             .map(|(k, _)| k.clone())
         {
             state.remove(&oldest_key);
@@ -498,7 +516,7 @@ fn enforce_limits(state: &mut HashMap<PathBuf, FileState>) {
     let mut entries_with_content: Vec<_> = state
         .iter()
         .filter(|(_, fs)| fs.cached_content.is_some())
-        .map(|(k, fs)| (k.clone(), fs.timestamp_ms))
+        .map(|(k, fs)| (k.clone(), fs.recorded_order))
         .collect();
     entries_with_content.sort_by_key(|(_, ts)| *ts);
 
@@ -519,6 +537,79 @@ fn enforce_limits(state: &mut HashMap<PathBuf, FileState>) {
 mod tests {
     use super::DeliveredLineRange;
     use crate::lock_recovery::LockRecovery;
+
+    async fn check_shell_batch_preview(executor: &super::ToolExecutor, spelling: &str) {
+        use serde_json::json;
+        let read = executor
+            .execute_with_metadata("bash", &json!({"command":format!("cat {spelling}")}))
+            .await;
+        assert!(
+            !read.is_error && read.output.contains("original"),
+            "{spelling}: {}",
+            read.output
+        );
+        for args in [
+            json!({"path":spelling,"edits":[{"old_str":"original","new_str":"updated"}],"dry_run":true}),
+            json!({"edits":[{"path":spelling,"old_str":"original","new_str":"updated"}],"dry_run":true}),
+        ] {
+            let result = executor.execute_with_metadata("str_replace", &args).await;
+            assert!(!result.is_error, "{args}: {}", result.output);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_batch_preview_keeps_authorized_spelling_after_resolution() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/nested")).unwrap();
+        std::fs::write(root.join("real/file"), "original\n").unwrap();
+        std::fs::write(root.join("file"), "unrelated\n").unwrap();
+        symlink("real/file", root.join("link")).unwrap();
+        symlink("real/nested", root.join("sub")).unwrap();
+        for spelling in ["real/file", "link", "sub/../file"] {
+            let executor = super::ToolExecutor::new(&root);
+            *executor.sandbox_policy.write().unwrap() = Some(
+                astra_runtime::tool_sandbox::SandboxPolicy::for_project(&root),
+            );
+            check_shell_batch_preview(&executor, spelling).await;
+            assert_eq!(
+                std::fs::read_to_string(root.join("real/file")).unwrap(),
+                "original\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("file")).unwrap(),
+                "unrelated\n"
+            );
+            std::fs::write(root.join("real/file"), "original\nchanged\n").unwrap();
+            let preview = executor.execute_with_metadata("str_replace", &serde_json::json!({
+                "path": spelling, "edits":[{"old_str":"original","new_str":"updated"}],"dry_run":true
+            })).await;
+            assert!(
+                preview.is_error,
+                "stale shell evidence accepted for {spelling}"
+            );
+            std::fs::write(root.join("real/file"), "original\n").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_batch_preview_survives_full_file_state_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let executor = super::ToolExecutor::new(&root);
+        for i in 0..super::MAX_FILE_STATE_ENTRIES {
+            let path = root.join(format!("cached-{i}"));
+            std::fs::write(&path, "cached").unwrap();
+            executor.record_read_cached(&path, false, "cached".into());
+        }
+        std::fs::write(root.join("file"), "original\n").unwrap();
+        check_shell_batch_preview(&executor, "file").await;
+        let state = executor.file_state.lock_recover();
+        assert_eq!(state.len(), super::MAX_FILE_STATE_ENTRIES);
+        assert!(!state.contains_key(&root.join("cached-0")));
+    }
 
     #[test]
     fn shell_evidence_needs_neither_a_runtime_nor_an_existing_target() {
@@ -793,7 +884,7 @@ mod tests {
                 .lock_recover()
                 .get(&exe.file_state_key(&file))
                 .unwrap()
-                .timestamp_ms,
+                .mtime_ms,
             "test setup must keep the metadata identity unchanged"
         );
         assert!(

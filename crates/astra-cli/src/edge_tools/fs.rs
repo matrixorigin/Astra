@@ -221,6 +221,14 @@ impl ToolExecutor {
         session.record_fuzzy_match_event(path.display().to_string(), strategy, outcome);
     }
 
+    fn check_batch_staleness(&self, path: &Path, spelling: &str) -> Result<(), String> {
+        // Sandbox validation may resolve symlinks. Keep the original spelling
+        // solely as a lookup key, never as the path used for filesystem I/O.
+        let requested = expand_home_path_arg(spelling)
+            .unwrap_or_else(|| self.effective_project_root().join(spelling));
+        self.check_staleness_for(path, &requested)
+    }
+
     pub(super) fn resolve_checked_result(&self, path: &str) -> Result<PathBuf, FsLeafError> {
         if is_unc_path(path) {
             return Err("Error: UNC/network paths are not supported (security risk)"
@@ -1481,7 +1489,7 @@ impl ToolExecutor {
                 Ok(path) => path,
                 Err(error) => return error.into_tool_result(),
             };
-            if let Err(error) = self.check_staleness(&path) {
+            if let Err(error) = self.check_batch_staleness(&path, spelling) {
                 return astra_tools::ToolResult::error(error);
             }
             if let Err(error) = self.verify_file_mutation_binding(&path, candidate.path()) {
@@ -1543,7 +1551,7 @@ impl ToolExecutor {
             })?
             .to_owned();
 
-        self.check_staleness(&path)
+        self.check_batch_staleness(&path, path_arg)
             .map_err(|e| format!("Error: {e}"))?;
 
         let candidate = astra_tools::fs_ops::PreparedMultiEdit::from_authorized_preimage(
