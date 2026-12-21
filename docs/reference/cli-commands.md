@@ -93,6 +93,12 @@ from the active model catalog. Keep credentials in the login store.
 
 This profile permits model-only execution. For scoped tools supply a canonical
 absolute `workspace`, an explicit `tools` array and optionally `approvals: true`.
+The workspace root is the basis for supported file-tool path checks, which can
+race with filesystem changes; it is not an OS filesystem jail. Approved `bash`
+or `run_script` processes can access anything available to the launcher account,
+including paths outside the workspace. Do not grant these tools unless the host
+provides suitable OS isolation. Approval covers the whole process invocation,
+not each file operation it performs.
 Budget for tool execution and settlement. A tool whose execution window
 cannot fit will be rejected. Enable `images` or `guide` separately.
 For observation alone use `readOnly: true`, omit workspace and controls, and
