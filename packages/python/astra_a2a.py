@@ -13,7 +13,7 @@ import re
 import tempfile
 import time
 import uuid
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -185,12 +185,42 @@ def turn_request(params, caps):
     return request
 
 
+def _ensure_outbox_directory(root):
+    # Existing directories need only search permission along the path.
+    missing = []
+    path = root
+    while not path.exists():
+        if path.parent == path:
+            raise FileNotFoundError(path)
+        missing.append(path)
+        path = path.parent
+
+    for path in reversed(missing):
+        with ExitStack() as handles:
+            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            handles.callback(os.close, parent)
+            # Do not allow writes under the new name until its parent is synced.
+            os.mkdir(path.name, mode=0o500, dir_fd=parent)
+            try:
+                child = os.open(
+                    path.name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=parent,
+                )
+                handles.callback(os.close, child)
+                os.fsync(parent)
+                os.fchmod(child, 0o700)
+            except OSError:
+                os.rmdir(path.name, dir_fd=parent)
+                raise
+
+
 class Outbox:
     """Host delivery records only. A task is always projected from its action and receipt."""
 
     def __init__(self, directory):
         self.root = Path(directory)
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _ensure_outbox_directory(self.root)
         stat = self.root.stat()
         if self.root.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
             raise PermissionError("outbox must be private to the launcher")
@@ -199,14 +229,6 @@ class Outbox:
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             os.fsync(self.lock)  # Reconcile a prior uncertain rename before reading.
-            # mkdir may have created several entries. Repeat on reopen since
-            # a failed startup can leave visible but unsynced directories.
-            for parent in self.root.resolve().parents:
-                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
         except OSError:
             os.close(self.lock)
             raise

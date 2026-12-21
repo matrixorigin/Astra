@@ -362,7 +362,9 @@ Run binding and explicit Stop intent monotonically. Retire pending delivery
 only after durably accepting a conclusive result. Release retained content
 per host policy. The outbox tracks delivery only.
 
-At startup sync the outbox directory and its parents before accepting work.
+Create missing outbox directories from the top down. Sync each new entry
+through its parent before making the directory writable. On reopen, lock
+and sync the outbox itself without opening existing ancestors for reading.
 Keep the lock until all background writes finish, including on repeated
 cancellation. The bridge owns submissions and Stop handoffs independently of HTTP
 waiters. Use the existing attachment for live Stop. Detached Stop requests

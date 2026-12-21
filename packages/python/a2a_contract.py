@@ -36,9 +36,9 @@ def post(message_id="one", text="hello", **fields):
 
 
 class Contract(unittest.IsolatedAsyncioTestCase):
-    async def open(self, profile="bridge", executable=FIXTURE):
+    async def open(self, profile="bridge", executable=FIXTURE, *, directory=None):
         self.app = await build_app(
-            profile, self.directory.name, TOKEN, executable=executable
+            profile, directory or self.directory.name, TOKEN, executable=executable
         )
         self.http = httpx.AsyncClient(
             base_url=BASE,
@@ -174,30 +174,49 @@ class Contract(unittest.IsolatedAsyncioTestCase):
 
         return patch("os.fsync", fail_dir)
 
+    async def test_reopen_through_search_only_parent_preserves_message_identity(self):
+        await self.close()
+        parent = Path(self.directory.name)
+        root = parent / "outbox"
+        await self.open(directory=root)
+        original = (await self.rpc("SendMessage", post()))["result"]["task"]
+        await self.close()
+        parent.chmod(0o100)
+        try:
+            with patch("os.fsync", wraps=os.fsync) as sync:
+                await self.open(directory=root)
+                sync.assert_called_once_with(self.app.state.bridge.outbox.lock)
+            replay = (await self.rpc("SendMessage", post()))["result"]["task"]
+            self.assertEqual(replay["id"], original["id"])
+            self.assertEqual(replay["artifacts"], original["artifacts"])
+            self.assertEqual(len(list(Path(self.peer).glob("*.json"))), 1)
+        finally:
+            parent.chmod(0o700)
+
     def test_new_outbox_syncs_directory_entries_and_retries_failed_sync(self):
         parent = Path(self.directory.name)
         root = parent / "sessions" / "outbox"
         sync = os.fsync
-        synced = set()
+        synced = []
 
         def record(fd):
-            synced.add(os.fstat(fd).st_ino)
-            if os.fstat(fd).st_ino == parent.stat().st_ino:
-                raise OSError("ancestor sync failed")
+            synced.append(os.fstat(fd).st_ino)
+            if len(synced) == 2:
+                raise OSError("parent sync failed")
             sync(fd)
 
         with (
             patch("os.fsync", record),
-            self.assertRaisesRegex(OSError, "ancestor sync failed"),
+            self.assertRaisesRegex(OSError, "parent sync failed"),
         ):
             Outbox(root)
-        self.assertTrue({root.stat().st_ino, root.parent.stat().st_ino} <= synced)
-        with (
-            patch("os.fsync", record),
-            self.assertRaisesRegex(OSError, "ancestor sync failed"),
-        ):
-            Outbox(root)
-        Outbox(root).close()
+        self.assertEqual(synced, [parent.stat().st_ino, root.parent.stat().st_ino])
+        self.assertFalse(root.exists())
+
+        with patch("os.fsync", record):
+            Outbox(root).close()
+        self.assertEqual(synced[2:], [root.parent.stat().st_ino, root.stat().st_ino])
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
 
     async def test_repeated_cancellation_cannot_release_a_writing_outbox(self):
         key = await self.waiting("blocked")
