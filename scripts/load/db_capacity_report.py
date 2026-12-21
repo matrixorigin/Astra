@@ -75,12 +75,6 @@ def dict_int(data: Any) -> dict[str, int]:
     return {str(key): as_int(value) for key, value in data.items()}
 
 
-def list_str(data: Any) -> list[str]:
-    if not isinstance(data, list):
-        return []
-    return [str(item) for item in data]
-
-
 def max_top_elapsed(slow_sql_summary: dict[str, Any]) -> float:
     top_rows = slow_sql_summary.get("top_slow_sql")
     if not isinstance(top_rows, list):
@@ -110,7 +104,12 @@ def build_report(
     total = request_count(probe_summary.get("total"))
     completed = request_count(probe_summary.get("completed"))
     failed = request_count(probe_summary.get("failed"))
-    contract_violations = list_str(probe_summary.get("contract_violations"))
+    contract_violations = probe_summary.get("contract_violations")
+    invalid_contract = not isinstance(contract_violations, list) or any(
+        not isinstance(item, str) or not item.strip() for item in contract_violations
+    )
+    if invalid_contract:
+        contract_violations = ["invalid_contract_violations"]
     error_codes = dict_int(probe_summary.get("error_codes"))
     failure_reasons = dict_int(probe_summary.get("failure_reasons"))
 
@@ -169,7 +168,7 @@ def build_report(
     if admission_limited:
         failure_modes.append("admission_limited")
     if contract_failed:
-        failure_modes.append("contract_violations")
+        failure_modes.append("invalid_contract_violations" if invalid_contract else "contract_violations")
     if no_probe_requests:
         failure_modes.append("no_probe_requests")
     if invalid_counts:

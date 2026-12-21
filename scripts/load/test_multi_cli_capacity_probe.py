@@ -172,21 +172,29 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(events[0]["type"], "malformed")
         self.assertEqual(events[0]["raw"], "not-json")
 
-    def test_require_metrics_rejects_truncated_content_length(self) -> None:
+    def test_metrics_gate_checks_baseline_and_required_series(self) -> None:
         async def connect(url, timeout_secs):
             reader = asyncio.StreamReader()
             if url.target == "/metrics":
+                await asyncio.sleep(0)
+                events.append("metrics")
                 body = b"astra_capacity_run_slots_total 1\n"
                 length = len(body) + missing
             else:
+                events.append("request")
                 body = b'data: {"type":"run_finished","status":"completed"}\n\n'
                 length = len(body)
             reader.feed_data(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
             reader.feed_eof()
             return reader, mock.Mock(spec=asyncio.StreamWriter)
 
-        for missing in (0, 100):
-            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+        for missing, flags, violations in (
+            (0, [], []),
+            (100, [], ["metrics_required_but_no_prefixed_metrics_sampled"]),
+            (0, ["--require-no-durable-event-errors"], ["durable_run_event_error_batches:insufficient_evidence"]),
+        ):
+            events = []
+            with self.subTest(missing=missing, flags=flags), tempfile.TemporaryDirectory() as tmp:
                 with (
                     mock.patch.object(probe, "open_http_connection", connect),
                     contextlib.redirect_stdout(io.StringIO()),
@@ -195,15 +203,13 @@ class CapacityProbeTests(unittest.TestCase):
                     code = probe.main([
                         "--base-url", "http://probe.test", "--auth-token", "test-token",
                         "--total", "1", "--concurrency", "1", "--model", "capacity-mock",
-                        "--require-metrics", "--output-dir", tmp,
+                        "--require-metrics", "--output-dir", tmp, *flags,
                     ])
                 summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(summary["completed"], 1)
-                self.assertEqual(code, 2 if missing else 0)
-                self.assertEqual(
-                    summary["contract_violations"],
-                    ["metrics_required_but_no_prefixed_metrics_sampled"] if missing else [],
-                )
+                self.assertEqual(events, ["metrics", "request", "metrics"])
+                self.assertEqual(code, 2 if violations else 0)
+                self.assertEqual(summary["contract_violations"], violations)
                 metrics = summary["metrics"]
                 self.assertGreater(metrics["sample_count"], 0)
                 self.assertEqual(metrics["errors"], metrics["sample_count"] if missing else 0)
@@ -617,7 +623,8 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(summary["sample_count"], 7)
         self.assertEqual(summary["errors"], 2)
         summary["control_plane"] = probe.summarize_control_plane_metrics(summary, worker_count=1)
-        args = probe.build_parser().parse_args(["--max-edge-dispatch-errors-per-sec", "1.5"])
+        args = probe.build_parser().parse_args(["--max-edge-dispatch-errors-per-sec", "1.5", "--skip-nofile-check"])
+        probe.validate_args(args)
         self.assertEqual(
             probe.evaluate_capacity_contracts(args, summary),
             [
@@ -625,6 +632,47 @@ class CapacityProbeTests(unittest.TestCase):
                 "edge_dispatch_error_events_per_sec:2>1.5",
             ],
         )
+
+    def test_explicit_gates_distinguish_missing_reset_and_clean_samples(self) -> None:
+        key = 'astra_durable_run_event_batches_total{path="stream",outcome="error",compacted="true"}'
+        reordered = 'astra_durable_run_event_batches_total{compacted="true",outcome="error",path="stream"}'
+        args = probe.build_parser().parse_args(["--require-no-durable-event-errors", "--require-metrics"])
+        for values, expected in (
+            ([0, 3, 0, 2], ["durable_run_event_error_batches:5"]),
+            ([0, 3, 0], ["durable_run_event_error_batches:3"]),
+            ([0, None], ["durable_run_event_error_batches:insufficient_evidence"]),
+            ([0, 0, None], ["durable_run_event_error_batches:insufficient_evidence"]),
+            ([0, 0, "missing"], ["durable_run_event_error_batches:insufficient_evidence"]),
+            (["missing", 0, 0], ["durable_run_event_error_batches:insufficient_evidence"]),
+            ([0, 0], []),
+        ):
+            with self.subTest(values=values), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "metrics.jsonl"
+                samples = [
+                    {"unix_ms": i * 1000, "http_status": 503 if value is None else 200,
+                     "metrics": {"astra_capacity_slots": 1} if value == "missing" else {(key if i % 2 == 0 else reordered): value}}
+                    for i, value in enumerate(values)
+                ]
+                path.write_text("".join(json.dumps(row) + "\n" for row in samples))
+                summary = probe.summarize_metrics_file(path)
+                self.assertEqual(probe.evaluate_capacity_contracts(args, summary), expected)
+                if 3 in values:
+                    self.assertEqual(summary["counter_resets"], 1)
+
+    def test_explicit_budgets_cannot_pass_on_unrelated_metrics(self) -> None:
+        args = probe.build_parser().parse_args([
+            "--require-no-run-control-errors", "--require-no-edge-dispatch-errors",
+            "--require-no-durable-event-errors", "--max-edge-dispatch-errors-per-sec=0",
+            "--max-control-plane-polls-per-worker-per-sec=8", "--skip-nofile-check",
+        ])
+        probe.validate_args(args)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            path.write_text("".join(json.dumps({"unix_ms": i, "http_status": 200,
+                "metrics": {"astra_capacity_slots": 1}}) + "\n" for i in (1000, 2000)))
+            violations = probe.evaluate_capacity_contracts(args, probe.summarize_metrics_file(path))
+        self.assertEqual(len(violations), 5)
+        self.assertTrue(all(v.endswith(":insufficient_evidence") for v in violations))
 
     def test_single_counter_observation_does_not_imply_zero_rate(self) -> None:
         polls = 'astra_run_control_poll_attempts_total{operation="status",outcome="ok"}'

@@ -963,11 +963,10 @@ async def metrics_sampler(
     stop_event: asyncio.Event,
 ) -> None:
     while not stop_event.is_set():
-        await sample_metrics_once(args, writer, "periodic")
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=args.metrics_interval_secs)
         except asyncio.TimeoutError:
-            pass
+            await sample_metrics_once(args, writer, "periodic")
 
 
 async def run_probe(args: argparse.Namespace) -> int:
@@ -1039,6 +1038,7 @@ async def run_probe(args: argparse.Namespace) -> int:
         results: list[StreamResult] = []
         results_lock = asyncio.Lock()
         stop_metrics = asyncio.Event()
+        await sample_metrics_once(args, writer, "initial")
         sampler = asyncio.create_task(metrics_sampler(args, writer, stop_metrics))
 
         async def worker(worker_id: int) -> None:
@@ -1176,10 +1176,20 @@ def failure_reason(result: StreamResult) -> str:
     return f"outcome:{result.outcome}"
 
 
+def counter_key(key: str) -> str:
+    # Keep the wire escaping but match reordered Prometheus labels.
+    name, separator, labels = key.partition("{")
+    if not separator:
+        return key
+    return name + "{" + ",".join(sorted(m[0] for m in METRIC_LABEL_RE.finditer(labels))) + "}"
+
+
 def summarize_metrics_file(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {
             "sample_count": 0,
+            "counter_resets": 0,
+            "counter_window_complete": False,
             "samples_with_metrics": 0,
             "http_status": {},
             "errors": 0,
@@ -1202,7 +1212,11 @@ def summarize_metrics_file(path: Path) -> dict[str, Any]:
     last_unix_ms = None
     first_metrics_ms = None
     last_metrics_ms = None
-    first_metrics: dict[str, float] = {}
+    initial_keys: set[str] = set()
+    previous: dict[str, float] = {}
+    deltas: dict[str, float | None] = {}
+    resets = 0
+    first_valid = last_valid = 0
     last_metrics: dict[str, float] = {}
     with path.open("r", encoding="utf-8") as f:
         for line in f:
@@ -1241,22 +1255,57 @@ def summarize_metrics_file(path: Path) -> dict[str, Any]:
                 # Pair each counter snapshot with its own timestamp. Empty
                 # scrapes still count toward the overall observation window.
                 metrics_ms = unix_ms if type(unix_ms) is int else None
-                if not first_metrics:
-                    first_metrics = metrics
+                if not first_valid:
+                    first_valid = sample_count
                     first_metrics_ms = metrics_ms
-                last_metrics = metrics
+                last_valid = sample_count
                 last_metrics_ms = metrics_ms
+                last_metrics = {counter_key(key): value for key, value in metrics.items()}
+                # Stream the file once. Keep each counter's last observation
+                # across gaps, not every snapshot or only the two endpoints.
+                for key, value in last_metrics.items():
+                    if not key.partition("{")[0].endswith("_total"):
+                        continue
+                    if samples_with_metrics == 1:
+                        initial_keys.add(key)
+                        deltas[key] = None
+                    else:
+                        prior = previous.get(key, 0)
+                        if value < prior:
+                            resets += 1
+                            prior = 0
+                        deltas[key] = (deltas.get(key) or 0) + (value - prior)
+                    previous[key] = value
     elapsed_ms = (
         last_metrics_ms - first_metrics_ms
         if first_metrics_ms is not None and last_metrics_ms is not None
         else None
     )
-    durable_run_events = summarize_durable_run_event_metrics(first_metrics, last_metrics, elapsed_ms)
-    run_control = summarize_run_control_metrics(first_metrics, last_metrics, elapsed_ms)
-    run_recovery = summarize_run_recovery_metrics(first_metrics, last_metrics, elapsed_ms)
-    edge_dispatch = summarize_edge_dispatch_metrics(first_metrics, last_metrics, elapsed_ms)
+    # A successful scrape can still omit a counter needed by a gate.
+    edge_error_keys = {EDGE_DISPATCH_COUNTER_KEYS[k] for k in EDGE_DISPATCH_ERROR_COUNTERS}
+    incomplete = set()
+    for key in deltas:
+        if key in initial_keys and key in last_metrics:
+            continue
+        name, labels = split_metric_key(key)
+        if name == RUN_CONTROL_ATTEMPTS_METRIC:
+            incomplete.add("control_plane")
+        elif name == RUN_CONTROL_ERRORS_METRIC:
+            incomplete.add("run_control")
+        elif name == DURABLE_RUN_EVENT_BATCHES_METRIC and labels.get("outcome") == "error":
+            incomplete.add("durable_run_events")
+        elif key in edge_error_keys:
+            incomplete.add("edge_dispatch")
+
+    durable_run_events = summarize_durable_run_event_metrics(deltas, last_metrics, elapsed_ms)
+    run_control = summarize_run_control_metrics(deltas, last_metrics, elapsed_ms)
+    run_recovery = summarize_run_recovery_metrics(deltas, last_metrics, elapsed_ms)
+    edge_dispatch = summarize_edge_dispatch_metrics(deltas, last_metrics, elapsed_ms)
     return {
         "sample_count": sample_count,
+        "counter_resets": resets,
+        "incomplete_counter_sections": sorted(incomplete),
+        "counter_window_complete": first_valid == 1 and last_valid == sample_count and samples_with_metrics >= 2,
         "samples_with_metrics": samples_with_metrics,
         "http_status": counts_by(statuses),
         "errors": errors,
@@ -1284,56 +1333,34 @@ def active_worker_count(args: argparse.Namespace) -> int:
     return max(1, min(int(args.concurrency), int(args.total)))
 
 
-def counter_delta(first: float | None, last: float | None) -> float | None:
-    if last is None:
-        return None
-    if first is None:
-        return last
-    if last < first:
-        return last
-    return last - first
-
-
 def summarize_counter_family(
-    first_metrics: dict[str, float],
+    deltas: dict[str, float | None],
     last_metrics: dict[str, float],
     metric_name: str,
     label_fields: tuple[str, ...],
 ) -> tuple[float | None, float | None, dict[str, dict[str, float | None]]]:
-    # Prometheus series identity depends on the label set, not its text order.
-    # Normalize both snapshots here so previously saved raw metric keys work too.
-    def series(metrics: dict[str, float]) -> dict[tuple[tuple[str, str], ...], float]:
-        result: dict[tuple[tuple[str, str], ...], float] = {}
-        for key, value in metrics.items():
-            name, labels = split_metric_key(key)
-            if name == metric_name:
-                result[tuple(sorted(labels.items()))] = value
-        return result
-
-    first_series = series(first_metrics)
-    last_series = series(last_metrics)
-    keys = sorted(set(first_series) | set(last_series))
+    keys = sorted(key for key in deltas if key.partition("{")[0] == metric_name)
     last_total = 0.0
     delta_total = 0.0
     saw_last = False
     saw_delta = False
     by_label: dict[str, dict[str, float | None]] = {}
     for key in keys:
-        labels = dict(key)
+        _, labels = split_metric_key(key)
         label_key = ":".join(labels.get(field, "none") for field in label_fields)
-        first = first_series.get(key)
-        last = last_series.get(key)
-        delta = counter_delta(first, last)
+        last = last_metrics.get(key)
+        delta = deltas[key]
         if last is not None:
             saw_last = True
             last_total += last
         if delta is not None:
             saw_delta = True
             delta_total += delta
-        by_label[label_key] = {
-            "last": last,
-            "delta": delta,
-        }
+        group = by_label.setdefault(label_key, {"last": None, "delta": None})
+        if last is not None:
+            group["last"] = (group["last"] or 0) + last
+        if delta is not None:
+            group["delta"] = (group["delta"] or 0) + delta
     return (
         last_total if saw_last else None,
         delta_total if saw_delta else None,
@@ -1372,16 +1399,15 @@ def add_optional_rates(values: list[float | None]) -> float | None:
 
 
 def summarize_named_counter_metrics(
-    first_metrics: dict[str, float],
+    deltas: dict[str, float | None],
     last_metrics: dict[str, float],
     metric_keys: dict[str, str],
     elapsed_ms: int | None,
 ) -> dict[str, dict[str, float | None]]:
     summary: dict[str, dict[str, float | None]] = {}
     for label, metric_key in metric_keys.items():
-        first = first_metrics.get(metric_key)
         last = last_metrics.get(metric_key)
-        delta = counter_delta(first, last)
+        delta = deltas.get(metric_key)
         summary[label] = {
             "last": last,
             "delta": delta,
@@ -1391,24 +1417,24 @@ def summarize_named_counter_metrics(
 
 
 def summarize_durable_run_event_metrics(
-    first_metrics: dict[str, float],
+    deltas: dict[str, float | None],
     last_metrics: dict[str, float],
     elapsed_ms: int | None,
 ) -> dict[str, Any]:
     batch_last, batch_delta, batches = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         DURABLE_RUN_EVENT_BATCHES_METRIC,
         ("path", "outcome", "compacted"),
     )
     row_last, row_delta, rows = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         DURABLE_RUN_EVENT_ROWS_METRIC,
         ("path", "outcome", "compacted"),
     )
     byte_last, byte_delta, bytes_ = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         DURABLE_RUN_EVENT_BYTES_METRIC,
         ("path", "outcome", "compacted"),
@@ -1439,18 +1465,18 @@ def summarize_durable_run_event_metrics(
 
 
 def summarize_run_control_metrics(
-    first_metrics: dict[str, float],
+    deltas: dict[str, float | None],
     last_metrics: dict[str, float],
     elapsed_ms: int | None,
 ) -> dict[str, Any]:
     attempt_last, attempt_delta, attempts = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         RUN_CONTROL_ATTEMPTS_METRIC,
         ("operation", "outcome"),
     )
     error_last, error_delta, errors = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         RUN_CONTROL_ERRORS_METRIC,
         ("operation", "class"),
@@ -1468,18 +1494,18 @@ def summarize_run_control_metrics(
 
 
 def summarize_run_recovery_metrics(
-    first_metrics: dict[str, float],
+    deltas: dict[str, float | None],
     last_metrics: dict[str, float],
     elapsed_ms: int | None,
 ) -> dict[str, Any]:
     scan_last, scan_delta, scans = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         RUN_RECOVERY_SCANS_METRIC,
         ("outcome",),
     )
     run_last, run_delta, runs = summarize_counter_family(
-        first_metrics,
+        deltas,
         last_metrics,
         RUN_RECOVERY_RUNS_METRIC,
         ("action", "outcome"),
@@ -1497,12 +1523,12 @@ def summarize_run_recovery_metrics(
 
 
 def summarize_edge_dispatch_metrics(
-    first_metrics: dict[str, float],
+    deltas: dict[str, float | None],
     last_metrics: dict[str, float],
     elapsed_ms: int | None,
 ) -> dict[str, Any]:
     counters = summarize_named_counter_metrics(
-        first_metrics,
+        deltas,
         last_metrics,
         EDGE_DISPATCH_COUNTER_KEYS,
         elapsed_ms,
@@ -1552,42 +1578,30 @@ def evaluate_capacity_contracts(
     metrics_summary: dict[str, Any],
 ) -> list[str]:
     violations: list[str] = []
-    control_plane = metrics_summary.get("control_plane", {})
-    if isinstance(control_plane, dict):
-        observed = control_plane.get("poll_attempts_per_worker_per_sec")
-        limit = args.max_control_plane_polls_per_worker_per_sec
-        if observed is not None and limit is not None and observed > limit:
-            violations.append(
-                "control_plane_poll_attempts_per_worker_per_sec:"
-                f"{observed:g}>{limit:g}"
-            )
+    complete = metrics_summary.get("counter_window_complete", False)
+    incomplete = metrics_summary.get("incomplete_counter_sections", ())
 
-    run_control = metrics_summary.get("run_control", {})
-    if isinstance(run_control, dict) and args.require_no_run_control_errors:
-        observed = run_control.get("errors_delta_total")
-        if observed is not None and observed > 0:
-            violations.append(f"run_control_errors:{observed:g}")
+    def check(name: str, section: str, field: str, limit: float | None, *, required: bool = True) -> None:
+        if limit is None:
+            return
+        value = metrics_summary.get(section, {}).get(field)
+        if value is not None and value > limit:
+            suffix = f">{limit:g}" if field.endswith("per_sec") else ""
+            violations.append(f"{name}:{value:g}{suffix}")
+        elif required and (value is None or not complete or section in incomplete):
+            violations.append(f"{name}:insufficient_evidence")
 
-    durable_run_events = metrics_summary.get("durable_run_events", {})
-    if isinstance(durable_run_events, dict) and args.require_no_durable_event_errors:
-        observed = durable_run_events.get("error_batches_delta_total")
-        if observed is not None and observed > 0:
-            violations.append(f"durable_run_event_error_batches:{observed:g}")
-
-    edge_dispatch = metrics_summary.get("edge_dispatch", {})
-    if isinstance(edge_dispatch, dict):
-        observed = edge_dispatch.get("error_events_per_sec")
-        limit = args.max_edge_dispatch_errors_per_sec
-        if observed is not None and limit is not None and observed > limit:
-            violations.append(f"edge_dispatch_error_events_per_sec:{observed:g}>{limit:g}")
-        observed_delta = edge_dispatch.get("error_events_delta_total")
-        if (
-            args.require_no_edge_dispatch_errors
-            and observed_delta is not None
-            and observed_delta > 0
-        ):
-            violations.append(f"edge_dispatch_error_events:{observed_delta:g}")
-
+    check("control_plane_poll_attempts_per_worker_per_sec", "control_plane",
+          "poll_attempts_per_worker_per_sec", args.max_control_plane_polls_per_worker_per_sec,
+          required=getattr(args, "poll_budget_explicit", False))
+    if args.require_no_run_control_errors:
+        check("run_control_errors", "run_control", "errors_delta_total", 0)
+    if args.require_no_durable_event_errors:
+        check("durable_run_event_error_batches", "durable_run_events", "error_batches_delta_total", 0)
+    check("edge_dispatch_error_events_per_sec", "edge_dispatch", "error_events_per_sec",
+          args.max_edge_dispatch_errors_per_sec)
+    if args.require_no_edge_dispatch_errors:
+        check("edge_dispatch_error_events", "edge_dispatch", "error_events_delta_total", 0)
     return violations
 
 
@@ -1739,7 +1753,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-control-plane-polls-per-worker-per-sec",
         type=float,
-        default=8.0,
+        default=None,
         help=(
             "fail when run_control + WS run stream poll attempts exceed this per active worker; "
             "set to a finite negative value to disable"
@@ -1775,7 +1789,10 @@ def validate_args(args: argparse.Namespace) -> None:
         value = getattr(args, name)
         if not math.isfinite(value) or value <= 0:
             raise ProbeError(f"--{name.replace('_', '-')} must be positive and finite")
-    if args.max_control_plane_polls_per_worker_per_sec is not None:
+    args.poll_budget_explicit = args.max_control_plane_polls_per_worker_per_sec is not None
+    if not args.poll_budget_explicit:
+        args.max_control_plane_polls_per_worker_per_sec = 8.0
+    else:
         if not math.isfinite(args.max_control_plane_polls_per_worker_per_sec):
             raise ProbeError("--max-control-plane-polls-per-worker-per-sec must be finite")
         if args.max_control_plane_polls_per_worker_per_sec < 0:

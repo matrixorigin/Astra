@@ -149,7 +149,7 @@ class DbCapacityReportTests(unittest.TestCase):
             path = Path(tmp) / "summary.json"
             for fields, expected_exit in (({}, 1), ({"failed": "0"}, 1), ({"failed": 0}, 0)):
                 with self.subTest(fields=fields):
-                    sample = {"total": 1, "completed": 1, **fields}
+                    sample = {"total": 1, "completed": 1, "contract_violations": [], **fields}
                     path.write_text(json.dumps(sample), encoding="utf-8")
                     result = subprocess.run(
                         [sys.executable, str(SCRIPT), "--probe-summary", str(path),
@@ -161,6 +161,22 @@ class DbCapacityReportTests(unittest.TestCase):
                     self.assertEqual(report["release_safe"], expected_exit == 0)
                     if expected_exit:
                         self.assertIsNone(report["evidence"]["failed"])
+
+    def test_release_gate_requires_well_formed_contract_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.json"
+            for value in (None, "bad", {}, [None], [False], [" "], "missing"):
+                with self.subTest(value=value):
+                    sample = probe_summary()
+                    if value == "missing":
+                        del sample["contract_violations"]
+                    else:
+                        sample["contract_violations"] = value
+                    path.write_text(json.dumps(sample))
+                    result = subprocess.run([sys.executable, str(SCRIPT), "--probe-summary", str(path),
+                        "--require-release-safe"], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("invalid_contract_violations", json.loads(result.stdout)["failure_modes"])
 
     def test_invalid_request_counts_cannot_be_a_clean_baseline(self) -> None:
         for fields in (

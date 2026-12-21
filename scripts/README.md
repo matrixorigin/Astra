@@ -154,6 +154,14 @@ python3 scripts/load/mock_openai_server.py --port 18080 --model-name capacity-mo
 python3 scripts/load/multi_cli_capacity_probe.py --profile 500-cli --model capacity-mock --register-users --require-distinct-users --require-metrics --require-error-codes-for-failures --require-no-critical-ingestion-drops --require-no-run-control-errors --require-no-durable-event-errors --require-no-edge-dispatch-errors --output-dir tmp/capacity-probe/mock-strict-500
 ```
 
+The probe finishes its baseline scrape before starting workers and takes a final
+sample after they finish. Counter increments survive observed resets.
+`--require-metrics` needs one usable scrape. Explicit counter budgets and
+zero-error checks require matching counters across the window. A missing
+series (including one only emitted on error) can yield `insufficient_evidence`.
+The default poll limit of 8 applies when observed. Set it explicitly to require
+evidence. DB release checks require an explicit empty `contract_violations` list.
+
 After a probe, extract the matching API log window and generate a DB verdict:
 
 ```sh
@@ -225,6 +233,10 @@ make test-durable-event-pressure
 python3 scripts/load/durable_event_pressure_probe.py --profile smoke
 python3 scripts/load/durable_event_pressure_probe.py --profile pressure --runs 100 --text-deltas 10000 --progress-rows 525
 ```
+
+Compare `expected_workload` and `observed_workload` in the durable probe summary.
+If the runner raises progress rows to its minimum, the probe fails and reports
+both counts so you can rerun with the measured minimum.
 
 ### `scripts/schema/schema_inventory.py`
 Builds a stdlib-only inventory of static production `CREATE TABLE IF NOT EXISTS`
