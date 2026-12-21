@@ -442,9 +442,21 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         JsonWriter::default().0,
         Some(Arc::new(wire::Connection::new(caller))),
     );
-    let stdin = std::io::stdin();
+    // A blocked stdin read must not keep a broken attachment alive. Use a
+    // detached reader, like stdout, with bounded read-ahead.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::Builder::new()
+        .name("astra-app-server-input".into())
+        .spawn(move || {
+            for line in wire::lines(std::io::stdin().lock()) {
+                if tx.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("start app-server input: {error}"))?;
     let result = run_app_server_lines(
-        wire::lines(stdin.lock()),
+        tokio_stream::wrappers::ReceiverStream::new(rx),
         ctx,
         Arc::new(Mutex::new(AppState::default())),
         writer,
@@ -456,7 +468,26 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
 }
 
 async fn run_app_server_lines(
-    lines: impl IntoIterator<Item = std::io::Result<String>>,
+    mut lines: impl tokio_stream::Stream<Item = std::io::Result<String>> + Unpin,
+    ctx: ServerContext,
+    state: Arc<Mutex<AppState>>,
+    writer: JsonWriter,
+    session_bind_timeout: Duration,
+) -> Result<(), String> {
+    let terminal_lost = writer
+        .1
+        .as_ref()
+        .map(|wire| wire.terminal_lost.clone())
+        .unwrap_or_default();
+    tokio::select! {
+        biased;
+        _ = terminal_lost.cancelled() => Err("stdio terminal delivery failed".into()),
+        result = dispatch_lines(&mut lines, ctx, state, writer, session_bind_timeout) => result,
+    }
+}
+
+async fn dispatch_lines(
+    lines: &mut (impl tokio_stream::Stream<Item = std::io::Result<String>> + Unpin),
     ctx: ServerContext,
     state: Arc<Mutex<AppState>>,
     writer: JsonWriter,
@@ -482,7 +513,7 @@ async fn run_app_server_lines(
         })
     };
     let mut handshake = wire::Handshake::default();
-    for line in lines {
+    while let Some(line) = tokio_stream::StreamExt::next(lines).await {
         let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
         let Ok(parsed) = astra_turn_types::parse_unique_json(line.as_bytes()) else {
             write_json_line(
@@ -515,11 +546,16 @@ async fn run_app_server_lines(
                 continue;
             }
             match handshake
-                .check(&ctx, connection, method, &mut params, &line)
+                .check(&ctx, connection, &state, method, &mut params, &line)
                 .await
             {
                 Ok(wire::Dispatch::Reply(result)) => {
                     write_response(&writer, id, result).await?;
+                    continue;
+                }
+                Ok(wire::Dispatch::Conflict(active)) => {
+                    let failure = AppServerFailure::turn_conflict(method, &active);
+                    write_response_failure(&writer, id, &failure).await?;
                     continue;
                 }
                 Ok(wire::Dispatch::Start(input)) => accepted = Some(input),
@@ -996,7 +1032,11 @@ async fn finish_turn_task(
             )
         }
     };
-    let _ = write_notification(writer, method, params).await;
+    if write_notification(writer, method, params).await.is_err()
+        && let Some(connection) = &writer.1
+    {
+        connection.terminal_lost.cancel();
+    }
     drop(guard);
 }
 
@@ -2710,9 +2750,15 @@ mod tests {
                 })
                 .to_string())
             });
-        run_app_server_lines(lines, ctx, state.clone(), writer, Duration::from_secs(1))
-            .await
-            .unwrap();
+        run_app_server_lines(
+            tokio_stream::iter(lines),
+            ctx,
+            state.clone(),
+            writer,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
         let responses: Vec<serde_json::Value> = captured
             .lock()
             .unwrap()
@@ -2882,6 +2928,62 @@ mod tests {
             .expect_err("unread output must time out");
         assert!(error.contains("may still complete"));
         release_tx.send(()).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_terminal_closes_the_attached_pipe_even_with_idle_stdin() {
+        use serde_json::json;
+
+        let (started, blocked) = oneshot::channel();
+        let mut started = Some(started);
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut writer = JsonWriter::start(move |_| {
+            started.take().unwrap().send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(())
+        });
+        let caller = serde_json::from_value(json!({
+            "apiUrl":"http://127.0.0.1:1", "login":"test", "accountId":"owner",
+            "revision":"test", "offeringId":"test", "timeoutSeconds":60, "hardTurnLimit":8
+        }))
+        .unwrap();
+        let connection = Arc::new(super::wire::Connection::new(caller));
+        connection.attach(&json!("1"), "thread", "turn", None);
+        writer.1 = Some(connection.clone());
+        let (reply, result) = oneshot::channel();
+        writer.0.send(("blocked".into(), reply)).await.unwrap();
+        blocked.await.unwrap();
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let ctx = ServerContext {
+            api: astra_thin_client::ThinClient::new(&connection.caller.api_url, None).unwrap(),
+            auth_profile: None,
+            default_model: None,
+            system_prompt: None,
+            runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
+        };
+        let server = run_app_server_lines(
+            tokio_stream::pending(),
+            ctx,
+            state.clone(),
+            writer.clone(),
+            Duration::from_secs(1),
+        );
+        let finish = super::finish_turn_task(
+            &state,
+            &writer,
+            "thread",
+            "turn",
+            Ok(super::TurnOutcome::Deferred("observation_unavailable")),
+        );
+        let (closed, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(server, finish)
+        })
+        .await
+        .expect("a lost terminal must not wait for another request");
+        assert!(closed.unwrap_err().contains("terminal delivery"));
+        assert!(connection.active().is_none());
+        release.send(()).unwrap();
+        result.await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -3462,7 +3564,7 @@ mod tests {
         });
 
         run_app_server_lines(
-            lines,
+            tokio_stream::iter(lines),
             ctx,
             state.clone(),
             JsonWriter::default(),
@@ -3531,7 +3633,7 @@ mod tests {
         ];
 
         run_app_server_lines(
-            lines,
+            tokio_stream::iter(lines),
             ctx,
             state.clone(),
             JsonWriter::default(),
@@ -3692,7 +3794,7 @@ mod tests {
         })
         .to_string())];
         run_app_server_lines(
-            lines,
+            tokio_stream::iter(lines),
             ctx,
             Arc::new(Mutex::new(AppState::default())),
             writer,

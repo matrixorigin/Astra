@@ -153,7 +153,10 @@ class Pipe {
         if (this.ended) return;
       }
     }
-    if (method === 'item/completed' && params.item?.type === 'agentMessage') this.previewGap = false;
+    if (method === 'item/agentMessage/snapshot' ||
+        (method === 'item/completed' && params.item?.type === 'agentMessage')) {
+      this.previewGap = false;
+    }
     if (method === 'item/agentMessage/delta') this.previews++;
     this.queue.push({ frame, size });
     this.size += size;

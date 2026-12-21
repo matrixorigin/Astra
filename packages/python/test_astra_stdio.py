@@ -157,6 +157,8 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         async def event(frame):
             if frame["method"] in ("item/started", "item/completed"):
                 tools.append((frame["method"], frame["params"]["item"]["id"]))
+            if frame["method"] == "item/agentMessage/snapshot":
+                deltas.append(frame["params"]["text"])
             if frame["method"] == "item/agentMessage/delta":
                 deltas.append(frame["params"]["delta"])
 
@@ -170,6 +172,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             "0-mixed-tools65",
             "0-mixed-after-tools65",
             "24-mixed-after-tools1024",
+            "25-mixed-after-snapshot-tools4",
         ):
             with self.subTest(case=case):
                 deltas.clear()
@@ -193,7 +196,9 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                             for op in ("item/started", "item/completed")
                         ],
                     )
-                if "-mixed" in case:
+                if "-snapshot-" in case:
+                    self.assertEqual(deltas, ["repaired", " resumed"])
+                elif "-mixed" in case:
                     self.assertTrue(all(d == "x" for d in deltas))
                 else:
                     self.assertEqual("".join(deltas), "x" * int(case))

@@ -325,12 +325,14 @@ struct Attachment {
 #[derive(Debug)]
 pub(super) struct Connection {
     pub caller: Caller,
+    pub terminal_lost: tokio_util::sync::CancellationToken,
     pending: StdMutex<Pending>,
 }
 impl Connection {
     pub fn new(caller: Caller) -> Self {
         Self {
             caller,
+            terminal_lost: Default::default(),
             pending: Default::default(),
         }
     }
@@ -548,6 +550,7 @@ pub(super) struct Handshake {
 pub(super) enum Dispatch {
     Reply(Value),
     Start(Accepted),
+    Conflict(String),
     Continue,
 }
 #[derive(Debug)]
@@ -582,6 +585,7 @@ impl Handshake {
         &mut self,
         ctx: &ServerContext,
         wire: &Connection,
+        state: &Mutex<AppState>,
         method: &str,
         params: &mut Value,
         raw: &str,
@@ -790,6 +794,11 @@ impl Handshake {
                 } else {
                     parse_input(parts, self.images)?
                 };
+                // No remote reads for a start that cannot own this pipe. The
+                // serial dispatcher must stay available for Stop and approvals.
+                if let Some(active) = &state.lock().await.active_turn {
+                    return Ok(Dispatch::Conflict(active.turn_id.clone()));
+                }
                 for handle in handles {
                     let content = tokio::time::timeout_at(
                         deadline,

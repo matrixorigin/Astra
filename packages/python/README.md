@@ -124,11 +124,13 @@ retry with backoff. Repeating `CancelTask` advances a scheduled retry and
 shares any in-flight attempt. Reconnection cancels the previous pipe's retry
 timer and takes over delivery. Detached cancellations share one separate
 control pipe slot, so they can proceed at capacity.
-The 10-second `CancelTask` wait includes saving the Stop intent. If that
-write is unconfirmed at the deadline, a retryable JSON-RPC error carries
-the task ID in `error.data[0].metadata.taskId`. If the write succeeded but
-execution is still pending, the returned Task has `metadata.astra.stopPending=true`.
-In both cases the bridge continues delivery. Check `GetTask` before retrying.
+The 10-second `CancelTask` wait includes checking the outbox and saving Stop.
+A retryable unconfirmed error includes `error.data[0].metadata.taskId`.
+If the check timed out, no Stop was queued by this request. A write that
+already started continues. Check `GetTask` and retry `CancelTask` with the
+same task ID if the task is still active and no Stop is pending.
+A returned Task with `metadata.astra.stopPending=true` means Stop was
+saved and delivery continues.
 Repeated requests for the same task share any outstanding Stop write.
 If saving Stop fails before file replacement, retry the same task ID after
 restoring storage. If directory sync fails after replacement, the error
@@ -188,7 +190,7 @@ Push notifications and extended cards are disabled.
 The bridge publishes a terminal result only after saving its receipt. If
 the write fails, query the same task ID to recover the result. A Stop saved
 during reconnection takes precedence over read-only observation. The bridge
-owns submission and Stop delivery even if the HTTP caller disconnects. Stop's
+owns submission and any started Stop write even if the HTTP caller disconnects. Stop's
 confirmation window includes checking the outbox; it has a reserved check slot
 so stalled ordinary checks cannot block it. If the check or save cannot finish
 in time, the caller receives a retryable unconfirmed error. A save already

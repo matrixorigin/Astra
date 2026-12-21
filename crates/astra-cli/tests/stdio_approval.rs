@@ -1094,12 +1094,21 @@ async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approva
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupt_does_not_wait_for_an_unbound_stream() {
-    let mock = MockLlmServer::start_with_routes(MockScenario::UnboundStream, common_routes())
+async fn interrupt_bypasses_conflicting_start_with_stalled_artifact() {
+    let routes = common_routes().route(
+        "/sessions/{session}/artifacts/{artifact}",
+        axum::routing::get(std::future::pending::<String>),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::UnboundStream, routes)
         .await
         .unwrap();
     let home = isolated_home();
-    let mut child = spawn_stdio(&mock, &home);
+    save_scoped_grant(&mock, &home, home.path(), &[]);
+    let path = home.path().join(".astra/callers/test.json");
+    let mut grant: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    grant["artifactRefs"] = json!(true);
+    std::fs::write(path, grant.to_string()).unwrap();
+    let mut child = spawn_configured(&home, false);
     let mut stdin = Pipe::new(child.stdin.take().unwrap(), &mock);
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     send(&mut stdin, 1, "initialize", json!({})).await;
@@ -1123,27 +1132,43 @@ async fn interrupt_does_not_wait_for_an_unbound_stream() {
     .await;
     send(
         &mut stdin,
+        5,
+        "turn/start",
+        json!({"threadId":thread,"input":[{"type":"artifactRef",
+            "handle":format!("artifact://session/explain-analyze/{}", "a".repeat(64))}]}),
+    )
+    .await;
+    send(
+        &mut stdin,
         4,
         "turn/interrupt",
         json!({"threadId":thread,"actionId":turn}),
     )
     .await;
-    let mut ack = false;
-    let mut terminal = None;
     tokio::time::timeout(Duration::from_secs(3), async {
-        until(&mut lines, |event| {
-            ack |= event["id"] == "4";
-            if event["method"] == "turn/deferred" {
-                terminal = Some(event.clone());
+        let (mut conflict, mut ack, mut deferred) = (false, false, false);
+        while !(conflict && ack && deferred) {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let event: Value = serde_json::from_str(&line).unwrap();
+            match event["id"].as_str() {
+                Some("5") => {
+                    assert_eq!(event["error"]["data"]["code"], "turn_conflict", "{event}");
+                    conflict = true;
+                }
+                Some("4") => {
+                    assert_eq!(event["result"]["requestId"], "3", "{event}");
+                    ack = true;
+                }
+                _ if event["method"] == "turn/deferred" => {
+                    assert_eq!(event["params"]["reason"], "observation_unavailable");
+                    deferred = true;
+                }
+                _ => assert!(event.get("error").is_none(), "{event}"),
             }
-            ack && terminal.is_some()
-        })
-        .await
+        }
     })
     .await
-    .expect("unbound cancellation must not wait for the TUI grace period");
-    let terminal = terminal.unwrap();
-    assert_eq!(terminal["params"]["reason"], "observation_unavailable");
+    .expect("interrupt must not wait for artifact retrieval or Run binding");
     child.kill().await.unwrap();
 }
 

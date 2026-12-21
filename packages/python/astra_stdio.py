@@ -143,7 +143,7 @@ class Client:
                 await self.space.wait()
                 if self.closing:
                     return
-        if (
+        if method == "item/agentMessage/snapshot" or (
             method == "item/completed"
             and frame["params"].get("item", {}).get("type") == "agentMessage"
         ):

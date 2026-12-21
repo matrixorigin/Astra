@@ -229,9 +229,12 @@ Add `runId` once verified.
 A rejected RPC opens no stream. Write the opening reply before events, then
 one `turn/completed` or `turn/deferred` at the end of a healthy attachment.
 Release its slot with that final write before accepting another attachment.
+If terminal delivery fails or times out, close the pipe so the client can
+recover by action key without waiting for more input.
 
 Allow a single active attachment including observation. Return `turn_conflict`
-on a competing start, observation or thread change without queuing. Service
+on a competing start, observation or thread change without queuing. Reject
+competing starts before fetching referenced artifacts. Service
 controls while streaming. Independent Sessions can use separate processes or
 Server Run APIs. Existing execution leases and Server fences still apply.
 
@@ -592,12 +595,14 @@ When all 16 ordinary workers are busy, GetTask and immediate duplicate
 submissions return the saved Task without starting another worker.
 Blocking duplicates that cannot resume observation return the original
 task ID and a retryable error. New actions still require a free worker.
-The CancelTask confirmation deadline includes the outbox write. Return
+The CancelTask confirmation deadline covers the identity check and write.
+A timeout before the check finishes queues no Stop. Check GetTask and retry
+CancelTask for an active task without a pending Stop. Return
 the task ID on timeout or storage failure. Timeouts and failures before
 replacement are retryable. A directory sync failure after replacement
 requires reopening the outbox before retrying. A pending confirmation
 after commit can return a Task with `stopPending=true`.
-The bridge retains ownership of delivery after the HTTP wait ends. Concurrent
+An already started Stop write continues after the HTTP wait ends. Concurrent
 requests and retries for the same task share one pending Stop write.
 Begin draining before waiting for blocking HTTP handlers on shutdown.
 Bound the HTTP grace period and keep unfinished Runs available for recovery.

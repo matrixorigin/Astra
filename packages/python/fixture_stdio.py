@@ -203,6 +203,23 @@ for line in sys.stdin:
                                 ),
                             }
                         )
+            if "-snapshot-" in profile:
+                # The approval RPC holds the consumer while reliable events
+                # evict previews. Only a snapshot makes later deltas usable.
+                for kind, update in (
+                    ("delta", {"delta": "unusable"}),
+                    ("snapshot", {"text": "repaired"}),
+                    ("delta", {"delta": " resumed"}),
+                ):
+                    frames.append(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "item/agentMessage/" + kind,
+                            "params": dict(
+                                key, runId="run", model_item_id="answer", **update
+                            ),
+                        }
+                    )
             if "-after-" not in profile:
                 print("\n".join(map(json.dumps, frames)), flush=True)
         if "outputSchema" in params:
