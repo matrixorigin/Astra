@@ -73,6 +73,52 @@ pub(crate) fn walk_data_line(
     true
 }
 
+/// Keep syntax styles and every space when splitting a fenced row.
+pub(crate) fn wrap_code_tail(line: &Line<'_>, width: usize, limit: usize) -> Vec<Line<'static>> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let text = line.to_string();
+    let mut spans = line.spans.iter();
+    let mut current = spans.next();
+    let mut offset = 0;
+    let mut rows = std::collections::VecDeque::new();
+    let mut previous = None;
+    walk_data_line(&text, width, |original, part, row, first| {
+        if first {
+            while let Some(span) = current
+                && offset >= span.content.len()
+            {
+                offset -= span.content.len();
+                current = spans.next();
+            }
+            offset += original.len();
+        }
+        if previous != Some(row) {
+            if rows.len() == limit {
+                rows.pop_front();
+            }
+            rows.push_back(Line::default().style(line.style));
+            previous = Some(row);
+        }
+        let current_row = rows.back_mut().expect("current wrap row");
+        let style = current.map(|span| span.style).unwrap_or_default();
+        if let Some(last) = current_row
+            .spans
+            .last_mut()
+            .filter(|span| span.style == style)
+        {
+            last.content.to_mut().push_str(part);
+        } else {
+            current_row
+                .spans
+                .push(ratatui::text::Span::styled(part.to_owned(), style));
+        }
+        true
+    });
+    rows.into()
+}
+
 /// Wrap one logical data line without trimming spaces or splitting graphemes.
 /// Tabs use eight-column stops in the visual projection only. A row limit
 /// keeps compact previews bounded even for a single very long output line.
@@ -960,6 +1006,18 @@ fn slice_line_spans<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_tail_preserves_wrap_alignment_styles_and_tab_stops() {
+        use ratatui::style::{Color, Style};
+        let red = Style::default().fg(Color::Red);
+        let line = Line::from(vec![Span::raw("12345678abc"), Span::styled("界\t z", red)]);
+        let rows = wrap_code_tail(&line, 4, 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].to_string(), "界  ");
+        assert_eq!(rows[1].to_string(), "  z");
+        assert!(rows.iter().flat_map(|r| &r.spans).all(|s| s.style == red));
+    }
     use itertools::Itertools as _;
     use pretty_assertions::assert_eq;
     use ratatui::style::Color;

@@ -87,6 +87,8 @@ struct MarkdownLayoutCache {
     source_ptr: usize,
     source_len: usize,
     rows: Vec<MarkdownRow>,
+    // Only needed when the logical suffix contains overwide code.
+    preview: Option<Vec<MarkdownRow>>,
 }
 
 /// Bounded live Markdown projection. It intentionally lags a burst by a
@@ -457,6 +459,44 @@ impl AssistantCell {
             && cache.source_len == source.len()
     }
 
+    pub(crate) const PREVIEW_ROWS: usize = 48;
+
+    // Build the physical code suffix once alongside the full scrollback layout.
+    // One extra row records omission without retaining the discarded prefix.
+    fn prepared_code_tail(rows: &[MarkdownRow], width: usize) -> Option<Vec<MarkdownRow>> {
+        let limit = Self::PREVIEW_ROWS + 1;
+        let suffix = &rows[rows.len().saturating_sub(limit)..];
+        if !suffix
+            .iter()
+            .any(|r| r.verbatim && r.line.width() + 2 > width)
+        {
+            return None;
+        }
+        let mut tail = Vec::new();
+        for row in suffix.iter().rev() {
+            if row.verbatim && row.line.width() + 2 > width {
+                let mut line =
+                    crate::tui::render::line_utils::sanitize_line_for_buffer_with_links(&row.line);
+                line.spans.insert(0, Span::raw("  "));
+                let wrapped =
+                    crate::tui::wrapping::wrap_code_tail(&line, width, limit - tail.len());
+                tail.extend(
+                    wrapped
+                        .into_iter()
+                        .rev()
+                        .map(|line| MarkdownRow::new(line, true)),
+                );
+            } else {
+                tail.push(prefix_settled_row(row.clone()));
+            }
+            if tail.len() == limit {
+                break;
+            }
+        }
+        tail.reverse();
+        Some(tail)
+    }
+
     /// Prepare the full semantic Markdown layout exactly once. This is called
     /// by the background scrollback worker for completed replies; live display
     /// deliberately uses a bounded plain-text tail instead.
@@ -470,7 +510,9 @@ impl AssistantCell {
         }
 
         let rows = render_markdown_rows_with_width(source, Some(width));
+        let preview = Self::prepared_code_tail(&rows, width + 2);
         *cache = Some(MarkdownLayoutCache {
+            preview,
             revision: self.render_revision,
             width,
             source_ptr: source.as_ptr() as usize,
@@ -777,7 +819,8 @@ impl AssistantCell {
                 Self::layout_matches(layout, body_source, inner_width, self.render_revision)
             })
         {
-            let total = lines.len() + layout.rows.len();
+            let body = layout.preview.as_deref().unwrap_or(&layout.rows);
+            let total = lines.len() + body.len();
             let start = total.saturating_sub(maximum);
             let body_start = start.saturating_sub(lines.len());
             let mut rows: Vec<_> = lines
@@ -785,12 +828,11 @@ impl AssistantCell {
                 .skip(start)
                 .map(MarkdownRow::from)
                 .collect();
-            rows.extend(
-                layout.rows[body_start..]
-                    .iter()
-                    .cloned()
-                    .map(prefix_settled_row),
-            );
+            if layout.preview.is_some() {
+                rows.extend_from_slice(&body[body_start..]);
+            } else {
+                rows.extend(body[body_start..].iter().cloned().map(prefix_settled_row));
+            }
             return (rows, total > maximum);
         }
 
@@ -2160,6 +2202,28 @@ mod tests {
                 .expect("preview waited for layout")
                 .contains("ready tail")
         );
+    }
+
+    #[test]
+    fn compact_history_bounds_one_long_fence_before_copying_prepared_rows() {
+        let code = format!("{}  newest  value", "x".repeat(1_000_000));
+        let cell = AssistantCell::from_markdown(format!("```\n{code}\n```"));
+        cell.prepare_scrollback_layout(80);
+        for budget in [4, 48] {
+            let (rows, omitted) = cell.compact_history_rows(80, budget);
+            assert!(omitted);
+            assert!(rows.len() <= budget);
+            assert!(rows.iter().all(|row| row.line.width() <= 80));
+            let tail = rows
+                .iter()
+                .map(|row| row.line.to_string())
+                .collect::<String>();
+            assert!(tail.ends_with("  newest  value"));
+            assert!(code.ends_with(&tail));
+        }
+        let (rows, _, complete) = cell.scrollback_rows_chunk(80, 0, usize::MAX);
+        assert!(complete);
+        assert!(rows.iter().any(|row| row.line.to_string().ends_with(&code)));
     }
 
     #[test]

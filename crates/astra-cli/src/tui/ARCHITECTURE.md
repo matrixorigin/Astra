@@ -105,6 +105,9 @@ Compact chat and primary workspaces share the session-owned alternate screen.
 The normal screen keeps pre-launch shell output and committed conversation
 scrollback. Ready committed cells use a synchronized normal-screen handoff;
 remaining rows are appended in order on exit. No path purges native scrollback.
+The layout worker retains a compact suffix for overwide code in settled replies.
+At most 48 physical rows plus one omission sentinel are needed. Redrawing the
+preview never copies the original long code line. Native scrollback keeps it intact.
 The composer is redrawn from its `BottomPane` draft when a workspace closes.
 Alternate-screen resize needs dimensions only and never queries the cursor. If
 a committed-history handoff follows a normal-screen resize, the existing input

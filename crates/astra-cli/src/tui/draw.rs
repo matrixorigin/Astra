@@ -473,7 +473,7 @@ fn committed_history_preview(
 ) -> Vec<Line<'static>> {
     const MAX_CELLS: usize = 32;
 
-    let max_rows = usize::from(rows.saturating_sub(8).clamp(4, 48));
+    let max_rows = usize::from(rows.saturating_sub(8)).clamp(4, AssistantCell::PREVIEW_ROWS);
     let history = chat_widget.history();
     let mut chunks = Vec::new();
     let mut first_index = history.len();
@@ -515,43 +515,6 @@ fn committed_history_preview(
     fit_history_lines(lines, max_rows, width, first_index > 0 || content_omitted)
 }
 
-/// Keep syntax styles and every space when splitting a fenced row.
-fn wrap_history_code(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
-    let text = line.to_string();
-    let mut spans = line.spans.iter();
-    let mut current = spans.next();
-    let mut offset = 0;
-    let mut rows = vec![Line::default().style(line.style)];
-    super::wrapping::walk_data_line(&text, usize::from(width), |original, part, row, first| {
-        if first {
-            while let Some(span) = current
-                && offset >= span.content.len()
-            {
-                offset -= span.content.len();
-                current = spans.next();
-            }
-            offset += original.len();
-        }
-        if row == rows.len() {
-            rows.push(Line::default().style(line.style));
-        }
-        let style = current.map(|span| span.style).unwrap_or_default();
-        if let Some(last) = rows[row]
-            .spans
-            .last_mut()
-            .filter(|span| span.style == style)
-        {
-            last.content.to_mut().push_str(part);
-        } else {
-            rows[row]
-                .spans
-                .push(ratatui::text::Span::styled(part.to_owned(), style));
-        }
-        true
-    });
-    rows
-}
-
 fn wrap_history_lines(
     lines: Vec<super::markdown_render::MarkdownRow>,
     width: u16,
@@ -564,7 +527,11 @@ fn wrap_history_lines(
         .flat_map(|row| {
             let line = super::render::line_utils::sanitize_line_for_buffer_with_links(&row.line);
             if row.verbatim && line.width() > usize::from(width) {
-                return wrap_history_code(&line, width);
+                return super::wrapping::wrap_code_tail(
+                    &line,
+                    width.into(),
+                    AssistantCell::PREVIEW_ROWS + 1,
+                );
             }
             if line.width() <= usize::from(width)
                 || line.spans.iter().all(|span| span.content.trim().is_empty())

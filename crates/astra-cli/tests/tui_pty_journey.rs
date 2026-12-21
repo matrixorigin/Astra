@@ -5132,8 +5132,12 @@ exit 1
     assert!(mock.received_requests().is_empty());
     std::fs::write(root.join("release"), "").unwrap();
     mock.release_held_response();
-    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
-    assert!(astra.current_screen().contains("next draft"));
+    // The PTY can split a redraw between the usage receipt and the composer.
+    astra.wait_for_screen(
+        "completed turn with intact draft",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("total ·") && screen.contains("next draft"),
+    );
     assert_eq!(mock.received_requests()[0]["message"], "first request");
     astra.write(b"\x15");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
