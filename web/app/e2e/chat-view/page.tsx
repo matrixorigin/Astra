@@ -18,13 +18,13 @@ function activeRunForStatus(status: string | null): ChatDetail['activeRun'] {
 export default async function E2eChatViewPage({
   searchParams,
 }: {
-  searchParams: Promise<{ status?: string; long?: string; reasoning?: string }>;
+  searchParams: Promise<{ status?: string; long?: string; assistant?: string; reasoning?: string }>;
 }) {
   if (process.env.ASTRA_ENABLE_E2E_PAGES !== '1') {
     notFound();
   }
 
-  const { status = 'running', long, reasoning } = await searchParams;
+  const { status = 'running', long, assistant, reasoning } = await searchParams;
   const baseMessages = long === '1'
     ? Array.from({ length: 48 }, (_, index) => ({
         id: `message-existing-${index}`,
@@ -45,7 +45,7 @@ Manual scrollback must not be pulled back to the newest message.`,
         createdAt: '2026-06-07T00:00:00.000Z',
         status: 'complete' as const,
       }];
-  const messages = reasoning
+  const messages: ChatDetail["messages"] = reasoning
     ? [
         ...baseMessages,
         {
@@ -73,7 +73,19 @@ Manual scrollback must not be pulled back to the newest message.`,
         },
       ]
     : baseMessages;
+  const activeRun = activeRunForStatus(status);
+  if (assistant === 'empty-streaming' && activeRun) {
+    activeRun.assistantMessageId = 'message-streaming';
+    messages.push({
+      id: activeRun.assistantMessageId,
+      role: 'assistant',
+      content: '',
+      createdAt: new Date().toISOString(),
+      status: 'streaming',
+    });
+  }
   const detail: ChatDetail = {
+    session: { chatId: 'chat-e2e', backendSessionId: 'chat-e2e', persisted: true, messageCount: messages.length },
     chat: {
       id: 'chat-e2e',
       title: 'E2E Chat',
@@ -84,7 +96,7 @@ Manual scrollback must not be pulled back to the newest message.`,
       model: 'sonnet-4.6-adaptive',
     },
     messages,
-    activeRun: activeRunForStatus(status),
+    activeRun,
   };
 
   return (

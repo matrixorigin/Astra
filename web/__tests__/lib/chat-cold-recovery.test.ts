@@ -10,7 +10,7 @@ vi.mock("@/lib/runtime-client/server", () => ({
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
 import { currentUserContext } from "@/lib/auth/current-user";
 import { WebRuntimeClient, getRuntimeClient, requireRuntimeClient } from "@/lib/runtime-client/server";
-import { beginStreamingMessage, createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
+import { beginStreamingMessage, createProject, ensureChatBackendSession, updateChatModel, updateChatWorkspaceSelection, archiveChat, moveChat, deleteChat, getSidebar, getProjectHydrated, getChat, getChatHydrated, getStore, listChats, queueDeferredRunInput, stopActiveRun, updateStreamingAssistantMessage } from "@/lib/api/web-store";
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
 import { DELETE as DELETEArchived, GET as GETList } from "@/app/api/chats/route";
@@ -1183,13 +1183,17 @@ it.each(["delete", "rebind"])("does not publish an old metadata acknowledgement 
   const runtime = setup();
   await getChatHydrated("owner", "session");
   const write = deferred<typeof session>();
-  const writer = metadataWriter(runtime).mockReturnValueOnce(write.promise);
+  const writer = metadataWriter(runtime).mockReturnValue(write.promise);
+  const project = createProject("owner", { name: "Target" });
+  const moving = moveChat("owner", "session", project.id, runtime);
   const changing = updateChatModel("owner", "session", "obsolete");
-  await vi.waitFor(() => expect(writer).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(writer).toHaveBeenCalledTimes(2));
   if (action === "delete") await deleteChat("owner", "session");
   else getStore("owner").chats[0].backendSessionId = "replacement-session";
   write.resolve(session);
   expect(await changing).toBeNull();
+  expect(await moving).toBeNull();
+  expect(getChat("owner", "session")?.chat.projectId).not.toBe(project.id);
   expect(getChat("owner", "session")?.chat.model).not.toBe("obsolete");
 });
 
@@ -1208,7 +1212,7 @@ it.each(["detail", "directory"])("fences %s metadata across an A-B-A commit and 
   await updateChatModel("owner", "session", "A");
   await archiveChat("owner", "session", true);
   const project = createProject("owner", { name: "project" });
-  moveChat("owner", "session", project.id);
+  await moveChat("owner", "session", project.id);
   const stale = conversation();
   stale.session = { ...session, metadata: { source: "web_v1", current_model: "stale" } };
   read.resolve(stale);
@@ -1240,8 +1244,12 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   const creating = ensureChatBackendSession("owner", "session", { model: "offering" });
   await vi.waitFor(() => expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledTimes(1));
   const project = createProject("owner", { name: "new project" });
-  moveChat("owner", "session", project.id);
+  const writer = metadataWriter(runtime);
+  const moving = moveChat("owner", "session", project.id);
+  expect(writer).not.toHaveBeenCalled();
   creation.resolve(session);
+  await moving;
+  expect(writer.mock.calls.map(call => call.slice(0, 2))).toEqual([["session", { metadata_patch: { project_id: project.id } }]]);
   expect(await creating).toBe("session");
   expect(getChat("owner", "session")?.session?.backendSessionId).toBe("session");
   expect(getChat("owner", "session")?.chat.projectId).toBe(project.id);
@@ -1327,4 +1335,114 @@ it("clears multiple archived chats without resolving the admitted session again"
   expect(runtime.sdk.deleteSession.mock.calls.map(call => call[0]).sort()).toEqual(["archived-a", "archived-b"]);
   expect(getRuntimeClient).not.toHaveBeenCalled();
   expect(requireRuntimeClient).not.toHaveBeenCalled();
+});
+
+it.each(["restore", "rebind"])("rechecks queued archived chats before deleting them after a concurrent %s", async (change) => {
+  const runtime = setup();
+  const sessions = ["a", "b"].map(id => ({
+    ...session, session_id: id, status: "archived", metadata: { source: "web_v1", web_chat_id: `web-${id}` },
+  }));
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  const first = deferred<void>();
+  runtime.sdk.deleteSession.mockReturnValueOnce(first.promise);
+  const clearing = DELETEArchived({ nextUrl: new URL("http://web.test/api/chats?archived=true") } as never);
+  await vi.waitFor(() => expect(runtime.sdk.deleteSession).toHaveBeenCalledExactlyOnceWith("a"));
+
+  if (change === "restore") {
+    const update = metadataWriter(runtime);
+    const response = await PATCHDetail({ json: async () => ({ archived: false }) } as never,
+      { params: Promise.resolve({ chatId: "web-b" }) });
+    expect(response.status).toBe(200);
+    expect(update).toHaveBeenCalledExactlyOnceWith("b", { status: "active" });
+  } else {
+    runtime.sdk.listRuntimeSessions.mockResolvedValue({
+      sessions: sessions.map(item => ({ ...item, session_id: `next-${item.session_id}` })),
+    });
+    await listChats("owner", { archived: true }, runtime);
+    expect(getChat("owner", "web-b")?.session?.backendSessionId).toBe("next-b");
+  }
+
+  first.resolve();
+  const response = await clearing;
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ deleted: 1 });
+  expect(runtime.sdk.deleteSession).toHaveBeenCalledExactlyOnceWith("a");
+  if (change === "restore") {
+    expect(getChat("owner", "web-a")).toBeNull();
+    expect(getChat("owner", "web-b")?.chat.archivedAt).toBeNull();
+  } else {
+    expect(getChat("owner", "web-a")?.session?.backendSessionId).toBe("next-a");
+    expect(getChat("owner", "web-b")?.session?.backendSessionId).toBe("next-b");
+  }
+});
+
+it("keeps only the unconfirmed archive entries when a later delete fails", async () => {
+  const runtime = setup();
+  const sessions = ["a", "b", "c"].map(id => ({
+    ...session, session_id: id, status: "archived", metadata: { source: "web_v1", web_chat_id: `web-${id}` },
+  }));
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  runtime.sdk.deleteSession.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("offline"));
+  const response = await DELETEArchived({ nextUrl: new URL("http://web.test/api/chats?archived=true") } as never);
+  expect(response.ok).toBe(false);
+  expect(runtime.sdk.deleteSession.mock.calls.map(([id]) => id)).toEqual(["a", "b"]);
+  expect(getChat("owner", "web-a")).toBeNull();
+  expect(getChat("owner", "web-b")?.chat.archivedAt).toBeTruthy();
+  expect(getChat("owner", "web-c")?.chat.archivedAt).toBeTruthy();
+});
+
+it("preserves a new session bound to the same chat during a single deletion", async () => {
+  const runtime = setup();
+  const row = { ...session, session_id: "old", metadata: { source: "web_v1", web_chat_id: "chat" } };
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [row] });
+  runtime.sdk.listRuns.mockResolvedValue({ runs: [] });
+  await listChats("owner", {}, runtime);
+  const pending = deferred<void>();
+  runtime.sdk.deleteSession.mockReturnValueOnce(pending.promise);
+  const deleting = deleteChat("owner", "chat", runtime);
+  await vi.waitFor(() => expect(runtime.sdk.deleteSession).toHaveBeenCalledExactlyOnceWith("old"));
+
+  runtime.sdk.listRuntimeSessions.mockResolvedValue({ sessions: [{ ...row, session_id: "new" }] });
+  await listChats("owner", {}, runtime);
+  pending.resolve();
+  await expect(deleting).resolves.toBe(true);
+  expect(getChat("owner", "chat")?.session?.backendSessionId).toBe("new");
+});
+
+it("keeps moves and removals across project and sidebar reads using the actual session binding", async () => {
+  const runtime = setup();
+  const metadata: Record<string, unknown> = { ...session.metadata, web_chat_id: "web-chat" };
+  const row = { ...session, title: "Chat", metadata };
+  runtime.sdk.listRuntimeSessions.mockImplementation(async ({ sessionStatus }) =>
+    ({ sessions: sessionStatus === "archived" ? [] : [row] }));
+  const write = metadataWriter(runtime).mockImplementation(async (_, { metadata_patch }) => {
+    Object.assign(metadata, metadata_patch);
+    return row;
+  });
+  const project = createProject("owner", { name: "Target" });
+  await listChats("owner", {}, runtime);
+  for (const projectId of [project.id, null]) {
+    const response = await PATCHDetail({ json: async () => ({ projectId }) } as never,
+      { params: Promise.resolve({ chatId: "web-chat" }) });
+    expect(response.status).toBe(200);
+    expect(write.mock.lastCall?.slice(0, 2)).toEqual(["session", { metadata_patch: { project_id: projectId } }]);
+    const detail = await getProjectHydrated("owner", project.id, runtime);
+    expect(detail?.chats.map(chat => chat.id)).toEqual(projectId ? ["web-chat"] : []);
+    const sidebar = await getSidebar("owner", runtime);
+    const link = projectId ? sidebar.recentProjectGroups[0]?.chats[0] : sidebar.recentOtherChats[0];
+    expect(link?.href).toBe(projectId ? `/projects/${projectId}/chats/web-chat` : "/chats/web-chat");
+  }
+});
+
+it("does not publish a move when the session write fails", async () => {
+  const runtime = setup();
+  await listChats("owner", {}, runtime);
+  const project = createProject("owner", { name: "Target" });
+  metadataWriter(runtime).mockRejectedValueOnce(new Error("offline"));
+  const response = await PATCHDetail({ json: async () => ({ projectId: project.id }) } as never,
+    { params: Promise.resolve({ chatId: "session" }) });
+  expect(response.status).toBe(502);
+  expect(getChat("owner", "session")?.chat.projectId).toBeNull();
 });

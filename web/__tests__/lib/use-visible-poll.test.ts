@@ -9,6 +9,46 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('starts only one immediate refresh when Strict Mode replays effects', async () => {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const refresh = vi.fn(async () => true);
+  const { unmount } = renderHook(() => useVisiblePoll({
+    enabled: true, immediate: true, intervalMs: null, refresh,
+  }), { reactStrictMode: true });
+
+  await act(async () => {});
+  expect(refresh).toHaveBeenCalledTimes(1);
+  unmount();
+});
+
+it('does not start a queued refresh after immediate unmount', async () => {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const refresh = vi.fn(async () => true);
+  const { unmount } = renderHook(() => useVisiblePoll({
+    enabled: true, immediate: true, intervalMs: null, refresh,
+  }));
+
+  unmount();
+  await act(async () => {});
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+it('defers a queued refresh if the page is hidden before dispatch', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const refresh = vi.fn(async () => true);
+  const { unmount } = renderHook(() => useVisiblePoll({
+    enabled: true, immediate: true, intervalMs: null, refresh,
+  }));
+
+  visibility.mockReturnValue('hidden');
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(refresh).not.toHaveBeenCalled();
+  visibility.mockReturnValue('visible');
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(refresh).toHaveBeenCalledTimes(1);
+  unmount();
+});
+
 it('caps the actual failure retry delay even with positive jitter', async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, 'random').mockReturnValue(0.99);

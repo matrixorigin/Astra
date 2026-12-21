@@ -219,6 +219,27 @@ describe("ExplainAnalyzePanel", () => {
     expect(screen.getByText(/delivery gap or unresolved stages/i)).toBeTruthy();
   });
 
+  it("withholds peak parallel work until a delivery gap is repaired", () => {
+    const observed = [
+      ...recordedStage("turn", "User turn", 0, 2_000, { kind: "turn" }),
+      ...recordedStage("cart", "Read cart", 500, 1_500, { parent_node_id: "turn" }),
+      ...recordedStage("stock", "Read stock", 750, 1_250, { parent_node_id: "turn" }),
+    ];
+    const view = render(<ExplainAnalyzePanel degraded events={observed} />);
+    expect(screen.getByText("Incomplete")).toBeTruthy();
+    expect(screen.getByText("Turn time")).toBeTruthy();
+    expect(screen.queryByText("Peak parallel work")).toBeNull();
+    expect(screen.queryByText("2 at once")).toBeNull();
+
+    const repaired = [
+      ...observed,
+      ...recordedStage("prices", "Read prices", 800, 1_100, { parent_node_id: "turn" }),
+    ];
+    view.rerender(<ExplainAnalyzePanel events={repaired} />);
+    expect(screen.getByText("Peak parallel work")).toBeTruthy();
+    expect(screen.getByText("3 at once")).toBeTruthy();
+  });
+
   it("labels known instrumentation gaps separately from delivery failures", () => {
     render(
       <ExplainAnalyzePanel events={[{

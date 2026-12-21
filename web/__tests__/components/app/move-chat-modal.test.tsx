@@ -1,0 +1,101 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { MoveChatModal } from "@/components/app/move-chat-modal";
+import { listProjects } from "@/lib/api/projects";
+
+vi.mock("@/lib/api/projects", () => ({ listProjects: vi.fn() }));
+vi.mock("@/lib/api/chats", () => ({ updateChatProject: vi.fn() }));
+
+beforeEach(() => {
+  vi.mocked(listProjects).mockReset();
+});
+
+type Projects = Awaited<ReturnType<typeof listProjects>>;
+
+function deferred() {
+  let resolve!: (value: Projects) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<Projects>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function projects(id: string, name: string): Projects {
+  return {
+    items: [
+      {
+        id,
+        name,
+        description: null,
+        updatedAt: "2026-01-01T00:00:00Z",
+        starred: false,
+        visibility: "private",
+      },
+    ],
+    nextCursor: null,
+  };
+}
+
+it.each(["resolve", "reject"] as const)(
+  "ignores an older project search that %s after the current query",
+  async (settlement) => {
+    const older = deferred();
+    const current = deferred();
+    vi.mocked(listProjects).mockImplementation(({ q }) =>
+      q === "current" ? current.promise : older.promise,
+    );
+
+    render(
+      <MoveChatModal
+        open
+        chatId="chat-1"
+        currentProjectId={null}
+        onOpenChange={() => {}}
+        onMoved={() => {}}
+      />,
+    );
+
+    fireEvent.change(screen.getByPlaceholderText("Search projects..."), {
+      target: { value: "current" },
+    });
+    await waitFor(() =>
+      expect(listProjects).toHaveBeenCalledWith({ q: "current", limit: 20 }),
+    );
+
+    await act(async () =>
+      current.resolve(projects("current", "Current Project")),
+    );
+    expect(screen.getByText("Current Project")).toBeVisible();
+
+    await act(async () => {
+      if (settlement === "resolve")
+        older.resolve(projects("older", "Older Project"));
+      else older.reject(new Error("stale failure"));
+    });
+    expect(screen.getByText("Current Project")).toBeVisible();
+    expect(screen.queryByText("Older Project")).not.toBeInTheDocument();
+  },
+);
+
+it("retains visible destinations and retries the failed page without duplicating rows", async () => {
+  const first = projects("first", "First project");
+  vi.mocked(listProjects)
+    .mockResolvedValueOnce({ ...first, nextCursor: "20" })
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce(projects("second", "Second project"));
+  render(<MoveChatModal open chatId="chat" currentProjectId={null} onOpenChange={vi.fn()} onMoved={vi.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load projects");
+  expect(screen.getByText("First project")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Second project")).toBeVisible();
+  expect(listProjects).toHaveBeenLastCalledWith({ q: "", limit: 20, cursor: "20" });
+  expect(screen.getAllByText("First project")).toHaveLength(1);
+});

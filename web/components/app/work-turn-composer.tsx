@@ -1,5 +1,6 @@
 "use client";
 
+import { isImeConfirmation } from "@/lib/utils/keyboard";
 import {
   ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   SSEClient,
@@ -1287,6 +1288,7 @@ export function WorkTurnComposer({
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
+              if (isImeConfirmation(event.nativeEvent)) return;
               event.preventDefault();
               submit();
             }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
+import { parseListPagination } from '@/lib/api/list-pagination';
 import { createChatWithMessage, deleteArchivedChats, listChats } from '@/lib/api/web-store';
 import type { CreateChatRequest } from '@/lib/api/types';
 import { RuntimeClientError } from '@/lib/runtime-client';
@@ -12,13 +13,16 @@ export async function GET(request: NextRequest) {
     return auth.response;
   }
   const params = request.nextUrl.searchParams;
+  const page = parseListPagination(params);
+  if ('error' in page) {
+    return NextResponse.json(page, { status: 400 });
+  }
   const projectIdParam = params.get('projectId');
   return NextResponse.json(
     await listChats(auth.user.user_id, {
       projectId: projectIdParam === null ? undefined : projectIdParam,
       q: params.get('q'),
-      cursor: params.get('cursor'),
-      limit: Number(params.get('limit') ?? 50),
+      ...page,
       archived: params.get('archived') === 'true',
     }, auth.client),
   );
