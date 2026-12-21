@@ -3664,7 +3664,7 @@ impl ToolExecutor {
     /// A shell target is a freshness hint for anchored edits. Even a successful
     /// command can filter, redirect or truncate its output, so the path alone
     /// never proves that the complete file was delivered.
-    fn register_bash_read_targets(
+    async fn register_bash_read_targets(
         &self,
         command: &str,
         workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
@@ -3680,7 +3680,9 @@ impl ToolExecutor {
         let execution_dir = workdir.verified_path().ok();
         #[cfg(not(unix))]
         let execution_dir = Some(workdir.path().to_path_buf());
-        for rel in intent.read_targets {
+        const MAX_SHELL_READ_TARGETS: usize = 16;
+        let mut paths = Vec::new();
+        for rel in intent.read_targets.into_iter().take(MAX_SHELL_READ_TARGETS) {
             let path = std::path::Path::new(&rel);
             let abs = if path.is_absolute() {
                 path.to_path_buf()
@@ -3689,8 +3691,9 @@ impl ToolExecutor {
             } else {
                 continue;
             };
-            self.record_read(&abs, true);
+            paths.push(abs);
         }
+        self.record_shell_reads(paths).await;
     }
 
     fn validate_bash_path_boundary(
@@ -4439,14 +4442,11 @@ impl ToolExecutor {
                 invocation.foreground_wait_epoch,
             )
             .await;
-        if outcome
-            .tool_result_fields
-            .as_ref()
-            .and_then(|fields| fields.get("exit_code"))
-            .and_then(Value::as_i64)
-            == Some(0)
-        {
-            self.register_bash_read_targets(&command, &workdir);
+        if outcome.tool_result_fields.as_ref().is_some_and(|fields| {
+            fields.get("exit_code").and_then(Value::as_i64) == Some(0)
+                && fields.get("stdout_empty") != Some(&Value::Bool(true))
+        }) {
+            self.register_bash_read_targets(&command, &workdir).await;
         }
         outcome
     }
@@ -4838,6 +4838,9 @@ impl BashOutputRenderer {
             .tool_result_fields
             .get_or_insert_with(serde_json::Map::new);
         astra_tools::execution_outcome::insert_started_execution_fact(fields);
+        if out.stdout.is_empty() {
+            fields.insert("stdout_empty".into(), Value::Bool(true));
+        }
         fields.insert(
             "exit_code".to_string(),
             Value::Number(serde_json::Number::from(exit_code)),

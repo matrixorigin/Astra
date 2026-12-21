@@ -187,16 +187,64 @@ impl ToolExecutor {
             .unwrap_or(0)
     }
 
-    /// Record file state after a read.
-    pub(super) fn record_read(&self, path: &Path, is_partial: bool) {
-        self.record_read_impl(path, is_partial, None, None);
+    #[cfg(test)]
+    fn record_read(&self, path: &Path, is_partial: bool) {
+        self.record_read_impl(
+            path,
+            is_partial,
+            file_content_sha256(path).unwrap(),
+            None,
+            None,
+        );
+    }
+
+    pub(super) fn record_read_bytes(&self, path: &Path, bytes: &[u8]) {
+        self.record_read_impl(path, false, content_sha256(bytes), None, None);
+    }
+
+    /// Shell targets are speculative. Bound both path fanout and total reads
+    /// per command, including files that grow between metadata and EOF.
+    pub(super) async fn record_shell_reads(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let snapshots = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            let mut remaining = MAX_CACHED_FILE_BYTES as u64;
+            let mut snapshots = Vec::new();
+            for path in paths {
+                let Ok(file) = astra_tools::fs_ops::open_regular_file(&path) else {
+                    continue;
+                };
+                let Ok(meta) = file.metadata() else { continue };
+                if meta.len() > remaining {
+                    continue;
+                }
+                remaining -= meta.len();
+                let mut bytes = Vec::with_capacity(meta.len() as usize);
+                if file.take(meta.len() + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 == meta.len()
+                {
+                    snapshots.push((path, content_sha256(&bytes)));
+                }
+            }
+            snapshots
+        });
+        // Late results must never modify authority after the command returns.
+        if let Ok(Ok(snapshots)) =
+            tokio::time::timeout(std::time::Duration::from_millis(100), snapshots).await
+        {
+            for (path, digest) in snapshots {
+                self.record_read_impl(&path, true, digest, None, None);
+            }
+        }
     }
 
     /// Record file state after a read, caching the full file content for
     /// subsequent reads without disk I/O. Content is only cached if it fits
     /// within the per-file size limit (`MAX_CACHED_FILE_BYTES`).
     pub(super) fn record_read_cached(&self, path: &Path, is_partial: bool, content: String) {
-        self.record_read_impl(path, is_partial, Some(content), None);
+        self.record_read_with_delivery_range_cached(path, is_partial, content, None);
     }
 
     /// Record a ranged read and return whether any successfully delivered
@@ -210,32 +258,26 @@ impl ToolExecutor {
         content: String,
         delivered_range: Option<DeliveredLineRange>,
     ) -> bool {
-        self.record_read_impl(path, is_partial, Some(content), delivered_range)
+        self.record_read_impl(
+            path,
+            is_partial,
+            content_sha256(content.as_bytes()),
+            Some(content),
+            delivered_range,
+        )
     }
 
     fn record_read_impl(
         &self,
         path: &Path,
         is_partial: bool,
+        digest: [u8; 32],
         content: Option<String>,
         delivered_range: Option<DeliveredLineRange>,
     ) -> bool {
         let ts = Self::file_mtime_ms(path);
-        // A supplied content value is the executor's captured full-file
-        // snapshot.  It is the only bytes the model was actually shown and
-        // must therefore define the read authority.  Re-reading the path here
-        // would bind the authority to a later concurrent write instead.
-        // Callers that do not own a captured snapshot use the on-disk digest.
-        let content_sha256 = content
-            .as_ref()
-            .map(|content| content_sha256(content.as_bytes()))
-            .or_else(|| file_content_sha256(path).ok());
-        // A speculative shell target may be absent, unreadable, or a stream.
-        // Never mark it as read without evidence of its contents.
-        if content_sha256.is_none() {
-            self.remove_file_state(path);
-            return false;
-        }
+        // Bind evidence to the captured bytes, never a later read of the path.
+        let content_sha256 = Some(digest);
         let cached_content = content.filter(|c| c.len() <= MAX_CACHED_FILE_BYTES);
         let key = self.file_state_key(path);
         let mut overlapped = false;
@@ -279,7 +321,7 @@ impl ToolExecutor {
         overlapped
     }
 
-    fn record_write_impl(&self, path: &Path, content: Option<&str>) {
+    fn record_write_impl(&self, path: &Path, content: Option<&str>, complete: bool) {
         let workspace_root = self.effective_project_root();
         match content {
             Some(text) => {
@@ -302,7 +344,7 @@ impl ToolExecutor {
                 FileState {
                     timestamp_ms: ts,
                     from_read: false,
-                    full_content_known: content_sha256.is_some(),
+                    full_content_known: complete && content_sha256.is_some(),
                     delivered_line_ranges: Vec::new(),
                     cached_content,
                     content_sha256,
@@ -315,12 +357,12 @@ impl ToolExecutor {
     /// Record file state after a write/edit when only the path is known.
     /// Uses from_read=false so a write does not masquerade as read evidence.
     pub(super) fn record_write(&self, path: &Path) {
-        self.record_write_impl(path, None);
+        self.record_write_impl(path, None, false);
     }
 
     /// Record file state after a write/edit when the new content is already known.
-    pub(super) fn record_write_with_content(&self, path: &Path, content: &str) {
-        self.record_write_impl(path, Some(content));
+    pub(super) fn record_write_with_content(&self, path: &Path, content: &str, complete: bool) {
+        self.record_write_impl(path, Some(content), complete);
     }
 
     pub(super) fn read_before_edit_hint(&self, rel: &str, bytes: u64) -> String {
@@ -374,14 +416,13 @@ impl ToolExecutor {
         ))
     }
 
-    /// Check if a file was read as a full view (not partial/outline).
-    pub(super) fn was_fully_read(&self, path: &Path) -> bool {
+    pub(super) fn complete_content_digest(&self, path: &Path) -> Option<[u8; 32]> {
         let key = self.file_state_key(path);
-        self.file_state
-            .lock()
-            .ok()
-            .and_then(|s| s.get(&key).map(|fs| fs.full_content_known))
-            .unwrap_or(false)
+        let state = self.file_state.lock().ok()?;
+        state
+            .get(&key)
+            .filter(|entry| entry.full_content_known)?
+            .content_sha256
     }
 
     /// Try to retrieve cached file content. Returns `Some(content)` if:
@@ -781,10 +822,10 @@ mod tests {
         std::fs::write(&file, "complete bytes\nsecond line\n").unwrap();
 
         let exe = crate::edge_tools::ToolExecutor::new(dir.path());
-        exe.record_write_with_content(&file, "complete bytes\nsecond line\n");
+        exe.record_write_with_content(&file, "complete bytes\nsecond line\n", true);
         exe.record_read_cached(&file, true, "complete bytes\nsecond line\n".to_string());
 
-        assert!(exe.was_fully_read(&file));
+        assert!(exe.complete_content_digest(&file).is_some());
         assert!(exe.check_staleness(&file).is_ok());
     }
 
@@ -797,7 +838,7 @@ mod tests {
         let exe = crate::edge_tools::ToolExecutor::new(dir.path());
         exe.record_read_cached(&file, true, "complete bytes\nsecond line\n".to_string());
 
-        assert!(!exe.was_fully_read(&file));
+        assert!(exe.complete_content_digest(&file).is_none());
         assert!(exe.check_staleness(&file).is_ok());
     }
 
@@ -812,7 +853,7 @@ mod tests {
         std::fs::write(&file, "v2\nrest\n").unwrap();
         exe.record_read_cached(&file, true, "v2\nrest\n".to_string());
 
-        assert!(!exe.was_fully_read(&file));
+        assert!(exe.complete_content_digest(&file).is_none());
         assert!(exe.check_staleness(&file).is_ok());
     }
 

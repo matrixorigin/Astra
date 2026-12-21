@@ -1338,6 +1338,13 @@ impl PreparedWriteFile {
         self.content.as_bytes()
     }
 
+    /// Compare read authority with the exact preimage already hashed at preparation.
+    pub fn matches_original_digest(&self, digest: [u8; 32]) -> bool {
+        self.original_content_hash
+            .as_ref()
+            .is_some_and(|expected| *expected == hex::encode(digest))
+    }
+
     pub fn original_content_bytes(&self) -> Option<&[u8]> {
         self.original_content.as_deref()
     }

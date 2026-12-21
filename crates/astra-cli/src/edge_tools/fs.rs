@@ -344,10 +344,16 @@ impl ToolExecutor {
             edit_type,
         );
         drop(journal);
+        // A localized edit does not expose the rest of its preimage.
+        let complete = edit_type != EditType::Patch
+            || self
+                .complete_content_digest(prepared.path())
+                .is_some_and(|digest| prepared.matches_original_digest(digest));
         self.record_write_with_content(
             prepared.path(),
             std::str::from_utf8(prepared.content_bytes())
                 .expect("prepared text publication is UTF-8"),
+            complete,
         );
     }
 
@@ -440,7 +446,7 @@ impl ToolExecutor {
                             "webp" => "image/webp",
                             _ => "application/octet-stream",
                         };
-                        self.record_read(&path, false);
+                        self.record_read_bytes(&path, &bytes);
                         return Ok(format!("data:{mime};base64,{b64}"));
                     }
                     Err(e) => return Err(FsLeafError::io(&e, format!("Error reading image: {e}"))),
@@ -578,11 +584,12 @@ impl ToolExecutor {
         const AUTO_EXPAND_MAX_BYTES: usize = 16_384;
         let mut expanded_view = None;
         if has_range && raw_content.len() <= AUTO_EXPAND_MAX_BYTES {
-            let expanded_content = astra_text_utils::credential_redaction::redact_line_window(
-                &raw_content,
-                1,
-                total_lines,
-            );
+            let (expanded_content, redacted) =
+                astra_text_utils::credential_redaction::redact_line_window_with_status(
+                    &raw_content,
+                    1,
+                    total_lines,
+                );
             let delivery = bounded_numbered_source(
                 &expanded_content,
                 1,
@@ -613,13 +620,13 @@ impl ToolExecutor {
                     });
                 let _ = self.record_read_with_delivery_range_cached(
                     &path,
-                    false,
-                    raw_content.clone(),
+                    redacted,
+                    raw_content,
                     delivered_range,
                 );
                 return Ok(expanded);
             }
-            expanded_view = Some(expanded_content);
+            expanded_view = Some((expanded_content, redacted));
         }
 
         let (start, end) =
@@ -629,16 +636,20 @@ impl ToolExecutor {
                 "(empty range: start_line {start} >= end_line {end} or file has only {total_lines} lines)"
             ));
         }
-        let content = match expanded_view {
-            Some(view) => view
-                .split('\n')
-                .skip(start - 1)
-                .take(end + 1 - start)
-                .collect::<Vec<_>>()
-                .join("\n"),
-            None => {
-                astra_text_utils::credential_redaction::redact_line_window(&raw_content, start, end)
-            }
+        let (content, redacted) = match expanded_view {
+            Some((view, redacted)) => (
+                view.split('\n')
+                    .skip(start - 1)
+                    .take(end + 1 - start)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                redacted,
+            ),
+            None => astra_text_utils::credential_redaction::redact_line_window_with_status(
+                &raw_content,
+                start,
+                end,
+            ),
         };
         let delivery = bounded_numbered_source(
             &content,
@@ -655,8 +666,8 @@ impl ToolExecutor {
             });
         let overlap = self.record_read_with_delivery_range_cached(
             &path,
-            has_range || delivery.complete_lines < total_lines,
-            raw_content.clone(),
+            redacted || has_range || delivery.complete_lines < total_lines,
+            raw_content,
             delivered_range,
         );
         let mut output = delivery.output;
@@ -780,11 +791,14 @@ impl ToolExecutor {
                 return json!({ "success": false, "error": e }).to_string();
             }
             // Require full read (not outline/partial) before overwriting
-            if !self.was_fully_read(&path) {
+            if !self
+                .complete_content_digest(&path)
+                .is_some_and(|digest| prepared.matches_original_digest(digest))
+            {
                 return json!({
                     "success": false,
                     "error": format!(
-                        "File was only partially read.\n{}",
+                        "File was only partially read. Redacted or omitted content cannot be overwritten.\n{}",
                         self.read_before_edit_hint(&self.project_relative_display(&path), original.len() as u64)
                     )
                 }).to_string();
@@ -1097,7 +1111,7 @@ impl ToolExecutor {
     fn refresh_rolled_back_file_state(&self, path: &Path) {
         if path.exists() {
             match read_to_string_lossy(path) {
-                Ok(content) => self.record_write_with_content(path, &content),
+                Ok(content) => self.record_write_with_content(path, &content, false),
                 Err(_) => self.record_write(path),
             }
         } else {
@@ -3882,8 +3896,12 @@ mod tests {
                 executor.execute_with_metadata("bash", &json!({"command":"stat pipe regular"})),
             );
             assert!(!result.is_error, "{}", result.output);
-            assert!(!executor.was_fully_read(&root.join("regular")));
-            executor.record_read(&root.join("pipe"), true);
+            assert!(
+                executor
+                    .complete_content_digest(&root.join("regular"))
+                    .is_none()
+            );
+            runtime.block_on(executor.record_shell_reads(vec![root.join("pipe")]));
             assert!(executor.recently_read_files(2).is_empty());
         });
     }
@@ -5529,6 +5547,66 @@ mod tests {
                     .replacen("line 2:", "updated:", 1)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn redacted_views_and_local_edits_never_authorize_hidden_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.txt");
+        let original = "password=example-secret-value-1234567890\ncolor=green\n";
+        for read in [
+            json!({"path":"settings.txt"}),
+            json!({"path":"settings.txt","start_line":2}),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let executor = test_executor_in(dir.path());
+            let result = executor.execute_with_metadata("read_file", &read).await;
+            assert!(!result.is_error && result.output.contains("color=green"));
+            assert!(!result.output.contains("example-secret-value"));
+            for color in ["green", "blue"] {
+                let write = executor
+                    .execute_with_metadata(
+                        "write_file",
+                        &json!({"path":"settings.txt","content":"replacement"}),
+                    )
+                    .await;
+                assert!(write.is_error, "unseen data was overwritten");
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    original.replace("green", color)
+                );
+                if color == "green" {
+                    let edit = executor.execute_with_metadata("str_replace",&json!({"path":"settings.txt","old_str":"color=green","new_str":"color=blue"})).await;
+                    assert!(!edit.is_error, "{}", edit.output);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_read_evidence_skips_oversized_targets_and_still_tracks_small_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(2_u64 << 30)
+            .unwrap();
+        let small = dir.path().join("small");
+        std::fs::write(&small, "shown").unwrap();
+        let executor = test_executor_in(dir.path());
+        let empty = executor
+            .execute_with_metadata("bash", &json!({"command":"head -c 0 small"}))
+            .await;
+        assert!(!empty.is_error);
+        assert!(executor.recently_read_files(2).is_empty());
+        let result = executor
+            .execute_with_metadata("bash", &json!({"command":"head -c 0 big && cat small"}))
+            .await;
+        assert!(!result.is_error && result.output.contains("shown"));
+        assert_eq!(
+            executor.recently_read_files(2),
+            vec![small.canonicalize().unwrap()]
+        );
     }
 
     #[tokio::test]

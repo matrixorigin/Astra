@@ -93,6 +93,11 @@ successful command must never wait for a pipe peer. Metadata and counts
 (`stat`, `file`, `wc`) do not establish read-before-edit evidence. Inferred
 shell read targets can establish freshness for anchored edits only. Whole-file
 replacement requires separate evidence of the complete current contents.
+Redacted reads and edits of visible fragments cannot grant that authority.
+Empty stdout skips shell evidence collection. For other successful commands,
+the CLI considers up to 16 paths with a shared 256 KiB content budget and
+waits up to 100 ms for the optional background read. Skipped evidence does
+not change the command result. Use `read_file` for explicit source reads.
 
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;
