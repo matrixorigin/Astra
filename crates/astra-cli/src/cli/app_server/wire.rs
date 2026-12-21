@@ -553,7 +553,7 @@ pub(super) struct Handshake {
 pub(super) enum Dispatch {
     Reply(Value),
     Start(Accepted),
-    RefreshApproval(CliOwnerAuthSnapshot),
+    AuthorizeGrant(CliOwnerAuthSnapshot),
     Continue,
 }
 #[derive(Debug)]
@@ -753,30 +753,16 @@ impl Handshake {
                 return Err(AccessMiss::AccountChanged);
             }
             if let Some(binding) = &owner.native_binding {
-                let session = binding.try_snapshot().map_err(|e| e.access_miss())?;
-                if session.astra_user_id != caller.account_id {
+                if binding.try_account_id().map_err(|e| e.access_miss())? != caller.account_id {
                     return Err(AccessMiss::AccountChanged);
                 }
-                // Only a grant can authorize a local effect without a Server call.
-                if matches!(&call, Call::Approval(d) if d.decision == "allow_once")
-                    && (session.refresh_pending
-                        || session.expires_at
-                            <= astra_credentials::native::unix_now()
-                                .map_err(|_| AccessMiss::Unavailable)?)
-                {
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(())
             } else {
                 owner
                     .legacy_binding
                     .as_ref()
                     .ok_or(AccessMiss::Unavailable)?
-                    .try_validate(
-                        matches!(&call, Call::Interrupt(_))
-                            || matches!(&call, Call::Approval(d) if d.decision == "deny"),
-                    )
-                    .map(|()| false)
+                    .try_validate(matches!(&call, Call::Interrupt(_) | Call::Approval(_)))
             }
         };
         // Let a concurrent local reader finish. Never wait for a refresh
@@ -789,7 +775,7 @@ impl Handshake {
             tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
             result = validate();
         }
-        let refresh_grant = result.map_err(|miss| {
+        result.map_err(|miss| {
             if miss.is_transient() {
                 Reject(-32000, "credentials_busy", None)
             } else {
@@ -872,7 +858,11 @@ impl Handshake {
             Call::Approval(d) if wire.active().is_none_or(|a| a["actionId"] != d.action_id) => {
                 Err(Reject(-32000, "approval_closed", None))
             }
-            Call::Approval(_) if refresh_grant => Ok(Dispatch::RefreshApproval(owner.clone())),
+            // A local grant may execute without a subsequent Server request.
+            // Both login types must prove bearer freshness before delivery.
+            Call::Approval(d) if d.decision == "allow_once" => {
+                Ok(Dispatch::AuthorizeGrant(owner.clone()))
+            }
             Call::Create(_) if self.created => Err(Reject::denied()),
             Call::Create(_) => {
                 self.created = true;

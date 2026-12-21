@@ -502,20 +502,23 @@ class Client:
                                 reason = "observation_unavailable"
                             break
                 except Rejected as exc:
-                    code = exc.error.get("data", {}).get("code")
-                    if (
-                        record
-                        and exc.method == "approval/respond"
-                        and code in ("credentials_busy", "credentials_unavailable")
-                    ):
-                        return {"pending": record, "reason": code}
-                    if not (
-                        record
-                        and exc.method in ("turn/observe", "turn/interrupt")
-                        and code == "credentials_busy"
-                        and exc.error["data"].get("retryable") is True
+                    data = exc.error.get("data", {})
+                    code = data.get("code")
+                    if not record or code not in (
+                        "credentials_busy",
+                        "credentials_unavailable",
                     ):
                         raise
+                    if exc.method == "approval/respond":
+                        return {"pending": record, "reason": code}
+                    if exc.method not in (
+                        "initialize",
+                        "turn/observe",
+                        "turn/interrupt",
+                    ):
+                        raise
+                    if code != "credentials_busy" or data.get("retryable") is not True:
+                        return {"pending": record, "reason": code}
                     reason = code
                 except _PipeLoss as exc:
                     reason = (

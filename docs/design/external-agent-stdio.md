@@ -240,10 +240,12 @@ Stop and denial validate the original login independently of bearer rotation.
 A live interrupt can signal cancellation during native or legacy refresh.
 Only a confirmed outcome settles Stop.
 
-For an expired or rotating native token, keep the approval open and refresh
-under the original login outside the input loop. Refresh and confirmation share
-the 25-second approval deadline. Recheck the login before granting. Stop,
-denial or closure can withdraw the prompt while refresh is pending.
+Before delivering a local grant, obtain a fresh credential for the original
+native or legacy login outside the input loop. Refresh and confirmation share
+the 25-second approval deadline. Stop, denial or withdrawal of this particular
+prompt releases the waiting RPC with `approval_closed`. A superseding prompt
+does not cancel the turn. A rotation already sent to the issuer settles
+independently and cannot revive a withdrawn decision.
 An unsuccessful refresh never grants access. A pending action preserves
 observation and Stop, not permission to replay a decision after disconnect.
 
@@ -471,7 +473,8 @@ close independently. No second task or message content crosses the pipe.
 | `action_not_visible`, `observation_unavailable`, incomplete replay or lost pipe | Reattach with bounded backoff. Use the same interrupt if Stop is pending, otherwise observe. On exhaustion return pending. A miss never clears prior evidence. |
 | Retryable `credentials_busy` on approval or live Stop | Retry the same control on the same pipe at most twice. Preserve the saved action and Stop intent on exhaustion. |
 | Retryable `credentials_busy` on reattachment | Use the configured retry budget with the saved key and operation. Return pending with the reason on exhaustion. |
-| `credentials_unavailable` or binding changed during execution | Retain pending. Withhold data and controls until the original authority is restored. |
+| `credentials_unavailable` during approval, reconnect initialization, observation or Stop | Return the saved action, Stop intent and reason immediately. Do not repeat the submission. |
+| Authority mismatch | Withhold data and controls until the original authority is restored. |
 | `chat_action_admitted` or verified binding | Preserve admission and follow that action. Never resubmit. |
 | `idempotency_mismatch` | Reject the conflicting input. Only the original owner may reconcile the winning request. Never deliver its answer or send Stop on behalf of the conflict. |
 | Confirmed outcome with incomplete evidence | Recover the projection or report the gap. Never repeat a tool. |

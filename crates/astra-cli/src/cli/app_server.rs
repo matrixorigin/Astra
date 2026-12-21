@@ -158,7 +158,8 @@ struct ActiveTurn {
 }
 
 struct PendingApproval {
-    refreshing: bool,
+    // Dropping the prompt also wakes its sole outstanding grant check.
+    grant_waiter: Option<oneshot::Sender<()>>,
     thread_id: String,
     turn_id: String,
     response_tx: oneshot::Sender<PendingApprovalResponse>,
@@ -531,7 +532,7 @@ async fn dispatch_lines(
         let method = parsed["method"].as_str().unwrap_or_default();
         let mut params = parsed["params"].clone();
         let mut accepted = None;
-        let mut refresh_grant = None;
+        let mut grant_owner = None;
         if let Some(connection) = writer.1.as_ref() {
             if parsed["jsonrpc"] != "2.0"
                 || method.is_empty()
@@ -559,7 +560,7 @@ async fn dispatch_lines(
                     continue;
                 }
                 Ok(wire::Dispatch::Start(input)) => accepted = Some(input),
-                Ok(wire::Dispatch::RefreshApproval(owner)) => refresh_grant = Some(owner),
+                Ok(wire::Dispatch::AuthorizeGrant(owner)) => grant_owner = Some(owner),
                 Ok(wire::Dispatch::Continue) => {}
                 Err(rejection) => {
                     write_json_line(&writer, rejection.response(id)).await?;
@@ -893,8 +894,15 @@ async fn dispatch_lines(
                         continue;
                     }
                 };
-                dispatch_approval(&state, &writer, id, approval_id, response, refresh_grant)
-                    .await?;
+                dispatch_approval(
+                    &state,
+                    &writer,
+                    id,
+                    approval_id,
+                    response,
+                    grant_owner.map(|owner| (ctx.api.clone().without_bearer_provider(), owner)),
+                )
+                .await?;
             }
             _ => {
                 write_response_error(&writer, id, &format!("unknown method `{method}`")).await?;
@@ -909,16 +917,28 @@ async fn dispatch_lines(
     Ok(())
 }
 
-async fn refresh_native_grant(owner: &CliOwnerAuthSnapshot) -> bool {
-    let Some(binding) = &owner.native_binding else {
+async fn authorize_grant(
+    api: &astra_thin_client::ThinClient,
+    owner: &CliOwnerAuthSnapshot,
+) -> bool {
+    if session_runtime::owner_access_token(api, owner, None)
+        .await
+        .is_none()
+    {
         return false;
-    };
-    // The binding checks login lineage again after issuer I/O.
-    binding.access_token().await.is_ok()
-        && binding.try_snapshot().is_ok_and(|session| {
+    }
+    // Recheck the original binding after any issuer I/O. Never follow a new login.
+    if let Some(binding) = &owner.native_binding {
+        binding.try_snapshot().is_ok_and(|session| {
             !session.refresh_pending
                 && astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
         })
+    } else {
+        owner
+            .legacy_binding
+            .as_ref()
+            .is_some_and(|binding| binding.try_validate(false).is_ok())
+    }
 }
 
 async fn dispatch_approval(
@@ -927,11 +947,11 @@ async fn dispatch_approval(
     id: Value,
     approval_id: String,
     response: ApprovalResponse,
-    refresh: Option<CliOwnerAuthSnapshot>,
+    grant: Option<(astra_thin_client::ThinClient, CliOwnerAuthSnapshot)>,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + APPROVAL_CONFIRM_TIMEOUT;
     let mut guard = state.lock().await;
-    let Some(owner) = refresh else {
+    let Some((api, owner)) = grant else {
         let pending = guard.pending_approvals.remove(&approval_id);
         drop(guard);
         return respond_to_approval(pending, writer, id, approval_id, response, deadline).await;
@@ -948,7 +968,7 @@ async fn dispatch_approval(
         )
         .await;
     };
-    if pending.refreshing {
+    if pending.grant_waiter.is_some() {
         drop(guard);
         return write_json_line(
             writer,
@@ -956,22 +976,24 @@ async fn dispatch_approval(
         )
         .await;
     }
-    pending.refreshing = true;
+    let (waiter, closed) = oneshot::channel();
+    pending.grant_waiter = Some(waiter);
     drop(guard);
     let state = state.clone();
     let writer = writer.clone();
     tokio::spawn(async move {
-        let refreshed = tokio::select! {
+        let authorized = tokio::select! {
             biased;
             _ = cancel.cancelled() => false,
-            result = tokio::time::timeout_at(deadline, refresh_native_grant(&owner)) => result.unwrap_or(false),
+            _ = closed => false,
+            result = tokio::time::timeout_at(deadline, authorize_grant(&api, &owner)) => result.unwrap_or(false),
         };
         let mut guard = state.lock().await;
         if !cancel.is_cancelled()
-            && (!refreshed || !owner.is_current())
+            && (!authorized || !owner.is_current())
             && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
         {
-            prompt.refreshing = false;
+            prompt.grant_waiter = None;
             drop(guard);
             let _ = write_json_line(
                 &writer,
@@ -2282,7 +2304,7 @@ async fn register_pending_approval(
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
-            refreshing: false,
+            grant_waiter: None,
             thread_id,
             turn_id: turn_id.to_string(),
             response_tx,
@@ -3999,8 +4021,9 @@ mod tests {
             "refresh_failure",
             "approval",
             "approval_stop",
+            "approval_closed",
         ] {
-            let approval = matches!(transition, "approval" | "approval_stop");
+            let approval = matches!(transition, "approval" | "approval_stop" | "approval_closed");
             let root = tempfile::tempdir().unwrap();
             let store =
                 astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
@@ -4050,7 +4073,7 @@ mod tests {
                 }]}))).expect(1).mount(&server).await;
             let token_request = Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
                 .respond_with(ResponseTemplate::new(if transition == "refresh_failure" {400} else {200})
-                    .set_delay(Duration::from_millis(if approval {500} else {0}))
+                    .set_delay(Duration::from_millis(if transition == "approval_closed" {2000} else if approval {500} else {0}))
                     .set_body_json(serde_json::json!({"access_token":rotated,"refresh_token":"synthetic-rotated", "expires_in":900,"token_type":"Bearer"})))
                 .expect(1).mount_as_scoped(&server).await;
             if approval {
@@ -4067,7 +4090,11 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                let writer = JsonWriter::start(|_| Ok(()));
+                let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+                let writer = JsonWriter::start(move |line| {
+                    let _ = tx.send(serde_json::from_str::<serde_json::Value>(line).unwrap());
+                    Ok(())
+                });
                 let (target, mut decision) = oneshot::channel();
                 let delivery = register_pending_approval(&state, "prompt", "turn", target, None)
                     .await
@@ -4089,10 +4116,45 @@ mod tests {
                     serde_json::json!("grant"),
                     "prompt".into(),
                     ApprovalResponse::AllowOnce,
-                    Some(owner),
+                    Some((
+                        astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
+                        owner,
+                    )),
                 )
                 .await
                 .unwrap();
+                if transition == "approval_closed" {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        token_request.wait_until_satisfied(),
+                    )
+                    .await
+                    .unwrap();
+                    drop(decision); // Guidance supersedes this prompt, not the whole turn.
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while let Some(frame) = frames.recv().await {
+                            if frame["id"] == "grant" {
+                                assert_eq!(frame["error"]["data"]["code"], "approval_closed");
+                                return;
+                            }
+                        }
+                        panic!("missing grant response");
+                    })
+                    .await
+                    .expect("prompt closure must release the RPC before refresh settles");
+                    assert!(
+                        !state
+                            .lock()
+                            .await
+                            .active_turn
+                            .as_ref()
+                            .unwrap()
+                            .cancel
+                            .is_cancelled()
+                    );
+                    assert_eq!(binding.access_token().await.unwrap(), rotated);
+                    continue;
+                }
                 if transition == "approval_stop" {
                     tokio::time::timeout(
                         Duration::from_secs(5),

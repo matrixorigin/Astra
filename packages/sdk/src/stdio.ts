@@ -407,18 +407,17 @@ export class StdioClient {
             }
           }
         } catch (error) {
-          if (record && error instanceof Rejected && error.method === 'approval/respond') {
-            const code = error.error.data?.code;
-            if (code === 'credentials_busy' || code === 'credentials_unavailable') {
-              return { pending: record, reason: code };
-            }
-          }
           if (!record) throw error;
           if (error instanceof PipeLoss) {
             reason = error.reason;
-          } else if (error instanceof Rejected && ['turn/observe', 'turn/interrupt'].includes(error.method)
-            && error.error.data?.code === 'credentials_busy' && error.error.data.retryable === true) {
-            reason = 'credentials_busy';
+          } else if (error instanceof Rejected) {
+            const data = error.error.data;
+            const code = data?.code;
+            if (code !== 'credentials_busy' && code !== 'credentials_unavailable') throw error;
+            if (error.method === 'approval/respond') return { pending: record, reason: code };
+            if (!['initialize', 'turn/observe', 'turn/interrupt'].includes(error.method)) throw error;
+            if (code !== 'credentials_busy' || data?.retryable !== true) return { pending: record, reason: code };
+            reason = code;
           } else {
             throw error;
           }

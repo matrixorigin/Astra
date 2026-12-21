@@ -316,6 +316,34 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["pending"]["admitted"])
             self.assertEqual(result["pending"]["key"], saved[0]["key"])
 
+    async def test_failed_reconnect_login_preserves_the_saved_action(self):
+        saved = []
+
+        async def save(record):
+            saved.append(record)
+
+        client = Client("init-lost", save, executable=FIXTURE)
+        result = await client.run({"input": [{"type": "text", "text": "hello"}]})
+        record = saved[-1]
+        self.assertTrue(record["admitted"])
+        self.assertEqual(
+            result, {"pending": record, "reason": "credentials_unavailable"}
+        )
+        stop = dict(record, stopPending=True)
+        self.assertEqual(
+            await client.run(pending=stop),
+            {"pending": stop, "reason": "credentials_unavailable"},
+        )
+        self.assertEqual(
+            (Path(self.peer) / "initializations").read_text().splitlines(),
+            [record["key"]["threadId"]] * 2,
+        )
+
+        # Opening the same thread for new work has no pending action to recover.
+        with self.assertRaises(Rejected) as caught:
+            await client.run(record["request"], thread=record["key"]["threadId"])
+        self.assertEqual(caught.exception.method, "initialize")
+
     async def test_busy_reattachment_preserves_observation_and_stop(self):
         async def save(record):
             pass

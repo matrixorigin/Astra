@@ -75,6 +75,9 @@ async fn start_mock(outcome: &'static str) -> MockLlmServer {
         let body:String=events.iter().map(|e|format!("data: {e}\n\n")).collect();
         ([(astra_server_types::CHAT_ACTION_HEADER,action)],body)
     }));
+    let routes = routes.route("/auth/refresh", axum::routing::post(|| async {
+        axum::Json(json!({"user_id":FIXTURE_ACCOUNT_ID, "access_token":"renewed-access","refresh_token":"renewed-refresh"}))
+    }));
     MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
         .await
         .unwrap()
@@ -2078,6 +2081,8 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
         ("allow_once", true),
         ("deny", false),
         ("relogin", false),
+        ("expired", false),
+        ("rotate", false),
         ("interrupt", false),
     ] {
         let mock = start_mock(if action == "interrupt" {
@@ -2090,6 +2095,19 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
             mock.lose_next_tool_result_ack();
         }
         let home = isolated_home();
+        let store = astra_credentials::CredentialStore::with_path(
+            home.path().join(".astra/credentials.json"),
+        );
+        if matches!(action, "expired" | "rotate") {
+            store
+                .mutate(|file| {
+                    file.profiles
+                        .get_mut(FIXTURE_PROFILE)
+                        .unwrap()
+                        .auth_generation = Some("same-login".into());
+                })
+                .unwrap();
+        }
         let config = home.path().join(".astra/config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("runtime.toml"), "[memory]\nenabled = false\n").unwrap();
@@ -2184,21 +2202,32 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
                 .all(|tool| tool["function"]["name"] != "ask_user")
         );
         let approval_id = approval["id"].as_str().unwrap();
-        if action == "relogin" || (action == "allow_once" && !lose_callback_ack) {
+        if matches!(action, "expired" | "rotate") {
+            // Change only the bearer, keeping the original login generation.
+            store
+                .mutate(|file| {
+                    let profile = file.profiles.get_mut(FIXTURE_PROFILE).unwrap();
+                    profile.access_token = Some("header.eyJleHAiOjF9.signature".into());
+                    profile.refresh_token = (action == "rotate").then(|| "fixture-refresh".into());
+                })
+                .unwrap();
+        }
+        if matches!(action, "relogin" | "expired") || (action == "allow_once" && !lose_callback_ack)
+        {
             let dir = home.path().join(".astra");
             let lock = std::fs::File::open(dir.join("credentials.json.lock")).unwrap();
-            let replaced = action == "relogin";
-            if replaced {
-                astra_credentials::CredentialStore::with_path(dir.join("credentials.json"))
+            let busy = action == "allow_once";
+            if busy {
+                lock.lock().unwrap();
+            } else if action == "relogin" {
+                store
                     .mutate(|file| {
                         file.profiles
                             .get_mut(FIXTURE_PROFILE)
                             .unwrap()
-                            .auth_generation = Some("new-login".into())
+                            .auth_generation = Some("new-login".into());
                     })
                     .unwrap();
-            } else {
-                lock.lock().unwrap();
             }
             send(
                 &mut stdin,
@@ -2222,20 +2251,22 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
             let error = &response["error"]["data"];
             assert_eq!(
                 error["code"],
-                if replaced {
+                if !busy {
                     "credentials_unavailable"
                 } else {
                     "credentials_busy"
                 }
             );
-            assert_eq!(error["retryable"], !replaced);
+            assert_eq!(error["retryable"], busy);
             assert!(!home.path().join("mock-output-mock-agent.txt").exists());
-            if replaced {
+            if !busy {
                 child.kill().await.unwrap();
                 continue;
             }
             // Release contention and answer the very same outstanding prompt.
         }
+        let rotated = action == "rotate";
+        let action = if rotated { "allow_once" } else { action };
         if action == "interrupt" {
             send(
                 &mut stdin,
@@ -2276,6 +2307,15 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
         }
         let completion = completion.unwrap();
         assert_eq!(completion["params"]["actionId"], turn_id);
+        if rotated {
+            let credentials = store.load().unwrap();
+            assert_eq!(
+                credentials.profiles[FIXTURE_PROFILE]
+                    .access_token
+                    .as_deref(),
+                Some("renewed-access")
+            );
+        }
         if action == "allow_once" {
             assert_eq!(completion["params"]["status"], "completed", "{completion}");
             assert_eq!(

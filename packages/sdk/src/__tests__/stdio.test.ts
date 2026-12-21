@@ -103,6 +103,21 @@ it.each([['busy', 'credentials_busy'], ['replaced', 'credentials_unavailable']])
   },
 );
 
+it('keeps the admitted action and Stop on a non-retryable reconnect login failure', async () => {
+  const saved: Pending[] = [];
+  const client = new StdioClient({ profile: 'init-lost', executable, async save(record) { saved.push(record); } });
+  const first = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } });
+  const record = saved.at(-1)!;
+  expect(record.admitted).toBe(true);
+  expect(first).toEqual({ pending: record, reason: 'credentials_unavailable' });
+  const pending = { ...record, stopPending: true };
+  expect(await client.run({ pending })).toEqual({ pending, reason: 'credentials_unavailable' });
+  const log = readFileSync(join(process.env.ASTRA_STDIO_FIXTURE_DIR!, 'initializations'), 'utf8');
+  expect(log.trim().split('\n')).toEqual([record.key.threadId, record.key.threadId]);
+  await expect(client.run({ request: record.request, thread: record.key.threadId }))
+    .rejects.toMatchObject({ method: 'initialize' });
+});
+
 it.each([false, true])('keeps the original action on busy reattachment (Stop: %s)', async stopPending => {
   const client = new StdioClient({ profile: 'reattach-busy', executable, async save() {} });
   const first = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
