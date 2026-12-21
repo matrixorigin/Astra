@@ -2208,7 +2208,7 @@ pub(crate) async fn legacy_refresh_miss(profile: String) -> Option<AccessMiss> {
 pub(crate) async fn authorize_grant(
     api: &astra_thin_client::ThinClient,
     owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-) -> Result<(), AccessMiss> {
+) -> Result<astra_credentials::CredentialReadLease, AccessMiss> {
     let token = owner_access_token_result(api, owner, None, OwnerTokenUse::Grant).await?;
     if let Some(binding) = &owner.native_binding {
         binding.validate_grant(&token).await
@@ -5938,10 +5938,18 @@ mod admitted_owner_tests {
         );
         let binding = owner.legacy_binding.as_ref().unwrap();
         assert_eq!(
-            binding.check_binding(false, Some("previous-access")),
+            binding
+                .check_binding(false, Some("previous-access"))
+                .map(drop),
             Err(super::AccessMiss::CredentialBusy)
         );
-        assert_eq!(binding.check_binding(false, Some("new-access")), Ok(()));
+        let lease = binding.check_binding(false, Some("new-access")).unwrap();
+        let store = cli_utils::credential_store();
+        let logout = || store.try_mutate_durable(|file| file.profiles.clear());
+        assert!(
+            matches!(logout(), Err(astra_credentials::CredentialError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        drop(lease);
         let concurrent = super::try_refresh_token(&api, "default", &original, None)
             .await
             .expect("a concurrent reader should use the confirmed rotation");

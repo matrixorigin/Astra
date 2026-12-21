@@ -128,6 +128,13 @@ pub struct CredentialStore {
     path: PathBuf,
 }
 
+/// Holds the credential store's shared lock through a local decision.
+/// Release before waiting for acknowledgements or doing network I/O.
+#[derive(Debug)]
+pub struct CredentialReadLease {
+    _lock: File,
+}
+
 impl CredentialStore {
     pub fn new() -> Self {
         Self {
@@ -176,31 +183,44 @@ impl CredentialStore {
     /// file when the credentials file does not yet exist — pure readers must not
     /// litter the credentials directory on first run.
     pub fn load(&self) -> Result<CredentialsFile, CredentialError> {
-        self.load_with_lock(false)
+        self.load_with_lock(false).map(|(file, _)| file)
     }
 
     /// Load credentials without waiting for another process's file lock.
     /// Lock contention is returned as an I/O `WouldBlock` error.
     pub fn try_load(&self) -> Result<CredentialsFile, CredentialError> {
+        self.try_load_leased().map(|(file, _)| file)
+    }
+
+    /// An absent file has no lease and cannot authorize an operation.
+    pub fn try_load_leased(
+        &self,
+    ) -> Result<(CredentialsFile, Option<CredentialReadLease>), CredentialError> {
         self.load_with_lock(true)
     }
 
-    fn load_with_lock(&self, nonblocking: bool) -> Result<CredentialsFile, CredentialError> {
+    fn load_with_lock(
+        &self,
+        nonblocking: bool,
+    ) -> Result<(CredentialsFile, Option<CredentialReadLease>), CredentialError> {
         if !self.path.exists() {
-            return Ok(CredentialsFile::default());
+            return Ok((CredentialsFile::default(), None));
         }
-        let _lock_file = self.lock_for_read_if_possible(nonblocking)?;
+        let lease = self
+            .lock_for_read_if_possible(nonblocking)?
+            .map(|file| CredentialReadLease { _lock: file });
         let content = fs::read_to_string(&self.path).map_err(|e| CredentialError::Io {
             path: self.path.clone(),
             source: e,
         })?;
         if content.trim().is_empty() {
-            return Ok(CredentialsFile::default());
+            return Ok((CredentialsFile::default(), None));
         }
-        serde_json::from_str(&content).map_err(|e| CredentialError::Parse {
+        let file = serde_json::from_str(&content).map_err(|e| CredentialError::Parse {
             path: self.path.clone(),
             source: e,
-        })
+        })?;
+        Ok((file, lease))
     }
 
     fn lock_for_read_if_possible(

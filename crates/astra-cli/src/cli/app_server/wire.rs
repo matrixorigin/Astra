@@ -654,7 +654,14 @@ impl Handshake {
                 AccessMiss::CredentialBusy => Reject(-32000, "credentials_busy", None),
                 _ => credentials(),
             })?;
-            let (token, Some(owner)) = ctx.auth_snapshot().await.map_err(|_| credentials())? else {
+            let (token, Some(owner)) = ctx.auth_snapshot().await.map_err(|failure| {
+                if failure.code == "credentials_busy" {
+                    Reject(-32000, failure.code, None)
+                } else {
+                    credentials()
+                }
+            })?
+            else {
                 return Err(credentials());
             };
             if owner.server_account_id.as_deref() != Some(caller.account_id.as_str()) {

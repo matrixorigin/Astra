@@ -143,23 +143,23 @@ impl LegacyAuthBinding {
         &self,
         control_only: bool,
     ) -> Result<(), astra_credentials::native::AccessMiss> {
-        self.check_binding(control_only, None)
+        self.check_binding(control_only, None).map(drop)
     }
 
     pub(crate) fn check_binding(
         &self,
         control_only: bool,
         token: Option<&str>,
-    ) -> Result<(), astra_credentials::native::AccessMiss> {
+    ) -> Result<astra_credentials::CredentialReadLease, astra_credentials::native::AccessMiss> {
         use astra_credentials::native::AccessMiss;
         match self.try_bound_profile() {
-            Ok(Some(_)) if control_only => Ok(()),
-            Ok(Some(profile)) if profile.refresh_pending => Err(AccessMiss::RefreshInProgress),
-            Ok(Some(profile)) => match bound_profile_access_token(&profile) {
+            Ok(Some((_, lease))) if control_only => Ok(lease),
+            Ok(Some((profile, _))) if profile.refresh_pending => Err(AccessMiss::RefreshInProgress),
+            Ok(Some((profile, lease))) => match bound_profile_access_token(&profile) {
                 Some(current) if token.is_some_and(|t| t != current) => {
                     Err(AccessMiss::CredentialBusy)
                 }
-                Some(_) => Ok(()),
+                Some(_) => Ok(lease),
                 None => Err(AccessMiss::Unavailable),
             },
             Err(astra_credentials::CredentialError::Io { source, .. })
@@ -171,7 +171,12 @@ impl LegacyAuthBinding {
         }
     }
 
-    fn try_bound_profile(&self) -> Result<Option<Profile>, astra_credentials::CredentialError> {
+    fn try_bound_profile(
+        &self,
+    ) -> Result<
+        Option<(Profile, astra_credentials::CredentialReadLease)>,
+        astra_credentials::CredentialError,
+    > {
         let bindings = try_legacy_bindings(&self.key.0)?;
         let Some(entry) = bindings.get(&self.key) else {
             return Ok(None);
@@ -183,7 +188,7 @@ impl LegacyAuthBinding {
             return Ok(None);
         }
         // A read failure denies this read; only confirmed replacement retires the owner.
-        let mut credentials = credential_store().try_load()?;
+        let (mut credentials, lease) = credential_store().try_load_leased()?;
         let profile = credentials.profiles.remove(&self.key.1);
         if !profile
             .as_ref()
@@ -192,14 +197,17 @@ impl LegacyAuthBinding {
             self.retire();
             return Ok(None);
         }
-        Ok(profile)
+        Ok(profile.zip(lease))
     }
 
     fn try_validated_token(
         &self,
         pair: &mut TokenPair,
     ) -> Result<Option<String>, astra_credentials::CredentialError> {
-        let Some(profile) = self.try_bound_profile()?.filter(|p| !p.refresh_pending) else {
+        let Some((profile, _)) = self
+            .try_bound_profile()?
+            .filter(|(p, _)| !p.refresh_pending)
+        else {
             return Ok(None);
         };
         *pair = (profile.access_token, profile.refresh_token);

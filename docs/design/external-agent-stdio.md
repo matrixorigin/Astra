@@ -246,6 +246,12 @@ the 25-second approval deadline. Stop, denial or withdrawal of this particular
 prompt releases the waiting RPC with `approval_closed`. A superseding prompt
 does not cancel the turn. A rotation already sent to the issuer settles
 independently and cannot revive a withdrawn decision.
+The final credential read keeps the existing shared store lock through delivery
+to the tool. Logout and login replacement therefore serialize with the decision.
+The lease never spans issuer I/O, waiting for the application mutex, or server
+confirmation. Initialization reports native lock contention as retryable even
+when the lock was acquired after process startup.
+
 A cached legacy token without a usable expiry requires a successful issuer
 refresh before a grant. A busy native login store during initialization,
 an active rotation or a changed bearer under the same login returns retryable

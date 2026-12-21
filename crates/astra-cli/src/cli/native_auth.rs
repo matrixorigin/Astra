@@ -121,10 +121,20 @@ impl Binding {
 
     /// Verify that the checked token still belongs to this login. A concurrent
     /// rotation requires a new grant check, never delivery of the old token.
-    pub(crate) async fn validate_grant(&self, token: &str) -> Result<(), native::AccessMiss> {
+    pub(crate) async fn validate_grant(
+        &self,
+        token: &str,
+    ) -> Result<astra_credentials::CredentialReadLease, native::AccessMiss> {
         use native::{AccessMiss, SignInStatus};
-        let session = self.try_snapshot().map_err(|e| e.access_miss())?;
+        let (session, lease) = self
+            .store
+            .try_current_leased()
+            .map_err(|e| e.access_miss())?;
+        let session = self
+            .check_identity(session)
+            .map_err(|_| AccessMiss::AccountChanged)?;
         if session.refresh_pending {
+            drop(lease);
             return Err(match self.sign_in_status().await? {
                 SignInStatus::RefreshInProgress | SignInStatus::SignedIn => {
                     AccessMiss::RefreshInProgress
@@ -139,7 +149,7 @@ impl Binding {
         if !native::unix_now().is_ok_and(|now| session.expires_at > now) {
             return Err(AccessMiss::Unavailable);
         }
-        Ok(())
+        Ok(lease)
     }
 
     pub(crate) fn snapshot(&self) -> Result<native::NativeSession, String> {
@@ -771,10 +781,18 @@ mod tests {
             "new-access"
         );
         assert_eq!(
-            old.validate_grant("test-access-a").await,
+            old.validate_grant("test-access-a").await.map(drop),
             Err(native::AccessMiss::CredentialBusy)
         );
-        assert_eq!(old.validate_grant("new-access").await, Ok(()));
+        let lease = old.validate_grant("new-access").await.unwrap();
+        let writer = std::fs::File::open(store.directory().join("auth.lock")).unwrap();
+        assert!(matches!(
+            writer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lease);
+        writer.try_lock().unwrap();
+        drop(writer);
         let second = binding_for_test(store.clone(), second);
         relogin(&store, next.clone());
         for bound in [&old, &second] {
@@ -785,7 +803,7 @@ mod tests {
         let fresh = relogin(&store, next.clone());
         assert!(old.access_token().await.is_err());
         assert_eq!(
-            old.validate_grant("new-access").await,
+            old.validate_grant("new-access").await.map(drop),
             Err(native::AccessMiss::AccountChanged)
         );
         let post_logout = binding_for_test(store.clone(), fresh);

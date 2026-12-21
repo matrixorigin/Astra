@@ -224,15 +224,16 @@ fn assert_initialized(output: &std::process::Output, origin: &str, account: &str
 
 #[tokio::test]
 async fn native_refresh_does_not_delay_competing_bind_or_stop() {
-    exercise_control_dispatch(true).await;
+    exercise_control_dispatch(true, true).await;
+    exercise_control_dispatch(true, false).await;
 }
 
 #[tokio::test]
 async fn legacy_relogin_does_not_inherit_the_attachment() {
-    exercise_control_dispatch(false).await;
+    exercise_control_dispatch(false, false).await;
 }
 
-async fn exercise_control_dispatch(native: bool) {
+async fn exercise_control_dispatch(native: bool, lock_before_spawn: bool) {
     let server = MockServer::start().await;
     let fixture = Fixture::new(&server.uri());
     let root = fixture.home.path();
@@ -270,11 +271,12 @@ async fn exercise_control_dispatch(native: bool) {
         .expect(1..)
         .mount_as_scoped(&server)
         .await;
-    let startup_lock = native.then(|| {
+    let lock_login = || {
         let lock = std::fs::File::open(root.join(".moi/auth.lock")).unwrap();
         lock.lock().unwrap();
         lock
-    });
+    };
+    let startup_lock = lock_before_spawn.then(lock_login);
     let mut child = fixture
         .command()
         .args(["--bound-thread", &thread])
@@ -303,7 +305,17 @@ async fn exercise_control_dispatch(native: bool) {
         .await
         .unwrap_or_else(|_| panic!("missing response for {id}"))
     };
-    if let Some(lock) = startup_lock {
+    if native {
+        let lock = if let Some(lock) = startup_lock {
+            lock
+        } else {
+            send("probe", "thread/start", json!({})).await;
+            assert_eq!(
+                reply("probe").await["error"]["data"]["code"],
+                "not_initialized"
+            );
+            lock_login()
+        };
         send("locked", "initialize", json!({"protocolVersion":"1"})).await;
         assert_eq!(
             reply("locked").await["error"]["data"],

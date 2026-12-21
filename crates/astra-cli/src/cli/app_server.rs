@@ -84,17 +84,37 @@ impl ServerContext {
     async fn auth_snapshot(
         &self,
     ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
-        let token = if let Some(binding) = crate::cli::native_auth::active() {
-            // Native refresh is authoritative even when legacy profile metadata
-            // is unavailable or a rotation is pending.
-            binding
-                .access_token()
+        if let Some(binding) = crate::cli::native_auth::active() {
+            let owner = crate::cli::cli_config::cli_utils::try_presented_owner_auth_snapshot()
+                .map_err(AppServerFailure::credential_miss)?;
+            if !owner.is_current()
+                || !owner
+                    .native_binding
+                    .as_ref()
+                    .is_some_and(|bound| Arc::ptr_eq(bound, &binding))
+                || self
+                    .auth_profile
+                    .as_ref()
+                    .is_some_and(|name| Some(name) != owner.profile_name.as_ref())
+                || binding.endpoint().trim_end_matches('/')
+                    != self.api.api_origin().trim_end_matches('/')
+            {
+                return Err(AppServerFailure::action_credentials_unavailable());
+            }
+            let token = binding
+                .try_access_token_with_rejected(None)
                 .await
-                .map_err(|_| AppServerFailure::action_credentials_unavailable())?
-        } else {
-            let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
-            token
-        };
+                .map_err(|e| AppServerFailure::credential_miss(e.access_miss()))?;
+            binding
+                .validate_grant(&token)
+                .await
+                .map_err(AppServerFailure::credential_miss)?;
+            if !owner.is_current() {
+                return Err(AppServerFailure::action_credentials_unavailable());
+            }
+            return Ok((token, Some(owner)));
+        }
+        let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
         let owner = session_runtime::capture_admitted_auth_owner(
             &self.api,
             self.auth_profile.as_deref(),
@@ -169,7 +189,10 @@ struct PendingApproval {
 
 #[derive(Debug)]
 enum PendingApprovalResponse {
-    User(ApprovalResponse),
+    User(
+        ApprovalResponse,
+        Option<astra_credentials::CredentialReadLease>,
+    ),
     Deny,
 }
 
@@ -222,6 +245,22 @@ impl AppServerFailure {
             ..Self::turn_failed(
                 "The Server did not confirm the approval decision. Check the run before acting again.",
             )
+        }
+    }
+
+    fn credential_miss(miss: astra_credentials::native::AccessMiss) -> Self {
+        use astra_credentials::native::AccessMiss;
+        if matches!(
+            miss,
+            AccessMiss::CredentialBusy | AccessMiss::RefreshInProgress
+        ) {
+            Self {
+                code: "credentials_busy",
+                retryable: true,
+                ..Self::turn_failed("Credentials are busy. Retry shortly.")
+            }
+        } else {
+            Self::action_credentials_unavailable()
         }
     }
 
@@ -922,7 +961,15 @@ async fn dispatch_approval(
     let Some((api, owner)) = grant else {
         let pending = guard.pending_approvals.remove(&approval_id);
         drop(guard);
-        return respond_to_approval(pending, writer, id, approval_id, response, deadline).await;
+        return respond_to_approval(
+            pending,
+            writer,
+            id,
+            approval_id,
+            PendingApprovalResponse::User(response, None),
+            deadline,
+        )
+        .await;
     };
     // Keep the prompt cancellable and reserve at most one refresh per prompt.
     let cancel = guard.active_turn.as_ref().map(|turn| turn.cancel.clone());
@@ -957,34 +1004,51 @@ async fn dispatch_approval(
             _ = closed => Err(AccessMiss::Unavailable),
             result = tokio::time::timeout_at(deadline, session_runtime::authorize_grant(&api, &owner)) => result.unwrap_or(Err(AccessMiss::Unavailable)),
         };
-        let mut guard = state.lock().await;
-        let current = owner.is_current();
-        if !cancel.is_cancelled()
-            && (authorized.is_err() || !current)
-            && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
-        {
-            let code = if current
-                && matches!(
-                    authorized,
-                    Err(AccessMiss::CredentialBusy | AccessMiss::RefreshInProgress)
-                ) {
-                "credentials_busy"
-            } else {
-                ACTION_CREDENTIALS_UNAVAILABLE
-            };
-            prompt.grant_waiter = None;
-            drop(guard);
-            let _ = write_json_line(&writer, wire::Reject(-32000, code, None).response(id)).await;
-            return;
-        }
+        // Never queue behind the application mutex with the store locked.
+        let (mut guard, authorized) = match state.try_lock() {
+            Ok(guard) => (guard, authorized),
+            Err(_) => {
+                let miss = authorized.err().unwrap_or(AccessMiss::CredentialBusy);
+                (state.lock().await, Err(miss))
+            }
+        };
+        let authorized = if owner.is_current() {
+            authorized
+        } else {
+            Err(AccessMiss::AccountChanged)
+        };
+        let lease = match authorized {
+            Ok(lease) => lease,
+            Err(miss) => {
+                let code = if !cancel.is_cancelled()
+                    && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
+                {
+                    prompt.grant_waiter = None;
+                    AppServerFailure::credential_miss(miss).code
+                } else {
+                    "approval_closed"
+                };
+                drop(guard);
+                let _ =
+                    write_json_line(&writer, wire::Reject(-32000, code, None).response(id)).await;
+                return;
+            }
+        };
         let pending = if cancel.is_cancelled() {
             None
         } else {
             guard.pending_approvals.remove(&approval_id)
         };
         drop(guard);
-        if let Err(error) =
-            respond_to_approval(pending, &writer, id, approval_id, response, deadline).await
+        if let Err(error) = respond_to_approval(
+            pending,
+            &writer,
+            id,
+            approval_id,
+            PendingApprovalResponse::User(response, Some(lease)),
+            deadline,
+        )
+        .await
         {
             eprintln!("app-server approval response unavailable: {error}");
         }
@@ -997,10 +1061,11 @@ async fn respond_to_approval(
     writer: &JsonWriter,
     id: Value,
     approval_id: String,
-    response: ApprovalResponse,
+    response: PendingApprovalResponse,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     let Some(pending) = pending else {
+        drop(response);
         write_response_failure(
             writer,
             id,
@@ -1009,12 +1074,7 @@ async fn respond_to_approval(
         .await?;
         return Ok(());
     };
-    if pending
-        .response_tx
-        .send(PendingApprovalResponse::User(response))
-        .is_err()
-        || !pending.delivered.await.unwrap_or(false)
-    {
+    if pending.response_tx.send(response).is_err() || !pending.delivered.await.unwrap_or(false) {
         write_response_failure(
             writer,
             id,
@@ -2317,11 +2377,12 @@ async fn deliver_approval(
         },
     };
     if let Some(response) = response {
-        let (response, notify_closed) = match response {
-            PendingApprovalResponse::User(response) => (response, false),
-            PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true),
+        let (response, notify_closed, lease) = match response {
+            PendingApprovalResponse::User(response, lease) => (response, false, lease),
+            PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true, None),
         };
         let accepted = target.send(response).is_ok();
+        drop(lease);
         let _ = delivered.send(accepted);
         if accepted && !notify_closed {
             return;
@@ -4076,7 +4137,7 @@ mod tests {
                     .unwrap();
                 let (sent, notified) = oneshot::channel();
                 sent.send(()).unwrap();
-                tokio::spawn(deliver_approval(
+                let relay = deliver_approval(
                     delivery,
                     notified,
                     state.clone(),
@@ -4084,7 +4145,15 @@ mod tests {
                     "thread".into(),
                     "turn".into(),
                     "prompt".into(),
-                ));
+                );
+                let (release, paused) = oneshot::channel();
+                let pause = transition == "approval";
+                tokio::spawn(async move {
+                    if pause {
+                        let _ = paused.await;
+                    }
+                    relay.await;
+                });
                 super::dispatch_approval(
                     &state,
                     &writer,
@@ -4152,6 +4221,21 @@ mod tests {
                         .await
                         .is_err()
                 );
+                // Pause after validation and removal from AppState, before the
+                // tool receives the decision. Logout must still be fenced here.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while state.lock().await.pending_approvals.contains_key("prompt") {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let logout = std::fs::File::open(store.directory().join("auth.lock")).unwrap();
+                assert!(matches!(
+                    logout.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                release.send(()).unwrap();
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(5), decision)
                         .await
@@ -4490,6 +4574,7 @@ mod tests {
             .response_tx
             .send(super::PendingApprovalResponse::User(
                 ApprovalResponse::AllowOnce,
+                None,
             ))
             .expect("first approval receiver remains alive");
         assert!(pending.delivered.await.unwrap());
