@@ -748,6 +748,7 @@ impl BottomPane {
     }
 
     pub(crate) fn select_message_recovery(&mut self, intent_id: &str) -> bool {
+        self.refresh_message_recovery_views();
         let mut selected = None;
         for (index, view) in self.view_stack.iter_mut().enumerate().rev() {
             if view.select_message_recovery(intent_id) {
@@ -796,14 +797,9 @@ impl BottomPane {
     pub(crate) fn next_recoverable_guidance(&self, after: &str) -> Option<PendingUserIntent> {
         let candidates: Vec<_> = self
             .visible_pending_intents()
-            .filter(|intent| match &intent.target {
-                PendingUserIntentTarget::ActiveRun => {
-                    intent.custody == PendingUserIntentCustody::Unconfirmed
-                }
-                PendingUserIntentTarget::AgentRun { .. } => {
-                    intent.custody == PendingUserIntentCustody::Unconfirmed
-                        || intent.status == astra_turn_types::UserIntentStatus::Returned
-                }
+            .filter(|intent| {
+                intent.custody == PendingUserIntentCustody::Unconfirmed
+                    || intent.status == astra_turn_types::UserIntentStatus::Returned
             })
             .collect();
         if candidates.is_empty() {

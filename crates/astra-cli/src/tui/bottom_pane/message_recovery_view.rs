@@ -457,26 +457,38 @@ impl BottomPaneView for MessageRecoveryView {
                         .render(area, buf);
                     return;
                 }
-                self.ensure_selected_visible(area.height as usize);
+                let notice = self.selected_row().and_then(|row| row.notice.as_deref());
+                let height = area.height - u16::from(notice.is_some() && area.height > 1);
+                self.ensure_selected_visible(height as usize);
                 let scroll = self.list_scroll.get();
                 let lines = self
                     .rows
                     .iter()
                     .enumerate()
                     .skip(scroll)
-                    .take(area.height as usize)
+                    .take(height as usize)
                     .map(|(index, row)| {
                         let marker = if index == self.selected { "› " } else { "  " };
+                        let status = match (area.height, notice) {
+                            (1, Some(text)) => Span::styled(text, Style::default().fg(theme.warn)),
+                            _ => Span::styled(Self::status(row), Style::default().fg(theme.fg)),
+                        };
                         Line::from(vec![
                             Span::styled(marker, Style::default().fg(theme.accent)),
-                            Span::styled(Self::status(row), Style::default().fg(theme.fg)),
+                            status,
                             Span::styled(
                                 format!(" · {}", Self::preview(&row.intent.text)),
                                 Style::default().fg(theme.dim),
                             ),
                         ])
                     });
-                Paragraph::new(lines.collect::<Vec<_>>()).render(area, buf);
+                let mut lines: Vec<_> = lines.collect();
+                if let Some(text) = notice
+                    && area.height > 1
+                {
+                    lines.push(Line::from(text).style(Style::default().fg(theme.warn)));
+                }
+                Paragraph::new(lines).render(area, buf);
             }
             Mode::Detail => {
                 let Some(row) = self.selected_row() else {
@@ -857,6 +869,32 @@ mod tests {
         assert!(rendered.contains("Local only"));
         assert!(!rendered.contains("Waiting locally"));
         assert!(!view.refresh_message_recovery_rows(&[&returned], None, 0));
+    }
+
+    #[test]
+    fn list_shows_receipt_result_without_opening_details() {
+        let mut view = MessageRecoveryView::new(vec![intent(
+            "root",
+            "my message",
+            astra_turn_types::UserIntentStatus::AcceptedLocal,
+            PendingUserIntentCustody::Unconfirmed,
+        )]);
+        for notice in [
+            "No server receipt was found",
+            "The receipt check failed temporarily",
+        ] {
+            view.root_guidance_check_notice("root", Some(notice));
+            let list = render(&view, 1);
+            assert!(list.contains(notice), "{list}");
+            assert!(list.contains("my message"));
+            let list = render(&view, 2);
+            assert!(
+                list.contains("Delivery unknown") && list.contains(notice),
+                "{list}"
+            );
+        }
+        view.root_guidance_check_notice("root", None);
+        assert!(!render(&view, 1).contains("failed temporarily"));
     }
 
     #[test]

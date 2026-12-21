@@ -2614,10 +2614,15 @@ async fn check_unknown_root_message(
         .unwrap();
     assert_eq!(run, "mock-run-agent-root");
     assert_eq!(intent, first["intent_id"].as_str().unwrap());
-    if manual_recheck {
+    if manual_recheck || disposition == "returned" {
         astra.paste_and_submit("/messages");
-        astra.wait_for("/messages", UI_TRANSITION_TIMEOUT);
+        astra.wait_for("Enter details", UI_TRANSITION_TIMEOUT);
         astra.write(b"\r");
+        // Receipt notices and statuses are also visible in the list. Wait for
+        // the detail frame before sending another key or testing its content.
+        astra.wait_for("Esc list", UI_TRANSITION_TIMEOUT);
+    }
+    if manual_recheck {
         astra.wait_for("check failed temporarily", UI_TRANSITION_TIMEOUT);
         assert!(
             checks.try_recv().is_err(),
@@ -2632,11 +2637,6 @@ async fn check_unknown_root_message(
         assert_eq!(intent, first["intent_id"].as_str().unwrap());
     }
     if disposition == "returned" {
-        if !manual_recheck {
-            astra.paste_and_submit("/messages");
-            astra.wait_for("/messages", UI_TRANSITION_TIMEOUT);
-            astra.write(b"\r");
-        }
         if hold_lookup {
             astra.wait_for("Delivery unknown", UI_TRANSITION_TIMEOUT);
             astra.write(b"\x1b[200~");
@@ -2972,14 +2972,22 @@ async fn check_mixed_unknown_and_returned_messages(disposition: &'static str, ke
         astra.wait_for_screen(
             "A unknown and B local after a missing receipt",
             UI_TRANSITION_TIMEOUT,
-            |screen| screen.contains("Delivery unknown") && screen.contains("Local only"),
+            |screen| {
+                screen.contains("Delivery unknown")
+                    && screen.contains("Local only")
+                    && screen.contains("No server receipt was found")
+            },
         );
         // A is selected first. Restore must not apply to an uncertain message.
         astra.write(b"r");
         astra.drain_input_burst().await;
         assert!(astra.current_screen().contains("/messages"));
         astra.write(b"\r");
-        astra.wait_for("No server receipt was found", UI_TRANSITION_TIMEOUT);
+        astra.wait_for_screen(
+            "Missing receipt in message details",
+            UI_TRANSITION_TIMEOUT,
+            |screen| screen.contains("No server receipt was found") && screen.contains("Esc list"),
+        );
         astra.write(b"\x1b");
         astra.wait_for("Enter details", UI_TRANSITION_TIMEOUT);
         astra.write(b"\x1b[B");

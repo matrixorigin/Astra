@@ -7699,9 +7699,13 @@ fn cycle_recoverable_guidance(
     if matches!(
         &intent.target,
         bottom_pane::PendingUserIntentTarget::ActiveRun
-    ) && bottom_pane.select_message_recovery(&intent.intent_id)
-    {
-        // Reactivate the existing root panel from anywhere in the view stack.
+    ) {
+        // Cycling is navigation only. Never recheck a receipt or enter the
+        // legacy editor when the user has closed the previous root panel.
+        if !bottom_pane.select_message_recovery(&intent.intent_id) {
+            bottom_pane.open_message_recovery();
+            bottom_pane.select_message_recovery(&intent.intent_id);
+        }
     } else {
         open_recoverable_guidance(intent, backends, bottom_pane);
     }
@@ -28451,6 +28455,14 @@ mod tests {
             cycle_recoverable_guidance(after, &backends, &mut pane);
         }
         assert!(render_bottom_pane_text(&pane, 100, 20).contains("root draft"));
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(pane.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT)),
+            BottomPaneAction::ViewAction(BottomPaneViewAction::NextRecoverableGuidance { after_intent_id }) if after_intent_id == "second")
+        );
+        cycle_recoverable_guidance("second", &backends, &mut pane);
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("/messages"));
         assert!(matches!(
             pane.handle_key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('d'),
@@ -28460,6 +28472,20 @@ mod tests {
         ));
         assert!(render_bottom_pane_text(&pane, 100, 20).contains("Discard this local message?"));
         assert!(pane.unconfirmed_root_guidance(Some("root")).is_some());
+        pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(pane.return_user_intent(
+            "root",
+            astra_turn_types::UserIntentStatus::Returned,
+            "root draft"
+        ));
+        assert_eq!(
+            pane.next_recoverable_guidance("second").unwrap().intent_id,
+            "root"
+        );
+        cycle_recoverable_guidance("root", &backends, &mut pane);
+        cycle_recoverable_guidance("first", &backends, &mut pane);
+        cycle_recoverable_guidance("second", &backends, &mut pane);
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("Local only"));
         pane.set_session_attachment(Some("other"), 4);
         assert!(pane.next_recoverable_guidance("root").is_none());
     }
