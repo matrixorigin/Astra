@@ -1309,9 +1309,19 @@ fn credential_value_shape(value: &str) -> bool {
 /// Complete single-line credentials retain edit references; a group crossing
 /// a line boundary or containing a PEM is represented by a display marker.
 pub fn redact_line_window(raw: &str, start_line: usize, end_line: usize) -> String {
+    redact_line_window_with_status(raw, start_line, end_line).0
+}
+
+/// Also report whether any source span in the selected lines was hidden.
+/// Use the redactor's decision rather than looking for marker text in output.
+pub fn redact_line_window_with_status(
+    raw: &str,
+    start_line: usize,
+    end_line: usize,
+) -> (String, bool) {
     let start_line = start_line.max(1);
     if end_line < start_line {
-        return String::new();
+        return (String::new(), false);
     }
     let mut selected_start = None;
     let mut selected_end = 0;
@@ -1330,7 +1340,7 @@ pub fn redact_line_window(raw: &str, start_line: usize, end_line: usize) -> Stri
         }
     }
     let Some(selected_start) = selected_start else {
-        return String::new();
+        return (String::new(), false);
     };
     let mut groups = Vec::new();
     for_each_redaction_span(raw, false, false, |span| {
@@ -1378,7 +1388,7 @@ pub fn redact_line_window(raw: &str, start_line: usize, end_line: usize) -> Stri
         }
         line_start = segment_end;
     }
-    output.join("\n")
+    (output.join("\n"), !groups.is_empty())
 }
 
 /// Truncate already-redacted text without cutting through an executor marker.

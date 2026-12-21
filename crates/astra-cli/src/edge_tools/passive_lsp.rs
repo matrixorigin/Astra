@@ -105,7 +105,7 @@ fn read_project_lsp_config(project_root: &Path) -> Result<Option<ProjectLspConfi
     if !path.is_file() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(&path)
+    let raw = astra_tools::fs_ops::read_regular_text(&path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
     serde_json::from_str(&raw)
         .map(Some)

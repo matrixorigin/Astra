@@ -265,7 +265,12 @@ async fn hash_untracked_files(
             hash_field(hasher, b"symlink", target.as_os_str().as_encoded_bytes());
         } else if metadata.is_file() {
             hash_regular_file_mode(hasher, &metadata);
-            let mut file = tokio::fs::File::open(&absolute).await?;
+            let file = tokio::task::spawn_blocking(move || {
+                crate::fs_ops::open_regular_file_with_metadata(&absolute, &metadata)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            let mut file = tokio::fs::File::from_std(file);
             let digest = digest_reader(&mut file).await?;
             hash_field(hasher, b"file-content", &digest);
         } else {

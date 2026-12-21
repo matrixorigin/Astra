@@ -87,6 +87,26 @@ leaves a local warning with recovery guidance. This never retries a user turn
 or tool invocation, and normal turns require no extra registration. Native
 connections continue to own their WebSocket lease.
 
+File tools, edit preimages, and content digests require regular files. Shell
+commands may interact with streams under normal permissions. Recording a
+successful command must never wait for a pipe peer. Metadata and counts
+(`stat`, `file`, `wc`) do not establish read-before-edit evidence. Inferred
+shell read targets can establish freshness for anchored edits only. Whole-file
+replacement requires separate evidence of the complete current contents.
+Redacted reads and edits of visible fragments cannot grant that authority.
+Shell read tracking does no filesystem I/O. For a single inferred target
+with nonempty stdout, each resolved shell path retains the eight most recent
+distinct pairs of requested path and output digest. Repeated reads refresh
+the matching pair. A partial view does not replace the previous pair unless
+it ages out of this bounded history.
+Batch edits look up the original spelling and the canonical key, then require
+an exact digest match against the sandbox-approved file. The CLI does not
+collapse `..` across symlinked directories. Cache eviction follows observation
+order, independent of file modification times. Different path
+spellings may therefore require an explicit read. Mixed, partial
+or filtered output cannot certify unseen bytes. Use `read_file` for explicit
+source reads or `str_replace` with an exact anchor for a local change.
+
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and

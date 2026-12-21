@@ -728,7 +728,7 @@ impl OutputSource {
                     )
                 })?
                 .open_output(self.stream)),
-            None => std::fs::File::open(&self.path).map(TaskOutputReader::new),
+            None => astra_tools::fs_ops::open_regular_file(&self.path).map(TaskOutputReader::new),
         }
     }
 
