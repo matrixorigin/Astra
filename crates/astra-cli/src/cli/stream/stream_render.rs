@@ -3044,12 +3044,17 @@ impl CliSseObserver<'_> {
             },
         );
         self.server_tool_completed_ids.insert(id.clone());
+        let description = self.render().format_tool_description_with_output(
+            &state.name,
+            &state.args,
+            Some((&status, &output)),
+        );
         if !self.render_policy.suppress_tool_ui() {
             if let Some(index) = state.render_index {
                 self.render().tool_done(
                     index,
                     &state.name,
-                    &state.args,
+                    &description,
                     &status,
                     duration_ms,
                     &output,
@@ -3057,18 +3062,13 @@ impl CliSseObserver<'_> {
             } else {
                 self.render().tool_done_inline(
                     &state.name,
-                    &state.args,
+                    &description,
                     &status,
                     duration_ms,
                     &output,
                 );
             }
         }
-        let description = self.render().format_tool_description_with_output(
-            &state.name,
-            &state.args,
-            Some((&status, &output)),
-        );
         let output_summary = self
             .render()
             .format_output_summary(&state.name, &output, &status)
@@ -3994,22 +3994,9 @@ impl CliSseEdgeHost<'_> {
                 .format_output_summary(&req.tool, output, status)
                 .map(|summary| summary.text)
                 .unwrap_or_default();
-            let mut description = self.render().format_tool_description_with_output(
-                &req.tool,
-                &req.args,
-                Some((status, output)),
-            );
-            if req.tool == "bash"
-                && fields
-                    .and_then(|f| f.get("rtk_used"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            {
-                description.insert_str(
-                    0,
-                    crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX,
-                );
-            }
+            let description = self
+                .render()
+                .edge_completion_description(req, status, output, fields);
             if req.tool == "agent"
                 && let Some(action) = agent_control_action(&req.args)
             {
@@ -6446,8 +6433,14 @@ impl CliSseEdgeHost<'_> {
         if self.callback_failure.is_none()
             && let Some(idx) = tool_idx
         {
-            self.render()
-                .tool_done(idx, tool, args, &result.status, duration_ms, &result.output);
+            self.render().render_edge_completion(
+                Some(idx),
+                request,
+                &result.status,
+                duration_ms,
+                &result.output,
+                result.tool_result_fields.as_ref(),
+            );
         }
         result
     }
@@ -7614,22 +7607,24 @@ impl CliSseEdgeHost<'_> {
             if !callback_failure.is_empty() {
                 continue;
             }
-            // Tool-done UI.
-            if use_grouped_tool_ui {
-                // Grouped mode: print the completion line directly.
-                if !self.shared.render_policy.suppress_tool_ui() {
-                    self.render().tool_done_inline(
-                        &req.tool,
-                        &req.args,
-                        status,
-                        duration_ms,
-                        &output,
-                    );
+            let index = if use_grouped_tool_ui {
+                if self.shared.render_policy.suppress_tool_ui() {
+                    continue;
                 }
+                None
             } else if let Some(idx) = ui_indices[pos] {
-                self.render()
-                    .tool_done(idx, &req.tool, &req.args, status, duration_ms, &output);
-            }
+                Some(idx)
+            } else {
+                continue;
+            };
+            self.render().render_edge_completion(
+                index,
+                req,
+                status,
+                duration_ms,
+                output,
+                outcome.tool_result_fields.as_ref(),
+            );
         }
 
         // Publish completed facts before an internal failure cancels their
@@ -8323,12 +8318,52 @@ impl StreamRenderState {
         )
     }
 
-    /// Update a tool line to show completion status with Cursor-style summary.
+    /// Keep stream events and terminal descriptions aligned without changing tool arguments.
+    fn edge_completion_description(
+        &self,
+        req: &ToolBatchRequest,
+        status: &str,
+        output: &str,
+        fields: Option<&Map<String, Value>>,
+    ) -> String {
+        let mut description =
+            self.format_tool_description_with_output(&req.tool, &req.args, Some((status, output)));
+        if req.tool == "bash"
+            && fields
+                .and_then(|f| f.get("rtk_used"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            description.insert_str(
+                0,
+                crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX,
+            );
+        }
+        description
+    }
+
+    fn render_edge_completion(
+        &mut self,
+        index: Option<usize>,
+        req: &ToolBatchRequest,
+        status: &str,
+        duration_ms: u64,
+        output: &str,
+        fields: Option<&Map<String, Value>>,
+    ) {
+        let description = self.edge_completion_description(req, status, output, fields);
+        if let Some(idx) = index {
+            self.tool_done(idx, &req.tool, &description, status, duration_ms, output);
+        } else {
+            self.tool_done_inline(&req.tool, &description, status, duration_ms, output);
+        }
+    }
+
     fn tool_done(
         &mut self,
         idx: usize,
         tool: &str,
-        args: &Value,
+        description: &str,
         status: &str,
         duration_ms: u64,
         output: &str,
@@ -8363,9 +8398,7 @@ impl StreamRenderState {
         };
         if self.tool_ui_on_stderr() {
             self.stop_tool_stderr_running();
-            let description =
-                self.format_tool_description_with_output(tool, args, Some((status, output)));
-            let styled_desc = style_tool_description(tool, &description);
+            let styled_desc = style_tool_description(tool, description);
             let dur_display = format!("{}", duration_suffix.dim());
             let mut out_lines = usize::from(Self::write_tool_stderr_line(format!(
                 "  {} {}{}",
@@ -8386,9 +8419,7 @@ impl StreamRenderState {
             return;
         }
         self.stop_tool_stdout_anim();
-        let description =
-            self.format_tool_description_with_output(tool, args, Some((status, output)));
-        let styled_desc = style_tool_description(tool, &description);
+        let styled_desc = style_tool_description(tool, description);
         let dur_display = format!("{}", duration_suffix.dim());
         let mut g = astra_core::sync_poison::recover_mutex_lock(&self.tool_ui);
         if idx < g.lines.len() {
@@ -8414,16 +8445,14 @@ impl StreamRenderState {
     fn tool_done_inline(
         &mut self,
         tool: &str,
-        args: &Value,
+        description: &str,
         status: &str,
         duration_ms: u64,
         output: &str,
     ) {
         let output_summary = self.format_output_summary(tool, output, status);
         let duration_suffix = format_duration_suffix(duration_ms);
-        let description =
-            self.format_tool_description_with_output(tool, args, Some((status, output)));
-        let styled_desc = style_tool_description(tool, &description);
+        let styled_desc = style_tool_description(tool, description);
         let dur_display = format!("{}", duration_suffix.dim());
 
         // Get smart icon based on status and output analysis.
@@ -14662,7 +14691,12 @@ mod tests {
         }
     }
 
-    fn parallel_batch_request(owner: &str, id: &str, tool: &str, args: Value) -> ToolBatchRequest {
+    pub(super) fn parallel_batch_request(
+        owner: &str,
+        id: &str,
+        tool: &str,
+        args: Value,
+    ) -> ToolBatchRequest {
         ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
@@ -21767,7 +21801,7 @@ mod tests {
         let mut s = StreamRenderState::with_term_width(80, false, false);
         s.track_output("Draft review text\n");
         assert_eq!(s.lines_written, 1);
-        s.tool_done_inline("bash", &serde_json::json!({}), "completed", 100, "done");
+        s.tool_done_inline("bash", "$ echo done", "completed", 100, "done");
         assert!(
             s.lines_written >= 2,
             "lines_written should account for stderr"
@@ -21778,7 +21812,7 @@ mod tests {
         let mut s2 = StreamRenderState::with_term_width(80, true, false);
         s2.track_output("Intermediate draft\n");
         assert_eq!(s2.lines_written, 1);
-        s2.tool_done(0, "bash", &serde_json::json!({}), "completed", 100, "done");
+        s2.tool_done(0, "bash", "$ echo done", "completed", 100, "done");
         assert!(
             s2.lines_written >= 2,
             "md mode should still track lines_written"

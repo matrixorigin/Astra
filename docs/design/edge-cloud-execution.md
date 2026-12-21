@@ -156,9 +156,10 @@ Restart after installing or upgrading RTK. Shared server executors, file
 tools and search tools are unchanged.
 
 Only the exact foreground commands `cargo check` and `cargo test` qualify.
-The CLI can filter a noninteractive command with a positive `yield_time_ms`.
-If the wait ends first, the same task continues with filtered output and its
-original deadline. Immediate background starts (`yield_time_ms: 0`), managed
+With a positive `yield_time_ms`, only `cargo check` is eligible. A timed
+`cargo test` runs directly so individual failures remain readable through
+`task_output` even if the suite is stopped before the summary. The CLI never
+reruns a command on handoff. Immediate background starts (`yield_time_ms: 0`), managed
 services and open stdin keep raw output. The CLI marks a foreground completion
 with `[RTK]` when execution starts through the wrapper. The command submitted
 for approval and the output returned to the model do not include this label.

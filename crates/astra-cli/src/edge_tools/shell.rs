@@ -4330,16 +4330,17 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
-        // A positive yield is a bounded foreground wait. Only zero asks to
-        // start in the background. Never relaunch on promotion or timeout.
+        // RTK can buffer test failures until the final suite summary. A
+        // timed wait may hand off to task_output or end before that summary.
+        // Choose raw Cargo up front so stopping the task cannot lose failures.
         #[cfg(not(unix))]
         let rtk_used = false;
         #[cfg(unix)]
         let rtk_used = if !nested_in_run_script
             && args.get("stdin").and_then(Value::as_bool) != Some(true)
-            && args
-                .get("yield_time_ms")
-                .is_none_or(|wait| wait.as_u64().is_some_and(|ms| ms > 0))
+            && args.get("yield_time_ms").is_none_or(|wait| {
+                command == "cargo check" && wait.as_u64().is_some_and(|ms| ms > 0)
+            })
             && args
                 .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
                 .is_none()

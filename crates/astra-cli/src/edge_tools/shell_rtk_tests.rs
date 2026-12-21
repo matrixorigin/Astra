@@ -9,20 +9,68 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             dir.parent().unwrap().join("captures"),
         );
         let executor = test_executor_in(&dir).with_background_tasks(tasks);
-        for command in ["cargo test", "cargo check"] {
-            for args in [
-                serde_json::json!({"command": command, "yield_time_ms": 30_000}),
-                serde_json::json!({"command": command}),
-            ] {
-                let result = executor.execute_with_metadata("bash", &args).await;
-                assert!(
-                    !result.is_error && result.output.contains(&format!("filtered {command}")),
-                    "{result:?}"
-                );
-                let fields = result.tool_result_fields.unwrap();
-                assert_eq!(fields["rtk_used"], true);
-                assert_eq!(fields["exit_code"], 0);
-            }
+        // Drive a real handoff. The wrapper withholds individual failures,
+        // whereas Cargo publishes them before the suite finishes.
+        std::fs::write(dir.join("hold-suite"), "").unwrap();
+        let handoff = executor
+            .execute_with_metadata(
+                "bash",
+                &serde_json::json!({"command":"cargo test","yield_time_ms":1}),
+            )
+            .await;
+        let id = handoff.tool_result_fields.as_ref().unwrap()["background_task_id"]
+            .as_str()
+            .expect("running suite");
+        let mut activity = executor.background_tasks.output_activity(id).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            activity.wait_for(|revision| *revision > 0),
+        )
+        .await
+        .expect("suite published progress")
+        .unwrap();
+        let task = serde_json::json!({"task_id":id});
+        let live = executor.execute_with_metadata("task_output", &task).await;
+        let stopped = executor.execute_with_metadata("task_stop", &task).await;
+        assert!(!stopped.is_error, "{stopped:?}");
+        let terminal = tokio::time::timeout(
+            Duration::from_secs(10),
+            executor.background_tasks.subscription(id).unwrap().wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            terminal.tool_result_fields.as_ref().unwrap()["error_kind"],
+            "cancelled"
+        );
+        let final_output = executor.execute_with_metadata("task_output", &task).await;
+        for output in [live, final_output] {
+            assert!(
+                output.output.contains("test first ... FAILED"),
+                "{output:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("launches")).unwrap(),
+            "cargo\n"
+        );
+        std::fs::remove_file(dir.join("hold-suite")).unwrap();
+
+        for args in [
+            serde_json::json!({"command":"cargo check","yield_time_ms":30_000}),
+            serde_json::json!({"command":"cargo check"}),
+            serde_json::json!({"command":"cargo test"}),
+        ] {
+            let command = args["command"].as_str().unwrap();
+            let result = executor.execute_with_metadata("bash", &args).await;
+            assert!(
+                !result.is_error && result.output.contains(&format!("filtered {command}")),
+                "{result:?}"
+            );
+            let fields = result.tool_result_fields.unwrap();
+            assert_eq!(fields["rtk_used"], true);
+            assert_eq!(fields["exit_code"], 0);
         }
         let foreground_only = test_executor_in(&dir);
         let result = foreground_only
@@ -36,7 +84,12 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
         std::fs::write(dir.join("fail-rtk"), "").unwrap();
         for (args, expected, code) in [
             (
-                serde_json::json!({"command":"cargo test","yield_time_ms":1}),
+                serde_json::json!({"command":"cargo test","yield_time_ms":30_000}),
+                "raw test",
+                0,
+            ),
+            (
+                serde_json::json!({"command":"cargo check","yield_time_ms":1}),
                 "filtered failure",
                 17,
             ),
@@ -99,7 +152,15 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir(&root).unwrap();
     for (name, script) in [
-        ("cargo", "echo raw \"$@\""),
+        (
+            "cargo",
+            r#"if [ -f hold-suite ]; then
+    echo cargo >> launches
+    echo 'test first ... FAILED'
+    exec sleep 60
+fi
+echo raw "$@""#,
+        ),
         ("go", "echo raw \"$@\""),
         ("git", "echo raw \"$@\""),
         (
@@ -107,7 +168,12 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             r#"case "$1" in
 --version) echo "rtk 1.3.0" ;;
 rewrite) echo "rtk $3"; exit 3 ;;
-*) if [ -f fail-rtk ]; then echo filtered failure; exit 17; fi
+*) if [ -f hold-suite ]; then
+       echo wrapper >> launches
+       echo 'running suite'
+       exec sleep 60
+   fi
+   if [ -f fail-rtk ]; then echo filtered failure; exit 17; fi
    echo filtered "$@" ;;
 esac"#,
         ),

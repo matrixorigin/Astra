@@ -1,6 +1,6 @@
 //! Exercise rendered tool progress in fresh processes; never mutate the test
 //! runner's environment or replace a renderer field with a test-only policy.
-use super::StreamRenderState;
+use super::{StreamRenderState, tests::parallel_batch_request};
 use serde_json::json;
 use std::process::Command;
 
@@ -40,6 +40,8 @@ fn tool_progress_respects_no_color() {
         for expected in [
             "[1/2]",
             "Reading: sample.txt",
+            "[RTK] $ cargo test",
+            "[RTK] $ cargo check",
             "Running 2 tools in parallel",
             "boom",
             "skipped (duplicate)",
@@ -53,6 +55,13 @@ fn tool_progress_respects_no_color() {
             assert!(
                 text.contains(expected),
                 "{case}: missing {expected:?}: {stderr:?}"
+            );
+        }
+        for command in ["$ cargo test", "$ cargo check"] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(command) && !line.contains("[RTK]")),
+                "{text}"
             );
         }
         // EL is row geometry, not styling. Removing all CSI would corrupt the
@@ -74,41 +83,75 @@ fn render_tool_progress(case: &str) {
     if case.ends_with("-pty") {
         wait_for_parent();
     }
-    state.tool_done(idx, "read_file", &read, "completed", 125, "first\nsecond\n");
+    let read_request = parallel_batch_request("cli", "read", "read_file", read);
+    state.render_edge_completion(
+        Some(idx),
+        &read_request,
+        "completed",
+        125,
+        "first\nsecond\n",
+        None,
+    );
+    // Exercise both indexed (serial) and grouped completions on real stderr.
+    for (index, command) in [(Some(idx), "cargo test"), (None, "cargo check")] {
+        let request = parallel_batch_request("cli", "rtk", "bash", json!({"command":command}));
+        for fields in [json!({"rtk_used":true}), json!({})] {
+            state.render_edge_completion(index, &request, "completed", 42, "", fields.as_object());
+        }
+    }
     state.tool_start_parallel_group(2);
     if case.ends_with("-pty") {
         wait_for_parent();
     }
-    state.tool_done_inline(
-        "bash",
-        &json!({"command": "failure-case"}),
+    state.render_edge_completion(
+        None,
+        &parallel_batch_request(
+            "cli",
+            "failure-case",
+            "bash",
+            json!({"command": "failure-case"}),
+        ),
         "failed",
         200,
         "Error: boom",
+        None,
     );
-    state.tool_done_inline(
-        "bash",
-        &json!({"command": "duplicate-case"}),
+    state.render_edge_completion(
+        None,
+        &parallel_batch_request(
+            "cli",
+            "duplicate-case",
+            "bash",
+            json!({"command": "duplicate-case"}),
+        ),
         "skipped",
         0,
         "",
+        None,
     );
-    state.tool_done_inline(
-        "read_file",
-        &read,
+    state.render_edge_completion(
+        None,
+        &read_request,
         "completed",
         50,
         "⚠ WARNING: partial\nfirst\n",
+        None,
     );
-    state.tool_done_inline(
-        "bash",
-        &json!({"command": "preview-case"}),
+    state.render_edge_completion(
+        None,
+        &parallel_batch_request(
+            "cli",
+            "preview-case",
+            "bash",
+            json!({"command": "preview-case"}),
+        ),
         "completed",
         25,
         "line\n",
+        None,
     );
-    state.tool_done_inline("str_replace", &json!({"path": "sample.txt"}), "completed", 42,
-        "Replaced successfully\n<<<ASTRA_UNIFIED_DIFF>>>\n--- a/sample.txt\n+++ b/sample.txt\n@@ -1 +1 @@\n-old\n+new\n<<<END_ASTRA_UNIFIED_DIFF>>>");
+    state.render_edge_completion(None, &parallel_batch_request("cli", "edit", "str_replace", json!({"path": "sample.txt"})), "completed", 42,
+        "Replaced successfully\n<<<ASTRA_UNIFIED_DIFF>>>\n--- a/sample.txt\n+++ b/sample.txt\n@@ -1 +1 @@\n-old\n+new\n<<<END_ASTRA_UNIFIED_DIFF>>>",None);
     state.stop_tool_stderr_running();
     assert!(state.stderr_lines > 6);
     assert!(state.lines_written > 6);
@@ -116,7 +159,7 @@ fn render_tool_progress(case: &str) {
         // Raw-mode running rows are replaced by a worker thread. Wait until
         // the parent has observed that worker's frame before stopping it.
         let mut raw = StreamRenderState::with_term_width(80, false, true);
-        raw.tool_start("read_file", &read);
+        raw.tool_start("read_file", &read_request.args);
         wait_for_parent();
         drop(raw);
     }
