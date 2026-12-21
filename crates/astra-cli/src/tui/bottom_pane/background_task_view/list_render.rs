@@ -13,8 +13,8 @@ use super::fanout_header::{
 use unicode_width::UnicodeWidthStr;
 
 use super::types::{
-    BackgroundTaskRow, BackgroundTaskStatus, BackgroundTaskStatusExt, LiveControlState,
-    format_elapsed, pluralize_with_count,
+    BackgroundTaskRow, BackgroundTaskStatus, BackgroundTaskStatusExt, format_elapsed,
+    pluralize_with_count,
 };
 
 pub(crate) enum BackgroundTaskListEntry<'a> {
@@ -85,6 +85,24 @@ pub(crate) fn background_task_list_entries(
     entries
 }
 
+fn list_status(row: &BackgroundTaskRow) -> String {
+    let mut status = if row.has_stale_nonterminal_status() {
+        format!("stale · {}", row.status.label())
+    } else if let Some(code) = row.exit_code {
+        format!("{} · exit {code}", row.status.label())
+    } else {
+        row.status.label().to_string()
+    };
+    for notice in row.notices() {
+        status.push_str(" · ");
+        status.push_str(notice.compact_label());
+    }
+    if row.dismissed {
+        status.push_str(" · dismissed");
+    }
+    status
+}
+
 pub(crate) fn render_list(
     rows: &[BackgroundTaskRow],
     selected: usize,
@@ -97,7 +115,7 @@ pub(crate) fn render_list(
     let (mut running, mut waiting, mut stopping, mut failed, mut interrupted, mut stale) =
         (0, 0, 0, 0, 0, 0);
     for row in rows {
-        if row.live_control == LiveControlState::StaleHandle {
+        if row.has_stale_nonterminal_status() {
             stale += 1;
             continue;
         }
@@ -148,16 +166,26 @@ pub(crate) fn render_list(
         return;
     }
 
-    const STATE_WIDTH: usize = 24;
+    const MIN_STATE_WIDTH: usize = 24;
+    const MAX_STATE_WIDTH: usize = 48;
+    const MIN_NAME_WIDTH: usize = 16;
     const TIME_WIDTH: usize = 8;
     let width = usize::from(area.width);
     let columns = width >= 66 && area.height >= 4;
-    let name_width = width.saturating_sub(STATE_WIDTH + TIME_WIDTH + 8);
+    let state_budget = width.saturating_sub(TIME_WIDTH + 8 + MIN_NAME_WIDTH);
+    let state_width = rows
+        .iter()
+        .map(|row| UnicodeWidthStr::width(list_status(row).as_str()))
+        .max()
+        .unwrap_or(MIN_STATE_WIDTH)
+        .clamp(MIN_STATE_WIDTH, MAX_STATE_WIDTH)
+        .min(state_budget.max(MIN_STATE_WIDTH));
+    let name_width = width.saturating_sub(state_width + TIME_WIDTH + 8);
     let body_y = area.y + 1 + u16::from(columns);
     let body_h = usize::from(area.bottom().saturating_sub(body_y));
     if columns {
         let header = format!(
-            "  {:<name_width$}  {:<STATE_WIDTH$}  {:>TIME_WIDTH$}",
+            "  {:<name_width$}  {:<state_width$}  {:>TIME_WIDTH$}",
             "Task", "State", "Time",
         );
         buf.set_line(area.x, area.y + 1, &Line::styled(header, dim), area.width);
@@ -202,16 +230,7 @@ pub(crate) fn render_list(
                     row.title.clone()
                 };
                 let label = format!("{visible_row_number}. {title}");
-                let mut status = if row.live_control == LiveControlState::StaleHandle {
-                    format!("stale · {}", row.status.label())
-                } else if let Some(code) = row.exit_code {
-                    format!("{} · exit {code}", row.status.label())
-                } else {
-                    row.status.label().to_string()
-                };
-                if row.dismissed {
-                    status.push_str(" · dismissed");
-                }
+                let status = list_status(row);
                 let elapsed = format_elapsed(row.elapsed_ms);
                 let truncate = crate::tui::history_cell::truncate_by_width;
                 let mut spans = vec![Span::styled(marker, Style::default().fg(theme.accent))];
@@ -225,8 +244,8 @@ pub(crate) fn render_list(
                         ""
                     };
                     let padding = " ".repeat(remaining.saturating_sub(kind.width()));
-                    let status = truncate(&status, STATE_WIDTH);
-                    let status_pad = " ".repeat(STATE_WIDTH.saturating_sub(status.width()));
+                    let status = truncate(&status, state_width);
+                    let status_pad = " ".repeat(state_width.saturating_sub(status.width()));
                     spans.extend([
                         Span::styled(label, row_style),
                         Span::styled(format!("{kind}{padding}"), dim),
