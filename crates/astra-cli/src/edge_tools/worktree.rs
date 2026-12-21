@@ -149,6 +149,27 @@ fn validate_saved_worktree(
     Ok(())
 }
 
+fn validate_fixed_selected_worktree(root: &Path, session: &WorktreeSession) -> Result<(), String> {
+    // Saved worktree paths are canonical. Do not inspect a different checkout,
+    // even if it is another worktree of the same repository.
+    if session.worktree_path.as_path() != root {
+        return Err("the saved checkout is not the caller's fixed workspace".into());
+    }
+    let repo = gix::open(root).map_err(|error| error.to_string())?;
+    if repo
+        .workdir()
+        .and_then(|path| path.canonicalize().ok())
+        .as_deref()
+        != Some(root)
+    {
+        return Err("the saved checkout is no longer a Git worktree".into());
+    }
+    if session.git_identity.is_empty() || worktree_identity(root)? != session.git_identity {
+        return Err("the saved checkout has been replaced".into());
+    }
+    Ok(())
+}
+
 fn worktree_identity(path: &Path) -> Result<String, String> {
     let repo = gix::open(path).map_err(|error| error.to_string())?;
     let metadata = std::fs::metadata(repo.git_dir()).map_err(|error| error.to_string())?;
@@ -475,13 +496,21 @@ impl ToolExecutor {
                 }) = metadata.selected_worktree
                 {
                     owner.session_root = Some(original_root.clone());
-                    let error = validate_saved_worktree(
-                        &self.project_root,
-                        &original_root,
-                        &path,
-                        Some(&git_identity),
-                    )
-                    .err();
+                    // Scoped authorization belongs to this executor, not the
+                    // shared session. Do not probe an out-of-grant checkout or
+                    // store a scope-specific error on the shared owner; check it
+                    // for each invocation instead.
+                    let error = if self.fixed_workspace_root.is_some() {
+                        None
+                    } else {
+                        validate_saved_worktree(
+                            &self.project_root,
+                            &original_root,
+                            &path,
+                            Some(&git_identity),
+                        )
+                        .err()
+                    };
                     *current = Some(WorktreeSession {
                         worktree_path: path,
                         branch_name: branch,
@@ -502,7 +531,7 @@ impl ToolExecutor {
                         git_identity: String::new(),
                         recovery_error: Some("the saved workspace selection was lost; confirm the current directory before using local tools".into()),
                     });
-                } else {
+                } else if self.fixed_workspace_root.is_none() {
                     let original = PathBuf::from(metadata.cwd);
                     // The saved session root is usable only when the current
                     // directory is that root or another checkout of its repo.
@@ -542,7 +571,19 @@ impl ToolExecutor {
         owner.restored_session_id = Some(session_id);
     }
 
+    fn fixed_workspace_root_error(&self) -> Option<String> {
+        let root = self.fixed_workspace_root.as_ref()?;
+        if !root.is_absolute() || root.canonicalize().ok().as_ref() != Some(root) {
+            Some("The caller's fixed workspace is unavailable or has changed.".into())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn worktree_recovery_error(&self, name: &str, args: &Value) -> Option<String> {
+        if let Some(error) = self.fixed_workspace_root_error() {
+            return Some(error);
+        }
         // An unavailable checkout should not disable independent capabilities.
         let registry = astra_turn_core::tool::categories::registry();
         if registry.get(name).is_some_and(|tool| {
@@ -569,6 +610,20 @@ impl ToolExecutor {
         {
             return None;
         }
+        if let Some(root) = self.fixed_workspace_root.as_deref() {
+            if name == "worktree" {
+                return Some("The caller's workspace grant is fixed; worktree switching and removal are unavailable. Use exit_action=keep to preserve and leave a saved selection.".into());
+            }
+            let session = self.get_worktree_session()?;
+            let error = if session.branch_name.is_empty() {
+                session.recovery_error
+            } else {
+                validate_fixed_selected_worktree(root, &session).err()
+            }?;
+            return Some(format!(
+                "The session's selected worktree is unavailable under the caller's fixed workspace grant: {error}. Restore the original grant or explicitly leave it with worktree action=exit and exit_action=keep."
+            ));
+        }
         let mut current = self
             .worktree_session
             .lock()
@@ -591,10 +646,12 @@ impl ToolExecutor {
         ))
     }
 
-    /// Return the effective project root, considering any active worktree session.
-    /// When inside a worktree session, returns the worktree path; otherwise returns
-    /// the original `project_root`.
+    /// Return the fixed caller grant for scoped sessions. Otherwise, use the
+    /// selected worktree when present or the original session project root.
     pub fn effective_project_root(&self) -> PathBuf {
+        if let Some(root) = &self.fixed_workspace_root {
+            return root.clone();
+        }
         let selected = self
             .worktree_session
             .lock()
@@ -605,6 +662,9 @@ impl ToolExecutor {
     }
 
     pub(super) fn session_project_root(&self) -> PathBuf {
+        if let Some(root) = &self.fixed_workspace_root {
+            return root.clone();
+        }
         self.worktree_owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -636,6 +696,11 @@ impl ToolExecutor {
         branch: &str,
         start_point: Option<&str>,
     ) -> Result<WorktreeSession, WorktreeError> {
+        if self.fixed_workspace_root.is_some() {
+            return Err(
+                "The caller's workspace grant is fixed; worktree switching is unavailable.".into(),
+            );
+        }
         // Check if already in a worktree session
         if self.in_worktree_session() {
             return Err(
@@ -798,6 +863,31 @@ impl ToolExecutor {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.clone().ok_or("Not in a worktree session")?
         };
+
+        if let Some(root) = self.fixed_workspace_root.as_ref() {
+            if action != "keep" {
+                return Err("The caller's workspace grant is fixed; removing a saved worktree is unavailable.".into());
+            }
+            if let Some(error) = self.fixed_workspace_root_error() {
+                return Err(error.into());
+            }
+            // An explicit keep may recover the same session under its current
+            // grant. Never remove or inspect the previously selected checkout.
+            self.persist_selected_worktree(None, root)?;
+            *self
+                .worktree_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.worktree_owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .session_root = Some(root.clone());
+            self.clear_file_state();
+            return Ok(format!(
+                "Saved worktree preserved. Session now uses the caller's fixed workspace {}.",
+                root.display()
+            ));
+        }
 
         if session.recovery_error.is_some() && session.branch_name.is_empty() {
             return Err(

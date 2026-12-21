@@ -1110,6 +1110,12 @@ async fn prepare_chat_turn_payload(
     // execution.  Keeping this one small schema stable replaces the old
     // selected-full-schema injection that churned `tools[]` across rounds.
     append_deferred_tool_invocation_carrier(&mut turn_schemas, inject_tools, ctx.restricted_tools);
+    let no_tools = ctx
+        .restricted_tools
+        .contains(crate::cli::cli_config::cli_context::NO_TOOLS_POLICY_MARKER);
+    if no_tools {
+        turn_schemas.clear();
+    }
 
     // Plan mode is enforced at permission/tool preflight time, not by
     // mutating `restricted_tools` here. Keeping schema filtering out of
@@ -1123,18 +1129,22 @@ async fn prepare_chat_turn_payload(
         .all_tool_schemas()
         .iter()
         .filter(|schema| {
-            tool_schema_name(schema)
-                .map(|name| !ctx.restricted_tools.contains(name))
-                .unwrap_or(true)
+            !no_tools
+                && tool_schema_name(schema)
+                    .map(|name| !ctx.restricted_tools.contains(name))
+                    .unwrap_or(true)
         })
         .cloned()
         .collect();
     let eligible_surface_schemas = ctx
         .executor
         .runtime_bound_tool_schemas(eligible_surface_schemas);
-    let eligible_provider_schemas = ctx
-        .executor
-        .runtime_bound_provider_owned_schemas_excluding(ctx.restricted_tools);
+    let eligible_provider_schemas = if no_tools {
+        Vec::new()
+    } else {
+        ctx.executor
+            .runtime_bound_provider_owned_schemas_excluding(ctx.restricted_tools)
+    };
     // The CLI callback executor dispatches its public names directly; its MCP
     // manager owns the subsequent mapping to the actual MCP server/tool.
     // Publish this adapter identity explicitly alongside the full contracts.
@@ -1706,7 +1716,18 @@ async fn chat_turn_post_payload_after_prepare(
     let server_message = prepare.message;
     let server_explain = prepare.explain.explain_on || prepare.explain.explain_verbose;
     let budget = || execution_time_budget_clock.map(|clock| clock.remaining());
-    let mut server_payload = if crate::cli::runner_terminal_auth::is_terminal_token(token) {
+    let no_tools = prepare.cli_context.is_some_and(|ctx| {
+        ctx.disallowed_tools
+            .iter()
+            .any(|name| name == crate::cli::cli_config::cli_context::NO_TOOLS_POLICY_MARKER)
+    });
+    let external = prepare.cli_context.and_then(|ctx| ctx.external.as_ref());
+    let mut server_payload = if external.is_some_and(|grant| grant.tools.is_none()) {
+        Ok(
+            json!({"session_id":current_session_id,"message":server_message,"parts":prepare.parts,
+            "execution_time_budget":budget()}),
+        )
+    } else if crate::cli::runner_terminal_auth::is_terminal_token(token) {
         // No workspace probes, local tool catalog, or Edge materialization for model-only turns.
         runner_terminal_admission_payload(
             prepare.offering_id,
@@ -1742,6 +1763,15 @@ async fn chat_turn_post_payload_after_prepare(
         )
     }
     .map_err(str::to_string)?;
+    if let Some(grant) = external {
+        grant.apply(&mut server_payload)?;
+    }
+    if no_tools {
+        server_payload["allow_tools"] = json!([]);
+        server_payload["enabled_tools"] = json!([]);
+        server_payload["allow_skills"] = json!([]);
+        server_payload["allow_skill_sources"] = json!([]);
+    }
     if let Some(action_id) = client_action_id {
         server_payload["client_action_id"] = json!(action_id);
     }
@@ -2030,7 +2060,11 @@ pub(crate) async fn fetch_chat_turn_sse(
         api,
         token,
         // Retain the stream observer and session lease with no callback target.
-        executor_id: if crate::cli::runner_terminal_auth::is_terminal_token(token) {
+        executor_id: if cli_context
+            .and_then(|ctx| ctx.external.as_ref())
+            .is_some_and(|grant| grant.tools.is_none())
+            || crate::cli::runner_terminal_auth::is_terminal_token(token)
+        {
             ""
         } else {
             try_edge_executor_instance_id_classified().await?

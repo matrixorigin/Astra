@@ -1338,6 +1338,186 @@ async fn admission_uses_loaded_toml_timeout_with_environment_precedence() {
 }
 
 #[tokio::test]
+async fn external_invocation_reconstructs_the_admitted_ceiling_without_edge() {
+    use astra_services::runs::{
+        ExecutionBudget, ExecutionTimeBudget, RunStartIdempotency, RunStartIdempotencyKind,
+    };
+    let service = test_service();
+    let mut request = test_request("Model only");
+    request.model = None;
+    request.session_id = Some("restricted-session".into());
+    let run_id = RunStartIdempotency::chat_action_run_id(
+        "user-1",
+        "restricted-session",
+        uuid::Uuid::new_v4(),
+    );
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, &run_id, "a".repeat(64))
+            .unwrap(),
+    );
+    request.execution_policy = serde_json::from_value(json!({"external_invocation":"model_only_v1","turn_intent":"fixed_default","skill_auto_route":"disabled"})).unwrap();
+    request.interaction_mode = Some(astra_services::runs::RequestedTurnInteractionMode::Deny);
+    request.allow_tools = Some(vec![]);
+    request.enabled_tools = Some(vec![]);
+    request.allow_skills = Some(vec![]);
+    request.allow_skill_sources = Some(vec![]);
+    request.execution_budget = Some(ExecutionBudget {
+        initial_turns: None,
+        hard_turn_limit: Some(4),
+    });
+    request.execution_time_budget = Some(ExecutionTimeBudget {
+        remaining_seconds: 60,
+    });
+    let request = service
+        .prepare_chat_request("user-1", request)
+        .await
+        .unwrap();
+    let live = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    assert!(live.memory_disabled);
+    assert!(live.allowed_tools.unwrap().is_empty());
+    service
+        .persist_run_start(
+            &run_id,
+            "user-1",
+            "restricted-session",
+            &request,
+            None,
+            None,
+            None,
+            None,
+            RunStartPersistenceMode::ClaimOrReplay,
+            None,
+        )
+        .await
+        .unwrap();
+    let external = service
+        .run_engine
+        .load_run("user-1", &run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        external
+            .execution_restrictions()
+            .unwrap()
+            .unwrap()
+            .execution_deadline_unix_ms(),
+        Some(
+            request
+                .admitted_execution_deadline
+                .unwrap()
+                .deadline_unix_ms
+        )
+    );
+    let restored =
+        RequestConstraints::from_durable_run(&external, &Default::default(), Default::default())
+            .unwrap();
+    assert!(restored.memory_disabled);
+    assert!(restored.allowed_tools.unwrap().is_empty());
+    assert!(restored.enabled_tools.unwrap().is_empty());
+    assert!(restored.allowed_skills.unwrap().is_empty());
+    assert!(restored.allowed_skill_sources.unwrap().is_empty());
+    for (field, value) in [
+        ("allow_tools", json!(["shell"])),
+        ("execution_budget", json!({})),
+        ("execution_work_deadline_unix_ms", json!(u64::MAX)),
+    ] {
+        let mut invalid = external.clone();
+        crate::server::run::mutate_run_opening_fixture(&mut invalid, |opening| {
+            opening["events"][0]["data"]["execution_restrictions"][field] = value;
+        });
+        assert!(invalid.execution_restrictions().is_err());
+    }
+}
+
+#[tokio::test]
+async fn scoped_external_admission_persists_its_bounded_execution_facts() {
+    use astra_services::runs::{
+        ExecutionBudget, ExecutionTimeBudget, RunStartIdempotency, RunStartIdempotencyKind,
+    };
+
+    let service = test_service();
+    let mut request = native_edge_execution_request("edge-scoped", "/authorized-workspace");
+    request.model = None;
+    request.session_id = Some("scoped-session".into());
+    let run_id =
+        RunStartIdempotency::chat_action_run_id("user-1", "scoped-session", uuid::Uuid::new_v4());
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, &run_id, "a".repeat(64))
+            .unwrap(),
+    );
+    request.execution_policy = serde_json::from_value(json!({"external_invocation":"scoped_tools_v1","turn_intent":"fixed_default","skill_auto_route":"disabled"})).unwrap();
+    request.interaction_mode = Some(astra_services::runs::RequestedTurnInteractionMode::Deny);
+    request.context = Some(json!({"edge_profile": {}}).as_object().unwrap().clone());
+    request.allow_tools = Some(vec!["read_file".into()]);
+    request.enabled_tools = Some(vec!["read_file".into()]);
+    request.allow_skills = Some(vec![]);
+    request.allow_skill_sources = Some(vec![]);
+    request.execution_budget = Some(ExecutionBudget {
+        initial_turns: None,
+        hard_turn_limit: Some(4),
+    });
+    request.execution_time_budget = Some(ExecutionTimeBudget {
+        remaining_seconds: 60,
+    });
+    let request = service
+        .prepare_chat_request("user-1", request)
+        .await
+        .unwrap();
+    let live = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    assert!(live.memory_disabled);
+    assert_eq!(
+        live.allowed_tools.unwrap(),
+        std::collections::HashSet::from(["read_file".to_string()])
+    );
+    service
+        .persist_run_start(
+            &run_id,
+            "user-1",
+            "scoped-session",
+            &request,
+            None,
+            None,
+            None,
+            None,
+            RunStartPersistenceMode::ClaimOrReplay,
+            None,
+        )
+        .await
+        .unwrap();
+    let persisted = service
+        .run_engine
+        .load_run("user-1", &run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let restrictions = persisted.execution_restrictions().unwrap().unwrap();
+    assert_eq!(
+        restrictions.execution_deadline_unix_ms(),
+        Some(
+            request
+                .admitted_execution_deadline
+                .unwrap()
+                .deadline_unix_ms
+        )
+    );
+    let restored =
+        RequestConstraints::from_durable_run(&persisted, &Default::default(), Default::default())
+            .unwrap();
+    assert!(restored.memory_disabled);
+    assert_eq!(
+        restored.allowed_tools.unwrap(),
+        std::collections::HashSet::from(["read_file".to_string()])
+    );
+    assert_eq!(
+        restored.enabled_tools.unwrap(),
+        std::collections::HashSet::from(["read_file".to_string()])
+    );
+    assert!(restored.allowed_skills.unwrap().is_empty());
+    assert!(restored.allowed_skill_sources.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn run_admission_preserves_execution_restrictions_for_reconstruction() {
     for mode in [
         RunStartPersistenceMode::Insert,
@@ -43180,7 +43360,10 @@ async fn exercise_pattern_delegation_mcp_skill() {
     );
     let child = test_pattern_delegation_child(&service).await;
     let astra_services::runs::DurableExecutionRestrictions::V1 { allow_tools, .. } =
-        child.execution_restrictions().unwrap().unwrap();
+        child.execution_restrictions().unwrap().unwrap()
+    else {
+        panic!("ordinary delegation must preserve V1 restrictions");
+    };
     assert_eq!(
         allow_tools.unwrap().into_iter().collect::<HashSet<_>>(),
         HashSet::from([DISCOVERY.into(), "skill".into()])
@@ -43261,7 +43444,10 @@ async fn exercise_pattern_delegation_without_mcp() {
         allow_skills,
         allow_skill_sources,
         ..
-    } = child.execution_restrictions().unwrap().unwrap();
+    } = child.execution_restrictions().unwrap().unwrap()
+    else {
+        panic!("ordinary delegation must preserve V1 restrictions");
+    };
     assert_eq!(allow_tools, Some(vec!["read_file".into()]));
     assert_eq!(enabled_tools, Some(vec![]));
     assert_eq!(allow_skills, Some(vec![]));

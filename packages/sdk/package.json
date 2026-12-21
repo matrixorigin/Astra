@@ -32,6 +32,17 @@
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
     },
+    "./stdio": {
+      "import": {
+        "types": "./dist/stdio.d.ts",
+        "default": "./dist/stdio.js"
+      },
+      "require": {
+        "types": "./dist/stdio.d.cts",
+        "default": "./dist/stdio.cjs"
+      }
+    },
+    "./stdio-v1.schema.json": "./stdio-v1.schema.json",
     "./react": {
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js",
@@ -39,7 +50,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "stdio-v1.schema.json"
   ],
   "scripts": {
     "prepare": "npm run build",
@@ -51,7 +63,8 @@
     "test:online": "node scripts/sdk-online-smoke.mjs",
     "test:integration:local": "ASTRA_SDK_E2E=1 vitest run src/__tests__/integration/online",
     "test:integration:remote": "node scripts/run-remote-integration.mjs",
-    "ci": "npm run typecheck && npm run test:coverage && npm run build"
+    "test:exports": "tsc --noEmit --strict --module node16 scripts/stdio-consumer.cts scripts/stdio-consumer.mts",
+    "ci": "npm run typecheck && npm run test:coverage && npm run build && npm run test:exports"
   },
   "peerDependencies": {
     "react": ">=18.0.0"
@@ -70,7 +83,7 @@
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^22.14.1",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "^4.1.11",
     "jsdom": "^30.1.3",

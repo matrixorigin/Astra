@@ -425,8 +425,22 @@ class Provider:
 
 
 class Rpc:
-    def __init__(self, binary, env, home, origin, model):
-        self.process = subprocess.Popen([str(binary), *cli_base(origin, model), "serve", "stdio"],
+    def __init__(self, binary, env, home, origin, model, *, scoped_tools=False):
+        profile = home / ".astra" / "callers" / "candidate.json"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        token = env["ASTRA_TOKEN"]
+        catalog = request(origin, "/models", token)
+        rows = catalog if isinstance(catalog, list) else catalog["items"]
+        offering = next(row["offering_id"] for row in rows if row["name"] == model)
+        grant = {
+            "revision": "ci", "accountId": request(origin, "/auth/me", token)["user_id"],
+            "login": "compatibility", "apiUrl": origin, "offeringId": offering,
+            "interrupt": True, "timeoutSeconds": 900 if scoped_tools else 120, "hardTurnLimit": 12,
+        }
+        if scoped_tools:
+            grant.update(workspace=str(home.resolve()), tools=["read_file", "write_file"], approvals=True)
+        profile.write_text(json.dumps(grant))
+        self.process = subprocess.Popen([str(binary), "serve", "stdio", "--caller-profile", "candidate"],
                                         env=env, cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         self.events = queue.Queue()
@@ -464,11 +478,24 @@ class Rpc:
 
     def send(self, method, params):
         self.next_id += 1
-        value = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
+        if method == "initialize":
+            params = {"protocolVersion": "1", "approvals": True}
+        else:
+            params["actionScope"] = self.scope
+            if method == "turn/start":
+                self.action = {"actionId": str(uuid.uuid4()), "threadId": params["threadId"]}
+            if method in ("turn/start", "turn/interrupt", "approval/respond"):
+                params.update(self.action)
+        value = {"jsonrpc": "2.0", "id": str(self.next_id), "method": method, "params": params}
         self.process.stdin.write(json.dumps(value) + "\n")
         self.process.stdin.flush()
         response = self.wait(lambda event: event.get("id") == value["id"])
         require("error" not in response, "stdio_request_rejected_" + method.replace("/", "_"))
+        if method == "initialize":
+            result = response["result"]
+            require(result["protocolVersion"] == "1" and "turn/observe" in result["capabilities"]["methods"],
+                    "stdio_protocol_mismatch")
+            self.scope = result["actionScope"]
         return response["result"]
 
     def close(self):
@@ -523,12 +550,16 @@ def settled_session_run(origin, token, session, model, expected_status, run_id=N
 
 def approvals(binary, env, home, origin, token, model, provider, report, client):
     begin_case(report, client, "approval_stdio_start")
-    rpc = Rpc(binary, env, home, origin, model)
+    rpc = Rpc(binary, env, home, origin, model, scoped_tools=True)
     try:
         rpc.send("initialize", {})
         for decision in ("allow_once", "deny"):
+            if decision == "deny":
+                rpc.close()
+                rpc = Rpc(binary, env, home, origin, model, scoped_tools=True)
+                rpc.send("initialize", {})
             begin_case(report, client, "tool_approval_" + decision)
-            thread = rpc.send("thread/start", {})["thread"]["id"]
+            thread = rpc.send("thread/start", {})["threadId"]
             require(not session_runs(origin, token, thread), "approval_session_not_fresh")
             provider.case = "approval-" + decision
             provider.mode = "tool"
@@ -539,14 +570,14 @@ def approvals(binary, env, home, origin, token, model, provider, report, client)
             provider.readback_verified = False
             turn = rpc.send("turn/start", {"threadId": thread,
                 "input": [{"type": "text", "text": "Write the synthetic compatibility fixture: " + provider.marker}],
-                "permissionMode": "prompt"})["turn"]["id"]
+                "permissionMode": "prompt"})["actionId"]
             approval = rpc.wait(lambda event: event.get("method") == "approval/requested")["params"]["approval"]
-            require(approval["threadId"] == thread and approval["turnId"] == turn, "approval_identity_mismatch")
+            require(approval["threadId"] == thread and approval["actionId"] == turn, "approval_identity_mismatch")
             target = home / provider.target
             require(not target.exists(), "tool_executed_before_approval")
             rpc.send("approval/respond", {"approvalId": approval["id"], "decision": decision})
             terminal = rpc.wait(lambda event: event.get("method") == "turn/completed"
-                                and event.get("params", {}).get("turn", {}).get("id") == turn)
+                                and event.get("params", {}).get("actionId") == turn)
             content_matches = target.is_file() and target.read_bytes() == (provider.marker + "\n").encode()
             observations = {"file_exists": target.is_file(), "content_matches": content_matches,
                             "tool_result_seen": provider.tool_result_seen,
@@ -574,7 +605,7 @@ def cancellation(binary, env, home, origin, token, model, provider, seed_history
     rpc = Rpc(binary, env, home, origin, model)
     try:
         rpc.send("initialize", {})
-        thread = rpc.send("thread/start", {})["thread"]["id"]
+        thread = rpc.send("thread/start", {})["threadId"]
         require(not session_runs(origin, token, thread), "cancel_session_not_fresh")
         seed_run = None
         seed_cursor = None
@@ -584,10 +615,10 @@ def cancellation(binary, env, home, origin, token, model, provider, seed_history
             provider.case = "cancellation-history-seed"
             provider.mode = "text"
             turn = rpc.send("turn/start", {"threadId": thread,
-                "input": [{"type": "text", "text": "Establish committed history: " + provider.marker}]})["turn"]["id"]
+                "input": [{"type": "text", "text": "Establish committed history: " + provider.marker}]})["actionId"]
             terminal = rpc.wait(lambda event: event.get("method") == "turn/completed"
                                 and event.get("params", {}).get("threadId") == thread
-                                and event.get("params", {}).get("turn", {}).get("id") == turn)
+                                and event.get("params", {}).get("actionId") == turn)
             require(terminal["params"].get("status") == "completed", "resume_history_seed_failed")
             answer = rpc.wait(lambda event: event.get("method") == "item/completed"
                               and event.get("params", {}).get("item", {}).get("type") == "agentMessage")
@@ -602,18 +633,16 @@ def cancellation(binary, env, home, origin, token, model, provider, seed_history
         provider.arrived.clear()
         provider.release.clear()
         turn = rpc.send("turn/start", {"threadId": thread,
-            "input": [{"type": "text", "text": "Wait until cancelled: " + provider.marker}]})["turn"]["id"]
+            "input": [{"type": "text", "text": "Wait until cancelled: " + provider.marker}]})["actionId"]
         require(provider.arrived.wait(60), "cancel_run_not_admitted")
         run_id = session_root(origin, token, thread, model,
                               excluded_runs=() if seed_run is None else (seed_run,))["run_id"]
-        interrupted = rpc.send("turn/interrupt", {"threadId": thread, "turnId": turn})
-        require(interrupted.get("ok") is True, "cancel_not_acknowledged")
+        interrupted = rpc.send("turn/interrupt", {"threadId": thread, "actionId": turn})
+        require(interrupted.get("actionId") == turn, "cancel_not_acknowledged")
         terminal = rpc.wait(lambda event: event.get("method") == "turn/completed"
                             and event.get("params", {}).get("threadId") == thread
-                            and event.get("params", {}).get("turn", {}).get("id") == turn)
-        # The CLI reports cancellation as a failed local turn. Durable Server
-        # status, rather than that display label, proves cancellation settled.
-        require(terminal["params"].get("status") == "failed", "cancel_client_terminal_mismatch")
+                            and event.get("params", {}).get("actionId") == turn)
+        require(terminal["params"].get("status") == "cancelled", "cancel_client_terminal_mismatch")
         settled_session_run(origin, token, thread, model, "cancelled", run_id)
         restored = request(origin, "/sessions/" + thread + "/resume", token, {})
         cursor = restored.get("resume_bundle", {}).get("cursor")
@@ -777,7 +806,7 @@ def run(args, report):
             admin_token = request(origin, "/auth/login", payload={"username": username, "password": password})["access_token"]
         token, model, username, password = bootstrap(origin, provider, admin_token)
         with tempfile.TemporaryDirectory(prefix="astra-candidate-client-") as directory:
-            home = Path(directory)
+            home = Path(directory).resolve()
             env = child_environment(home, origin, token)
             cli = args.current_cli.resolve()
             edge = args.current_edge.resolve()

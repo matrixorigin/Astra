@@ -446,6 +446,7 @@ pub(crate) fn is_settled_stdout_closure(failure: &TurnFailure) -> bool {
 
 #[derive(Clone, Default)]
 pub(crate) struct BasicCliTurnOptions {
+    pub(crate) images: Vec<serde_json::Value>,
     pub(crate) client_action_id: Option<uuid::Uuid>,
     pub(crate) pre_loaded_messages: Option<Vec<serde_json::Value>>,
     pub(crate) deferred_tool_activations: Vec<astra_turn_types::DeferredToolActivation>,
@@ -473,6 +474,7 @@ pub(crate) async fn execute_basic_cli_turn<'a>(
 ) -> Result<StreamResult, TurnFailure> {
     let mut params = ChatTurnParams::basic_cli(ctx, token, session_id, perm_manager);
     params.client_action_id = options.client_action_id;
+    params.parts = options.images;
     // Use the single owner snapshot captured when the BasicCliChatContext was
     // built; every retry and cancellation re-entry of this submitted turn
     // shares that one immutable captured owner. Never recapture a later login.
