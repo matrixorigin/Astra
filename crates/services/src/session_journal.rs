@@ -12,6 +12,9 @@
 //! [`ProcessJournalDirGuard`] only for integration tests that must observe journal writes from
 //! background tasks running on different Tokio worker threads.
 
+pub mod append;
+pub mod projection;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -478,6 +481,16 @@ fn read_last_event_type_with_bytes(path: &Path) -> std::io::Result<LastEventScan
     })
 }
 
+#[derive(serde::Deserialize)]
+struct EventHeader {
+    // Wire format uses `type` (matches `JournalEvent#[serde(rename =
+    // "type")] pub event_type`).  Past mistakes proved this is the
+    // sort of mismatch that fails silently — the field name is part
+    // of the journal's public contract.
+    #[serde(rename = "type")]
+    event_type: JournalEventType,
+}
+
 /// Cheap event-type peek: extracts the `event_type` field without
 /// deserializing the entire JournalEvent.  Avoids the overhead of
 /// constructing all the optional fields/metadata during the hot path.
@@ -486,16 +499,7 @@ fn read_last_event_type_with_bytes(path: &Path) -> std::io::Result<LastEventScan
 /// (forward compatibility — a future variant we don't recognize must not
 /// crash the writer).
 fn peek_event_type(line: &str) -> Option<JournalEventType> {
-    #[derive(serde::Deserialize)]
-    struct Peek {
-        // Wire format uses `type` (matches `JournalEvent#[serde(rename =
-        // "type")] pub event_type`).  Past mistakes proved this is the
-        // sort of mismatch that fails silently — the field name is part
-        // of the journal's public contract.
-        #[serde(rename = "type")]
-        event_type: JournalEventType,
-    }
-    serde_json::from_str::<Peek>(line)
+    serde_json::from_str::<EventHeader>(line)
         .ok()
         .map(|p| p.event_type)
 }
@@ -653,6 +657,10 @@ fn open_unlocked_journal_file_with_creation(path: &Path) -> std::io::Result<Open
         file,
         created: we_created_it,
     })
+}
+
+fn write_journal_batch(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    append::append_locked_jsonl(file, bytes, append::AppendKind::SessionBatch)
 }
 
 fn serialize_journal_events<'a>(
@@ -2303,14 +2311,8 @@ impl JournalWriter {
 
     /// Append a single event to the journal file.
     ///
-    /// **Concurrency:** the line + trailing `\n` are written via a single
-    /// `write_all` call so concurrent appenders cannot interleave the newline
-    /// with another writer's payload. On Linux, writes to a regular file
-    /// opened with `O_APPEND` of size <= `PIPE_BUF` (4096 bytes) are atomic;
-    /// `writeln!` would issue the `\n` as a separate syscall and lose
-    /// atomicity, producing concatenated records like `{a}{b}\n\n` that the
-    /// reader cannot parse. See `JournalWriter::append` test
-    /// `concurrent_appends_remain_record_separated`.
+    /// The exclusive journal lock covers all short writes, cleanup on
+    /// failure, and the durability fence.
     pub fn append(&self, event: &JournalEvent) -> std::io::Result<()> {
         self.append_locked(event).map(drop)
     }
@@ -2322,15 +2324,11 @@ impl JournalWriter {
     }
 
     fn append_locked(&self, event: &JournalEvent) -> std::io::Result<std::fs::File> {
-        use std::io::Write;
         let mut file = open_locked_journal_file(&self.path)?;
         let events = prepend_session_start_if_needed(&self.path, std::slice::from_ref(event))?;
         let buf = serialize_journal_events(events.as_ref())?;
-        if let Err(e) = file.write_all(&buf) {
-            if e.kind() == std::io::ErrorKind::Other
-                || e.raw_os_error() == Some(28) // ENOSPC
-                || e.to_string().contains("No space")
-            {
+        if let Err(e) = write_journal_batch(&mut file, &buf) {
+            if e.kind() == std::io::ErrorKind::StorageFull {
                 astra_core::agent_error!("journal", "disk full, journal event lost");
             }
             return Err(e);
@@ -2365,7 +2363,6 @@ impl JournalWriter {
         require_existing: bool,
         sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> Result<(), SessionEndWriteError> {
-        use std::io::Write;
         let mut file = if require_existing {
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -2380,8 +2377,7 @@ impl JournalWriter {
             let event = JournalEvent::session_end(Some(&self.session_id), turn);
             let events = prepend_session_start_if_needed(&self.path, std::slice::from_ref(&event))?;
             let bytes = serialize_journal_events(events.as_ref())?;
-            file.write_all(&bytes)
-                .map_err(SessionEndWriteError::Unconfirmed)?;
+            write_journal_batch(&mut file, &bytes).map_err(SessionEndWriteError::Unconfirmed)?;
             sync(&file).map_err(SessionEndWriteError::Unconfirmed)?;
             update_cached_session_start_state_from_events(&self.path, events.as_ref());
         } else {
@@ -2550,7 +2546,7 @@ impl JournalWriter {
         snapshot: Option<&JournalSnapshot>,
     ) -> CanonicalCommitCasOutcome {
         use fs2::FileExt;
-        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::io::{Read, Seek, SeekFrom};
 
         if intended.cursor.session_id != self.session_id || intended.cursor.completed_turn != turn {
             return CanonicalCommitCasOutcome::NotCommitted(
@@ -2728,7 +2724,12 @@ impl JournalWriter {
                 ));
             }
         };
-        let write_error = file.write_all(&serialized).err();
+        let write_error = append::append_locked_jsonl(
+            &mut file,
+            &serialized,
+            append::AppendKind::CanonicalCommit,
+        )
+        .err();
         if let Err(error) = file.sync_data() {
             return CanonicalCommitCasOutcome::Unknown(format!(
                 "failed canonical journal CAS durability fence: {error}"
@@ -2970,7 +2971,6 @@ impl JournalWriter {
     }
 
     fn append_bulk_inner(&self, events: &[JournalEvent], sync: bool) -> std::io::Result<()> {
-        use std::io::Write;
         if events.is_empty() {
             return Ok(());
         }
@@ -2980,7 +2980,7 @@ impl JournalWriter {
             journal_needs_session_start_for_path(&self.path)?,
         );
         let buf = serialize_journal_events(start.iter().chain(events.iter()))?;
-        file.write_all(&buf)?;
+        write_journal_batch(&mut file, &buf)?;
         if sync {
             file.sync_data()?;
         }
@@ -3002,11 +3002,8 @@ pub struct LlmRoundRecord {
     pub purpose: InferencePurpose,
     pub ttft_ms: Option<u64>,
     pub duration_ms: Option<u64>,
-    /// Fresh input tokens for this provider call. Cache buckets are disjoint.
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_creation_tokens: u64,
+    /// Disjoint provider counts. Unknown lanes must not become measured zeroes.
+    pub usage: Option<astra_turn_types::CanonicalTokenUsage>,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
     pub finish_reason: Option<String>,
@@ -3031,10 +3028,7 @@ impl LlmRoundRecord {
             purpose,
             ttft_ms: None,
             duration_ms: None,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: None,
             tool_calls_returned: 0,
             tool_call_names: Vec::new(),
             finish_reason: None,
@@ -3309,14 +3303,6 @@ impl TurnEventBuffer {
         evt.round = Some(self.round);
         evt.ttft_ms = r.ttft_ms;
         evt.duration_ms = r.duration_ms;
-        evt.tokens_in = Some(r.prompt_tokens);
-        evt.tokens_out = Some(r.completion_tokens);
-        if r.cache_read_tokens > 0 {
-            evt.cache_read_tokens = Some(r.cache_read_tokens);
-        }
-        if r.cache_creation_tokens > 0 {
-            evt.cache_creation_tokens = Some(r.cache_creation_tokens);
-        }
         evt.tool_calls_returned = Some(r.tool_calls_returned);
         if let Some(tool_calls) = r.tool_calls {
             evt = evt.with_tool_calls(tool_calls);
@@ -3334,26 +3320,17 @@ impl TurnEventBuffer {
         if let Some(ttft_ms) = r.ttft_ms {
             meta.insert("ttft_ms".into(), serde_json::json!(ttft_ms));
         }
-        if r.prompt_tokens > 0 {
-            meta.insert("prompt_tokens".into(), serde_json::json!(r.prompt_tokens));
-        }
-        if r.completion_tokens > 0 {
-            meta.insert(
-                "completion_tokens".into(),
-                serde_json::json!(r.completion_tokens),
-            );
-        }
-        if r.cache_read_tokens > 0 {
-            meta.insert(
-                "cache_read_tokens".into(),
-                serde_json::json!(r.cache_read_tokens),
-            );
-        }
-        if r.cache_creation_tokens > 0 {
-            meta.insert(
-                "cache_creation_tokens".into(),
-                serde_json::json!(r.cache_creation_tokens),
-            );
+        if let Some(usage) = r.usage {
+            for (key, count) in [
+                ("prompt_tokens", usage.input_tokens()),
+                ("completion_tokens", usage.output_tokens()),
+                ("cache_read_tokens", usage.cached_input_tokens()),
+                ("cache_creation_tokens", usage.cache_creation_tokens()),
+            ] {
+                if let Some(count) = count {
+                    meta.insert(key.into(), count.into());
+                }
+            }
         }
         if !r.tool_call_names.is_empty() {
             meta.insert(
@@ -3374,7 +3351,7 @@ impl TurnEventBuffer {
             meta.insert("source".into(), serde_json::json!(source));
         }
         evt.metadata = Some(serde_json::Value::Object(meta));
-        self.push_event(evt);
+        self.push_event(evt.with_qualified_usage(r.usage));
         self.round += 1;
     }
 
@@ -4209,10 +4186,9 @@ pub fn ensure_session_start_event(session_id: &str, model: Option<&str>) -> std:
     // another process may have written SessionEnd between our last
     // cache update and this lock acquisition.
     if journal_needs_session_start_impl(&path, /*skip_cache=*/ true)? {
-        use std::io::Write;
         let events = vec![JournalEvent::session_start(Some(session_id), model)];
         let buf = serialize_journal_events(&events)?;
-        file.write_all(&buf)?;
+        write_journal_batch(&mut file, &buf)?;
         file.sync_data()?;
         update_cached_session_start_state_from_events(&path, &events);
     }
@@ -4391,7 +4367,7 @@ fn append_approval_decision_for_run_if_absent_at_path(
     reason: Option<&str>,
 ) -> std::io::Result<ApprovalDecisionAppendOutcome> {
     use fs2::FileExt;
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom};
 
     validate_session_id(session_id)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -4452,7 +4428,7 @@ fn append_approval_decision_for_run_if_absent_at_path(
         );
         let events = prepend_session_start_if_needed(path, std::slice::from_ref(&event))?;
         let buf = serialize_journal_events(events.as_ref())?;
-        file.write_all(&buf)?;
+        write_journal_batch(&mut file, &buf)?;
         file.sync_data()?;
         if !open_journal_file_is_current(&file, path)? {
             // The durable bytes landed in a rotated generation. Retry the
@@ -6168,8 +6144,11 @@ impl JournalEvent {
 
     /// Opening input followed by applied guidance, in durable event order.
     pub fn user_inputs(&self) -> Vec<String> {
-        let intents = self
-            .metadata
+        ordered_user_inputs(self.user_input.as_deref(), &self.applied_user_intents())
+    }
+
+    pub fn applied_user_intents(&self) -> Vec<AppliedStreamUserIntent> {
+        self.metadata
             .as_ref()
             .and_then(|metadata| metadata.get("user_intents"))
             .and_then(serde_json::Value::as_array)
@@ -6182,8 +6161,7 @@ impl JournalEvent {
                     None
                 }
             })
-            .collect::<Vec<_>>();
-        ordered_user_inputs(self.user_input.as_deref(), &intents)
+            .collect()
     }
 
     /// Complete the opening from the run-local transcript before recording guidance.
@@ -11826,13 +11804,48 @@ mod turn_event_buffer_tests {
         assert_eq!(buf.len(), 0);
     }
 
+    fn round_usage(
+        input: u64,
+        output: u64,
+        read: u64,
+        creation: u64,
+    ) -> Option<astra_turn_types::CanonicalTokenUsage> {
+        Some(
+            astra_turn_types::CanonicalTokenUsage::new(
+                Some(input),
+                Some(read),
+                Some(creation),
+                Some(output),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn round_retains_partial_usage_and_measured_zeroes() {
+        let mut buf = TurnEventBuffer::begin_turn(Some("session"), 1);
+        buf.record_llm_round(LlmRoundRecord {
+            usage: Some(
+                astra_turn_types::CanonicalTokenUsage::new(None, Some(512), None, Some(0)).unwrap(),
+            ),
+            ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
+        });
+        let event = buf.drain().pop().unwrap();
+        assert_eq!(event.tokens_in, None);
+        assert_eq!(event.cache_read_tokens, Some(512));
+        assert_eq!(event.cache_creation_tokens, None);
+        assert_eq!(event.tokens_out, Some(0));
+        let metadata = event.metadata.unwrap();
+        assert!(metadata.get("prompt_tokens").is_none());
+        assert_eq!(metadata["completion_tokens"], 0);
+    }
+
     #[test]
     fn late_session_binding_retrofits_first_round_events() {
         let mut buf = TurnEventBuffer::begin_turn(None, 1);
         buf.record_llm_round(LlmRoundRecord {
             duration_ms: Some(20),
-            prompt_tokens: 100,
-            completion_tokens: 10,
+            usage: round_usage(100, 10, 0, 0),
             ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
         });
         buf.record(JournalEvent::base_public(JournalEventType::TraceSpan, None));
@@ -11867,10 +11880,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
             duration_ms: Some(500),
-            prompt_tokens: 1000,
-            completion_tokens: 200,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(1000, 200, 0, 0),
             tool_calls_returned: 2,
             tool_call_names: vec!["read_file".into(), "grep".into()],
             finish_reason: Some("tool_calls".into()),
@@ -11886,10 +11896,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(300),
-            prompt_tokens: 2000,
-            completion_tokens: 100,
-            cache_read_tokens: 500,
-            cache_creation_tokens: 0,
+            usage: round_usage(2000, 100, 500, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["write_file".into()],
             finish_reason: None,
@@ -11935,10 +11942,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(42),
             duration_ms: Some(800),
-            prompt_tokens: 3000,
-            completion_tokens: 400,
-            cache_read_tokens: 1000,
-            cache_creation_tokens: 0,
+            usage: round_usage(3000, 400, 1000, 0),
             tool_calls_returned: 3,
             tool_call_names: vec!["a".into(), "b".into(), "c".into()],
             finish_reason: Some("tool_calls".into()),
@@ -12000,10 +12004,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(10),
             duration_ms: Some(200),
-            prompt_tokens: 100,
-            completion_tokens: 20,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(100, 20, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["git".into()],
             finish_reason: Some("tool_calls".into()),
@@ -12133,10 +12134,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
             duration_ms: Some(500),
-            prompt_tokens: 5000,
-            completion_tokens: 200,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(5000, 200, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: None,
@@ -12163,10 +12161,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(48521),
             duration_ms: Some(120000),
-            prompt_tokens: 24829,
-            completion_tokens: 1281,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(24829, 1281, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: None,
@@ -12197,10 +12192,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
             duration_ms: Some(500),
-            prompt_tokens: 10000,
-            completion_tokens: 200,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(10000, 200, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".into()],
             finish_reason: None,
@@ -12214,10 +12206,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(0),
-            prompt_tokens: 54000,
-            completion_tokens: 500,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(54000, 500, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("sub_call".into()),
@@ -12248,8 +12237,7 @@ mod turn_event_buffer_tests {
     fn producer_turn_keeps_child_counter_out_of_root_turn_namespace() {
         let mut buf = TurnEventBuffer::begin_producer_turn(Some("sess-child"), 7);
         buf.record_llm_round(LlmRoundRecord {
-            prompt_tokens: 100,
-            completion_tokens: 20,
+            usage: round_usage(100, 20, 0, 0),
             source: Some("child_agent".into()),
             run_id: Some("child-run".into()),
             parent_run_id: Some("root-run".into()),
@@ -12278,10 +12266,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
             duration_ms: Some(200),
-            prompt_tokens: 8000,
-            completion_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(8000, 0, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("rate_limited".into()),
@@ -12305,10 +12290,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(100),
-            prompt_tokens: 128000,
-            completion_tokens: 50,
-            cache_read_tokens: 64000,
-            cache_creation_tokens: 0,
+            usage: round_usage(128000, 50, 64000, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("token_budget_exceeded".into()),
@@ -12336,10 +12318,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
             duration_ms: Some(100),
-            prompt_tokens: 500,
-            completion_tokens: 50,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(500, 50, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["bash".into()],
             finish_reason: None,
@@ -12380,10 +12359,7 @@ mod turn_event_buffer_tests {
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
             duration_ms: Some(200),
-            prompt_tokens: 1000,
-            completion_tokens: 100,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(1000, 100, 0, 0),
             tool_calls_returned: 2,
             tool_call_names: vec!["read_file".into(), "grep".into()],
             finish_reason: None,
@@ -12835,6 +12811,107 @@ mod turn_event_buffer_tests {
         let content = std::fs::read_to_string(writer.path()).unwrap();
         let lines: Vec<&str> = content.lines().filter(|l| !l.is_empty()).collect();
         assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn disk_full_during_turn_does_not_poison_shutdown_or_resume() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "disk-full-resume";
+        let writer = JournalWriter::new(sid).unwrap();
+        let prior = canonical_cas_test_commit(sid, "committed");
+        writer
+            .append(&canonical_cas_test_event(sid, "committed", prior.clone()))
+            .unwrap();
+        let original = std::fs::read(writer.path()).unwrap();
+        let turn = JournalEvent::turn(Some(sid), 2, None, "next", "answer", 0, 0, 0, 0);
+        let bytes = serialize_journal_events([&turn]).unwrap();
+        for limit in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+            append::FAIL_AFTER.set(Some(limit));
+            let error = writer.append_bulk(std::slice::from_ref(&turn)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+            assert_eq!(std::fs::read(writer.path()).unwrap(), original);
+        }
+        writer.append_session_end(1).unwrap();
+        // Resume's privacy check requires a complete snapshot, not just a
+        // digest that ignores malformed lines.
+        let restored = read_complete_journal_append_order(sid).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[1].conversation_commit.as_ref(), Some(&prior));
+        assert_eq!(restored[2].event_type, JournalEventType::SessionEnd);
+        writer.append(&turn).unwrap();
+        let resumed = read_complete_journal_append_order(sid).unwrap();
+        assert_eq!(resumed[3].event_type, JournalEventType::SessionStart);
+        assert_eq!(resumed[4].turn, Some(2));
+    }
+
+    #[test]
+    fn short_bulk_write_can_retry_all_records_once() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "disk-full-retry";
+        let writer = JournalWriter::new(sid).unwrap();
+        let batch = [
+            JournalEvent::session_start(Some(sid), None),
+            JournalEvent::base_public(JournalEventType::LlmRound, Some(sid)),
+        ];
+        let first = serialize_journal_events([&batch[0]]).unwrap().len();
+        for limit in [first, first + 1] {
+            append::FAIL_AFTER.set(Some(limit));
+            assert_eq!(
+                writer.append_bulk_no_sync(&batch).unwrap_err().kind(),
+                std::io::ErrorKind::StorageFull
+            );
+            assert_eq!(std::fs::metadata(writer.path()).unwrap().len(), 0);
+        }
+        writer.append_bulk(&batch).unwrap();
+        assert_eq!(read_complete_journal_append_order(sid).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn partial_canonical_batch_distinguishes_missing_and_complete_commits() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "disk-full-cas";
+        let writer = JournalWriter::new(sid).unwrap();
+        writer
+            .append(&JournalEvent::session_start(Some(sid), None))
+            .unwrap();
+        let lease = SessionExecutionLease::try_acquire(sid).unwrap();
+        let commit = canonical_cas_test_commit(sid, "answer");
+        let turn = canonical_cas_test_event(sid, "answer", commit.clone());
+        let turn_bytes = serialize_journal_events([&turn]).unwrap().len();
+        let batch = [
+            turn,
+            JournalEvent::base_public(JournalEventType::LlmRound, Some(sid)),
+        ];
+        let settle = || writer.append_canonical_commit_cas(&lease, None, 1, &commit, &batch, None);
+
+        append::FAIL_AFTER.set(Some(turn_bytes - 1));
+        assert!(matches!(
+            settle(),
+            CanonicalCommitCasOutcome::NotCommitted(_)
+        ));
+        assert_eq!(writer.complete_append_order_snapshot().unwrap().len(), 1);
+
+        // A subsequent diagnostic can fail after the full commit is present.
+        // The exact readback must retain the commit and report the warning.
+        append::FAIL_AFTER.set(Some(turn_bytes + 5));
+        assert!(matches!(
+            settle(),
+            CanonicalCommitCasOutcome::Committed {
+                persistence_warning: Some(_)
+            }
+        ));
+        assert!(matches!(
+            settle(),
+            CanonicalCommitCasOutcome::Committed {
+                persistence_warning: None
+            }
+        ));
+        let events = writer.complete_append_order_snapshot().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].conversation_commit.as_ref(), Some(&commit));
     }
 
     #[test]
@@ -13640,7 +13717,7 @@ mod turn_event_buffer_tests {
     /// `writeln!`, which issues the line and the trailing `\n` as **two**
     /// syscalls. With `O_APPEND`, that lost atomicity: two writers produced
     /// `{a}{b}\n\n` instead of `{a}\n{b}\n`, and the parser saw zero valid
-    /// events. The fix is a single `write_all` of `line + "\n"`.
+    /// events. Keep the file lock across the entire serialized batch.
     #[test]
     fn concurrent_appends_remain_record_separated() {
         let tmp = tempdir().unwrap();
@@ -13712,10 +13789,7 @@ mod turn_event_buffer_tests {
         buf1.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(988),
             duration_ms: Some(1831),
-            prompt_tokens: 9375,
-            completion_tokens: 11,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(9375, 11, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("stop".into()),
@@ -13745,10 +13819,7 @@ mod turn_event_buffer_tests {
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(2388),
             duration_ms: Some(3500),
-            prompt_tokens: 10070,
-            completion_tokens: 30,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(10070, 30, 0, 0),
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".into()],
             finish_reason: None,
@@ -13761,10 +13832,7 @@ mod turn_event_buffer_tests {
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(1200),
             duration_ms: Some(7121),
-            prompt_tokens: 19744,
-            completion_tokens: 539,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(19744, 539, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("stop".into()),
@@ -13794,10 +13862,7 @@ mod turn_event_buffer_tests {
         buf3.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(21633),
             duration_ms: Some(85243),
-            prompt_tokens: 21454,
-            completion_tokens: 1347,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
+            usage: round_usage(21454, 1347, 0, 0),
             tool_calls_returned: 0,
             tool_call_names: vec![],
             finish_reason: Some("stop".into()),

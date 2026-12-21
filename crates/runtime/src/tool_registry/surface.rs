@@ -10,7 +10,7 @@
 //!   Anthropic/Bedrock prompt cache can hit the whole prefix.
 //! - **T2 deferred** = every other known tool, listed as `name + short_desc`
 //!   in a system-reminder block. The model selects one with
-//!   `tool_search(query="select:NAME")`, then invokes it through the stable
+//!   `tool_search(names=["NAME"])`, then invokes it through the stable
 //!   `invoke_tool` carrier. Selection records a compact, schema-addressed
 //!   contract; the target's full schema never re-enters `tools[]`.
 //!
@@ -30,23 +30,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
-
-/// Maximum compact-JSON bytes for the built-in default T1 schema set.
-///
-/// This is a regression budget, not a runtime truncation rule. Config-pinned
-/// tools may intentionally exceed it. The default must remain below 9 KiB:
-/// it is the cacheable prefix sent on every agentic provider request, not a
-/// general catalog. Deferred discovery keeps the complete capability catalog
-/// reachable without quietly turning that repeated prefix back into a second
-/// system prompt. Resident schemas retain their executable types, constraints,
-/// enums, and required fields, while verbose per-parameter prose remains in
-/// the canonical catalog selected through `tool_search`. The extra headroom
-/// covers direct provider-stage and exact collaborator-resume fields; those
-/// are part of the normal spawn contract, not a second discovery path. Direct
-/// waiting and basic diagnostic depth/window fields also belong to this surface;
-/// a sub-kilobyte increase avoids separate discovery/model round trips.
-#[cfg(test)]
-pub(crate) const DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET: usize = 10 * 1024;
 
 /// Default T1 always_load candidate tool names, derived from the single
 /// authority [`astra_runtime_env::ToolSpec`] classification.
@@ -439,10 +422,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "message_type",
                 "request_id",
             ][..],
-            concat!(
-                astra_tools::agent_parent_scope_guidance!(),
-                " Auto results; wait gets messages; answers need request_id. collaborator_id: provider-owned only. Child tool outcomes: tool_search select:agent."
-            ),
+            "Auto results. Child tool outcomes: tool_search(names=[\"agent\"]).",
         ),
         "introspect" => (
             &[
@@ -478,9 +458,12 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "cursor",
                 "view",
             ][..],
-            "scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Use profile for preferences, semantic for scoped decisions, working for session notes. Select full memory to update or forget. Current instructions and verified facts win.",
+            astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION,
         ),
-        "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
+        "read_file" => (
+            &["path", "start_line", "end_line", "outline"][..],
+            "Inclusive lines. outline: signatures.",
+        ),
         "list_dir" => (&["path", "depth"][..], "List."),
         "grep" => (
             &[
@@ -490,20 +473,18 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "case_sensitive",
                 "fixed_strings",
                 "max_matches",
+                "context_lines",
                 "output_mode",
             ][..],
-            "Search.",
+            "Read-only file/dir regex.",
         ),
         "glob" => (
             &["pattern", "path", "sort_by", "offset", "head_limit"][..],
-            "Find workspace files matching a bounded glob pattern.",
+            "File glob.",
         ),
         "write_file" => (&["path", "content", "delete"][..], "Write/delete."),
-        "skill" => (
-            &["skill_name", "task"][..],
-            "Run a listed skill for work this agent owns.",
-        ),
-        "tool_search" => (&["query"][..], "Select: select:NAME[,NAME]."),
+        "skill" => (&["skill_name", "task"][..], "Run a skill for work you own."),
+        "tool_search" => (&["names"][..], "Full schemas by exact name."),
         "notify" => (&["message", "notification_type"][..], "Notify."),
         "start_work" => (
             &["goal", "activation", "tasks"][..],
@@ -531,14 +512,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         _ => return schema,
     };
 
-    let description = if name == "memory" {
-        format!(
-            "{} {description}",
-            astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION
-        )
-    } else {
-        description.to_owned()
-    };
+    let description = description.to_owned();
     let Some(parameters) = function
         .get_mut("parameters")
         .and_then(Value::as_object_mut)
@@ -554,29 +528,6 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                     "x-astra-per-action-required" | "x-astra-per-action-allowed"
                 )
         });
-        for key in ["x-astra-per-action-required", "x-astra-per-action-allowed"] {
-            if let Some(actions) = parameters.get_mut(key).and_then(Value::as_object_mut) {
-                actions.retain(|action, _| {
-                    matches!(
-                        action.as_str(),
-                        "spawn" | "list" | "get_result" | "wait" | "send_message"
-                    )
-                });
-                if key == "x-astra-per-action-allowed" {
-                    for fields in actions.values_mut().filter_map(Value::as_array_mut) {
-                        fields.retain(|field| {
-                            field
-                                .as_str()
-                                .is_some_and(|field| resident_fields.contains(&field))
-                        });
-                    }
-                } else {
-                    actions.retain(|_, fields| {
-                        fields.as_array().is_none_or(|fields| !fields.is_empty())
-                    });
-                }
-            }
-        }
     } else if name == "str_replace" {
         parameters.remove("x-astra-per-action-required");
         parameters.insert(
@@ -584,12 +535,6 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             serde_json::json!(["path", "old_str", "new_str"]),
         );
     } else if name == "memory" {
-        if let Some(required) = parameters
-            .get_mut("x-astra-per-action-required")
-            .and_then(Value::as_object_mut)
-        {
-            required.retain(|action, _| resident_memory_action(action));
-        }
         parameters.remove("x-astra-per-action-any-of-required");
     }
     // The projected schema is the exact provider authority for a resident
@@ -638,12 +583,19 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         }
         question_items.insert("additionalProperties".to_string(), Value::Bool(false));
     }
-    for property in properties.values_mut() {
+    for (field, property) in properties.iter_mut() {
         astra_tools::tool_search::compact_parameter_descriptions(property, true);
+        // These selection hints repeat the resident instructions or action
+        // constraints. Keep them in the full catalog for explicit discovery.
+        if matches!(
+            (name, field.as_str()),
+            ("agent", "description" | "prompt" | "execution" | "agent_id")
+                | ("memory", "memory_type")
+        ) && let Some(obj) = property.as_object_mut()
+        {
+            obj.remove("description");
+        }
     }
-    let interactive_shell = name == "bash"
-        && properties.contains_key("stdin")
-        && properties.contains_key("yield_time_ms");
     // A managed edge Bash schema is a real executable contract, not a rare
     // catalog-only option: without these fields the model cannot keep a
     // service alive across calls. Preserve the small lifecycle shape when the
@@ -669,11 +621,9 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 Value::String("Maximum managed service lifetime in seconds.".to_string());
         }
     }
-    let description = if interactive_shell {
-        format!("{description} stdin=true enables task_input; task_output observes running tasks.")
-    } else {
-        description
-    };
+    if matches!(name, "agent" | "memory") {
+        astra_tools::schemas::project_action_fields(parameters);
+    }
     function.insert(
         "description".to_string(),
         Value::String(if managed_background {

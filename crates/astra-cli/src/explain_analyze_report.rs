@@ -567,6 +567,7 @@ mod tests {
                 operation_id: "relevance".into(),
                 usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderPartial,
                 usage: Some(ExplainAnalyzeTokenUsageV1 {
+                    measured_input_tokens: None,
                     basis: ExplainAnalyzeUsageBasisV1::ProviderPartial,
                     fresh_input_tokens: Some(42),
                     output_tokens: None,
@@ -728,6 +729,7 @@ mod tests {
             operation_id: "request_judgment".into(),
             usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
             usage: Some(ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(40),
                 output_tokens: Some(5),
@@ -773,6 +775,7 @@ mod tests {
             operation_id: "request_judgment".into(),
             usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
             usage: Some(ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(2),
                 output_tokens: Some(3),
@@ -889,6 +892,7 @@ mod tests {
                     operation_id: "request_judgment".into(),
                     usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
                     usage: Some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                         fresh_input_tokens: Some(count),
                         output_tokens: Some(0),
@@ -998,6 +1002,7 @@ mod tests {
                     operation_id: (*operation).into(),
                     usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
                     usage: Some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                         fresh_input_tokens: Some(*tokens),
                         output_tokens: Some(1),
@@ -1095,6 +1100,7 @@ mod tests {
                     operation_id: operation.into(),
                     usage_status: ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
                     usage: Some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
                         fresh_input_tokens: Some(input),
                         output_tokens: Some(output),
@@ -1245,6 +1251,7 @@ mod tests {
         );
         let mut attempt_end = finished(attempt_start.clone(), 220);
         attempt_end.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
             fresh_input_tokens: Some(800),
             cache_read_tokens: Some(40),

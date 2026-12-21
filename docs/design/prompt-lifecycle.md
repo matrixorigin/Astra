@@ -47,6 +47,21 @@ restore entrypoint. Unused partial-state constructors, standalone stats codec
 wrappers, and the unconnected metrics DTO are retired. Actual statistics serde
 and journal-derived session facts remain with their existing owners.
 
+## Turn time
+
+The session date records when the conversation began. It stays in the
+checkpoint for continuity and does not tell the model what day it is.
+On a new chat run the server captures the receipt instant before admission
+work. It projects that instant as required current-turn context, outside the
+stable identity. Tool rounds and retries reuse the same instant. A later
+turn gets a new one even if it restores a previous pipeline snapshot.
+
+An optional IANA name in `context.timezone` selects the display zone, including
+its offset at that instant. Without a recognized name the clock is explicitly
+UTC. This says nothing about the user's location. A caller's persisted turn
+timestamp takes precedence for delayed delivery. Resolve relative dates in
+the requested or known user timezone.
+
 ## Stable prefix
 
 Stable prefix should contain:
@@ -178,7 +193,10 @@ system tails, while explicit-marker layouts stop at their protocol-native
 system/tool marker. Every dispatched physical attempt advances this structural
 baseline exactly once by durable request identity; only attempts with provider
 usage contribute hit/miss counts. Pre-dispatch attempts and missing-usage
-terminals never fabricate cache statistics.
+terminals never fabricate cache statistics. Runtime feedback uses the final
+physical attempt's dispatched system and tool cache-key hashes. When the
+final attempt lacks these receipts or a known cache layout, the identity
+stays unknown. The earlier plan still supplies the estimated token budget.
 
 Planned prompt diagnostics identify owner, session, optional execution run,
 turn, round, attempt, and source. A missing run means a session-only diagnostic;

@@ -1,5 +1,6 @@
 use crate::cli::session::session_state::SessionState;
 use crate::cli::theme;
+use astra_turn_core::context_assembly_trace::{ContextAssemblyTrace, TokenBudgetTrace};
 use crossterm::style::Stylize;
 
 /// Handle `/telemetry` command — display observability session metrics.
@@ -453,6 +454,29 @@ fn show_help() {
 
 // ─── Deep Trace: Context Assembly ────────────────────────────────────────────
 
+fn show_prompt_memories(sp: &astra_turn_core::context_assembly_trace::SystemPromptBreakdown) {
+    let Some(memories) = sp.admitted_memories().filter(|entries| !entries.is_empty()) else {
+        return;
+    };
+    // Volatile excerpts are outside the stable system prompt token count.
+    let tokens: u64 = memories.iter().map(|m| u64::from(m.tokens)).sum();
+    eprintln!(
+        "\n  {} ({}) · ~{tokens} tokens",
+        "▸ Saved excerpts".bold(),
+        memories.len()
+    );
+    for mem in memories {
+        eprintln!(
+            "    {} [{:.2}] {} (~{} tok) {}",
+            "•".dim(),
+            mem.relevance_score,
+            mem.memory_type.as_str().dim(),
+            mem.tokens,
+            astra_turn_core::context_assembly_trace::preview_snippet(&mem.content_preview, 50)
+        );
+    }
+}
+
 fn show_context_trace(
     session: &std::sync::Arc<std::sync::RwLock<astra_runtime::observability::ObservabilitySession>>,
     arg: &str,
@@ -532,35 +556,13 @@ fn show_context_trace(
             );
         }
     }
-    if !sp.repository_memories.is_empty() {
-        eprintln!(
-            "    {:<22} {} memories",
-            "repo_memories:".dim(),
-            sp.repository_memories.len().to_string().magenta()
-        );
-        for mem in &sp.repository_memories {
-            let preview: String = mem.content_preview.chars().take(50).collect();
-            let suffix = if mem.content_preview.len() > 50 {
-                "…"
-            } else {
-                ""
-            };
-            eprintln!(
-                "      {} [{:.2}] {} ({} tok) {}{}",
-                "•".dim(),
-                mem.relevance_score,
-                mem.memory_type.clone().dim(),
-                mem.tokens,
-                preview,
-                suffix
-            );
-        }
-    }
     eprintln!(
         "    {:<22} {} tokens",
         "total:".bold().dim(),
         sp.total_tokens.to_string().magenta().bold()
     );
+
+    show_prompt_memories(sp);
 
     // ── Memory Retrieval ──
     let mem = &trace.memory;
@@ -655,6 +657,7 @@ fn show_context_trace(
         ("memory", tb.memory_tokens),
         ("tool_schemas", tb.tool_schema_tokens),
         ("user_message", tb.user_message_tokens),
+        ("unattributed", tb.unattributed_tokens()),
     ];
     let max_tok = components.iter().map(|(_, t)| *t).max().unwrap_or(1).max(1);
     let bar_max = 30;
@@ -748,6 +751,49 @@ fn show_tool_trace(
 
 // ─── Deep Trace: History Compression ─────────────────────────────────────────
 
+type BudgetComponent = (&'static str, fn(&TokenBudgetTrace) -> u32);
+const BUDGET_COMPONENTS: [BudgetComponent; 6] = [
+    ("System", |b| b.system_prompt_tokens),
+    ("History", |b| b.history_tokens),
+    ("Memory", |b| b.memory_tokens),
+    ("Tools", |b| b.tool_schema_tokens),
+    ("User", |b| b.user_message_tokens),
+    ("Other", TokenBudgetTrace::unattributed_tokens),
+];
+
+fn show_budget_timeline(traces: &[ContextAssemblyTrace]) {
+    eprint!("  {:<6}", "Turn".dim());
+    for (label, _) in BUDGET_COMPONENTS {
+        eprint!(" {:>7}", label.dim());
+    }
+    eprintln!(" {:>7} {:>8}", "Total".dim(), "Pressure".dim());
+    eprintln!("  {}", "─".repeat(71).dim());
+    for (i, trace) in traces.iter().enumerate() {
+        let budget = &trace.token_budget;
+        eprint!("  {:<6}", format!("T{}", i + 1).magenta());
+        for (_, extract) in BUDGET_COMPONENTS {
+            eprint!(" {:>7}", extract(budget));
+        }
+        let flag = if budget.compression_triggered {
+            " ⚠"
+        } else {
+            ""
+        };
+        eprintln!(
+            " {:>7} {:>8}{}",
+            budget.total_used,
+            format_pressure(budget.budget_pressure),
+            flag
+        );
+    }
+    if traces
+        .iter()
+        .any(|t| t.token_budget.unattributed_tokens() > 0)
+    {
+        eprintln!("  Other includes input outside the estimates, such as tool results or replay.");
+    }
+}
+
 fn show_budget_evolution(
     session: &std::sync::Arc<std::sync::RwLock<astra_runtime::observability::ObservabilitySession>>,
 ) {
@@ -766,44 +812,7 @@ fn show_budget_evolution(
             .magenta()
     );
 
-    // Table header
-    eprintln!(
-        "  {:<6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}",
-        "Turn".dim(),
-        "System".dim(),
-        "History".dim(),
-        "Memory".dim(),
-        "Tools".dim(),
-        "User".dim(),
-        "Total".dim(),
-        "Pressure".dim()
-    );
-    eprintln!("  {}", "─".repeat(66).dim());
-
-    for (i, trace) in traces.iter().enumerate() {
-        let tb = &trace.token_budget;
-        let pressure_str = format!("{:.0}%", tb.budget_pressure * 100.0);
-        let pressure = if tb.budget_pressure > 0.9 {
-            pressure_str.red()
-        } else if tb.budget_pressure > 0.7 {
-            pressure_str.yellow()
-        } else {
-            pressure_str.green()
-        };
-        let compress_flag = if tb.compression_triggered { " ⚠" } else { "" };
-        eprintln!(
-            "  {:<6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}{}",
-            format!("T{}", i + 1).magenta(),
-            tb.system_prompt_tokens,
-            tb.history_tokens,
-            tb.memory_tokens,
-            tb.tool_schema_tokens,
-            tb.user_message_tokens,
-            tb.total_used,
-            pressure,
-            compress_flag
-        );
-    }
+    show_budget_timeline(traces);
 
     // Summary: trends
     if traces.len() >= 2 {
@@ -928,10 +937,6 @@ fn show_context_detail(
         if skills_total > 0 {
             items.push(("skills", skills_total));
         }
-        let mem_total: u32 = sp.repository_memories.iter().map(|m| m.tokens).sum();
-        if mem_total > 0 {
-            items.push(("repo_memories", mem_total));
-        }
         items
     };
 
@@ -968,27 +973,7 @@ fn show_context_detail(
         }
     }
 
-    // Individual repo memories
-    if !sp.repository_memories.is_empty() {
-        for mem in &sp.repository_memories {
-            let m_pct = mem.tokens as f64 / sp_total * 100.0;
-            let preview: String = mem.content_preview.chars().take(40).collect();
-            let suffix = if mem.content_preview.len() > 40 {
-                "…"
-            } else {
-                ""
-            };
-            eprintln!(
-                "      {} [{:.2}] {} tok ({:.1}%) {}{}",
-                "•".dim(),
-                mem.relevance_score,
-                mem.tokens,
-                m_pct,
-                preview,
-                suffix
-            );
-        }
-    }
+    show_prompt_memories(sp);
 
     // ── History ──
     let hist_pct = tb.history_tokens as f64 / total * 100.0;
@@ -1122,6 +1107,11 @@ fn show_context_detail(
         ("Memory", tb.memory_tokens, mem_pct),
         ("Tool Schemas", tb.tool_schema_tokens, tool_pct),
         ("User Message", tb.user_message_tokens, user_pct),
+        (
+            "Unattributed",
+            tb.unattributed_tokens(),
+            tb.unattributed_tokens() as f64 / total * 100.0,
+        ),
     ];
     for (label, tokens, pct) in &components {
         eprintln!(
@@ -1168,100 +1158,21 @@ fn show_session_analysis(
     // ── Per-Turn Timeline ──
     eprintln!();
     eprintln!("  {}", "▸ Per-Turn Timeline".bold());
-    eprintln!(
-        "    {:<6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {}",
-        "Turn".dim(),
-        "System".dim(),
-        "History".dim(),
-        "Memory".dim(),
-        "Tools".dim(),
-        "User".dim(),
-        "Total".dim(),
-        "Pressure".dim(),
-        "".dim()
-    );
-    eprintln!("    {}", "─".repeat(74).dim());
-
-    for (i, trace) in traces.iter().enumerate() {
-        let tb = &trace.token_budget;
-        let compress_flag = if tb.compression_triggered {
-            " ⚠".yellow().to_string()
-        } else {
-            String::new()
-        };
-        eprintln!(
-            "    {:<6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8}{}",
-            format!("T{}", i + 1).magenta(),
-            tb.system_prompt_tokens,
-            tb.history_tokens,
-            tb.memory_tokens,
-            tb.tool_schema_tokens,
-            tb.user_message_tokens,
-            tb.total_used,
-            format_pressure(tb.budget_pressure),
-            compress_flag
-        );
-    }
+    show_budget_timeline(traces);
 
     // ── Component Proportion Shift (sparkline-style) ──
     if traces.len() >= 2 {
         eprintln!();
         eprintln!("  {}", "▸ Component Proportion Shift".bold());
 
-        type ComponentExtractor = (
-            &'static str,
-            Box<dyn Fn(&astra_turn_core::context_assembly_trace::ContextAssemblyTrace) -> f64>,
-        );
-        let component_extractors: Vec<ComponentExtractor> = vec![
-            (
-                "system_prompt",
-                Box::new(
-                    |t: &astra_turn_core::context_assembly_trace::ContextAssemblyTrace| {
-                        let total = t.token_budget.total_used.max(1) as f64;
-                        t.token_budget.system_prompt_tokens as f64 / total * 100.0
-                    },
-                ),
-            ),
-            (
-                "history",
-                Box::new(
-                    |t: &astra_turn_core::context_assembly_trace::ContextAssemblyTrace| {
-                        let total = t.token_budget.total_used.max(1) as f64;
-                        t.token_budget.history_tokens as f64 / total * 100.0
-                    },
-                ),
-            ),
-            (
-                "memory",
-                Box::new(
-                    |t: &astra_turn_core::context_assembly_trace::ContextAssemblyTrace| {
-                        let total = t.token_budget.total_used.max(1) as f64;
-                        t.token_budget.memory_tokens as f64 / total * 100.0
-                    },
-                ),
-            ),
-            (
-                "tools",
-                Box::new(
-                    |t: &astra_turn_core::context_assembly_trace::ContextAssemblyTrace| {
-                        let total = t.token_budget.total_used.max(1) as f64;
-                        t.token_budget.tool_schema_tokens as f64 / total * 100.0
-                    },
-                ),
-            ),
-            (
-                "user_msg",
-                Box::new(
-                    |t: &astra_turn_core::context_assembly_trace::ContextAssemblyTrace| {
-                        let total = t.token_budget.total_used.max(1) as f64;
-                        t.token_budget.user_message_tokens as f64 / total * 100.0
-                    },
-                ),
-            ),
-        ];
-
-        for (label, extractor) in &component_extractors {
-            let values: Vec<f64> = traces.iter().map(|t| extractor(t)).collect();
+        for (label, extract) in BUDGET_COMPONENTS {
+            let values: Vec<f64> = traces
+                .iter()
+                .map(|trace| {
+                    let budget = &trace.token_budget;
+                    f64::from(extract(budget)) * 100.0 / f64::from(budget.total_used.max(1))
+                })
+                .collect();
             let first = values[0];
             let last = *values.last().unwrap();
             let delta = last - first;

@@ -732,7 +732,7 @@ mod tests {
                 "role": "assistant",
                 "tool_calls": [{
                     "id": "search-1",
-                    "function": {"name": "tool_search", "arguments": "{\"query\":\"select:github\"}"}
+                    "function": {"name": "tool_search", "arguments": "{\"names\":[\"github\"]}"}
                 }]
             }),
             serde_json::json!({
@@ -740,7 +740,7 @@ mod tests {
                 "tool_call_id": "search-1",
                 "content": serde_json::json!({
                     "mode": "select",
-                    "query": "select:github",
+                    "names":["github"],
                     "requested": ["github"],
                     "matches": [{"name": "github"}],
                     "missing": []

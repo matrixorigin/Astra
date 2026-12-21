@@ -118,6 +118,9 @@ A delegation should record:
 
 Fanout creates multiple child runs or work branches. Fanin merges results through a declared aggregation step.
 
+The Server delegation endpoint accepts up to 32 targets in a `FanOut` request.
+Larger requests receive HTTP 400 during validation, before model binding or child launch.
+
 Ordinary `agent.spawn` creates one independent child. A parent may propose several
 spawns in one model response when the admitted execution topology permits
 parallel children; each call retains its own identity, admission result, and
@@ -231,6 +234,12 @@ admission with the same budget. Accepted input must survive detachment and
 restart, be adopted once, and be visible in the next model request before the
 dependency is considered resolved. These are target invariants, not guarantees
 established by an in-process mailbox test alone.
+
+The server assembles the child persona, completion rules and parent messaging
+guidance in one stable prompt. A delegated child with access to the agent tool
+can ask its parent for a decision using a typed question addressed to
+`parent`. A final text reply ends the child run and opens no reply channel.
+Run IDs and mailbox addresses remain runtime data.
 
 `agent.send_message` returns `queued` with a message ID after the routing/transport
 path accepts the envelope. The sender continues without waiting for the receiver
@@ -371,7 +380,9 @@ hard requirement; applicable hard requirements are resolved before defaults,
 independent of extraction order.
 `max_output_tokens` is exposed by the resident `agent.spawn` schema and is a
 ceiling for the first child model round, including its retries. Shared child
-admission carries this typed cap. Catalog output limits remain separate.
+admission carries this typed cap. Request a concise answer in the child prompt.
+Reserve this field for an explicit token limit because reasoning also consumes
+the budget. Catalog output limits remain separate.
 Final request assembly cannot enlarge that cap or replace an exact reasoning
 control through route defaults, convergence, or settlement heuristics.
 

@@ -143,6 +143,10 @@ pub struct MemoryEntry {
     pub memory_id: Option<String>,
     /// Backend memory classification (`semantic`, `episodic`, `profile`, ...).
     pub memory_type: Option<String>,
+    /// Byte range of the note in the trimmed body, excluding prompt-only guidance.
+    pub preview_range: std::ops::Range<usize>,
+    /// The final preference on an opening page with more records available.
+    pub profile_cursor: bool,
     pub content: String,
     pub relevance_score: f64,
     pub source: Option<String>,
@@ -152,6 +156,35 @@ pub struct MemoryEntry {
 }
 
 impl MemoryEntry {
+    pub const PROFILE: &str = "memoria.profile";
+    pub const PROJECT: &str = "memoria.project";
+    pub const TOPIC: &str = "memoria.topic";
+    pub const COMPACTION_WORKING: &str = "memoria.compaction_working";
+    const INVENTORY_NOTICE: &str = "memoria.compaction_inventory_notice";
+
+    /// An omission notice describes the whole result set, not a scored record.
+    #[must_use]
+    pub fn inventory_notice() -> Self {
+        Self::new(concat!(
+            "Some session working memories may be missing from this context; ",
+            "use the memory tool to recall them if relevant."
+        ))
+        .with_source(Self::INVENTORY_NOTICE)
+    }
+
+    pub(crate) fn index_layer(&self) -> Option<u8> {
+        match self.source.as_deref() {
+            Some(Self::PROFILE) => Some(1),
+            Some(Self::PROJECT) => Some(2),
+            Some(Self::TOPIC) => Some(3),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_inventory_notice(&self) -> bool {
+        self.source.as_deref() == Some(Self::INVENTORY_NOTICE)
+    }
+
     #[must_use]
     pub fn new(content: impl Into<String>) -> Self {
         Self::scored(content, 0.0)
@@ -165,6 +198,8 @@ impl MemoryEntry {
         Self {
             memory_id: None,
             memory_type: None,
+            preview_range: 0..content.trim().len(),
+            profile_cursor: false,
             content,
             relevance_score,
             source: None,
@@ -286,8 +321,8 @@ pub struct SessionContext {
     /// Pre-rendered `<available_skills>` system block. Session-scoped.
     /// Empty when no skills are loaded.
     pub skill_listing_block: String,
-    /// Session-creation date (YYYY-MM-DD). Session-stable; injected into
-    /// RuntimeIdentity so the model knows the current date.
+    /// Session-creation date (YYYY-MM-DD). Historical metadata only.
+    /// The runtime supplies the current turn's clock outside the cached prefix.
     pub current_date: String,
     /// Authenticated user identity. Session-stable; injected into
     /// RuntimeIdentity so the model knows who it is talking to.

@@ -124,20 +124,33 @@ fn context_pipeline_serializes_provider_request_and_metrics() {
     let pipeline = ContextPipeline::new(PipelineConfig {
         provider_policy: session.provider_policy.clone(),
     });
-    let run = pipeline
-        .run(PipelineRunInput {
-            planning_messages: None,
-            sources: &sources,
-            tokens: &turn.tokens,
-            model_limit: session.model_limit,
-            recovery: &turn.recovery,
-            latches: &latches,
-            optimize_limits: &OptimizeLimits::default(),
-            model_id: &session.model_id,
-            query_source: "harness",
-        })
-        .expect("pipeline should not abort with default recovery state");
+    let measure = |external| {
+        pipeline
+            .run(PipelineRunInput {
+                planning_messages: None,
+                sources: &ContextSources {
+                    external,
+                    ..sources
+                },
+                tokens: &TokenAccounting::default(),
+                model_limit: session.model_limit,
+                recovery: &turn.recovery,
+                latches: &latches,
+                optimize_limits: &OptimizeLimits::default(),
+                model_id: &session.model_id,
+                query_source: "harness",
+            })
+            .expect("pipeline should not abort with default recovery state")
+    };
 
+    let empty = ExternalSources::default();
+    let without = measure(&empty);
+    let run = measure(&ext);
+    assert!(run.metrics.input_tokens > without.metrics.input_tokens);
+    assert_eq!(run.metrics.raw_pressure, without.metrics.raw_pressure);
+    assert_eq!(run.plan.compact_tier, without.plan.compact_tier);
+    assert_eq!(run.optimized.messages, without.optimized.messages);
+    assert_eq!(run.optimized.tool_schemas, without.optimized.tool_schemas);
     assert!(!run.serialized.system_blocks.is_empty());
     assert_eq!(run.serialized.messages.len(), turn.messages.len());
     assert_eq!(run.metrics.turn_index, turn.turn_index);

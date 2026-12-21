@@ -592,7 +592,7 @@ impl LspStdioSession {
     }
 
     pub fn sync_document_from_disk(&self, path: &Path) -> io::Result<()> {
-        let text = std::fs::read_to_string(path)?;
+        let text = astra_tools::fs_ops::read_regular_text(path)?;
         self.sync_document(path, &text)
     }
 

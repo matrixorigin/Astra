@@ -528,6 +528,13 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         return SlashResult::Handled;
     }
 
+    if resolved == "/memory" && args.trim() == "context" {
+        let view =
+            memory_context_picker(ctx.state, ctx.bottom_pane.footer.recovered_request_context);
+        ctx.bottom_pane.push_view(Box::new(view));
+        return SlashResult::Handled;
+    }
+
     let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
     if let Some(result) = dispatch_panel(
         resolved,
@@ -1316,6 +1323,35 @@ fn context_read(
     })
 }
 
+/// Only the committed trace carries a local turn number. The observability
+/// ring can supply historical diagnostics but cannot prove prompt freshness.
+fn current_memory_prompt(
+    state: &SessionState,
+    recovered: bool,
+) -> Option<&astra_turn_core::context_assembly_trace::SystemPromptBreakdown> {
+    let cached = state.latest_context_assembly_trace.as_ref()?;
+    (state.runtime_config.memory.enabled
+        && !recovered
+        && cached.local_turn == state.turn
+        && state.session_id.as_deref() == Some(cached.trace.session_id.as_str()))
+    .then_some(&cached.trace.system_prompt)
+}
+
+/// A local command can finish without committing a new provider request.
+/// Never print the previous command's receipt again in that case.
+pub(super) fn new_organization_summary(
+    state: &SessionState,
+    recovered: bool,
+    previous_turn: Option<&str>,
+) -> Option<String> {
+    let cached = state.latest_context_assembly_trace.as_ref()?;
+    if previous_turn == Some(cached.trace.turn_id.as_str()) {
+        return None;
+    }
+    let prompt = current_memory_prompt(state, recovered)?;
+    crate::tui::context_panel::model::organization_scope(prompt)
+}
+
 /// Build `/context` from the same committed trace that session recovery and
 /// `/inspect` use. Streaming/server paths may commit a trace into
 /// `SessionState` without mirroring it into the local observability ring, so
@@ -1342,7 +1378,11 @@ fn context_breakdown_for_panel(
         return ContextBreakdown::from_snapshot_without_trace(snapshot);
     }
     if let Some(trace) = state.latest_context_assembly_trace.as_ref() {
-        return ContextBreakdown::from_trace_with(&trace.trace, snapshot);
+        return ContextBreakdown::from_trace_with(
+            &trace.trace,
+            snapshot,
+            current_memory_prompt(state, recovered_request),
+        );
     }
 
     let Some(session) = state.observability_session.as_ref() else {
@@ -1352,7 +1392,7 @@ fn context_breakdown_for_panel(
     guard
         .context_traces
         .last()
-        .map(|trace| ContextBreakdown::from_trace_with(trace, snapshot))
+        .map(|trace| ContextBreakdown::from_trace_with(trace, snapshot, None))
         .unwrap_or_else(|| ContextBreakdown::from_snapshot_without_trace(snapshot))
 }
 
@@ -1501,8 +1541,13 @@ pub(super) fn memory_picker(title: &str, action: Option<&str>) -> ListSelectionV
         );
         add(
             "Organize this chat",
-            "Ask Astra to save or correct lasting facts",
+            "Compare recent decisions with saved notes and save changes",
             "/memory organize".into(),
+        );
+        add(
+            "Last prompt",
+            "See saved notes and earlier memory results in the last model request",
+            "/memory context".into(),
         );
         add("All memories", "Browse every type", "/memory list".into());
     }
@@ -1525,6 +1570,105 @@ pub(super) fn memory_picker(title: &str, action: Option<&str>) -> ListSelectionV
         .with_command("/memory")
         .with_results(results)
         .with_footer_hint("↑↓ select · Enter fill command · Esc cancel · Type to filter")
+}
+
+/// A historical preview never authorizes a fresh read. Selecting a row
+/// prepares the normal show command, which rechecks the current grant.
+fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelectionView {
+    if !state.runtime_config.memory.enabled {
+        return ListSelectionView::new(
+            vec![SelectionItem {
+                name: "Open settings".into(),
+                description: Some("Search for memory.enabled to turn it on".into()),
+                is_current: false,
+            }],
+            Some("Memory is off · Saved notes are kept".into()),
+        )
+        .with_command("/memory context")
+        .with_results(vec![ViewResult::InsertCommand("/config".into())]);
+    }
+    let Some(prompt) = current_memory_prompt(state, recovered) else {
+        return memory_picker("No prompt record for this turn · Browse saved notes", None);
+    };
+    let Some(notes) = prompt.admitted_memories() else {
+        return memory_picker(
+            "Memory details unavailable for this prompt · Browse saved notes",
+            None,
+        );
+    };
+    let mut items = Vec::new();
+    let mut results = Vec::new();
+    for note in notes {
+        if !astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES
+            .contains(&note.memory_type.as_str())
+            || astra_memoria::validate_memory_id(&note.memory_id).is_err()
+        {
+            continue;
+        }
+        items.push(SelectionItem {
+            name: note.content_preview.replace(char::is_control, " "),
+            description: Some(format!(
+                "{}{} · ~{} tokens",
+                note.memory_type,
+                if note.is_topic {
+                    " · Topic preview"
+                } else {
+                    ""
+                },
+                note.tokens
+            )),
+            is_current: false,
+        });
+        results.push(ViewResult::InsertCommand(format!(
+            "/memory show -- {}",
+            shell_words::quote(&note.memory_id)
+        )));
+    }
+    let available = items.len();
+    // Historical references are separate from the current authorized index.
+    // Enter still prepares an explicit read, which rechecks access.
+    for id in &prompt.memory_history.ids {
+        if notes.iter().any(|note| note.memory_id == *id)
+            || astra_memoria::validate_memory_id(id).is_err()
+        {
+            continue;
+        }
+        items.push(SelectionItem {
+            name: format!("Earlier tool result · {id}"),
+            description: Some("Check the current saved note".into()),
+            is_current: false,
+        });
+        results.push(ViewResult::InsertCommand(format!(
+            "/memory show -- {}",
+            shell_words::quote(id)
+        )));
+    }
+    let summary = crate::tui::context_panel::model::memory_prompt_summary(prompt);
+    let title = if prompt.memory_organization.is_some()
+        || prompt.memory_opening_issue.is_some()
+        || notes.is_empty()
+    {
+        format!("Last prompt · {summary}")
+    } else if available != notes.len() {
+        format!(
+            "Last prompt · {available} of {} excerpts available",
+            notes.len()
+        )
+    } else {
+        format!(
+            "Last prompt · {available} memory excerpt{} · {summary}",
+            if available == 1 { "" } else { "s" }
+        )
+    };
+    if items.is_empty() {
+        return memory_picker(&title, None);
+    }
+    ListSelectionView::new(items, Some(title))
+        .with_command("/memory context")
+        .with_stacked_descriptions()
+        .with_results(results)
+        .with_tab_result(ViewResult::MemoryActions)
+        .with_footer_hint("Enter prepare /memory show · Tab actions · Type to filter · Esc close")
 }
 
 pub(crate) fn memory_detail_view(
@@ -3200,11 +3344,11 @@ fn skill_info_view(
         ("Source", skill.source.to_string()),
         ("Version", skill.version.to_string()),
         (
-            "Runs in",
+            "Execution",
             if skill.is_isolated() {
-                "a subagent"
+                "Requires a Server subagent. Unavailable as a local skill."
             } else {
-                "this conversation"
+                "In this conversation"
             }
             .into(),
         ),
@@ -4426,6 +4570,12 @@ pub(super) fn dispatch_panel(
             }
         }
         // Run as a regular turn after the current one settles.
+        "/memory" if args == "context" && ctx.during_turn => {
+            ctx.show_info(
+                "Run /memory context after this turn finishes to see its last prompt.".into(),
+            );
+            SlashResult::Handled
+        }
         "/memory" if args == "organize" => return None,
         "/memory" => {
             let (action, rest) = split_sub(args.trim());
@@ -5326,8 +5476,7 @@ mod routing_tests {
         );
     }
 
-    fn info_text(view: &crate::tui::bottom_pane::info_view::InfoView) -> String {
-        use crate::tui::bottom_pane::view::BottomPaneView;
+    fn view_text(view: &dyn crate::tui::bottom_pane::view::BottomPaneView) -> String {
         let area = ratatui::layout::Rect::new(0, 0, 100, 20);
         let mut buf = ratatui::buffer::Buffer::empty(area);
         view.render(area, &mut buf);
@@ -5347,7 +5496,7 @@ mod routing_tests {
         footer.git_branch = Some("feature/workbench".into());
         for active in [false, true] {
             let mut view = super::system_info_view(&snapshot, &footer, 100, active);
-            let text = info_text(&view);
+            let text = view_text(&view);
             assert_eq!(text.contains("at turn start"), active, "{text}");
             for fact in [
                 "info-session",
@@ -5372,7 +5521,7 @@ mod routing_tests {
         turn.cache_creation_tokens = Some(5);
         let approval =
             JournalEvent::approval_required(Some(sid), Some(1), "req", "read", "tool", None);
-        let text = info_text(&super::session_analysis_view(sid, &[turn, approval]));
+        let text = view_text(&super::session_analysis_view(sid, &[turn, approval]));
         for fact in [
             "1250 ms average",
             "3 · 0 failed",
@@ -5386,7 +5535,7 @@ mod routing_tests {
             assert!(text.contains(fact), "missing {fact} in {text}");
         }
         assert!(!text.contains("analyze deep"));
-        let empty = info_text(&super::session_analysis_view("一个长的会话标识", &[]));
+        let empty = view_text(&super::session_analysis_view("一个长的会话标识", &[]));
         assert!(empty.contains("No local events"), "{empty}");
         assert!(!empty.contains("Total tokens"), "{empty}");
     }
@@ -5686,6 +5835,138 @@ mod routing_tests {
         state.runtime_config.memory.enabled = true;
         crate::cli::slash::slash_plan::ensure_local_plan_mode(&mut state, "plan");
         assert!(check_memory_organization(&state).is_err());
+    }
+
+    #[test]
+    fn memory_context_only_offers_reads_from_the_current_recorded_turn() {
+        use crate::cli::session::session_state::LocalContextAssemblyTrace;
+        use crate::tui::bottom_pane::view::{BottomPaneView, ViewResult};
+        use astra_turn_core::context_assembly_trace::MemoryInjection;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut state = SessionState::default();
+        state.set_session_id("current");
+        state.turn = 3;
+        state.runtime_config.memory.enabled = true;
+        let mut trace = ContextAssemblyTrace {
+            session_id: "current".into(),
+            ..Default::default()
+        };
+        trace.token_budget.total_used = 120;
+        trace.system_prompt.repository_memories = vec![MemoryInjection {
+            is_topic: false,
+            memory_id: "-note with spaces".into(),
+            memory_type: "profile".into(),
+            content_preview: "Keep replies short".into(),
+            tokens: 6,
+            relevance_score: 1.0,
+        }];
+        state.latest_context_assembly_trace = Some(LocalContextAssemblyTrace {
+            local_turn: 3,
+            trace,
+        });
+        let select = |state: &SessionState, recovered| {
+            let mut picker = super::memory_context_picker(state, recovered);
+            picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let Some(ViewResult::InsertCommand(command)) = picker.completion().unwrap().result
+            else {
+                panic!("expected an editable command")
+            };
+            command
+        };
+        let panel_notes = |state: &SessionState, recovered| {
+            let panel =
+                context_breakdown_for_panel(state, &mut ContextSnapshot::default(), recovered);
+            if !recovered {
+                assert_eq!(panel.total_used, 120, "keep historical usage diagnostics");
+            }
+            panel.memory_focus.prompt_injected
+        };
+        assert!(panel_notes(&state, false).is_empty());
+        let legacy = view_text(&super::memory_context_picker(&state, false));
+        assert!(legacy.contains("Memory details unavailable"));
+        assert!(!legacy.contains("Keep replies short"));
+        assert_eq!(select(&state, false), "/memory search");
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_admission_recorded = true;
+        assert_eq!(panel_notes(&state, false)[0].preview, "Keep replies short");
+        assert!(panel_notes(&state, true).is_empty());
+        state.runtime_config.memory.enabled = false;
+        assert!(panel_notes(&state, false).is_empty());
+        state.runtime_config.memory.enabled = true;
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        let mut invalid = cached.trace.system_prompt.repository_memories[0].clone();
+        invalid.memory_id.clear();
+        cached.trace.system_prompt.repository_memories.push(invalid);
+        let partial = view_text(&super::memory_context_picker(&state, false));
+        assert!(partial.contains("1 of 2 excerpts available"));
+        let command = select(&state, false);
+        assert!(
+            matches!(memory_command_route(command.strip_prefix("/memory ").unwrap()),
+            Ok(MemoryCommandRoute::Show(id)) if id == "-note with spaces")
+        );
+        assert_eq!(select(&state, true), "/memory search");
+        state.turn += 1;
+        assert!(panel_notes(&state, false).is_empty());
+        assert_eq!(select(&state, false), "/memory search");
+        state.turn -= 1;
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.session_id = "other".into();
+        assert!(panel_notes(&state, false).is_empty());
+        assert_eq!(select(&state, false), "/memory search");
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.session_id = "current".into();
+        cached.trace.system_prompt.repository_memories.clear();
+        let empty = view_text(&super::memory_context_picker(&state, false));
+        assert!(empty.contains("Index not checked"));
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_organization = Some(
+            astra_turn_core::context_assembly_trace::MemoryOrganizationCoverage {
+                user_messages: 2,
+                history_limited: true,
+                notes_limited: false,
+            },
+        );
+        let organized = view_text(&super::memory_context_picker(&state, false));
+        assert!(organized.contains("2 user messages (partial history)"));
+        assert!(organized.contains("0 saved previews"));
+        assert!(!organized.contains("Index not checked"));
+        let summary =
+            |recovered, previous| super::new_organization_summary(&state, recovered, previous);
+        assert!(
+            summary(false, Some("prior"))
+                .unwrap()
+                .contains("partial history")
+        );
+        assert!(summary(true, None).is_none());
+        let cached = state.latest_context_assembly_trace.as_ref().unwrap();
+        assert!(summary(false, Some(&cached.trace.turn_id)).is_none());
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_organization = None;
+        assert!(super::new_organization_summary(&state, false, None).is_none());
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_index.outcome =
+            astra_turn_types::MemoryRetrievalOutcome::Complete;
+        assert!(
+            view_text(&super::memory_context_picker(&state, false)).contains("No eligible notes")
+        );
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached
+            .trace
+            .system_prompt
+            .memory_history
+            .ids
+            .push("old-note".into());
+        cached.trace.system_prompt.memory_history.results = 1;
+        assert_eq!(select(&state, false), "/memory show -- old-note");
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_opening_issue =
+            Some("The memory check timed out.".into());
+        let failed = view_text(&super::memory_context_picker(&state, false));
+        assert!(failed.contains("The memory check timed out."));
+        assert!(!failed.contains("No eligible notes"));
+        state.runtime_config.memory.enabled = false;
+        assert_eq!(select(&state, false), "/config");
     }
 
     #[test]

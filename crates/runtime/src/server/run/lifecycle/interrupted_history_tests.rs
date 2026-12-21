@@ -28,7 +28,7 @@ async fn recovery_scan_rows(
     pool: &astra_core::SharedPool,
     sql: &str,
     arguments: &[&str],
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let mut explain = format!("EXPLAIN ANALYZE {sql}");
     for argument in arguments {
         if !explain.contains('?') {
@@ -44,15 +44,13 @@ async fn recovery_scan_rows(
         .unwrap();
     let plan: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
     let table = format!("Table Scan on {}.agent_runs", pool.settings().database);
-    let scan_rows = |index: bool| {
+    let scan_rows = |scan: &str| {
+        assert!(
+            plan.iter().any(|line| line.contains(scan)),
+            "missing {scan} counters: {plan:?}"
+        );
         plan.windows(2)
-            .filter(|lines| {
-                if index {
-                    lines[0].contains("Index Table Scan on agent_runs.")
-                } else {
-                    lines[0].contains(&table)
-                }
-            })
+            .filter(|lines| lines[0].contains(scan))
             .map(|lines| {
                 lines[1]
                     .split("inputRows=")
@@ -66,33 +64,34 @@ async fn recovery_scan_rows(
             })
             .sum::<u64>()
     };
-    assert!(
-        plan.iter().any(|line| line.contains(&table)),
-        "missing Run scan counters: {plan:?}"
-    );
     eprintln!("recovery scan plan:\n{}", plan.join("\n"));
-    (scan_rows(false), scan_rows(true))
+    (
+        scan_rows(&table),
+        scan_rows("Index Table Scan on agent_runs.idx_agent_runs_context_recovery"),
+        scan_rows("Index Table Scan on agent_runs.uq_agent_runs_owner_run"),
+    )
 }
 
 async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
-    history_provider_with(|_| "The requested report is still pending.".to_owned()).await
+    history_provider_with(|_, _| "The requested report is still pending.".to_owned()).await
 }
 
 async fn history_provider_with(
-    reply: fn(&Value) -> String,
+    reply: fn(&Value, &[Value]) -> String,
 ) -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
     use axum::{Router, extract::State, routing::post};
-    type ProviderState = (Arc<TokioMutex<Vec<Value>>>, fn(&Value) -> String);
+    type ProviderState = (Arc<TokioMutex<Vec<Value>>>, fn(&Value, &[Value]) -> String);
     async fn respond(
         State((requests, reply)): State<ProviderState>,
         Json(request): Json<Value>,
     ) -> axum::response::Response {
-        requests.lock().await.push(request.clone());
-        native_work_provider_response(
-            &request,
-            100,
-            json!({"role":"assistant","content":reply(&request)}),
-        )
+        let text = {
+            let mut requests = requests.lock().await;
+            let text = reply(&request, &requests);
+            requests.push(request.clone());
+            text
+        };
+        native_work_provider_response(&request, 100, json!({"role":"assistant","content":text}))
     }
 
     let requests = Arc::new(TokioMutex::new(Vec::new()));
@@ -128,9 +127,16 @@ async fn db_manual_compaction_replays_the_committed_cursor_without_chat_or_extra
     let owner = "u1";
     let session = Uuid::new_v4().to_string();
     crate::server::run::insert_active_run_session_fixture(&pool, owner, &session).await;
-    let (provider, requests) = history_provider_with(|request| {
+    let (provider, requests) = history_provider_with(|request, previous| {
+        let compact = |r: &Value| {
+            r["messages"].as_array().unwrap().last().unwrap()["content"]
+                == astra_turn_core::cloud_summary::INLINE_COMPACT_INSTRUCTION
+        };
         let last = &request["messages"].as_array().unwrap().last().unwrap()["content"];
-        if last == astra_turn_core::cloud_summary::INLINE_COMPACT_INSTRUCTION {
+        if compact(request) {
+            if !previous.iter().any(compact) {
+                return "Incomplete handoff".into();
+            }
             "### Primary Request
 Check the report
 ### Pending Tasks
@@ -166,7 +172,15 @@ Reviewed"
     ] {
         run_and_settle(&service, owner, &session, message, true).await;
     }
+    let before_failure = requests.lock().await.len();
+    let failed = action();
+    let (status, failure) = post_compact(&app, &session, &failed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+    assert_eq!(failure["error_code"], "context_compaction_failed");
+    // A failed control operation has no user input to replay. A new action
+    // must be able to retry against the unchanged canonical history.
     let before = requests.lock().await.len();
+    assert_eq!(before, before_failure + 1);
     let request = action();
     let (status, result) = post_compact(&app, &session, &request).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -229,7 +243,7 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
     let base_url = _provider.base_url.clone();
 
     for warm_history in [false, true] {
-        let owner = Uuid::new_v4().to_string();
+        let owner = "u1".to_string();
         let session = Uuid::new_v4().to_string();
         crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
         let service = db_backed_test_service(&pool, "interrupted-history-pod")
@@ -305,6 +319,16 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
                 .await
                 .unwrap()
         );
+
+        use crate::server::chat_handlers::chat_stream_lifecycle_tests::{
+            authenticated_app, post_compact,
+        };
+        let service = Arc::new(service);
+        let app = authenticated_app(service.clone());
+        let action = json!({"client_action_id":Uuid::new_v4(),"model_selection":{"offering_id":"model-test-model"}});
+        let (status, failure) = post_compact(&app, &session, &action).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+        assert_eq!(failure["error_code"], "context_compaction_pending_input");
 
         for (streaming, followup) in [(true, "怎么样？"), (false, "请具体复述我的原始要求。")]
         {
@@ -408,7 +432,7 @@ async fn db_lost_executor_after_tool_rounds_retains_original_request() {
                 (
                     "inspect-before-interruption",
                     "tool_search",
-                    json!({"query":"select:introspect"}),
+                    json!({"names":["introspect"]}),
                 )
             } else if !completed("inspect-after-first-result") {
                 (
@@ -853,21 +877,19 @@ async fn db_healthy_long_session_does_not_admit_old_opening_recovery() {
             .find(|sql| sql.contains("AS stored_bytes"))
             .expect("capture the actual recovery metadata read")
             .clone();
-        let (base_rows, index_rows) = recovery_scan_rows(
+        let (base_rows, recovery_rows, current_rows) = recovery_scan_rows(
             &pool,
             &sql,
             &[&owner, &probe, &session, &owner, &session, &scope],
         )
         .await;
-        // Only this admitted Run can match the unfinished-turn scope: one index
-        // entry, its base row and the exact current-Run point lookup. Retired Run
-        // bodies and their index entries must not feed this query at either size.
+        // 恢复范围和当前 Run 的唯一键各允许一次定位。两侧均不应扫描已完成的历史。
         assert!(
-            base_rows <= 2 && index_rows <= 1,
-            "history={history}: recovery scanned base={base_rows}, index={index_rows}"
+            base_rows <= 2 && recovery_rows <= 1 && current_rows <= 1,
+            "history={history}: base={base_rows}, recovery={recovery_rows}, current={current_rows}"
         );
         eprintln!(
-            "retired={history} recovery_base_rows={base_rows} recovery_index_rows={index_rows}"
+            "retired={history} recovery_base_rows={base_rows} recovery_index_rows={recovery_rows} current_index_rows={current_rows}"
         );
         let captured = requests.lock().await;
         let messages = captured.last().unwrap()["messages"].as_array().unwrap();

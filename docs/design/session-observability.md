@@ -23,6 +23,22 @@ It does not own raw trace schema, which belongs to [observation-plane.md](observ
 A session should be explainable from durable projections and structured facts.
 ```
 
+## Reading tool observations
+
+The first selection report describes the tools offered on the initial
+request. The context assembly trace follows the latest observed provider
+request. It records visible tools and the runtime's deferred count, keeping
+the CLI's manifest preparation time and budget omissions. A reported zero
+is distinct from an absent count.
+
+For an ordinary previous run, use a consistent terminal tool ledger for
+aggregate outcomes. Its unresolved count measures calls still missing a
+terminal result. A failed command with a confirmed result counts as failed
+and resolved. The bounded event window reports the number of individual
+`tool_call_end` events observed and retained. Without such events it omits
+per-event failure counts. Historical tool requests and approval requests
+carry identities without their input payloads. Neither proves execution.
+
 ## Stream closure and execution outcome
 
 Only the run owner publishes a settled run outcome. A root-scoped
@@ -36,6 +52,13 @@ keeps these bounded facts alongside its own failure classification.
 These facts describe the observed response, not its cause; an HTTP 200 does not
 prove a streaming response completed. Arbitrary provider messages and response
 bodies are not part of this diagnostic contract.
+
+A verified provider policy decision carries the same reason into the
+interruption record and CLI journal. Review the request or contact the
+provider before retrying. The recovery block separately explains why
+automatic replay stopped. An unknown provider event retains generic
+guidance without inferring a policy decision from free text.
+
 If the event channel closes, or the owner's terminal publication grace expires,
 the SSE adapter emits an existing error frame with code
 `stream_observation_interrupted`, kind `stream_transport` and
@@ -83,9 +106,29 @@ responses use the existing cancellable retry budget.
 
 One-shot CLI JSON reports `cache.hit` as true for an observed cache read,
 false for a supported zero with complete coverage, and null when unknown.
-Numeric fields remain known observed subtotals; qualified usage and its coverage
-identify missing buckets or calls. This changes reporting, not provider prompts,
-cache keys, or cacheable prefixes.
+The harness accepts an explicit null with zero observed reads, including a
+completed retry after an unmetered attempt. A missing hit field or a hit
+that contradicts the observed count still invalidates the terminal.
+
+When the provider gives inclusive input without a full billing split, both
+the qualified receipt and `LlmRoundCompleted` keep it in `measured_input_tokens`.
+This total already includes cache reads. The CLI uses the measurement for
+`prompt_tokens` and the turn cache percentage. Numeric lane counters are
+observed subtotals. Missing counts remain unknown for billing. A gap on any
+physical attempt prevents reporting an exact aggregate for that measure.
+Session totals from raw lanes are lower bounds.
+
+Live `introspect` session, recent, overview and trace views may include
+`prior_retained_run_id`. The hint requires an earlier admitted opening and a
+matching model response from the current session in the recent transcript.
+It is absent for children and when the evidence is gone. It only locates a
+record. The exact server lookup still checks ownership and returns the
+execution evidence. No history lookup runs on the ordinary prompt path.
+
+A cache miss with no established cause produces a single cache diagnostic
+with the reported token counts. Cache creation alone cannot establish a
+prompt change or an inaccurate input estimate. The trace retains the actual
+usage and context estimates for comparison.
 
 ## Status model
 
@@ -135,7 +178,11 @@ Reason snippets can contain tool output, so digest exports need the same care
 as their source journals. The full focus retains the detailed events.
 Terminal usage is decoded by the same accounting
 validation as event ingestion; contradictory witnesses cannot certify totals.
-Terminal turn usage is the qualified accounting source; `LlmRound` tokens are a separate diagnostic observation. Digest, diff,
+Terminal turn usage is the qualified accounting source. Round journals and
+step events preserve each measured token count, including zero, and omit
+unknown counts. Run feedback publishes a total only when all four token
+counts are known. A partial report cannot establish a cache hit rate.
+Digest, diff,
 and tree's root self totals share the same root `Turn`/`TurnError` accounting;
 neither round replays nor child completions add to those buckets. Delegation
 completion does not carry qualified usage or execution totals, so tree reports
@@ -403,8 +450,11 @@ transport handoff the runtime measures dispatch and records
 preparation and scheduling. A replay or admission rejection has no new
 dispatch. If a route fails before handoff, Explain closes the admission
 with the failure reason and leaves tool execution time unset.
-Edge execution duration comes from the authenticated receipt and
-has no inferred server start offset.
+For fresh Edge requests, the start and terminal events carry the same
+server dispatch time keyed by call ID. Event creation times can be much
+later because the server records the pair when processing a receipt.
+Use the authenticated receipt's elapsed time for Edge execution duration.
+It does not establish when the client started on the server clock.
 Summed tool durations may overlap, so neither subtracting them from elapsed
 time nor comparing them with it establishes the dominant phase. Missing or
 unknown execution durations remain unknown.
@@ -439,6 +489,15 @@ the same API error formatter. Detachment is distinct from confirmed Server run
 cancellation; existing surface-specific settlement and recovery remain
 authoritative. An ambiguous acknowledgement must not be treated as proof of
 rejection or used to justify re-executing a completed tool.
+
+## Session capture downloads
+
+For a session with exchange capture enabled, `astra session capture download`
+saves the JSON content of the authenticated latest artifact in one request.
+The CLI checks the session, kind, artifact ID and payload availability before
+writing a private file. Missing or expired content leaves the destination
+untouched. `astra session capture latest` shows the enclosing record.
+These captures can contain sensitive prompts and tool output.
 
 ## Request context and failed-turn usage
 
@@ -658,6 +717,11 @@ stops the physical stream with an explicit observer error; the error does not
 assert that remote work stopped or that already-started tools had no effects.
 Partial execution and the durable run remain available for reconciliation.
 
+The one-shot `--stream-events` file records a secondary copy. If a write
+fails, the CLI stops writing and drains the bounded channel so the primary
+stream can still process identity changes and terminal events. The command
+reports the file error alongside any execution error at settlement.
+
 Transcript progress is described by item sequence and committed cursor.
 Physical page counts, page high watermarks, and page lag are not exposed.
 The committed projection may honestly lag canonical context until its evidence
@@ -675,6 +739,23 @@ sequence. Deleting an intermediate Session removes its live head and execution
 authority while existing fork records and pins retain history needed by prepared
 or active descendants. Bounded bottom-up cleanup releases those records and
 node-local payloads after the last dependent descendant is removed.
+
+## Local journal write failures
+
+Session and step-event writers hold an exclusive file lock across each JSONL
+append. If a short write is followed by an error such as a full disk, the
+writer rolls back the failed batch under the lock and syncs the repair.
+This lets a buffered writer retry the batch without duplicating records.
+Canonical compare-and-set writes preserve complete records for exact commit
+verification and remove only the unfinished record. A failed durability
+fence does not authorize truncation.
+
+After freeing space, use `astra --resume <session-id>` to continue from the
+last verified conversation. Check for tool effects before repeating an
+interrupted request. If cleanup could not be confirmed or an older journal
+already contains malformed data, preserve the original files for inspection.
+Session writers refuse to append onto an unterminated tail, and local resume
+still requires a complete privacy-boundary check.
 
 ## One-shot local content privacy
 

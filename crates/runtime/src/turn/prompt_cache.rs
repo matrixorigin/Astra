@@ -377,13 +377,11 @@ mod tests {
         }
         for name in [
             "agent_fanout",
-            "memory",
             "inspect_work_plan",
             "propose_work_plan",
             "lsp",
             "web_search",
             "web_fetch",
-            "web_search",
             "session",
             "mo_query",
             "symbols",
@@ -765,6 +763,7 @@ mod cache_stability_regression {
             "grep",
             "tool_search",
             "introspect",
+            "memory",
             "agent",
             "start_work",
             "run_next_work_item",
@@ -779,14 +778,7 @@ mod cache_stability_regression {
             !always_load.contains("glob"),
             "specialized glob navigation must remain deferred from the default prefix"
         );
-        for name in [
-            "skill",
-            "agent_fanout",
-            "worktree",
-            "memory",
-            "reflect",
-            "notify",
-        ] {
+        for name in ["skill", "agent_fanout", "worktree", "reflect", "notify"] {
             assert!(
                 !always_load.contains(name),
                 "{name} must load on demand instead of extending the default cache prefix"

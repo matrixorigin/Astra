@@ -263,13 +263,10 @@ mod tests {
     async fn tool_success_does_not_claim_an_unattributed_memory_was_useful() {
         let session_id = format!("unattributed-memory-{}", uuid::Uuid::new_v4());
         astra_tools::memoria::MemoriaToolGateway::reset_session_process_state(&session_id);
-        astra_tools::memoria::MemoriaToolGateway::record_recall_for_producer(
-            &session_id,
-            Some("user-1"),
-            "run-1",
-            1,
-            vec!["memory-1".into()],
-        );
+        astra_memoria::memoria_runtime_state()
+            .begin_recall(&session_id, Some("user-1"), "run-1", 1)
+            .unwrap()
+            .complete(vec!["memory-1".into()]);
         let aggregate = AtomicUsize::new(0);
         let lifecycle = LocalToolExecutionLifecycle {
             aggregate_output_bytes: &aggregate,

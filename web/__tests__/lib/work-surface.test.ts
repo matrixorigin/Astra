@@ -2041,6 +2041,43 @@ describe('work surface reducer', () => {
     });
   });
 
+  it.each(['completed', 'failed', 'cancelled', 'interrupted'] as const)(
+    'does not replace a child %s state with a late tool start from the same run',
+    (termination) => {
+      const child = {
+        type: 'agent_live_event' as const,
+        agent_id: 'agent-live',
+        run_id: 'child-run',
+      };
+      const terminal = applyWorkSurfaceEvent(createEmptyWorkSurface(), {
+        ...child, event_kind: 'agent_terminated', termination,
+        timestamp: 1_800_000_001_000,
+      });
+      const lateStart = {
+        ...child, event_kind: 'tool_started' as const, name: 'read_file',
+        timestamp: 1_800_000_000_000,
+      };
+      expect(applyWorkSurfaceEvent(terminal, lateStart).agents[0]).toMatchObject({
+        runId: 'child-run', status: termination,
+      });
+      expect(applyWorkSurfaceEvent(terminal, { ...lateStart, run_id: undefined }).agents[0])
+        .toMatchObject({ runId: 'child-run', status: termination });
+      expect(applyWorkSurfaceEvent(terminal, { ...lateStart, run_id: 'new-run' }).agents[0])
+        .toMatchObject({ runId: 'new-run', status: 'tool_executing' });
+    },
+  );
+
+  it('lets a waiting child start a tool without requiring a new run', () => {
+    const child = { agent_id: 'agent-live', run_id: 'child-run' };
+    const waiting = applyWorkSurfaceEvent(createEmptyWorkSurface(), {
+      ...child, type: 'agent_waiting', status: 'waiting',
+    });
+    expect(waiting.agents[0]?.status).toBe('waiting');
+    expect(applyWorkSurfaceEvent(waiting, {
+      ...child, type: 'agent_live_event', event_kind: 'tool_started', name: 'read_file',
+    }).agents[0]).toMatchObject({ runId: 'child-run', status: 'tool_executing' });
+  });
+
   it('keeps execution metadata when live agent output arrives before spawn progress', () => {
     let state = applyWorkSurfaceEvent(createEmptyWorkSurface(), {
       type: 'agent_live_event',

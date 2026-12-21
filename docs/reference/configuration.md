@@ -252,6 +252,13 @@ retain the canonical identity files alongside any isolated cache. A writable
 existing identity preflight reports this prerequisite before turn admission;
 do not delete identity files or login credentials as a repair step.
 
+For `workspace_identity_unavailable`, check the reported path and restore
+the current user's access to the identity directory. Retry in the same
+process after repair. Concurrent callers share the initial executor lookup.
+The CLI runs filesystem work and bounded retries off async workers and
+caches only a successful executor identity. Checkout binding conflicts keep
+their separate `workspace_checkout_binding_mismatch` diagnostic.
+
 `ASTRA_LOCAL_STATE_ROOT` relocates user-level state, including the user
 configuration, permissions and workspace trust, so it must be set in the
 launching shell. The CLI exits with an error when a workspace `.env` supplies it,
@@ -312,8 +319,10 @@ configuration loader reports a warning and skips an invalid user/project layer.
 - `ASTRA_LLM_TOTAL_BUDGET_S` — optional total budget per logical streaming call, including retries. Unset, empty, or whitespace-only means no deployment cap; nonempty values must be positive integer seconds within the supported deadline range, otherwise streaming calls fail with an actionable `InvalidRequest` before attempt admission. This LLM-client setting adds no default elapsed-time cap of its own. Agent Runs inherit an admitted execution deadline when one is configured or requested. A valid deployment override or explicit caller budget enables the hard cap and its durable-terminalization reserve (up to 10s). Without a total cap, request startup/retries and each ledger operation remain bounded by 300s; response-start configuration can impose a shorter header timeout without capping the streaming body. User cancellation and explicit run/resource deadlines still apply. Interactive resource policy is 30s for a single tool execution, while long-session profiles explicitly allow 300s.
 - `ASTRA_AUX_LLM_POLICY` — policy for bounded auxiliary LLM calls. Unset, empty or unknown values use `boundary_only`: Work admission is evaluated at an existing typed effect/topology boundary, where the result has an immediate admission consumer. Ordinary chat skips optional user observation, skill auto-routing and proactive pre-turn LLM compaction; explicit skill execution, inherited restrictions and reactive context-pressure handling remain available. An unavailable auxiliary decision is recorded as typed degradation and does not discard a primary response that already passed the canonical tool/lifecycle boundary; an explicitly `disabled` policy under Auto still fails closed before action or completion, and a client that deliberately omits classification must explicitly request `FixedDefault`. Set `always` only when a deployment deliberately wants speculative Work admission on ordinary turns and all eligible auxiliary calls.
 - `ASTRA_CAPTURE_TRACES`
-- `ASTRA_RUN_CONCURRENCY_LIMIT` — positive agentic loop slots per Astra Server process. For a multi-server deployment, set `ASTRA_CAPACITY_POD_COUNT` to the number of equivalent server processes sharing the same durable admission scope; the cross-pod weighted budget is derived from both values and is fenced when a server presents a different capacity snapshot. Change the declared budget only after active reservations have drained, and use one snapshot across all participating servers.
-- `ASTRA_CAPACITY_POD_COUNT` — positive server process count used for the cluster capacity model and durable canonical-turn admission. This is an operator declaration, not service discovery; keep it identical across pods that share a database.
+- `ASTRA_RUN_CONCURRENCY_LIMIT` — running agent loops per server process (default 50). Idle connections take no run slots. Per-owner, memory and context limits also apply.
+- `ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS` — shared parallel tool dispatch slots per process (default 10). Server batches issue up to four concurrent calls each.
+- `ASTRA_MAX_CONCURRENT_AGENTS` — active dynamic children per agent tree (default 10). Reserved fanout slots count toward this limit.
+- `ASTRA_CAPACITY_POD_COUNT` — server process count for [capacity planning](../design/multi-session-scale.md). Admission limits are enforced independently by each process.
 
 ### Terminal presentation
 
@@ -372,26 +381,47 @@ different derived report for the next capture.
 
 Server harness snapshot persistence, history/stream routes, the `harness_snapshots` trace category and its setting overlay are removed. The harness kernel keeps the same configured verifiers and limits with its existing bounded in-memory sink; CLI `/inspect` remains local. Configurations naming the retired category are unsupported. Persisted prompt hash-diffs and Context manifests are retired, together with the `prompt_assembly`/`context_assembly` categories and overlays. Configurations naming those categories are unsupported. Live Context traces, actual provider request evidence and explicitly enabled full LLM captures retain their independent controls.
 
-With `memory.enabled` on (the user default), a new interactive chat may include
-up to five saved preference excerpts in its first model request. The read
-uses current account permissions and times out after 250 ms. The model can
-request details or search on demand. Turn off **Use memory in conversations**
-in `/config` to skip the initial read, memory tools and compaction reads.
+With `memory.enabled` on (the user default), interactive chats can use up to
+five preference excerpts and three notes from the current Git project,
+plus short topic hints from the same pages within the same budget. Each
+new user message requires a current read grant. The server checks the age of
+the bounded index only when an eligible user message arrives. It reuses
+entries younger than five minutes and invalidates them on local writes.
+Idle clients and tool rounds never poll for updates. Chat continues if the
+check is slow or unavailable. The model
+can request details on demand. Turn off **Use memory in conversations** in
+`/config` to skip automatic hints, conversational tools and compaction reads.
 Explicit `/memory` management stays available. Sessions do not schedule
 automatic extraction or session-end memory maintenance.
 
 ### Local `web_fetch` behind fake-IP DNS
 
-Edge/CLI `web_fetch` and `web_search` block destinations that resolve to a
-known private or reserved address, including `198.18.0.0/15`. Local VPN/proxy tools
-in fake-IP mode (Clash/mihomo, Surge, sing-box) answer every lookup from that
-range, so every fetch is blocked. Users on such a network can relax the
-private-network boundary for fake-IP answers in the user-level
-`~/.astra/config/runtime.toml`:
+Local VPNs such as Clash/mihomo, Surge and sing-box can return synthetic
+addresses in `198.18.0.0/15` for public websites. The VPN chooses the real
+destination. Astra cannot verify it and the VPN may route to private services.
+
+**Local CLI in [DangerFullAccess](cli-commands.md#approval-and-sandbox-flags).**
+If you already run the CLI in this mode, `web_fetch` and `web_search` use the
+local VPN for eligible answers automatically. No resolver or additional option
+is required. This trusts the network even if a VPN is absent. Use this mode
+only with trusted routing and a trusted workspace. It also disables local
+file and command restrictions.
+
+The exception requires a multi-label hostname, HTTPS on port 443 and exclusively
+synthetic IPv4 answers in the allowed range. IP literals receive no exception.
+Astra rechecks redirects and skips the shared web response cache for these
+invocations. Other modes, including ordinary approval bypass, read-only
+execution and standalone Edge, continue to block synthetic addresses by default.
+
+**User overrides.** Set `fake_ip = "block"` under `[web_fetch]` in
+`~/.astra/config/runtime.toml` to block these addresses even in DangerFullAccess.
+Existing saved values of `block` remain effective. To require DNS-over-HTTPS
+screening across local modes, use the following configuration. A failed screen
+always blocks the request, including in DangerFullAccess.
 
 ```toml
 [web_fetch]
-fake_ip = "allow_doh_screened"                   # block (default) or allow_doh_screened
+fake_ip = "allow_doh_screened"                   # optional screening for CLI and Edge
 doh_resolvers = ["https://1.12.12.12/dns-query"] # required, tried in order
 # fake_ip_ranges = ["198.18.0.0/16"]             # optional, within 198.18.0.0/15
 ```
@@ -432,8 +462,9 @@ cannot set `ASTRA_LOCAL_STATE_ROOT` or a missing `HOME`, which locate the
 user-level file. Server
 `web_fetch` never reads the section. An invalid resolver or fake-IP range
 keeps the default block and reports the configuration error when a fake-IP
-host is fetched. A syntactically invalid user file is rejected as a whole;
-use `--diagnostic-log` to see the configuration-loader warning.
+host is fetched. An invalid or unreadable user file keeps synthetic
+answers blocked. Use `--diagnostic-log` to see the configuration warning.
+If you specify `doh_resolvers`, also select `allow_doh_screened`.
 
 Screening does not bind the VPN's destination. A hostname that answers the
 resolver with a public address and the VPN's DNS with a private one (DNS

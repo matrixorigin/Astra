@@ -434,6 +434,8 @@ fn apply_turn_success_primary_sync(
     let history = crate::cli::session::session_runtime::successful_turn_history_pairs(
         inputs,
         build_history_text(&result.full_text, &result.tool_call_records),
+        &result.applied_user_intents,
+        result.run_transcript_messages.iter(),
     );
     state.recent_tools = recent_tools;
     state.resume_restricted_tools = result
@@ -1219,6 +1221,11 @@ mod tests {
                 message_start: Some(1),
                 transcript_start: 1,
                 projected_count: 1,
+                replies: vec![astra_turn_core::complete::GuidanceReply {
+                    intent_id: "intent-tail".into(),
+                    model_item_id: "reply-tail".into(),
+                    text: "acknowledged".into(),
+                }],
             },
         );
         let mut ui = crate::tests::TestUi::default();
@@ -1253,7 +1260,16 @@ mod tests {
             .iter()
             .filter_map(|message| message.get("content").and_then(serde_json::Value::as_str))
             .collect::<Vec<_>>();
-        assert_eq!(contents, ["original", "wait", "do the newer work", "done"]);
+        assert_eq!(
+            contents,
+            [
+                "original",
+                "wait",
+                "acknowledged",
+                "do the newer work",
+                "done"
+            ]
+        );
         let display = crate::cli::session::session_runtime::restore_history_from_journal(&sid)
             .expect("display history must restore");
         assert_eq!(state.history, display);
@@ -1261,7 +1277,7 @@ mod tests {
             display,
             vec![
                 ("original".into(), String::new()),
-                ("wait".into(), String::new()),
+                ("wait".into(), "acknowledged".into()),
                 ("do the newer work".into(), "done".into()),
             ]
         );

@@ -108,6 +108,89 @@ pub(super) fn credential_error(
     error(kind, code)
 }
 
+/// Only closed, local codes cross the durable subrun boundary. The parent gets
+/// Display, not details_json, so keep the stage and reason in both projections.
+fn projection_error(
+    cause: &str,
+    stage: &'static str,
+    subscription: bool,
+) -> astra_core::ClassifiedError {
+    use astra_core::model_wire::responses as codec;
+    let incomplete = "responses_continuation_incomplete";
+    let (code, reason) = match cause {
+        codec::CONTINUATION_SCOPE_CHANGED => {
+            ("responses_continuation_scope_changed", "scope_changed")
+        }
+        codec::CONTINUATION_HISTORY_INCOMPLETE => (
+            "responses_continuation_history_incomplete",
+            "history_incomplete",
+        ),
+        codec::MISSING_RESULT => (incomplete, "missing_result"),
+        codec::DUPLICATE_RESULT => (incomplete, "duplicate_result"),
+        codec::UNMATCHED_RESULT => (incomplete, "unmatched_result"),
+        codec::DUPLICATE_CALL_ID => (incomplete, "duplicate_call_id"),
+        codec::CALL_MISMATCH => (incomplete, "call_mismatch"),
+        codec::CONTINUATION_INCOMPLETE => (incomplete, "incomplete_continuation"),
+        _ if stage == "active_continuation" => (incomplete, "invalid_continuation"),
+        _ if subscription => ("unsupported_subscription_input", "unsupported_input"),
+        _ => ("unsupported_responses_input", "unsupported_input"),
+    };
+    let mut classified = error(astra_core::ErrorKind::InvalidRequest, code);
+    classified.message = format!("[responses:{stage}:{reason}] {}", classified.message);
+    classified.with_details_json(
+        json!({"source":"responses", "code":code, "stage":stage, "reason":reason}).to_string(),
+    )
+}
+
+fn validated_history(
+    messages: &[Value],
+    provider: &str,
+    cache: Option<CacheCapability>,
+    model: &str,
+    scope: &str,
+    verified_origin: bool,
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    // Runtime context becomes user-role input on the wire. It must not turn
+    // an incomplete active group into a recoverable previous human turn.
+    let active_start = messages
+        .iter()
+        .rposition(astra_turn_types::is_human_user_message)
+        .map_or(0, |index| index + 1);
+    astra_core::model_wire::responses::validate_active_continuations_with_foreign(
+        &messages[active_start..],
+        model,
+        scope,
+        astra_turn_core::tool::args::shape::provider_tool_call_id,
+        |message| verified_origin && message[crate::turn::llm::model_origin::FOREIGN_GROUP] == true,
+    )
+    .map_err(|cause| projection_error(&cause, "active_continuation", false))?;
+    Ok(consolidate_system_messages_for_protocol(
+        messages,
+        provider,
+        cache,
+        LlmProviderProtocol::OpenAiResponses,
+    ))
+}
+
+/// Server budget planning consumes the disposable model-origin projection.
+/// Dispatch independently re-verifies its origin before preparing a request.
+pub(crate) fn project_responses_input(
+    history: &[Value],
+    provider: &str,
+    cache: Option<CacheCapability>,
+    model: &str,
+    scope: &str,
+    verified_origin: bool,
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    let wire = validated_history(history, provider, cache, model, scope, verified_origin)?;
+    let mut items = Vec::new();
+    astra_core::model_wire::responses::visit_input_items(model, &wire, scope, |item| {
+        items.push(item)
+    })
+    .map_err(|cause| projection_error(&cause, "input_projection", false))?;
+    Ok(items)
+}
+
 pub(super) fn prepare(
     call: LlmCall<'_>,
     tool_choice: RuntimeToolChoice,
@@ -194,40 +277,14 @@ pub(super) fn prepare(
     }
     call.validate_declared_reasoning()?;
     let model = call.route.wire_model_name.unwrap_or(call.route.model_name);
-    // Decide whether this is a new human turn before runtime-owned context is
-    // projected into user-role messages for the provider.
-    let active_start = call
-        .messages
-        .iter()
-        .rposition(astra_turn_types::is_human_user_message)
-        .map_or(0, |index| index + 1);
-    astra_core::model_wire::responses::validate_active_continuations_with_foreign(
-        &call.messages[active_start..],
-        model,
-        scope,
-        astra_turn_core::tool::args::shape::provider_tool_call_id,
-        |message| verified_origin && message[crate::turn::llm::model_origin::FOREIGN_GROUP] == true,
-    )
-    .map_err(|cause| {
-        error(
-            astra_core::ErrorKind::InvalidRequest,
-            if cause == astra_core::model_wire::responses::CONTINUATION_SCOPE_CHANGED {
-                "responses_continuation_scope_changed"
-            } else if cause == astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE {
-                "responses_continuation_history_incomplete"
-            } else {
-                "responses_continuation_incomplete"
-            },
-        )
-    })?;
-    // Direct and pre-projected calls share runtime authority/order, continuation
-    // and provider-call-ID projection before the codec encodes the request.
-    let messages = consolidate_system_messages_for_protocol(
+    let messages = validated_history(
         call.messages,
         call.route.provider,
         call.cache_capability,
-        LlmProviderProtocol::OpenAiResponses,
-    );
+        model,
+        scope,
+        verified_origin,
+    )?;
     let mut tools = call.tools.to_vec();
     for tool in &mut tools {
         strip_internal_schema_extensions(tool);
@@ -241,19 +298,10 @@ pub(super) fn prepare(
         call.max_output_tokens,
     )
     .map_err(|cause| {
-        error(
-            astra_core::ErrorKind::InvalidRequest,
-            if cause == astra_core::model_wire::responses::CONTINUATION_SCOPE_CHANGED {
-                "responses_continuation_scope_changed"
-            } else if cause == astra_core::model_wire::responses::CONTINUATION_INCOMPLETE {
-                "responses_continuation_incomplete"
-            } else if cause == astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE {
-                "responses_continuation_history_incomplete"
-            } else if call.route.subscription.is_some() {
-                "unsupported_subscription_input"
-            } else {
-                "unsupported_responses_input"
-            },
+        projection_error(
+            &cause,
+            "request_encoding",
+            call.route.subscription.is_some(),
         )
     })?;
     call.thinking.apply_openai_protocol(

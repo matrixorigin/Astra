@@ -2179,6 +2179,54 @@ async fn append_session_transcript_items_in_tx(
     Ok(())
 }
 
+/// Only published after the durable terminal and owner checks. A debugger
+/// pause changes the continuation state, not previously accepted replies.
+pub(super) fn stream_turn_complete(
+    state: &AgenticLoopState,
+    run_id: &str,
+    execution_owner_generation: u64,
+) -> Value {
+    let mut completion_facts = astra_turn_core::complete::TurnCompletionFacts::from_tool_signatures(
+        &state.stall.turn_sigs,
+    );
+    completion_facts.stall_detected |= !state.stall.events.is_empty();
+    let tools_used = state
+        .telemetry
+        .all_tools_used
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let tool_ledger_receipt = state
+        .tool_ledger_receipt
+        .receipt(run_id, execution_owner_generation);
+    let mut terminal = build_run_turn_complete_event_with_interruption(
+        state.total_tool_calls,
+        state.total_observation_tool_calls,
+        &tools_used,
+        state.step_recorder.provider_requests(),
+        &tool_ledger_receipt,
+        state.token_usage_coverage(),
+        &state.final_text,
+        state.interruption.as_ref(),
+        &completion_facts,
+        state
+            .pipeline_session
+            .as_ref()
+            .and_then(|session| session.latest_runtime_feedback()),
+    );
+    if !state.user_intents.applied_user_intents().is_empty() {
+        let replies = astra_turn_core::complete::guidance_replies(
+            &state.messages,
+            run_id,
+            state.final_text_model_item_id.as_deref(),
+        );
+        if !replies.is_empty() {
+            terminal["guidance_replies"] = json!(replies);
+        }
+    }
+    terminal
+}
+
 pub(crate) fn build_run_turn_complete_event_with_interruption(
     total_tool_calls: u32,
     total_observation_tool_calls: u32,
@@ -4332,9 +4380,7 @@ mod tests {
             state
                 .step_recorder
                 .begin_llm_round("model", purpose, "request", attempt);
-            state
-                .step_recorder
-                .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+            state.step_recorder.end_llm_round("model", purpose, None, 1);
         }
         state.step_recorder.end_turn(true);
         state.final_text = if case == TerminalCase::OversizedReplay {

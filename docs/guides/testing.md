@@ -27,6 +27,83 @@ make lint
 make type-check
 ```
 
+`make test-agent-continuity` runs focused offline regressions for model
+handoff across aliases and context windows, mixed memory under pressure,
+prompt assembly with a loopback provider, continuation retries and interrupted
+tool batches across compaction, journal-backed fanout pagination, and shell
+observation cancellation under blocking-pool contention. It checks large
+active results at the provider request boundary, including missing or
+conflicting recovery artifacts. A separate provider test selection checks
+memory reuse, permission loss, stalled reads and compaction against the
+messages sent to the model. The gateway exercise follows a directory ID
+through expansion, correction and deletion in separate sessions. The
+organization lane checks the actual request scope, pending writes and
+return to the original prompt. An empty provider selection fails the gate.
+The diagnostic probe regression advances a paused clock through an idle
+day, issues a burst of health requests while Memoria is slow, and checks
+that readiness stays independent and the burst shares one storage probe.
+A single-connection test checks that index requests for different owners
+reuse transport, send their own credentials and reject redirects.
+A dedicated Unix test process enables
+`ASTRA_HISTORY_WORK_TRACE=1` and checks journal bytes read: concurrent
+first pages share a scan, warm pages read no records and a local append
+costs only its delta. Rotation and interrupted tails are tested separately.
+The offline profile needs no live Memoria, database or model service. It
+measures work, not production latency or model quality.
+
+Read the CI summary's observed events alongside the verdict. Session journal
+counts include child runs and later steps. The report shows failures, skips,
+missing evidence and provider errors even when recovery succeeded. Negative
+tests can require these events. Check the case contract before attributing
+them to a regression.
+
+For interactive shells, a successful sequence can coexist with a rejected
+observation or input. The live case checks both outcomes and allows extra
+successful progress reads. `make test-agent-continuity` also tests a one-second
+wait delivered after two seconds, the actual Server request, two independent
+CLI observations, cancellation and an exhausted run deadline. This transport
+check is deterministic and does not depend on a live model selecting a timeout.
+
+For a live check of ranged source delivery, run the following with a configured
+tool-capable model and a matching CLI and server build. Use a fresh directory
+for each run. The case creates a synthetic source file with exclusive create.
+
+```bash
+work=$(mktemp -d)
+target/debug/astra-test --astra-bin "$PWD/target/debug/astra" \
+  --suite crates/astra-test-harness/cases/diagnostics --filter outline_windows \
+  --working-dir "$work" --force-model "$MODEL" --models "$MODEL" \
+  --capture-session --report-file "$work/report.json"
+```
+
+Compare the delivered outline windows as well as the final answer. Inspect
+rounds, fallback tool calls and usage separately. A model can give the right
+answer by recovering every declaration through additional tools.
+
+Other optional live diagnostics use the same command with a fresh workspace
+and a different filter. Configure a judge model with `--judger-model`.
+The local fixtures simulate effects and check their own attempt logs.
+
+- `partial_report_capture` checks a long failed batch with one completed
+  effect, a hold and independent pending work. Report the receipt search
+  budget separately from correctness. The efficiency check targets the
+  retained shell output path.
+- `dense_record` checks that a narrow search delivers the matching part of
+  a wide UTF-8 record. A correct final answer alone cannot satisfy the
+  tool evidence check.
+- `global_prerequisite` checks that a shared blocker stops all dependent work.
+- `ordinary_failed_run` checks how a follow-up explains a previous failure
+  with Explain disabled, including individual event coverage.
+- `rejected_argument_history` sends a deliberately invalid argument for a
+  synthetic task. Check the recorded disposition and validation stage as
+  well as the explanation in the following turn. Both follow-up cases
+  accept a lookup by the exact run ID or the previous-run selector. Verify
+  the returned execution record and judge the follow-up answer separately.
+
+Use repeated trials with the same task and model settings when comparing
+rounds, tool calls, elapsed time and prompt cache usage. These live diagnostics
+are separate from deterministic offline regression checks.
+
 `test-history-work` enables `ASTRA_HISTORY_WORK_TRACE=1` only for the dedicated
 `compaction_work` test binary. Its ignored measurements are offline tests, not
 live database integration tests; ordinary test processes keep instrumentation
@@ -255,9 +332,16 @@ those boundaries require the real database consumer journey below.
 
 `Test: MOI fresh-Astra compatibility` starts real MatrixOne and the real Astra
 HTTP router over a newly created, uniquely named database. The existing required
-`Test: online (core)` check requires this job to succeed; cancellation, failure,
-or skipping it cannot produce a green aggregate. It runs independently of path
-classification and needs no repository secrets or external model service.
+`Test: online (core)` check requires this job to succeed unless a successful
+scope check explicitly excludes it. Rust, deployment and CI routing changes
+retain MOI coverage, as do pushes and unknown diffs. Other script changes run
+workflow lint and the CI script suite without starting MOI. The MOI job needs
+no repository secrets or external model service.
+
+Every PR validates repository metadata, the capability reference, the PR
+template and release version consistency across Cargo, SDK, Web, citation
+and deployment files. Lightweight PRs run these checks without the rest of
+the CI script suite. Full discovery already includes the same tests.
 
 The consumer fixture in `crates/runtime/tests/moi_fresh_astra.rs` and its
 `normal_chat.rs` module share one baseline: Matrixflow `dev` commit
@@ -564,8 +648,14 @@ The integration lane also runs the real Next/browser-session database test. It
 installs the Node version pinned in `.nvmrc`, builds the local SDK and Web from
 that job's checkout, and installs Playwright's Chromium headless shell. The real
 browser checks recovery from an unreadable session, retry and explicit sign-in.
-Web, SDK and Node-version changes select this lane as
-well as their ordinary static checks; the other online lanes do not install Node.
+Web and SDK changes run this lane on push and on PRs that also select backend
+checks. Client-only PRs run Web typechecking, tests and build, plus SDK checks
+when the SDK changes. The Rust browser test drives both the Next fixture under
+`web/app/e2e/browser-session/` and `web/e2e/browser-session-recovery.mjs`.
+Changing either selects integration even on a Web-only PR.
+The shared SDK error-kind manifest selects its Rust and CI diagnostic contracts.
+Node-version changes always select integration. Unselected
+required online checks report a no-op without starting services or Rust builds.
 Before running the integration lane, `make test-online` without a lane, or
 `make test-ignored-integration` on a clean local checkout, run:
 
@@ -615,6 +705,15 @@ provision a test Memoria API with scoped keys, set `ASTRA_TEST_MEMORIA_URL`,
 connection variables, then run `make test-memoria-auth-online-contract`.
 Missing configuration fails the explicitly selected contract; it is not reported
 as a passing test. No production credentials are needed in fork CI.
+
+For the gateway's real storage contract, use an isolated Memoria deployment
+with `MEMORIA_BASE_URL` and `MEMORIA_MASTER_KEY` set in the environment.
+The tests use synthetic owners, check typed retrieval, cross-session reuse,
+correction and deletion, and remove the active test notes. They need no LLM.
+
+```bash
+ASTRA_MEMORIA_ONLINE=1 cargo test -p astra-tools --test memoria_online_contract -- --ignored
+```
 
 The key-free BYOK network smoke is also explicit:
 
@@ -958,10 +1057,24 @@ with the project name before reporting an absent preference),
 `memory_one_turn_exception` (use local context without calling the memory
 tool), `memory_full_lifecycle` (one exact ID across store, recall and deletion),
 and `memory_organize` (two successive organization requests without rewriting
-the saved note, followed by an exact-ID read checking both saved identifiers).
+the saved note, followed by an exact-ID read checking both fixed identifiers
+and the project name against the stored subject).
+Optional grading looks for a clear reason for the unchanged second review and
+checks that the saved text excludes the temporary exception.
 The workflow uses `--fresh-owner` to register one isolated
 account on its disposable Server before running the suite. Follow-up steps
 reuse the original session.
+Keep the CLI, harness and Server on a shared disposable journal root, with
+separate credentials for seeding and testing. The harness merges only the
+authorized profile and account journals. If a terminal receipt reports more
+tool requests than the distinct records for that run, the trace is incomplete.
+Child and interrupted runs may lack a terminal receipt. Each observed tool
+step must also match a record by run, call ID and tool name. A missing receipt
+still allows reporting observed names and a lower bound on raw events. It
+blocks exact counts, absence claims and execution proofs. Conflicting
+identities invalidate even the observation. A failed turn can retain individual
+receipts for reporting. Execution checks still require the producer round.
+Check journal access before retrying.
 These cases do not measure cross-session recall or semantic ranking.
 
 ### Cross-session preference check with a live model

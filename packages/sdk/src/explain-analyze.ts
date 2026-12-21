@@ -752,6 +752,8 @@ export function reduceExplainAnalyzeEvents(
     if (conflictedNodeIds.has(node.nodeId)) {
       node.conflicted = true;
       delete node.decisionDetail;
+      // As in the subtotal, never present the first conflicting usage as measured.
+      delete node.usage;
     }
     if (node.parentNodeId && !nodeById.has(node.parentNodeId)) {
       diagnostics.push({ code: "missing_parent", nodeId: node.nodeId, relatedNodeId: node.parentNodeId });

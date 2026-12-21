@@ -190,33 +190,6 @@ fn estimate_json_tokens_u64(value: &Value) -> u64 {
     }
 }
 
-pub(crate) fn prompt_memory_injections(
-    entries: &[astra_turn_core::context_sources::MemoryEntry],
-) -> Vec<astra_turn_core::context_assembly_trace::MemoryInjection> {
-    entries
-        .iter()
-        .map(
-            |entry| astra_turn_core::context_assembly_trace::MemoryInjection {
-                memory_id: entry
-                    .memory_id
-                    .clone()
-                    .unwrap_or_else(|| format!("content-{:016x}", entry.content_hash)),
-                memory_type: entry
-                    .memory_type
-                    .clone()
-                    .or_else(|| entry.source.clone())
-                    .unwrap_or_else(|| "unknown".into()),
-                tokens: entry.token_estimate,
-                relevance_score: entry.relevance_score,
-                content_preview: astra_turn_core::context_assembly_trace::preview_snippet(
-                    &entry.content,
-                    100,
-                ),
-            },
-        )
-        .collect()
-}
-
 fn resolve_pipeline_session_current_date(
     pipeline_session: Option<&astra_turn_core::pipeline_session::PipelineSession>,
     user_id: Option<&str>,
@@ -310,6 +283,7 @@ impl<'a> ToolSurfacePlan<'a> {
 /// This keeps host-specific source collection outside the shared assembler.
 pub(crate) struct RuntimeSignals<'a> {
     pub edge_profile: &'a Map<String, Value>,
+    request_history: Option<Vec<Value>>,
     pub plan_resume_hint: Option<String>,
     pub extra_stable_sections: &'a [crate::prompts::PromptSection],
     pub extra_volatile_sections: &'a [crate::prompts::PromptSection],
@@ -324,12 +298,18 @@ impl<'a> RuntimeSignals<'a> {
     ) -> Self {
         Self {
             edge_profile,
+            request_history: None,
             plan_resume_hint,
             extra_stable_sections: &[],
             extra_volatile_sections: &[],
             memory_entries: &[],
             memory_provider_source: None,
         }
+    }
+
+    pub(crate) fn with_request_history(mut self, history: Option<Vec<Value>>) -> Self {
+        self.request_history = history;
+        self
     }
 
     pub(crate) fn with_extra_sections(
@@ -596,6 +576,39 @@ pub(crate) fn augment_manifest_trace_with_provider_attempts(
     );
 }
 
+/// Match the same last physical request used for usage accounting. Never
+/// substitute an earlier dispatch or the planned pre-client projection.
+pub(crate) fn dispatched_prompt_cache_identity(
+    trace: &Value,
+) -> Option<astra_turn_types::PromptCacheIdentityV1> {
+    use astra_turn_core::cache_placement::{CacheCapability, CacheProtocol};
+    let attempt = trace.get("provider_request_attempts")?.as_array()?.last()?;
+    if attempt["authority"] != "exact_serialized_provider_body_v1"
+        || attempt["transport_stage"] != "dispatch_started"
+    {
+        return None;
+    }
+    let hashes = &attempt["provider_final_fingerprints"];
+    let capability: CacheCapability =
+        serde_json::from_value(hashes["cache_capability"].clone()).ok()?;
+    let layout = match capability.protocol {
+        CacheProtocol::MarkerExplicit | CacheProtocol::BedrockCachePoint => {
+            "explicit-breakpoints-v1"
+        }
+        CacheProtocol::OpenAiAutoPrefix | CacheProtocol::StrictHistoryMatch => "provider-prefix-v1",
+        CacheProtocol::None => return None,
+    };
+    astra_turn_types::PromptCacheIdentityV1::from_hashes(
+        format!("sha256:{}", hashes["cache_key_system_sha256"].as_str()?),
+        format!(
+            "sha256:{}",
+            hashes["cache_key_tool_schema_sequence_sha256"].as_str()?
+        ),
+        layout,
+    )
+    .ok()
+}
+
 pub(crate) fn clear_manifest_provider_request(trace: &mut Value) {
     let Some(trace) = trace.as_object_mut() else {
         return;
@@ -660,6 +673,7 @@ pub(crate) fn context_meta_event_with_tool_surface(
     context_manifest_trace: Option<&Value>,
     compactions: &[astra_turn_core::chat_turn_sse_dispatch::ContextCompactionObservation],
     visible_tools: &[Value],
+    deferred_available: usize,
 ) -> Value {
     let mut event =
         context_meta_event_with_compactions(breakdown, context_manifest_trace, compactions);
@@ -671,6 +685,7 @@ pub(crate) fn context_meta_event_with_tool_surface(
     let mut seen = HashSet::new();
     names.retain(|name| seen.insert(name.clone()));
     event["visible_tools"] = json!(names);
+    event["deferred_available"] = json!(deferred_available);
     event["visible_tool_actions"] = json!(visible_tool_action_surface(visible_tools));
     event
 }
@@ -889,7 +904,9 @@ pub(crate) fn assemble_context_pipeline(
         ));
     }
 
-    enqueue_active_turn_frame(state, input.user_content);
+    if input.runtime_signals.request_history.is_none() {
+        enqueue_active_turn_frame(state, input.user_content);
+    }
 
     let mut external = build_external_sources(
         input.runtime_signals.edge_profile,
@@ -935,7 +952,11 @@ pub(crate) fn assemble_context_pipeline(
         astra_turn_core::chat_turn_edge_profile::edge_profile_runtime_volatile_injections(
             input.runtime_signals.edge_profile,
         );
-    let mut turn_state = build_turn_state(state, input.user_content);
+    let mut turn_state = build_turn_state(
+        state,
+        input.user_content,
+        input.runtime_signals.request_history,
+    );
     if input.responses_reasoning_history
         == Some(astra_core::model_wire::responses::ReasoningHistory::CurrentTurn)
     {
@@ -1081,7 +1102,7 @@ pub(crate) fn assemble_context_pipeline(
         .is_some_and(|text| !text.trim().is_empty());
     let mut breakdown = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
         total_tokens: 0,
-        repository_memories: prompt_memory_injections(&external.memory_entries),
+        memory_admission_recorded: true,
         context_signals: astra_turn_core::context_assembly_trace::PromptContextSignals {
             system_prompt_override,
             ..Default::default()
@@ -1091,19 +1112,22 @@ pub(crate) fn assemble_context_pipeline(
 
     let round_within_turn = state.current_round_index;
     let inject_volatile = cache_cap.should_inject_volatile_on_round(round_within_turn);
+    if inject_volatile {
+        breakdown.repository_memories = pipeline_output.memory_injections;
+    }
+    let prompt_memory_count = breakdown.repository_memories.len();
 
-    let (mut system_messages, mut volatile_preamble) = match cache_cap.volatile_placement {
-        VolatilePlacement::MarkerIsolated => {
-            let stable_content: Vec<Value> = pipeline_output
-                .serialized
-                .system_blocks
-                .iter()
-                .filter(|block| block.scope != CacheScope::None)
+    // System blocks are independent sections. Preserve stable bytes and
+    // cache markers while keeping adjacent runtime sections on separate lines.
+    let blocks = &pipeline_output.serialized.system_blocks;
+    let stable = blocks
+        .iter()
+        .filter(|block| block.scope != CacheScope::None);
+    let stable_content = match cache_cap.volatile_placement {
+        VolatilePlacement::MarkerIsolated => Value::Array(
+            stable
                 .map(|block| {
-                    let mut v = json!({
-                        "type": "text",
-                        "text": block.text,
-                    });
+                    let mut v = json!({"type": "text", "text": block.text});
                     if input.cache_cfg.should_annotate()
                         && let Some(ref cc) = block.cache_control
                     {
@@ -1111,53 +1135,42 @@ pub(crate) fn assemble_context_pipeline(
                     }
                     v
                 })
-                .collect();
-            let volatile_text: String = pipeline_output
-                .serialized
-                .system_blocks
-                .iter()
-                .filter(|block| block.scope == CacheScope::None)
-                .map(|block| block.text.as_str())
-                .collect();
-            let system = vec![json!({"role": "system", "content": stable_content})];
-            let preamble = runtime_system_messages_from_text(volatile_text, inject_volatile);
-            (system, preamble)
-        }
-        VolatilePlacement::CurrentUserOnly => {
-            let mut stable_text = String::new();
-            let mut volatile_text = String::new();
-            for block in &pipeline_output.serialized.system_blocks {
-                // Scope separates stable system content from runtime context.
-                // The independent delivery policy decides which runtime classes
-                // are admitted; CurrentUserOnly only selects their wire boundary.
-                // Capability-epoch metadata is already Session-scoped by the planner.
-                if block.scope != CacheScope::None {
-                    stable_text.push_str(&block.text);
-                } else {
-                    volatile_text.push_str(&block.text);
-                }
+                .collect(),
+        ),
+        _ => Value::String(stable.map(|block| block.text.as_str()).collect()),
+    };
+    let mut system_messages = vec![json!({"role": "system", "content": stable_content})];
+    let mut volatile_text = String::new();
+    let mut memory_context = None;
+    if inject_volatile {
+        for block in blocks
+            .iter()
+            .filter(|block| block.scope == CacheScope::None && !block.text.is_empty())
+        {
+            if block.kind == astra_turn_core::section_types::SectionKind::Memory {
+                memory_context = crate::turn::wire_assembly::memory_context_message(&block.text);
+                continue;
             }
-            let system = vec![json!({"role": "system", "content": stable_text})];
-            let preamble = volatile_preamble_from_text(volatile_text, inject_volatile);
-            (system, preamble)
-        }
-        VolatilePlacement::TailSuffix
-        | VolatilePlacement::TailAfterUser
-        | VolatilePlacement::AppendOnlyUserTail
-        | VolatilePlacement::Free => {
-            let mut stable_text = String::new();
-            let mut volatile_text = String::new();
-            for block in &pipeline_output.serialized.system_blocks {
-                if block.scope == CacheScope::None {
-                    volatile_text.push_str(&block.text);
-                } else {
-                    stable_text.push_str(&block.text);
-                }
+            if !volatile_text.is_empty()
+                && !volatile_text.ends_with('\n')
+                && !block.text.starts_with('\n')
+            {
+                volatile_text.push('\n');
             }
-            let system = vec![json!({"role": "system", "content": stable_text})];
-            let preamble = runtime_system_messages_from_text(volatile_text, inject_volatile);
-            (system, preamble)
+            volatile_text.push_str(&block.text);
         }
+    }
+    let mut volatile_preamble = if volatile_text.is_empty() {
+        Vec::new()
+    } else if cache_cap.volatile_placement == VolatilePlacement::CurrentUserOnly {
+        vec![json!({
+            "role": "user",
+            "content": crate::turn::wire_assembly::system_reminder_wrapped_text(&volatile_text),
+        })]
+    } else {
+        crate::turn::wire_assembly::runtime_system_context_message(&volatile_text, false)
+            .into_iter()
+            .collect()
     };
     if matches!(
         cache_cap.volatile_placement,
@@ -1167,6 +1180,18 @@ pub(crate) fn assemble_context_pipeline(
             &mut system_messages,
         );
     }
+    use astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass;
+    // Keep advisory provenance until wire placement. Folding it into the
+    // generic volatile text would make every hint invalidate the Git snapshot.
+    if inject_volatile {
+        volatile_preamble.extend(
+            runtime_volatile_injections
+                .iter()
+                .filter(|item| item.delivery_class == VolatileDeliveryClass::AdvisoryEvidence)
+                .filter_map(crate::turn::wire_assembly::runtime_volatile_preamble_message),
+        );
+    }
+    volatile_preamble.extend(memory_context);
     volatile_preamble.splice(0..0, rehomed_append_only_authority);
     volatile_preamble.extend(
         crate::turn::wire_assembly::required_runtime_preamble_message(
@@ -1178,8 +1203,7 @@ pub(crate) fn assemble_context_pipeline(
     for injection in runtime_volatile_injections.iter().filter(|injection| {
         matches!(
             injection.delivery_class,
-            astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::RequiredContext
-                | astra_turn_core::chat_turn_edge_profile::VolatileDeliveryClass::DecisionFeedback
+            VolatileDeliveryClass::RequiredContext | VolatileDeliveryClass::DecisionFeedback
         )
     }) {
         volatile_preamble.extend(
@@ -1234,29 +1258,10 @@ pub(crate) fn assemble_context_pipeline(
             runtime_manifest: runtime_manifest_with_memory_context(
                 state.runtime_manifest.clone(),
                 input.runtime_signals.memory_provider_source,
-                external.memory_entries.len(),
+                prompt_memory_count,
             ),
         },
     })
-}
-
-fn volatile_preamble_from_text(text: String, inject: bool) -> Vec<Value> {
-    if !inject || text.is_empty() {
-        return Vec::new();
-    }
-    vec![json!({
-        "role": "user",
-        "content": crate::turn::wire_assembly::system_reminder_wrapped_text(&text),
-    })]
-}
-
-fn runtime_system_messages_from_text(text: String, inject: bool) -> Vec<Value> {
-    if !inject || text.is_empty() {
-        return Vec::new();
-    }
-    crate::turn::wire_assembly::runtime_system_context_message(&text, false)
-        .into_iter()
-        .collect()
 }
 
 fn record_pipeline_abort(
@@ -1360,7 +1365,7 @@ pub(crate) fn assemble_wire_messages_with_drained(
     // This is a disposable request view. Keep the first complete immutable
     // result and compact only later identical observations, leaving canonical
     // history and previously sent result bodies intact.
-    crate::turn::cloud::compaction::compact_duplicate_artifact_outputs_for_request(
+    crate::turn::cloud::compaction::compact_duplicate_outputs_for_request(
         &mut input.compacted_messages,
     );
     crate::turn::wire_assembly::project_artifact_recovery_guidance(
@@ -1972,21 +1977,6 @@ mod context_cache_contract_tests {
             estimate >= content_floor,
             "json estimate must preserve the shared text-token floor: estimate={estimate}, floor={content_floor}"
         );
-    }
-
-    #[test]
-    fn prompt_memory_trace_preserves_backend_identity_and_type() {
-        let entry = astra_turn_core::context_sources::MemoryEntry::scored(
-            "typed compact recall evidence",
-            0.87,
-        )
-        .with_memory_identity("memory-42", "semantic")
-        .with_source("memoria.prefetch");
-        let trace = prompt_memory_injections(&[entry]);
-        assert_eq!(trace.len(), 1);
-        assert_eq!(trace[0].memory_id, "memory-42");
-        assert_eq!(trace[0].memory_type, "semantic");
-        assert_eq!(trace[0].relevance_score, 0.87);
     }
 
     #[test]
@@ -2812,7 +2802,143 @@ mod context_cache_contract_tests {
     }
 
     #[test]
+    fn compaction_notice_survives_a_tighter_prompt_budget() {
+        use crate::turn::cloud::memoria_compact::build_retrieved_working_memory_entries;
+        use astra_memoria::MemoriaMemory;
+        use astra_turn_core::section_types::SectionKind;
+
+        let working = |id: &str, content: String, score| MemoriaMemory {
+            memory_id: id.into(),
+            memory_type: "working".into(),
+            content,
+            retrieval_score: Some(score),
+            ..Default::default()
+        };
+        let cache = PromptCacheConfig {
+            cache_enabled: true,
+            is_anthropic: false,
+        };
+        use astra_turn_core::context_sources::MemoryEntry;
+        let bind = |entries: Vec<MemoryEntry>| {
+            let reserved: usize = entries
+                .iter()
+                .map(|e| crate::prompts::estimate_str_tokens(&e.content))
+                .sum();
+            assert!(reserved <= 4_000);
+            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+            state
+                .pipeline_session
+                .as_mut()
+                .unwrap()
+                .stats
+                .record_section_usage(&[(SectionKind::Memory, 1)].into());
+            let output = assemble_context_pipeline(context_contract_input(
+                &mut state,
+                ToolSurfacePlan::from_visible_tools(&[], &HashSet::new()),
+                RuntimeSignals::new(&Map::new(), None).with_memory_entries(&entries),
+                &cache,
+            ))
+            .unwrap();
+            let text = output
+                .volatile_preamble
+                .iter()
+                .map(message_text)
+                .collect::<String>();
+            (text, output.breakdown.repository_memories)
+        };
+        let assemble = |memories: &[MemoriaMemory], more| {
+            bind(build_retrieved_working_memory_entries(
+                memories, 4_000, more,
+            ))
+        };
+        // A complete profile is not a substitute for current work. Exercise
+        // both ranking orders and both retrieval- and binding-time omissions.
+        for (score, more) in [(1.0, false), (-1.0, true)] {
+            let mut entries = build_retrieved_working_memory_entries(
+                &[working("active", "检查日志".repeat(300), score)],
+                4_000,
+                more,
+            );
+            let mut profile = MemoryEntry::new("Saved preference: concise")
+                .with_memory_identity("style", "profile")
+                .with_source("memoria.profile");
+            profile.profile_cursor = true;
+            entries.push(profile);
+            let (text, notes) = bind(entries);
+            assert_eq!(text.matches("working memories may be missing").count(), 1);
+            assert!(text.contains("Saved preference: concise"));
+            assert!(text.contains("检查日志") && text.ends_with('…'), "{text}");
+            assert_eq!(notes.len(), 2);
+            assert!(
+                notes.iter().any(|note| note.memory_id == "active"
+                    && note.content_preview.starts_with("检查日志"))
+            );
+        }
+        // Including headers and both markers, every pair costs 225 section tokens.
+        for unit in ["abcd", "猫", "é", "🚲"] {
+            let (text, notes) = assemble(
+                &[
+                    working("working-1", unit.repeat(100), 1.0),
+                    working("working-2", unit.repeat(31), 0.8),
+                ],
+                false,
+            );
+            assert!(text.contains("id=working-1") && text.contains("id=working-2"));
+            assert!(!text.contains("may be missing"));
+            assert_eq!(notes.len(), 2);
+        }
+        for body in [
+            "猫".repeat(2800),
+            "a".repeat(20000),
+            format!("{}猫", "a".repeat(20000)),
+            "🚲".repeat(2000),
+            "a".repeat(1500),
+        ] {
+            let mut note = working("long", body, 1.0);
+            note.updated_at = Some("2020-01-01T00:00:00Z".into());
+            let memories = &[note];
+            let entries = build_retrieved_working_memory_entries(memories, 4000, false);
+            if entries.len() > 1 {
+                let used: usize = entries
+                    .iter()
+                    .map(|e| crate::prompts::estimate_str_tokens(&e.content))
+                    .sum();
+                assert!((3997..=4000).contains(&used), "retrieval used {used}");
+                assert!(entries[0].content.ends_with('…'));
+            }
+            let (text, notes) = assemble(memories, false);
+            assert_eq!(text.matches("working memories may be missing").count(), 1);
+            assert!(text.contains("stale — verify first"));
+            assert_eq!(notes.len(), 1);
+            let body = memories[0].content.chars().take(10).collect::<String>();
+            assert!(notes[0].content_preview.starts_with(&body));
+            assert!(text.split_once(&body).unwrap().1.contains('…'));
+        }
+        // Both records fit retrieval. The final 256-token section fits the
+        // notice and the small record, but not the notice and the large one.
+        for (prefix, more_may_exist) in [("000", true), ("001", true), ("000", false)] {
+            let (text, notes) = assemble(
+                &[
+                    working("working-1", format!("{prefix}{}", "a".repeat(716)), 1.0),
+                    working("short", "Verify the release".into(), 0.8),
+                ],
+                more_may_exist,
+            );
+            assert_eq!(
+                text.matches("working memories may be missing").count(),
+                1,
+                "{prefix}, more={more_may_exist}"
+            );
+            assert!(text.contains("Verify the release"));
+            assert!(!text.contains("working-1"));
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].memory_id, "short");
+        }
+    }
+
+    #[test]
     fn shared_assembly_ranks_recall_and_keeps_memory_volatile() {
+        use astra_turn_core::cache_placement::{CacheCapability, VolatileDeliveryPolicy};
         use astra_turn_core::context_sources::MemoryEntry;
         for provider in ["openai", "anthropic"] {
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -2824,10 +2950,13 @@ mod context_cache_contract_tests {
                 is_anthropic: provider == "anthropic",
             };
             let entries = vec![
-                MemoryEntry::scored("lower value memory", 1.0),
-                MemoryEntry::scored("higher value memory", 2.0),
-                MemoryEntry::scored("working memory may be missing", 1.0)
-                    .with_source("memoria.compaction_inventory_notice"),
+                MemoryEntry::scored("higher value memory", 0.1),
+                MemoryEntry::scored(" ", 0.8),
+                MemoryEntry::scored("lower value memory", 1.0)
+                    .with_memory_identity("lower", "working"),
+                MemoryEntry::scored("higher value memory", 2.0)
+                    .with_memory_identity("higher", "working"),
+                MemoryEntry::inventory_notice(),
             ];
             let mut input = context_contract_input(
                 &mut state,
@@ -2849,24 +2978,46 @@ mod context_cache_contract_tests {
                 .map(message_text)
                 .collect::<Vec<_>>()
                 .join("\n");
+            assert!(
+                volatile.lines().any(|line| line == "## User Memories"),
+                "memory needs a separate heading for {provider}"
+            );
             let high = volatile
                 .find("higher value memory")
                 .expect("high-priority recall visible");
             let low = volatile
                 .find("lower value memory")
                 .expect("low-priority recall visible");
+            let traced = output.breakdown.admitted_memories().unwrap();
+            assert_eq!(traced.len(), 2);
+            assert_eq!(traced[1].memory_id, "lower");
+            assert_eq!(traced[0].content_preview, "higher value memory");
+            assert_eq!(traced[0].relevance_score, 2.0);
+            assert!(traced.iter().all(|m| volatile.contains(&m.content_preview)));
             assert!(high < low);
-            assert!(volatile.contains("working memory may be missing"));
+            assert!(volatile.contains("working memories may be missing"));
             for text in [
                 "higher value memory",
                 "lower value memory",
-                "working memory may be missing",
+                "working memories may be missing",
             ] {
                 assert!(
                     !stable.contains(text),
                     "memory must stay outside stable prefix: {provider}"
                 );
             }
+            let mut input = context_contract_input(
+                &mut state,
+                ToolSurfacePlan::from_visible_tools(&tools, &restricted),
+                RuntimeSignals::new(&edge, None).with_memory_entries(&entries),
+                &cache,
+            );
+            input.provider = provider;
+            let mut capability = CacheCapability::from_explicit_or_provider(None, provider);
+            capability.volatile_delivery = VolatileDeliveryPolicy::RequiredOnly;
+            input.cache_capability = Some(capability);
+            let suppressed = assemble_context_pipeline(input).unwrap();
+            assert_eq!(suppressed.breakdown.admitted_memories().unwrap().len(), 0);
         }
     }
 
@@ -3187,29 +3338,8 @@ mod context_cache_contract_tests {
 
     #[test]
     fn shared_assembly_prompt_override_is_cached_until_new_session() {
-        let _lock = astra_core::sync_poison::recover_mutex_lock(
-            &crate::turn::prompt_cache::CACHE_ENV_MUTEX,
-        );
-        struct RestoreOverride(Option<std::ffi::OsString>);
-        impl Drop for RestoreOverride {
-            fn drop(&mut self) {
-                // SAFETY: this test holds the shared prompt environment mutex.
-                unsafe {
-                    if let Some(value) = self.0.take() {
-                        std::env::set_var("ASTRA_PROMPT_OVERRIDES_DIR", value);
-                    } else {
-                        std::env::remove_var("ASTRA_PROMPT_OVERRIDES_DIR");
-                    }
-                }
-            }
-        }
-        let _restore = RestoreOverride(std::env::var_os("ASTRA_PROMPT_OVERRIDES_DIR"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core_rules.txt");
-        // SAFETY: this test holds the shared prompt environment mutex.
-        unsafe {
-            std::env::set_var("ASTRA_PROMPT_OVERRIDES_DIR", dir.path());
-        }
         let tools = vec![tool("bash")];
         let restricted = HashSet::new();
         let edge = Map::new();
@@ -3218,6 +3348,15 @@ mod context_cache_contract_tests {
             is_anthropic: false,
         };
         let assemble = |state: &mut AgenticLoopState| {
+            // Use the session's normal one-time initializer with a private
+            // directory. A process-wide override leaks into concurrent turns.
+            state
+                .pipeline_session
+                .as_mut()
+                .unwrap()
+                .static_sections_or_init(|| {
+                    crate::prompts::static_sections_for_test(Some(dir.path()))
+                });
             let output = assemble_context_pipeline(context_contract_input(
                 state,
                 ToolSurfacePlan::from_visible_tools(&tools, &restricted),
@@ -3440,6 +3579,119 @@ mod context_cache_contract_tests {
                 "visible_a"
             ]
         );
+    }
+
+    #[test]
+    fn turn_clock_crosses_local_midnight_without_rewriting_the_cached_prefix() {
+        use crate::server::run::lifecycle::AgenticRunLifecycleService;
+        use astra_turn_core::cache_placement::{
+            CacheCapability, CacheProtocol, CacheReuseScope, VolatileDeliveryPolicy,
+            VolatilePlacement,
+        };
+        use astra_turn_core::pipeline_config::PipelineConfig;
+        use astra_turn_core::pipeline_session::PipelineSession;
+
+        let capability = CacheCapability {
+            protocol: CacheProtocol::OpenAiAutoPrefix,
+            volatile_placement: VolatilePlacement::AppendOnlyUserTail,
+            volatile_delivery: VolatileDeliveryPolicy::RequiredOnly,
+            reuse_scope: Some(CacheReuseScope::ConversationTurns),
+        };
+        let cfg = PromptCacheConfig::latch("openai");
+        let question = "What date was yesterday?";
+        let assemble = |state: &mut AgenticLoopState, instant: &str| {
+            let mut profile = serde_json::Map::new();
+            AgenticRunLifecycleService::install_turn_clock(
+                &mut profile,
+                instant.parse().unwrap(),
+                Some("Asia/Shanghai"),
+            );
+            let tools = vec![tool("bash")];
+            let restricted = HashSet::new();
+            let output = assemble_context_pipeline(LlmContextAssemblyInput {
+                planning_messages: None,
+                state,
+                session_id: "turn-clock",
+                tool_surface: ToolSurfacePlan::from_visible_tools(&tools, &restricted),
+                runtime_signals: RuntimeSignals::new(&profile, None),
+                cache_cfg: &cfg,
+                provider: "openai",
+                model_name: "deepseek-v4-flash",
+                context_window: Some(100_000),
+                max_completion_tokens: Some(4096),
+                cache_capability: Some(capability),
+                responses_reasoning_history: None,
+                user_content: question,
+                query_source: "test",
+            })
+            .unwrap();
+            let stable = output.system_messages.clone();
+            let wire = assemble_wire_messages(LlmWireAssemblyInput {
+                artifact_recovery_route:
+                    crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+                system_messages: output.system_messages,
+                volatile_preamble: output.volatile_preamble,
+                compacted_messages: output.messages,
+                state,
+                thinking: &astra_turn_core::thinking_config::ThinkingConfig::Off,
+                session_id: "turn-clock",
+                provider: "openai",
+                model_name: "deepseek-v4-flash",
+                cache_capability: Some(capability),
+                cache_cfg: &cfg,
+            })
+            .unwrap();
+            (stable, wire)
+        };
+        for restore in [false, true] {
+            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+            state.pipeline_session = Some(PipelineSession::new_with_current_date(
+                PipelineConfig::default(),
+                "2026-11-26",
+            ));
+            state.messages = vec![json!({"role": "user", "content": question})];
+            let (first_prefix, first) = assemble(&mut state, "2026-11-26T15:59:00Z");
+            state.commit_volatile_attempt_lease();
+            assert!(!json!(first_prefix).to_string().contains("2026-11-26"));
+            assert!(
+                json!(first)
+                    .to_string()
+                    .contains("2026-11-26T23:59:00+08:00")
+            );
+            if restore {
+                let snapshot = state
+                    .pipeline_session
+                    .as_ref()
+                    .unwrap()
+                    .snapshot_full_state();
+                state.pipeline_session = Some(PipelineSession::from_snapshot(
+                    PipelineConfig::default(),
+                    snapshot,
+                    "2026-11-27",
+                ));
+            }
+            state
+                .messages
+                .push(json!({"role": "assistant", "content": "November 25"}));
+            state
+                .messages
+                .push(json!({"role": "user", "content": question}));
+            state.session_turn += 1;
+            let history = state.messages.clone();
+            let (second_prefix, second) = assemble(&mut state, "2026-11-26T16:01:00Z");
+            assert_eq!(first_prefix, second_prefix);
+            assert!(state.messages.starts_with(&history));
+            assert!(second.starts_with(&first));
+            assert!(
+                json!(&second[first.len()..])
+                    .to_string()
+                    .contains("2026-11-27T00:01:00+08:00")
+            );
+            state.restore_volatile_attempt_lease();
+            let (_, retry) = assemble(&mut state, "2026-11-26T16:01:00Z");
+            state.commit_volatile_attempt_lease();
+            assert_eq!(second, retry);
+        }
     }
 
     #[test]
@@ -3784,6 +4036,96 @@ mod context_cache_contract_tests {
         }
     }
 
+    fn projected_request(
+        messages: &[Value],
+        compacted_messages: Vec<Value>,
+        provider: &str,
+    ) -> Value {
+        let thinking = astra_turn_core::thinking_config::ThinkingConfig::Off;
+        let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+        state.messages = messages.to_vec();
+        let cache_cfg = PromptCacheConfig::latch(provider);
+        let wire = assemble_wire_messages(LlmWireAssemblyInput {
+            artifact_recovery_route: crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
+            system_messages: vec![json!({"role":"system", "content":"stable"})],
+            volatile_preamble: Vec::new(),
+            compacted_messages,
+            state: &mut state,
+            thinking: &thinking,
+            session_id: "projection-session",
+            provider,
+            model_name: "fixture-model",
+            cache_capability: None,
+            cache_cfg: &cache_cfg,
+        })
+        .unwrap();
+        assert_eq!(
+            state.messages, messages,
+            "request projection changed canonical history"
+        );
+        crate::turn::llm::client::build_provider_request_body(
+            &wire,
+            &[],
+            "fixture-model",
+            provider,
+            Some(1024),
+            None,
+            false,
+            &thinking,
+        )
+    }
+
+    #[test]
+    fn plain_text_prefix_survives_budget_changes_and_history_trimming() {
+        use crate::turn::cloud::compaction::compact_tiered_impl;
+        use astra_turn_core::compaction_types::CompactionTier;
+        let mut history = vec![json!({"role":"user","content":"run the task"})];
+        let observation = "repeated tool output ".repeat(24);
+        let project = |messages: &[Value], tier| {
+            let compacted = compact_tiered_impl(messages, 1, tier, None);
+            let body = projected_request(messages, compacted.messages, "openai");
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|msg| matches!(msg["role"].as_str(), Some("assistant" | "tool")))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut previous = Vec::new();
+        for index in 0..4 {
+            let id = format!("canonical-{index}");
+            history.extend([
+                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function",
+                    astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD:format!("wire-{index}"),
+                    "function":{"name":"invoke_tool","arguments":r#"{"name":"write_file","arguments":{}}"#}}]}),
+                json!({"role":"tool","tool_call_id":id,"content":observation}),
+            ]);
+            let normal = project(&history, CompactionTier::Normal);
+            let pressure = project(&history, CompactionTier::CompactHistory);
+            assert_eq!(
+                normal, pressure,
+                "budget changed the provider-visible prefix"
+            );
+            assert!(normal.starts_with(&previous));
+            assert_eq!(normal[1]["content"], observation);
+            if index > 0 {
+                assert_eq!(
+                    normal.last().unwrap()["content"],
+                    "[identical output retained in tool result wire-0, occurrence 1]"
+                );
+            }
+            previous = normal;
+        }
+        let trimmed = [&history[..1], &history[3..]].concat();
+        let rebuilt = project(&trimmed, CompactionTier::CompactHistory);
+        assert_eq!(rebuilt[1]["content"], observation);
+        assert_eq!(
+            rebuilt[3]["content"],
+            "[identical output retained in tool result wire-1, occurrence 1]"
+        );
+    }
+
     #[test]
     fn repeated_artifact_windows_are_projected_once_and_survive_history_trimming() {
         use astra_turn_core::tool_result_storage as storage;
@@ -3800,40 +4142,8 @@ mod context_cache_contract_tests {
         let args = json!({"artifact":artifact, "offset":65000, "max_bytes":35000});
         let mut history = vec![json!({"role":"user", "content":"inspect the artifact"})];
         let mut window = String::new();
-        let thinking = astra_turn_core::thinking_config::ThinkingConfig::Off;
         let request = |messages: &[Value], provider: &str| {
-            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-            state.messages = messages.to_vec();
-            let cache_cfg = PromptCacheConfig::latch(provider);
-            let wire = assemble_wire_messages(LlmWireAssemblyInput {
-                artifact_recovery_route:
-                    crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable,
-                system_messages: vec![json!({"role":"system", "content":"stable"})],
-                volatile_preamble: Vec::new(),
-                compacted_messages: messages.to_vec(),
-                state: &mut state,
-                thinking: &thinking,
-                session_id: "artifact-session",
-                provider,
-                model_name: "fixture-model",
-                cache_capability: None,
-                cache_cfg: &cache_cfg,
-            })
-            .unwrap();
-            assert_eq!(
-                state.messages, messages,
-                "request projection changed canonical history"
-            );
-            crate::turn::llm::client::build_provider_request_body(
-                &wire,
-                &[],
-                "fixture-model",
-                provider,
-                Some(1024),
-                None,
-                false,
-                &thinking,
-            )
+            projected_request(messages, messages.to_vec(), provider)
         };
         let mut previous: Option<Vec<Value>> = None;
         for index in 0..3 {
@@ -4307,7 +4617,7 @@ mod context_cache_contract_tests {
     #[test]
     fn active_turn_frame_reuses_immutable_context_after_failed_retry_and_history_trim() {
         let long_current = format!(
-            "{} keep this scope and disable tools at the end",
+            "Keep workspace α. {} keep this scope and disable tools at the end",
             "x".repeat(2_200)
         );
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -4319,18 +4629,10 @@ mod context_cache_contract_tests {
         enqueue_active_turn_frame(&mut state, &long_current);
         let original = state.volatile_pending[0].payload.clone();
         assert_eq!(original["latest_user_message_truncated"], true);
-        assert!(
-            original["latest_user_message_preview"]
-                .as_str()
-                .expect("preview text")
-                .ends_with("...")
-        );
-        assert!(
-            !original["latest_user_message_preview"]
-                .as_str()
-                .expect("preview text")
-                .contains("disable tools at the end")
-        );
+        let preview = original["latest_user_message_preview"].as_str().unwrap();
+        assert!(preview.starts_with("Keep workspace α."));
+        assert!(preview.ends_with("disable tools at the end"));
+        assert!(preview.chars().count() <= MESSAGE_PREVIEW_MAX_CHARS);
         assert_eq!(
             state
                 .messages
@@ -4524,6 +4826,21 @@ mod context_cache_contract_tests {
             volatile_delivery: astra_turn_core::cache_placement::VolatileDeliveryPolicy::All,
             ..strict
         };
+        let append_only = astra_turn_core::cache_placement::CacheCapability {
+            volatile_placement:
+                astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail,
+            ..all
+        };
+        let appended = provider_messages("frame-alpha-dynamic-value", append_only);
+        let advisories = appended
+            .iter()
+            .map(message_text)
+            .filter(|text| text.contains("runtime-advisory-evidence"))
+            .collect::<Vec<_>>();
+        assert_eq!(advisories.len(), 1);
+        assert!(advisories[0].contains("runtime_feedback_snapshot"));
+        assert!(!advisories[0].contains("runtime_context_snapshot"));
+
         let delivered_first = provider_messages("frame-alpha-dynamic-value", all);
         let delivered_second = provider_messages("frame-beta-dynamic-value", all);
         let advisory_index = delivered_first
@@ -4980,8 +5297,10 @@ mod context_cache_contract_tests {
                 tool("agent"),
                 action_tool,
             ],
+            9,
         );
 
+        assert_eq!(event["deferred_available"], 9);
         assert_eq!(
             event["visible_tools"],
             json!(["start_work", "agent", "agent_fanout"])
@@ -5059,16 +5378,21 @@ mod context_cache_contract_tests {
         ] {
             let body = json!({
                 "model": "provider-model",
-                "messages": messages,
+                "messages": [
+                    {"role":"system", "content":format!("final system {attempt}")},
+                    {"role":"user","content":"task"},
+                ],
                 "tools": tools,
                 "max_tokens": max_tokens,
                 "stream": true,
             });
-            let prepared = crate::turn::llm::client::PreparedProviderRequest::from_json(
-                &body,
-                crate::turn::llm::client::LlmProviderProtocol::OpenAiCompatible,
-            )
-            .expect("prepare provider body once");
+            let prepared =
+                crate::turn::llm::client::PreparedProviderRequest::from_json_with_cache_capability(
+                    &body,
+                    crate::turn::llm::client::LlmProviderProtocol::OpenAiCompatible,
+                    Some(astra_turn_core::cache_placement::CacheCapability::for_provider("openai")),
+                )
+                .expect("prepare provider body once");
             let wire = prepared.identity();
             attempts.push(crate::turn::llm::client::ProviderAttemptObservation {
                 measured_input_tokens: None,
@@ -5190,7 +5514,34 @@ mod context_cache_contract_tests {
             "the planned projection remains explicitly distinct from exact body facts"
         );
 
+        let identity = dispatched_prompt_cache_identity(&trace).unwrap();
+        let last = &attempts[1].request.fingerprints;
+        assert_eq!(
+            identity.stable_system_prefix_hash,
+            format!("sha256:{}", last.cache_key_system_sha256)
+        );
+        assert_eq!(
+            identity.stable_tool_prefix_hash,
+            format!("sha256:{}", last.cache_key_tool_schema_sequence_sha256)
+        );
+        assert_eq!(identity.cache_layout, "provider-prefix-v1");
+        assert_ne!(
+            json!(identity),
+            trace["wire"]["fingerprint"]["prompt_cache_identity"]
+        );
+
+        attempts[1].dispatch_started = false;
+        augment_manifest_trace_with_provider_attempts(&mut trace, &attempts, 3);
+        assert!(
+            dispatched_prompt_cache_identity(&trace).is_none(),
+            "no fallback to the first dispatch"
+        );
+        attempts[1].dispatch_started = true;
+        attempts[1].request.fingerprints.cache_capability = None;
+        augment_manifest_trace_with_provider_attempts(&mut trace, &attempts, 3);
+        assert!(dispatched_prompt_cache_identity(&trace).is_none());
         clear_manifest_provider_request(&mut trace);
+        assert!(dispatched_prompt_cache_identity(&trace).is_none());
         assert!(trace.get("request_identity").is_none());
         assert!(trace.get("provider_request_attempts").is_none());
         assert!(trace["wire"].get("projection_authority").is_some());

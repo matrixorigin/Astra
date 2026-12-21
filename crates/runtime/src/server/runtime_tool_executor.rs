@@ -248,6 +248,7 @@ struct PendingDurableToolCompletion {
 }
 
 pub(crate) struct PendingRuntimeToolCompletion {
+    pub(crate) agent_delivery: Option<crate::orchestration::agent_tool::AgentDelivery>,
     boundary: crate::server::tool_route_boundary::ToolRouteBoundary,
     binding_fields: Map<String, Value>,
     durable: Option<PendingDurableToolCompletion>,
@@ -659,11 +660,7 @@ impl GovernableRuntimeToolResult {
     }
 
     fn schema_preflight_rejected(mut result: astra_tools::ToolResult) -> Self {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        metadata.insert(
-            PRE_DISPATCH_REJECTION_FIELD.to_string(),
-            Value::String(PROVIDER_SCHEMA_VALIDATION_REJECTION.to_string()),
-        );
+        mark_schema_preflight_rejection(result.metadata.get_or_insert_default());
         Self {
             confirmed_invocation: None,
             result,
@@ -672,6 +669,13 @@ impl GovernableRuntimeToolResult {
             accepted_send: None,
         }
     }
+}
+
+pub(super) fn mark_schema_preflight_rejection(fields: &mut Map<String, Value>) {
+    fields.insert(
+        PRE_DISPATCH_REJECTION_FIELD.into(),
+        PROVIDER_SCHEMA_VALIDATION_REJECTION.into(),
+    );
 }
 
 fn strip_pre_dispatch_rejection_metadata(result: &mut astra_tools::ToolResult) {
@@ -1135,7 +1139,7 @@ pub struct RuntimeToolExecutor {
     /// Tool names listed in the current turn's `<deferred_tools>` manifest.
     /// Mirrors the CLI executor's `current_activatable_tool_names`. Populated
     /// from `ToolSurface::deferred()` per turn so the validator can emit the
-    /// activation hint and `tool_search` can resolve `select:NAME` for these.
+    /// activation hint and `tool_search` can resolve a named selection for these.
     current_activatable_tool_names: Arc<std::sync::RwLock<Option<HashSet<String>>>>,
     /// Capability-scoped schemas owned by the currently bound edge provider.
     /// These are control-plane contracts for deferred discovery and typed
@@ -1317,58 +1321,42 @@ impl RuntimeToolExecutor {
         self
     }
 
-    /// Use the same scoped, validated profile page as the model tool. The
-    /// deadline includes grant resolution. A miss never becomes negative evidence.
-    pub(super) async fn opening_profile(
+    /// Bind automatic and explicit reads and writes to the same request.
+    pub(super) fn with_session_memory(
+        mut self,
+        port: Option<Arc<dyn astra_memoria::MemoriaPort>>,
+        profile: &Map<String, Value>,
+    ) -> Self {
+        if let Some(port) = port {
+            let subject = profile
+                .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT)
+                .and_then(Value::as_str);
+            self = self.with_memoria_port(port);
+            self.memoria_client = self.memoria_client.with_git_project(subject);
+        }
+        self
+    }
+
+    pub(super) async fn opening_memory(
         &self,
-    ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
-        use astra_turn_core::context_sources::MemoryEntry;
-        let budget = std::time::Duration::from_millis(250);
-        let args = json!({"session_id":self.session_id, "user_id":self.user_id});
-        let read = self
-            .memoria_client
-            .call_with_timeout("profile", &args, budget);
-        let Ok(output) = tokio::time::timeout(budget, read).await else {
-            tracing::debug!("skipped opening profile after memory deadline");
-            return Vec::new();
-        };
-        let Ok(page) = serde_json::from_str::<Value>(&output) else {
-            return Vec::new();
-        };
-        let Some(items) = page["items"].as_array() else {
-            return Vec::new();
-        };
-        items
-            .iter()
-            .filter_map(|item| {
-                let id = item["memory_id"].as_str()?;
-                let content = item["content"].as_str()?;
-                if id.len() > 128
-                    || id.contains(['[', ']'])
-                    || id.chars().any(char::is_control)
-                    || astra_tools::memoria::contains_sensitive_memory_content(id)
-                {
-                    return None;
-                }
-                // Keep an excerpt on one line so saved text cannot create
-                // additional evidence headers in the rendered context.
-                let excerpt = content.split_whitespace().collect::<Vec<_>>().join(" ");
-                if astra_tools::memoria::contains_sensitive_memory_content(&excerpt) {
-                    return None;
-                }
-                // The cursor is the last visible ID. Keep navigation attached
-                // to that entry so filtering or budgeting it also drops the hint.
-                let mut preview = format!("Saved preference excerpt: {excerpt}");
-                if page["next_cursor"].as_str() == Some(id) {
-                    preview.push_str("\nMore preferences available. Use this ID as the profile cursor or recall a specific topic.");
-                }
-                Some(
-                    MemoryEntry::new(preview)
-                        .with_memory_identity(id, "profile")
-                        .with_source("memoria.profile"),
-                )
-            })
-            .collect()
+        runtime: &astra_tools::memoria::MemoryIndexRuntime,
+    ) -> Result<astra_tools::memoria::OpeningIndex, astra_tools::memoria::IndexError> {
+        self.memoria_client
+            .opening_index(
+                &self.user_id,
+                &self.session_id,
+                runtime,
+                crate::turn::cloud::memoria_compact::OPTIONAL_MEMORY_TIMEOUT,
+            )
+            .await
+    }
+
+    pub(super) async fn session_memory_index(
+        &self,
+    ) -> Result<astra_tools::memoria::SessionIndex, astra_tools::memoria::IndexError> {
+        self.memoria_client
+            .session_index(&self.session_id, std::time::Duration::from_secs(3))
+            .await
     }
 
     pub fn with_model_catalog_reader(
@@ -1733,27 +1721,16 @@ impl RuntimeToolExecutor {
         request: &ToolExecutionRequest,
     ) -> Option<astra_tools::ToolResult> {
         let source = self.capability_source.as_ref()?;
-        let query = request.args.get("query")?.as_str()?;
-        let names = astra_tools::tool_search::selected_tool_names(query)?;
-        // The shared parser has validated select: syntax but deduplicates local
-        // names case-insensitively. Deduplicate source names exactly so a
-        // differently-cased, invalid sibling still receives owner validation.
+        let names = astra_tools::tool_search::validated_selection_names(&request.args)?;
         let mut seen_source_names = HashSet::new();
-        let source_names: Vec<_> = query
-            .split_once(':')?
-            .1
-            .split(',')
-            .map(str::trim)
+        let source_names: Vec<_> = names
+            .iter()
+            .copied()
             .filter(|name| source.owns_selection_shape(name))
             .filter(|name| seen_source_names.insert(*name))
             .collect();
         if source_names.is_empty() {
             return None;
-        }
-        if names.len() > 8 || source_names.len() > 8 {
-            return Some(capability_source_tool_search_error_result(
-                super::capability_source::SourceError::InvalidContract,
-            ));
         }
         let scope = match source.request_scope(request) {
             Ok(scope) => scope,
@@ -1794,9 +1771,9 @@ impl RuntimeToolExecutor {
                     tool_schema_name(schema).is_some_and(|name| {
                         names.iter().any(|selected| {
                             if source.owns_selection_shape(selected) {
-                                selected == name
+                                *selected == name
                             } else {
-                                selected.eq_ignore_ascii_case(name)
+                                astra_tools::tool_search::selection_names_equal(selected, name)
                             }
                         })
                     })
@@ -1811,7 +1788,7 @@ impl RuntimeToolExecutor {
     }
 
     /// Install request-scoped MCP schemas so
-    /// `tool_search(select:NAME)` can resolve them for deferred activation.
+    /// `tool_search(names=["NAME"])` can resolve them for deferred activation.
     /// Called by the server loop host after request-scoped MCP discovery.
     ///
     /// Poison handling: MCP schemas are a rebuildable cache. Reset cached
@@ -3666,6 +3643,25 @@ impl RuntimeToolExecutor {
         astra_core::sync_poison::recover_rwlock_read(&self.agent_tool_context).clone()
     }
 
+    pub(crate) fn stage_agent_delivery(
+        &self,
+        completion: &astra_turn_types::ToolInvocationCompletionRef,
+        original: Option<crate::orchestration::agent_tool::AgentDelivery>,
+    ) -> Option<crate::orchestration::agent_tool::AgentDelivery> {
+        let context = astra_core::sync_poison::recover_rwlock_read(&self.agent_tool_context);
+        let context = context.as_ref()?;
+        if context.run_id != completion.identity.run_id
+            || context.fanout_admission.parent_run_id() != context.run_id
+        {
+            return None;
+        }
+        crate::orchestration::agent_tool::AgentDelivery::stage(
+            &context.spawner,
+            completion,
+            original,
+        )
+    }
+
     pub(crate) fn has_retained_agent_result(&self, args: &Value) -> bool {
         if args["action"] != "get_result" {
             return false;
@@ -5148,6 +5144,7 @@ impl RuntimeToolExecutor {
                 boundary,
                 result,
                 accepted_send: None,
+                agent_delivery: None,
             }
         } else {
             execute_tool_route_before_completion_events(&route_context, request, route, batch).await
@@ -5185,6 +5182,7 @@ impl RuntimeToolExecutor {
             accepted_send: executed.accepted_send,
             result: executed.result,
             pending: Some(PendingRuntimeToolCompletion {
+                agent_delivery: executed.agent_delivery,
                 boundary: executed.boundary,
                 binding_fields: route_context.binding_fields,
                 durable,
@@ -5269,6 +5267,7 @@ impl RuntimeToolExecutor {
             return result.into();
         };
         let PendingRuntimeToolCompletion {
+            agent_delivery: _,
             boundary,
             binding_fields,
             durable,
@@ -5790,11 +5789,14 @@ impl RuntimeToolExecutor {
 
         // The agent handler carries private execution facts through the same
         // local policy, cancellation and workspace authority boundary.
+        // Keep large child-dispatch futures out of the shared local executor
+        // frame: even unrelated tools reserve space for the largest match arm.
         let mut accepted_send = None;
+        let mut agent_delivery = None;
         let mut result = match name {
             "agent" => {
                 let context = self.agent_tool_context_snapshot();
-                let outcome = astra_tools::tool_engine::execute_tool_with_panic_boundary(
+                let outcome = Box::pin(astra_tools::tool_engine::execute_tool_with_panic_boundary(
                     name,
                     crate::server::tool_agent_runtime::execute_agent_tool(
                         &self.default_executor,
@@ -5804,9 +5806,26 @@ impl RuntimeToolExecutor {
                         non_empty_identity(&request.tool_call_id),
                         request.policy.delegation_model_admission.as_ref(),
                     ),
-                )
+                ))
                 .await;
                 accepted_send = outcome.accepted_send;
+                agent_delivery = outcome.agent_delivery;
+                outcome.result
+            }
+            "agent_fanout" => {
+                let context = self.agent_tool_context_snapshot();
+                let outcome = Box::pin(astra_tools::tool_engine::execute_tool_with_panic_boundary(
+                    name,
+                    crate::server::tool_agent_runtime::execute_agent_fanout_tool(
+                        context.as_ref(),
+                        args,
+                        non_empty_identity(&request.tool_call_id),
+                        request.policy.delegation_model_admission.as_ref(),
+                        cancel_token,
+                    ),
+                ))
+                .await;
+                agent_delivery = outcome.agent_delivery;
                 outcome.result
             }
             _ if self.tool_engine.contains(name) => {
@@ -5833,6 +5852,7 @@ impl RuntimeToolExecutor {
                             ),
                             expected_control_epoch: request.policy.expected_control_epoch,
                             command_timeout_cap_ms: None,
+                            executor_permission_mode: None,
                             delegation_model_admission: request.policy.delegation_model_admission.as_ref(),
                         },
                         cancel_token,
@@ -5982,6 +6002,7 @@ impl RuntimeToolExecutor {
         crate::server::tool_local_transport::RuntimeToolExecutionResult {
             result: lifecycle.finish(name, &call_id, result).await,
             accepted_send,
+            agent_delivery,
         }
     }
 
@@ -9691,8 +9712,10 @@ pub(crate) mod tests {
         // Agent dispatch carries private execution facts outside ToolEngine.
         // Its real route is exercised by agent_tools_execute_through_canonical_runtime_dispatch
         // and admitted_nonbuiltin_profile_reaches_child_executor_through_public_tool_boundary.
-        assert!(schema_names.remove("agent"));
-        assert!(!exec.tool_engine.contains("agent"));
+        for name in ["agent", "agent_fanout"] {
+            assert!(schema_names.remove(name));
+            assert!(!exec.tool_engine.contains(name));
+        }
 
         // Every handler has a schema unless its capability is unavailable.
         let handler_names: Vec<_> = exec.tool_engine.handler_names().map(String::from).collect();
@@ -10883,7 +10906,7 @@ pub(crate) mod tests {
                         expected_result: "later result".into(),
                     })
                     .unwrap();
-                Err(astra_skills::SkillError::Internal(
+                Err(astra_skills::SkillError::ExecutionFailed(
                     "execution failed after advancing custody".into(),
                 ))
             }
@@ -10929,8 +10952,8 @@ pub(crate) mod tests {
                 &mut state,
                 &turn,
                 Vec::new(),
-                &[CanonicalToolInvocation::ordinary(call.clone())],
-                &[call],
+                &[CanonicalToolInvocation::ordinary(call)],
+                false,
                 Vec::new(),
             )
             .await
@@ -11121,7 +11144,7 @@ pub(crate) mod tests {
                 "chain",
                 "search",
                 "tool_search",
-                &json!({"query": "select:read_file"}),
+                &json!({"names":["read_file"]}),
                 None,
                 Some(&grant),
             )
@@ -11214,7 +11237,7 @@ pub(crate) mod tests {
         for (name, args, expected) in [
             (
                 "tool_search",
-                json!({"query": "select:read_file"}),
+                json!({"names":["read_file"]}),
                 WorkInvocationAttribution::Control,
             ),
             ("start_work", json!({}), WorkInvocationAttribution::Control),
@@ -11244,7 +11267,7 @@ pub(crate) mod tests {
                 "{name}"
             );
         }
-        let mut search = executor.tool_execution_request("tool_search", &json!({"query": "read"}));
+        let mut search = executor.tool_execution_request("tool_search", &json!({"names":["read"]}));
         search.run_id = "run".into();
         let mut policy = semantic_read_provider_policy(
             astra_turn_types::ResolvedSemanticCacheBaseline::Disabled,
@@ -13689,7 +13712,7 @@ pub(crate) mod tests {
             !exec.tool_engine.contains("agent"),
             "agent must use typed runtime dispatch, not a second ToolEngine handler"
         );
-        assert!(exec.tool_engine.contains("agent_fanout"));
+        assert!(!exec.tool_engine.contains("agent_fanout"));
 
         let delegate = exec
             .execute_with_metadata(
@@ -13738,7 +13761,7 @@ pub(crate) mod tests {
                 .metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.contains_key("runtime_environment")),
-            "ToolEngine agent_fanout errors should still receive execution metadata"
+            "Typed agent_fanout dispatch errors should still receive execution metadata"
         );
     }
 
@@ -13850,16 +13873,16 @@ pub(crate) mod tests {
         );
         exec.set_current_activatable_tool_names(HashSet::from(["agent_fanout".to_string()]));
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         assert!(
             !result.is_error,
-            "tool_search must succeed for select:agent_fanout"
+            "tool_search must succeed for agent_fanout"
         );
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
             parsed["missing"].as_array().unwrap().is_empty(),
-            "select:agent_fanout must resolve on server path; got: {}",
+            "agent_fanout must resolve on server path; got: {}",
             result.output
         );
     }
@@ -13877,10 +13900,7 @@ pub(crate) mod tests {
 
         for missing in ["bash", "read_file", "git"] {
             let result = exec
-                .execute_with_metadata(
-                    "tool_search",
-                    &json!({"query": format!("select:{missing}")}),
-                )
+                .execute_with_metadata("tool_search", &json!({"names":[missing]}))
                 .await;
             let parsed: Value = serde_json::from_str(&result.output).unwrap();
             assert!(
@@ -13909,7 +13929,7 @@ pub(crate) mod tests {
         ]);
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:ask_user"}))
+            .execute_with_metadata("tool_search", &json!({"names":["ask_user"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -13960,7 +13980,7 @@ pub(crate) mod tests {
         ]);
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:github"}))
+            .execute_with_metadata("tool_search", &json!({"names":["github"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
 
@@ -13972,7 +13992,7 @@ pub(crate) mod tests {
         assert_eq!(parsed["missing"][0].as_str(), Some("github"));
     }
 
-    /// Deferred tools must still be discoverable via `tool_search(select:NAME)`
+    /// Deferred tools must still be discoverable via `tool_search(names=["NAME"])`
     /// even though they are *not* in the per-turn visible slice. Without this
     /// the activation flow deadlocks: prompt instructs the model to select a
     /// deferred tool, but the search pool excludes it. visible ∪ activatable
@@ -13988,7 +14008,7 @@ pub(crate) mod tests {
         exec.set_current_activatable_tool_names(HashSet::from(["agent_fanout".to_string()]));
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         let matched_names: Vec<String> = parsed["matches"]
@@ -14022,7 +14042,7 @@ pub(crate) mod tests {
         let search_request = request(
             &fixture.scope,
             "tool_search",
-            json!({"query":format!("  SeLeCt:{key},,{key}  ")}),
+            json!({"names":[format!("  {key}  "),key]}),
         );
         let found = exec
             .execute_source_tool_search(&search_request)
@@ -14096,36 +14116,59 @@ pub(crate) mod tests {
         let key =
             register_fixture_candidate(exec.capability_source.as_ref().unwrap(), &fixture).await;
         for invalid in [
-            key.to_ascii_uppercase(),
-            key.replace("get_me", "Get_me"),
-            "mcp__cap__typo".into(),
-            format!("{key},{key},{},{key}", key.to_ascii_uppercase()),
+            vec![key.to_ascii_uppercase()],
+            vec![key.replace("get_me", "Get_me")],
+            vec!["mcp__cap__typo".into()],
+            vec![
+                key.clone(),
+                key.clone(),
+                key.to_ascii_uppercase(),
+                key.clone(),
+            ],
         ] {
             let rejected = exec
                 .execute_source_tool_search(&request(
                     &fixture.scope,
                     "tool_search",
-                    json!({"query": format!("select:{invalid}")}),
+                    json!({"names":invalid}),
                 ))
                 .await
                 .unwrap();
             assert!(
                 rejected.is_error,
-                "case-folded or malformed key was accepted: {invalid}"
+                "case-folded or malformed key was accepted: {invalid:?}"
             );
             assert!(
                 fixture.calls.lock().unwrap().is_empty(),
                 "invalid name reached provider"
             );
         }
-        let selected = exec
-            .execute_source_tool_search(&request(
+        // Check the public boundary before materialization. The raw list
+        // limit applies even if the spellings would deduplicate later.
+        let limit = astra_tools::tool_search::MAX_SELECTION_NAMES;
+        let batch = |size| {
+            request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query": format!("select:{}", [key.as_str(); 12].join(","))}),
-            ))
+                json!({"names": vec![key.as_str(); size]}),
+            )
+        };
+        let too_many = exec
+            .execute_server_local_tool(&batch(limit + 1), None)
             .await
-            .unwrap();
+            .result;
+        assert!(too_many.is_error);
+        assert!(
+            too_many.output.contains(&format!("at most {limit}")),
+            "{}",
+            too_many.output
+        );
+        assert!(fixture.calls.lock().unwrap().is_empty());
+
+        let selected = exec
+            .execute_server_local_tool(&batch(limit), None)
+            .await
+            .result;
         assert!(!selected.is_error, "{}", selected.output);
         assert_eq!(fixture.calls.lock().unwrap().len(), 1);
     }
@@ -14147,7 +14190,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query": format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14179,7 +14222,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query":format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14230,7 +14273,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query":format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14276,7 +14319,7 @@ pub(crate) mod tests {
             .execute_source_tool_search(&request(
                 &fixture.scope,
                 "tool_search",
-                json!({"query":format!("select:{key}")}),
+                json!({"names":[key]}),
             ))
             .await
             .unwrap();
@@ -14328,11 +14371,7 @@ pub(crate) mod tests {
         );
         assert!(!next.tool_runtime_ready(&key));
         let rejected = next
-            .execute_source_tool_search(&request(
-                &scope,
-                "tool_search",
-                json!({"query":format!("select:{key}")}),
-            ))
+            .execute_source_tool_search(&request(&scope, "tool_search", json!({"names":[key]})))
             .await
             .unwrap();
         assert!(rejected.is_error);
@@ -14354,7 +14393,7 @@ pub(crate) mod tests {
             "agent_fanout".to_string(),
         ]));
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query":"select:agent,agent_fanout"}))
+            .execute_with_metadata("tool_search", &json!({"names":["agent", "agent_fanout"]}))
             .await;
         assert!(!result.is_error);
         assert_eq!(
@@ -14378,7 +14417,7 @@ pub(crate) mod tests {
         exec.set_current_searchable_tool_schemas(&searchable);
 
         let task = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:task"}))
+            .execute_with_metadata("tool_search", &json!({"names":["task"]}))
             .await;
         let parsed_task: Value = serde_json::from_str(&task.output).unwrap();
         assert!(
@@ -14392,7 +14431,7 @@ pub(crate) mod tests {
         );
 
         let mo_query = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mo_query"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mo_query"]}))
             .await;
         let parsed_mo_query: Value = serde_json::from_str(&mo_query.output).unwrap();
         assert!(
@@ -14433,7 +14472,7 @@ pub(crate) mod tests {
         let searchable = exec.capability_filtered_server_tool_schemas();
         exec.set_current_searchable_tool_schemas(&searchable);
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:bash"}))
+            .execute_with_metadata("tool_search", &json!({"names":["bash"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14491,7 +14530,7 @@ pub(crate) mod tests {
         let searchable = exec.capability_filtered_server_tool_schemas();
         exec.set_current_searchable_tool_schemas(&searchable);
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:web_search"}))
+            .execute_with_metadata("tool_search", &json!({"names":["web_search"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap_or_else(|error| {
             panic!(
@@ -14524,7 +14563,7 @@ pub(crate) mod tests {
         exec.set_request_scoped_mcp_schemas(vec![schema]);
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14559,7 +14598,7 @@ pub(crate) mod tests {
         ));
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14606,7 +14645,7 @@ pub(crate) mod tests {
             "policy-disabled MCP offers must not be readiness-visible"
         );
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14631,7 +14670,7 @@ pub(crate) mod tests {
             "a disabled selector must not synthesize a request-scoped MCP offer"
         );
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__ghost__query"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__ghost__query"]}))
             .await;
         assert!(!result.is_error, "{result:?}");
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
@@ -14782,7 +14821,7 @@ pub(crate) mod tests {
             "provider-disallowed MCP tools must not be readiness-visible"
         );
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
         assert!(
@@ -14872,7 +14911,7 @@ pub(crate) mod tests {
         ));
 
         let result = exec
-            .execute_with_metadata("tool_search", &json!({"query": "select:mcp__calculator"}))
+            .execute_with_metadata("tool_search", &json!({"names":["mcp__calculator"]}))
             .await;
         let parsed: Value = serde_json::from_str(&result.output).unwrap();
 
@@ -16249,7 +16288,7 @@ for line in sys.stdin:
                 .execute_source_tool_search(&request(
                     &fixture.scope,
                     "tool_search",
-                    json!({"query":format!("select:{key}")}),
+                    json!({"names":[key]}),
                 ))
                 .await
                 .unwrap();

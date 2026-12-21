@@ -29,7 +29,7 @@ use astra_runtime::{
         EDGE_PROFILE_KEY_ALWAYS_LOAD_TOOL_NAMES, EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES,
         EDGE_PROFILE_KEY_DEFERRED_TOOL_OMITTED_NAMES, EDGE_PROFILE_KEY_DEFERRED_TOOL_SCHEMAS,
         EDGE_PROFILE_KEY_DEFERRED_TOOLS_CONTEXT_WINDOW, EDGE_PROFILE_KEY_DEFERRED_TOOLS_TEXT,
-        deferred_provider_schemas_for_names, read_git_branch_abbrev,
+        deferred_provider_schemas_for_names, read_git_context,
     },
     turn::chat_turn_explain_wire::{AgenticChatExplainFlags, AgenticExplainUiMode},
     turn::chat_turn_payload::merge_edge_profile_extensions,
@@ -54,9 +54,7 @@ use crate::{
     edge_tools::ToolExecutor,
 };
 
-use crate::cli::chat_stream::edge_executor::{
-    edge_executor_instance_id, try_edge_executor_instance_id_classified,
-};
+use crate::cli::chat_stream::edge_executor::try_edge_executor_instance_id_classified;
 
 /// Plan-mode escape hatches must remain callable while that policy overlay is
 /// active. Outside plan mode they remain deferred behind `tool_search`: making
@@ -514,14 +512,16 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
         }
     }
     if let Some(mut extra) = source.remove("context")
-        && let Some(value) = extra.as_object_mut().and_then(|context| {
-            context.remove(astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY)
-        })
+        && let Some(extra) = extra.as_object_mut()
     {
-        context.insert(
-            astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY.to_string(),
-            value,
-        );
+        for key in [
+            astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY,
+            astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY,
+        ] {
+            if let Some(value) = extra.remove(key) {
+                context.insert(key.to_string(), value);
+            }
+        }
     }
 
     let mut request = serde_json::Map::from_iter([
@@ -559,11 +559,10 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
             // Use one typed semantic admission at the start of an unbound
             // conversation. The server skips it once Work is bound, so later
             // rounds do not pay a second model request or churn the cache.
-            // The decision and initial graph remain LLM-driven; no client
-            // prompt matcher is used.
-            serde_json::json!({"turn_intent": "auto"}),
+            // The primary model already sees the skill catalog. Leave skill
+            // selection to it without a serial preflight judge.
+            serde_json::json!({"turn_intent": "auto", "skill_auto_route": "disabled"}),
         ),
-        ("context".to_string(), Value::Object(context)),
     ]);
     for field in [
         "user_intent",
@@ -589,6 +588,28 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
                 .expect("ExecutionTimeBudget must remain JSON serializable"),
         );
     }
+    if message == astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST {
+        // This command already has one explicit job. It needs neither a Work
+        // decision nor skill routing. Keep normal server tool authorization.
+        request.insert("allow_tools".into(), json!(["memory"]));
+        request.insert("allow_skills".into(), json!([]));
+        request.insert(
+            "execution_policy".into(),
+            json!({
+                "turn_intent": "fixed_default", "skill_auto_route": "disabled"
+            }),
+        );
+        context
+            .get_mut("edge_profile")
+            .and_then(Value::as_object_mut)
+            .ok_or("memory organization needs an edge profile")?
+            .insert(
+                astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_ORGANIZATION
+                    .into(),
+                Value::Bool(true),
+            );
+    }
+    request.insert("context".into(), Value::Object(context));
     Ok(Value::Object(request))
 }
 
@@ -671,7 +692,104 @@ pub(super) fn is_runtime_reconciliation_turn(
             .any(|text| !text.trim().is_empty())
 }
 
-async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedChatTurnPayload {
+fn attach_root_executor_permission_mode(
+    payload: &mut Value,
+    current_mode: crate::cli::permission_manager::PermissionMode,
+    danger_full_access_opt_in: bool,
+) {
+    if current_mode == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+        && danger_full_access_opt_in
+    {
+        payload["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY] =
+            json!("danger_full_access");
+    }
+}
+
+#[cfg(test)]
+mod root_executor_permission_mode_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_root_danger_survives_admission_only_with_local_opt_in() {
+        let workspace = tempfile::tempdir().unwrap();
+        let payload = || {
+            json!({
+                "model_selection": {"offering_id": "test-model"},
+                "capabilities": [],
+                "edge_executor_id": "edge-test",
+                "edge_profile": {
+                    "cwd": workspace.path().to_string_lossy(),
+                    "display_name": "test"
+                },
+                "interaction_mode": "auto"
+            })
+        };
+
+        let mut without_opt_in = payload();
+        attach_root_executor_permission_mode(
+            &mut without_opt_in,
+            crate::cli::permission_manager::PermissionMode::DangerFullAccess,
+            false,
+        );
+        let without_opt_in = server_loop_admission_payload_with_execution_time_budget(
+            without_opt_in,
+            "run the local skill",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            without_opt_in["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY]
+                .is_null()
+        );
+
+        let mut with_opt_in = payload();
+        attach_root_executor_permission_mode(
+            &mut with_opt_in,
+            crate::cli::permission_manager::PermissionMode::DangerFullAccess,
+            true,
+        );
+        let with_opt_in = server_loop_admission_payload_with_execution_time_budget(
+            with_opt_in,
+            "run the local skill",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            with_opt_in["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY],
+            "danger_full_access"
+        );
+
+        // The launch-time opt-in is process-lifetime authority, not the
+        // current mode. Switching to a restricted mode must stop advertising
+        // Danger on subsequent fresh root admissions.
+        for current_mode in [
+            crate::cli::permission_manager::PermissionMode::Prompt,
+            crate::cli::permission_manager::PermissionMode::Plan,
+        ] {
+            let mut restricted = payload();
+            attach_root_executor_permission_mode(&mut restricted, current_mode, true);
+            let restricted = server_loop_admission_payload_with_execution_time_budget(
+                restricted,
+                "run the local skill",
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(
+                restricted["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY]
+                    .is_null(),
+                "{current_mode:?} inherited the Danger launch opt-in"
+            );
+        }
+    }
+}
+
+async fn prepare_chat_turn_payload(
+    ctx: PrepareChatTurnRequest<'_>,
+    edge_executor_id: &str,
+) -> Result<PreparedChatTurnPayload, String> {
     let timing = ctx.timing_phases;
     let mut mark = Instant::now();
     let prep_wall = mark;
@@ -702,7 +820,22 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         }
     }
 
-    let git_branch = read_git_branch_abbrev();
+    // The TUI polls this future alongside keyboard events. Keep all blocking
+    // workspace discovery (including git status, diffs and log) off that task.
+    let root = ctx.project_root.to_owned();
+    let (edge_profile, memory_project) = tokio::task::spawn_blocking(move || {
+        let (git_branch, memory_project) = read_git_context(&root)
+            .map(|(branch, project)| (Some(branch), project))
+            .unwrap_or_default();
+        let profile = astra_turn_core::chat_turn_edge_profile::build_base_edge_profile_value(
+            root.to_string_lossy().as_ref(),
+            git_branch,
+            astra_turn_core::edge_prompt_context::detect_workspace_context(&root),
+        );
+        (profile, memory_project)
+    })
+    .await
+    .map_err(|error| format!("Workspace probe failed before dispatch: {error}"))?;
     let requested_model_policy = ctx
         .cli_context
         .and_then(|context| context.requested_model_policy.as_ref())
@@ -737,7 +870,6 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         astra_core::history_work::HistoryWorkSite::CliPromptPayloadClone,
         &prompt_messages,
     );
-    let edge_executor_id = edge_executor_instance_id();
     // Prepare only client-owned admission facts. Model messages and turn
     // identities are restored and advanced by the Server.
     let mut payload = json!({
@@ -748,13 +880,20 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         "interaction_mode": ctx.interaction_mode.label(),
         "edge_executor_id": edge_executor_id,
         "capabilities": astra_thin_client::builtin_capability_preset(),
-        "edge_profile": astra_turn_core::chat_turn_edge_profile::build_base_edge_profile_value(
-            ctx.project_root.to_string_lossy().as_ref(),
-            git_branch,
-            astra_turn_core::edge_prompt_context::detect_workspace_context(ctx.project_root),
-        ),
+        "edge_profile": edge_profile,
         "thinking": thinking_config.to_payload_value(),
     });
+    // The current permission mode is attached by the admission caller, which
+    // owns the live PermissionManager. Payload preparation itself has no
+    // permission-state authority.
+    // Later explicit saves and recalls must match the fresh opening read.
+    if !ctx.restricted_tools.contains("memory")
+        && let Some(subject) = memory_project
+    {
+        payload["edge_profile"]
+            [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT] =
+            json!(subject);
+    }
     payload["edge_profile"]
         [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_STABLE_TEXTS] =
         json!([crate::cli::mcp_config::MCP_SETUP_GUIDANCE]);
@@ -1300,13 +1439,13 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
 
     ctx.executor
         .publish_parent_model_reasoning(ctx.offering_id, ctx.model, thinking_config);
-    PreparedChatTurnPayload {
+    Ok(PreparedChatTurnPayload {
         payload,
         context_window_estimate: astra_turn_types::ContextWindowUsage::estimated(
             u64::from(estimated_total),
             u64::from(max_tokens),
         ),
-    }
+    })
 }
 
 fn inject_runtime_turn_overrides(
@@ -1483,6 +1622,8 @@ struct ChatTurnPostPayloadRequest<'a> {
         Option<&'a std::sync::Arc<crate::cli::stream::stream_json::StreamJsonEmitter>>,
     execution_time_budget_clock: Option<&'a crate::cli::chat_stream::ExecutionTimeBudgetClock>,
     cancel_token: Option<&'a tokio_util::sync::CancellationToken>,
+    current_permission_mode: crate::cli::permission_manager::PermissionMode,
+    danger_full_access_opt_in: bool,
     prepare: PrepareChatTurnRequest<'a>,
 }
 
@@ -1556,6 +1697,8 @@ async fn chat_turn_post_payload_after_prepare(
         stream_json_emitter,
         execution_time_budget_clock,
         cancel_token,
+        current_permission_mode,
+        danger_full_access_opt_in,
         prepare,
     } = request;
     let prep_line = ChatTurnPrepLineGuard::maybe_start(ui.show_prep_line, ui.prep_ui_phase.clone());
@@ -1575,9 +1718,14 @@ async fn chat_turn_post_payload_after_prepare(
             budget(),
         )
     } else {
-        try_edge_executor_instance_id_classified()?;
+        let edge_executor_id = try_edge_executor_instance_id_classified().await?;
         let executor = Arc::clone(&prepare.executor);
-        let prepared = prepare_chat_turn_payload(prepare).await;
+        let mut prepared = prepare_chat_turn_payload(prepare, edge_executor_id).await?;
+        attach_root_executor_permission_mode(
+            &mut prepared.payload,
+            current_permission_mode,
+            danger_full_access_opt_in,
+        );
         validate_local_workspace_host_for_tool_surface(&executor).await?;
         if let Some(tx) = stream_event_tx {
             let _ = tx.try_send(
@@ -1775,6 +1923,8 @@ pub(crate) async fn fetch_chat_turn_sse(
             stream_json_emitter: stream_json_emitter.as_ref(),
             execution_time_budget_clock: execution_time_budget,
             cancel_token,
+            current_permission_mode: perm_manager.mode(),
+            danger_full_access_opt_in: perm_manager.danger_full_access_opt_in(),
             prepare: PrepareChatTurnRequest {
                 completion_checks,
                 tool_surface_config,
@@ -1883,7 +2033,7 @@ pub(crate) async fn fetch_chat_turn_sse(
         executor_id: if crate::cli::runner_terminal_auth::is_terminal_token(token) {
             ""
         } else {
-            try_edge_executor_instance_id_classified()?
+            try_edge_executor_instance_id_classified().await?
         },
         executor,
         render_policy,
@@ -1952,8 +2102,8 @@ mod tests {
     use super::{
         PrepareChatTurnRequest, PrepareTurnTelemetry, append_deferred_tool_invocation_carrier,
         attach_typed_edge_skill_catalog, build_retained_history_turns, chat_turn_budget_pressure,
-        inject_runtime_turn_overrides, msg_content, prepare_chat_turn_payload,
-        retained_history_messages, runtime_filter_turn_schemas_and_report,
+        inject_runtime_turn_overrides, msg_content, retained_history_messages,
+        runtime_filter_turn_schemas_and_report,
         server_loop_admission_payload_with_execution_time_budget,
         surface_report_from_visible_schemas,
     };
@@ -1966,6 +2116,14 @@ mod tests {
         EDGE_PROFILE_KEY_DEFERRED_TOOL_SCHEMAS, EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS,
         EDGE_PROFILE_KEY_RUNTIME_VOLATILE_INJECTIONS, EDGE_PROFILE_KEY_RUNTIME_VOLATILE_TEXTS,
     };
+
+    async fn prepare_chat_turn_payload(
+        ctx: PrepareChatTurnRequest<'_>,
+    ) -> super::PreparedChatTurnPayload {
+        super::prepare_chat_turn_payload(ctx, "edge-fixture")
+            .await
+            .unwrap()
+    }
 
     #[test]
     fn no_tools_policy_omits_the_deferred_invocation_carrier() {
@@ -2133,6 +2291,7 @@ mod tests {
         assert_eq!(admitted["enabled_tools"], json!(["web_fetch"]));
         assert_eq!(admitted["explain"], true);
         assert_eq!(admitted["execution_policy"]["turn_intent"], "auto");
+        assert_eq!(admitted["execution_policy"]["skill_auto_route"], "disabled");
         assert!(
             admitted.get("execution_time_budget").is_none(),
             "an absent wall budget must not fabricate execution authority"
@@ -3115,6 +3274,10 @@ mod tests {
         assert_eq!(bd.skills_injected.len(), 1);
         assert_eq!(bd.skills_injected[0].skill_name, "concise");
         assert_eq!(bd.skills_injected[0].tokens, 100);
+        assert!(
+            bd.admitted_memories().is_none(),
+            "legacy candidates are not prompt evidence"
+        );
         assert_eq!(bd.repository_memories.len(), 1);
         assert_eq!(bd.repository_memories[0].memory_id, "prefetch-0");
         assert_eq!(bd.repository_memories[0].tokens, 80);
@@ -4152,7 +4315,7 @@ mod tests {
         executor.set_current_visible_tool_schemas(&[schema("tool_search")]);
         executor.set_current_activatable_tool_names(HashSet::from(["web_fetch".to_string()]));
         let search = executor
-            .execute("tool_search", &json!({"query": "select:web_fetch"}))
+            .execute("tool_search", &json!({"names":["web_fetch"]}))
             .await;
         let search_json: Value = serde_json::from_str(&search)
             .unwrap_or_else(|error| panic!("tool_search must return JSON, got {error}: {search}"));
@@ -4460,7 +4623,7 @@ mod tests {
             "executor activatable set must agree with the payload deferred manifest"
         );
         let search = executor
-            .execute("tool_search", &json!({"query": "select:agent_fanout"}))
+            .execute("tool_search", &json!({"names":["agent_fanout"]}))
             .await;
         let search_json: Value = serde_json::from_str(&search).unwrap();
         assert!(

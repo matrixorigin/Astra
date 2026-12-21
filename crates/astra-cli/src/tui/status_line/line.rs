@@ -103,6 +103,9 @@ impl BackgroundTaskCounts {
         };
         let mut counts = Self::default();
         for row in rows {
+            if row.dismissed {
+                continue;
+            }
             if row.kind == BackgroundTaskKind::Shell && row.outcome_unsettled {
                 counts.unsettled_shells += 1;
                 continue;
@@ -362,9 +365,11 @@ impl StatusLine {
         let permission_style = match ctx.permission_mode {
             PermissionMode::Prompt => muted,
             PermissionMode::Auto => Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
-            PermissionMode::Bypass | PermissionMode::Deny => Style::default()
-                .fg(theme.error)
-                .add_modifier(Modifier::BOLD),
+            PermissionMode::Bypass | PermissionMode::DangerFullAccess | PermissionMode::Deny => {
+                Style::default()
+                    .fg(theme.error)
+                    .add_modifier(Modifier::BOLD)
+            }
             PermissionMode::Plan => Style::default()
                 .fg(theme.command)
                 .add_modifier(Modifier::BOLD),
@@ -572,6 +577,7 @@ fn compact_permission_mode_label(mode: PermissionMode) -> &'static str {
         PermissionMode::Prompt => "Ask",
         PermissionMode::Auto => "Auto",
         PermissionMode::Bypass => "Bypass",
+        PermissionMode::DangerFullAccess => "Danger",
         PermissionMode::Deny => "Deny",
     }
 }

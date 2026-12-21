@@ -80,11 +80,46 @@ Edge/CLI local runtime may expose local capabilities only within declared author
 
 Path authority must be checked before execution. A model-provided path is not authority by itself.
 
+At interactive HTTP startup, the CLI registers its process and workspace
+before starting the heartbeat. One connection failure or transient server
+error can retry the registration within the same deadline. A failed registration
+leaves a local warning with recovery guidance. This never retries a user turn
+or tool invocation, and normal turns require no extra registration. Native
+connections continue to own their WebSocket lease.
+
+File tools, edit preimages, and content digests require regular files. Shell
+commands may interact with streams under normal permissions. Recording a
+successful command must never wait for a pipe peer. Metadata and counts
+(`stat`, `file`, `wc`) do not establish read-before-edit evidence. Inferred
+shell read targets can establish freshness for anchored edits only. Whole-file
+replacement requires separate evidence of the complete current contents.
+Redacted reads and edits of visible fragments cannot grant that authority.
+Shell read tracking does no filesystem I/O. For a single inferred target
+with nonempty stdout, each resolved shell path retains the eight most recent
+distinct pairs of requested path and output digest. Repeated reads refresh
+the matching pair. A partial view does not replace the previous pair unless
+it ages out of this bounded history.
+Batch edits look up the original spelling and the canonical key, then require
+an exact digest match against the sandbox-approved file. The CLI does not
+collapse `..` across symlinked directories. Cache eviction follows observation
+order, independent of file modification times. Different path
+spellings may therefore require an explicit read. Mixed, partial
+or filtered output cannot certify unseen bytes. Use `read_file` for explicit
+source reads or `str_replace` with an exact anchor for a local change.
+
 `read_file` uses inclusive, one-based line bounds. When both bounds are
 positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and
 deduplication use the same ordered range while the original arguments remain
 available for audit.
+With `outline=true`, the same range selects declarations by their starting
+line. Parse the complete source to retain nesting and absolute line numbers.
+An empty selection reports no matches in that range. A paged outline keeps
+declarations from the same source line together. The continuation starts at
+the next declaration and preserves the requested end line. If one group is
+too large, the result points to that source line and the next group. A
+sampled preview makes no promises about unread source. Neither an outline
+nor a preview grants full-read or overwrite authority.
 
 Ordinary text reads have an 8,000-character presentation budget; an explicit
 line range may use up to 24,000 characters. Source size, byte limits and
@@ -122,6 +157,10 @@ deadline. Each request still passes the ordinary approval
 and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
+A blocking `task_output` wait can time out while the shell keeps running.
+When a live handle still reports a running or stopping process, the CLI
+returns that status and available controls even if it has no output snapshot.
+This status-only observation supplies no output offset or completion receipt.
 
 The foreground Edge executor has no task reader. It returns a bounded, redacted
 preview and states when output is truncated or incomplete. Neither executor
@@ -290,7 +329,9 @@ redaction and session-owned artifact handling remain in force.
 The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
-a narrow scope or inspect a smaller source. Content-mode grep keeps a bounded
+a narrow scope or inspect a smaller source. Content-mode grep accepts
+`context_lines` from 0 to 10 on each side of a match, defaulting to 0.
+It keeps a bounded
 window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping

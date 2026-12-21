@@ -1828,11 +1828,10 @@ mod tests {
             assert_eq!(fact.measured_input_tokens, Some(12));
             assert_eq!(fact.observed_input_tokens(), 12);
             assert_eq!(
-                fact.qualified_usage,
-                Some(
-                    astra_turn_types::CanonicalTokenUsage::new(None, Some(2), None, Some(3),)
-                        .unwrap()
-                )
+                fact.qualified_usage.unwrap().to_json(),
+                serde_json::json!({
+                    "measured_input_tokens":12, "cached_input_tokens":2, "output_tokens":3
+                })
             );
         }
     }

@@ -93,11 +93,33 @@ pub(crate) fn register_link(uri: &str) -> Option<LinkLease> {
     Some(LinkLease(Arc::new(LinkLeaseInner { token })))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LINK_URI_CLONE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn link_uri_clone_calls_for_test() -> usize {
+    LINK_URI_CLONE_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn link_uri(token: u64) -> Option<String> {
+    #[cfg(test)]
+    LINK_URI_CLONE_CALLS.with(|calls| calls.set(calls.get() + 1));
     link_registry()
         .lock()
         .ok()
         .and_then(|registry| registry.entries.get(&token).cloned())
+}
+
+/// Check lease liveness without cloning the destination. Marker-heavy labels
+/// can perform this check once per grapheme, so cloning a long URI here would
+/// turn one sanitization pass into quadratic allocation.
+fn link_is_registered(token: u64) -> bool {
+    link_registry()
+        .lock()
+        .ok()
+        .is_some_and(|registry| registry.entries.contains_key(&token))
 }
 
 pub(crate) fn osc8_open(uri: &str) -> String {
@@ -132,25 +154,38 @@ pub(crate) fn link_marker(token: u64, open: bool, close: bool) -> String {
     marker
 }
 
-/// Attach a registered token to every visible grapheme in a short action
-/// label. Keeping the marker on the grapheme it describes means a diff that
-/// redraws only the middle of a label can still reopen the correct hyperlink.
+/// Attach a registered token to every non-whitespace grapheme in a short
+/// action label. Keeping the marker on the grapheme it describes means a diff
+/// that redraws only the middle of a label can still reopen the hyperlink.
+/// Whitespace stays unmarked so wrapping cannot orphan a marker when it trims
+/// a boundary space; the active OSC 8 sequence still spans interior spaces.
 pub(crate) fn mark_link_label(token: u64, label: &str) -> String {
     let label = sanitize_osc8_component(label);
-    let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(label.as_str(), true)
+    // Structured renderers may pass model-originated labels. Never allow a
+    // nested marker from that text to replace the URI registered by the UI.
+    let label = strip_link_markers(&label);
+    let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(label.as_ref(), true)
         .collect::<Vec<_>>();
-    if graphemes.is_empty() {
-        return String::new();
+    let linked_count = graphemes
+        .iter()
+        .filter(|grapheme| grapheme.chars().any(|ch| !ch.is_whitespace()))
+        .count();
+    if linked_count == 0 {
+        return label.into_owned();
     }
-    let mut marked =
-        String::with_capacity(label.len() + graphemes.len() * (2 + LINK_MARKER_DIGITS));
-    for (index, grapheme) in graphemes.iter().enumerate() {
+    let mut marked = String::with_capacity(label.len() + linked_count * (2 + LINK_MARKER_DIGITS));
+    let mut linked_index = 0;
+    for grapheme in graphemes {
         marked.push_str(grapheme);
+        if grapheme.chars().all(char::is_whitespace) {
+            continue;
+        }
         marked.push_str(&link_marker(
             token,
-            index == 0,
-            index + 1 == graphemes.len(),
+            linked_index == 0,
+            linked_index + 1 == linked_count,
         ));
+        linked_index += 1;
     }
     marked
 }
@@ -159,7 +194,9 @@ pub(crate) fn mark_link_label(token: u64, label: &str) -> String {
 /// Returns the marker and the byte range occupied by its zero-width payload.
 pub(crate) fn parse_link_marker(text: &str) -> Option<(std::ops::Range<usize>, LinkMarker)> {
     let (range, marker) = parse_link_marker_payload(text)?;
-    link_uri(marker.token)?;
+    if !link_is_registered(marker.token) {
+        return None;
+    }
     Some((range, marker))
 }
 
@@ -233,7 +270,7 @@ fn strip_marker_payloads(text: &str, preserve_registered: bool) -> Cow<'_, str> 
             cursor += prefix_offset + LINK_MARKER_PREFIX.len_utf8();
             continue;
         };
-        if preserve_registered && link_uri(marker.token).is_some() {
+        if preserve_registered && link_is_registered(marker.token) {
             out.push_str(&marker_tail[..range.end]);
         }
         cursor += prefix_offset + range.end;
@@ -303,7 +340,111 @@ pub(crate) fn render_link_markers(text: &str) -> String {
     out
 }
 
+/// Convert structured markers to portable text while keeping their registered
+/// destinations readable. Unlike OSC 8 rendering, this is for exports and
+/// other text artifacts. Autolinks whose visible label is the URI stay bare.
+pub(crate) fn text_with_link_destinations(text: &str) -> String {
+    if !contains_link_marker(text) {
+        return text.to_string();
+    }
+    // Reconstruct each token's semantic label from the graphemes that own its
+    // markers. Table borders, padding, and other columns are not link content.
+    let mut last_marker_starts = HashMap::new();
+    let mut links: HashMap<u64, (Option<String>, String)> = HashMap::new();
+    let mut scan = 0;
+    while scan < text.len() {
+        let Some((range, marker)) = parse_link_marker_payload(&text[scan..]) else {
+            break;
+        };
+        let before = strip_link_markers(&text[scan..scan + range.start]);
+        let label = &mut links
+            .entry(marker.token)
+            .or_insert_with(|| (link_uri(marker.token), String::new()))
+            .1;
+        let grapheme = unicode_segmentation::UnicodeSegmentation::graphemes(before.as_ref(), true)
+            .next_back()
+            .unwrap_or("");
+        label.push_str(grapheme);
+        last_marker_starts.insert(marker.token, scan + range.start);
+        scan += range.end;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let tail = &text[cursor..];
+        let Some((range, marker)) = parse_link_marker_payload(tail) else {
+            out.push_str(strip_link_markers(tail).as_ref());
+            break;
+        };
+        let marker_start = cursor + range.start;
+        let before = strip_link_markers(&tail[..range.start]);
+        let is_autolink = links
+            .get(&marker.token)
+            .is_some_and(|(uri, label)| uri.as_deref() == Some(label.as_str()));
+        if is_autolink {
+            // A wrapped autolink would otherwise leave a broken URL on every
+            // table row. Suppress its fragments and emit one complete URL at the
+            // token's final marker instead.
+            let grapheme =
+                unicode_segmentation::UnicodeSegmentation::graphemes(before.as_ref(), true)
+                    .next_back()
+                    .unwrap_or("");
+            out.push_str(&before[..before.len() - grapheme.len()]);
+        } else {
+            out.push_str(before.as_ref());
+        }
+        cursor += range.end;
+        if last_marker_starts.get(&marker.token) == Some(&marker_start) {
+            append_link_destination(&mut out, links.remove(&marker.token));
+        }
+    }
+    out
+}
+
+fn append_link_destination(out: &mut String, link: Option<(Option<String>, String)>) {
+    let Some((Some(uri), label)) = link else {
+        return;
+    };
+    if label == uri {
+        out.push_str(&uri);
+    } else {
+        out.push_str(" (");
+        out.push_str(&uri);
+        out.push(')');
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TERMINAL_HYPERLINKS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Pin the OSC 8 policy on the current test thread without mutating the
+/// process environment shared by parallel tests. The guard restores nested
+/// overrides during unwinding as well as normal returns.
+#[cfg(test)]
+pub(crate) struct TerminalHyperlinksOverrideGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TerminalHyperlinksOverrideGuard {
+    fn drop(&mut self) {
+        TERMINAL_HYPERLINKS_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn terminal_hyperlinks_for_test(enabled: bool) -> TerminalHyperlinksOverrideGuard {
+    let previous = TERMINAL_HYPERLINKS_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    TerminalHyperlinksOverrideGuard(previous)
+}
+
 pub(crate) fn terminal_hyperlinks_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TERMINAL_HYPERLINKS_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
     std::env::var("ASTRA_OSC8")
         .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
         .unwrap_or(true)
@@ -342,6 +483,11 @@ pub(crate) fn hyperlink_line_file_paths(line: &Line<'static>, cwd: Option<&Path>
         .spans
         .iter()
         .map(|span| {
+            if contains_link_marker(&span.content) {
+                // Structured Markdown links already own their destination. A
+                // second file-path pass would interpret marker bytes as text.
+                return Span::styled(span.content.clone(), span.style);
+            }
             let content = hyperlink_text_file_paths(span.content.as_ref(), cwd);
             if content != span.content.as_ref() {
                 changed = true;
@@ -547,6 +693,33 @@ mod tests {
             rendered,
             "Explain Analyze report ready · \x1b]8;;file:///tmp/report.md\x1b\\Open report\x1b]8;;\x1b\\"
         );
+    }
+
+    #[test]
+    fn portable_text_restores_destinations_without_duplicating_autolinks() {
+        let lease = register_link("https://example.com").expect("test link should fit registry");
+        let short = format!("Read {}.", mark_link_label(lease.token(), "Astra"));
+        assert_eq!(
+            super::text_with_link_destinations(&short),
+            "Read Astra (https://example.com)."
+        );
+
+        let autolink = mark_link_label(lease.token(), "https://example.com");
+        assert_eq!(
+            super::text_with_link_destinations(&autolink),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn registered_marker_sanitization_does_not_clone_uri_per_grapheme() {
+        let uri = format!("https://example.com/{}", "x".repeat(4096));
+        let lease = register_link(&uri).expect("test link should fit registry");
+        let marked = mark_link_label(lease.token(), &uri);
+        let before = super::link_uri_clone_calls_for_test();
+        let sanitized = super::strip_unregistered_link_markers(&marked);
+        assert_eq!(super::link_uri_clone_calls_for_test(), before);
+        assert!(super::parse_link_marker(sanitized.as_ref()).is_some());
     }
 
     #[test]

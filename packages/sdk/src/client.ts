@@ -39,6 +39,7 @@ import type {
   RuntimeModelListPageResponse,
   RuntimeModelAccessProjection,
   RuntimeSessionCreateBody,
+  RuntimeSessionListCursor,
   RuntimeSessionListParams,
   RuntimeSkillListResponse,
   RuntimeSkillListParams,
@@ -189,7 +190,14 @@ import {
   workBranchExecutionSwitchRetryPath,
   workSessionBindingPath,
 } from "./paths";
-import { ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS, SSEClient, readSseReplay, startSseIdleTimeout } from "./sse-client";
+import {
+  ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
+  SSEClient,
+  readSseReplay,
+  readStreamHttpError,
+  startSseIdleTimeout,
+  waitForStreamHeaders,
+} from "./sse-client";
 import {
   decodeAstraError,
   headersInitToRecord,
@@ -223,7 +231,6 @@ import {
 } from "./work-wire";
 
 type SessionWire = RuntimeSessionResponse;
-type SessionListWire = RuntimeSessionListResponse;
 
 function assertWorkRequestId(value: string): void {
   const bytes = new TextEncoder().encode(value).length;
@@ -305,6 +312,28 @@ type RunInputResponseWire = {
 
 type ChatResponseWire = RuntimeChatResponse;
 
+// The runtime projects write-only receipts and can return a provisional
+// memory_id even for accepted writes. Match its remember completion rules.
+function completedMemoryId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const receipt = value as Record<string, unknown>;
+  const { memory_id, id, status, success, skipped, error, is_active } = receipt;
+  if (
+    (status !== undefined && status !== "completed" && status !== "created" &&
+      status !== "ok" && status !== "success") ||
+    (success !== undefined && success !== true) ||
+    (skipped !== undefined && skipped !== false) ||
+    (is_active !== undefined && is_active !== true) ||
+    error != null ||
+    (memory_id !== undefined && id !== undefined && memory_id !== id)
+  ) return;
+
+  const key = memory_id === undefined ? id : memory_id;
+  if (typeof key !== "string" || !key || key === "." || key === ".." ||
+      key !== key.trim() || /\p{Cc}/u.test(key)) return;
+  return key;
+}
+
 function normalizeSession(w: SessionWire): SessionInfo {
   return {
     sessionId: w.session_id,
@@ -318,6 +347,10 @@ function normalizeSession(w: SessionWire): SessionInfo {
 }
 
 function normalizeRunStatus(w: RunStatusWire): RunStatus {
+  // Coercing null or false to zero can end polling before the final replay.
+  if (!Number.isSafeInteger(w.events_count) || w.events_count < 0) {
+    throw new Error("Invalid Run event watermark");
+  }
   return {
     artifactPublication: w.artifact_publication,
     explainRequested: w.explain_requested === true,
@@ -327,7 +360,7 @@ function normalizeRunStatus(w: RunStatusWire): RunStatus {
     rootRunId: w.root_run_id ?? w.run_id,
     depth: Number.isSafeInteger(w.depth) && Number(w.depth) >= 0 ? Number(w.depth) : 0,
     status: w.status as RunStatus["status"],
-    eventsCount: Number(w.events_count),
+    eventsCount: w.events_count,
     waitingFor: w.waiting_for ?? undefined,
     workspace: w.workspace,
     executor: w.executor,
@@ -379,6 +412,29 @@ function normalizeEventList(raw: EventListResponse): EventListResponse {
           : {},
     })),
   };
+}
+
+/** Normalize the Memoria wire fields without inventing a ranking score. */
+function normalizeMemorySearchResults(raw: unknown): MemorySearchResult[] {
+  if (!Array.isArray(raw)) {
+    throw new TypeError("Invalid memory recall response: expected an array");
+  }
+  return raw.map((value: unknown) => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      throw new TypeError("Invalid memory recall result: expected an object");
+    }
+    const row = value as Record<string, unknown>;
+    const id = "memory_id" in row ? row.memory_id : row.id;
+    const score = "retrieval_score" in row ? row.retrieval_score : row.score;
+    if (
+      typeof id !== "string" || !id.trim() ||
+      typeof row.content !== "string" ||
+      (score !== null && (typeof score !== "number" || !Number.isFinite(score)))
+    ) {
+      throw new TypeError("Invalid memory recall result: invalid id, content or score");
+    }
+    return { ...row, id, content: row.content, score };
+  });
 }
 
 function normalizeReflectReport(
@@ -806,16 +862,29 @@ export class AstraClient {
     return res;
   }
 
-  private async request(path: string, init?: RequestInit, options?: { auth?: "optional" | "none" }): Promise<Response> {
+  private async request(
+    path: string,
+    init?: RequestInit,
+    options?: { auth?: "optional" | "none"; stream?: boolean },
+  ): Promise<Response> {
     const method = (init?.method ?? "GET").toUpperCase();
     const json = init?.body != null && ["POST", "PUT", "PATCH", "DELETE"].includes(method);
-    const res = await this.fetchResponse(path, {
+    const signal = options?.stream ? init?.signal ?? undefined : undefined;
+    signal?.throwIfAborted();
+    const request = this.fetchResponse(path, {
       ...init,
       headers: headersInitToRecord(json ? { "Content-Type": "application/json" } : {}, init?.headers),
-    }, { ...options, retryUnauthorized: true });
+    }, { auth: options?.auth, retryUnauthorized: true });
 
+    const res = signal ? await waitForStreamHeaders(request, signal) : await request;
+    // Cancellation can race the handoff from headers to either body reader.
+    if (signal?.aborted) {
+      void res.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+    }
     if (!res.ok) {
-      const error = await readAstraError(res);
+      const error = await readStreamHttpError(res, signal, readAstraError);
+      signal?.throwIfAborted();
       throw new AstraApiError(
         res.status,
         error.detail,
@@ -1515,23 +1584,24 @@ export class AstraClient {
     branchId: string,
     options: { beforeItemSeq?: number; limit?: number } = {},
   ): Promise<WorkTranscriptPageV1> {
+    const { beforeItemSeq, limit } = options;
     if (
-      options.beforeItemSeq !== undefined &&
-      (!Number.isSafeInteger(options.beforeItemSeq) || options.beforeItemSeq < 1)
+      beforeItemSeq !== undefined &&
+      (!Number.isSafeInteger(beforeItemSeq) || beforeItemSeq < 1)
     ) {
       throw new TypeError("beforeItemSeq must be a positive safe integer");
     }
     if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 50)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
     ) {
       throw new TypeError("limit must be a safe integer between 1 and 50");
     }
     const query = new URLSearchParams();
-    if (options.beforeItemSeq !== undefined) {
-      query.set("before_item_seq", String(options.beforeItemSeq));
+    if (beforeItemSeq !== undefined) {
+      query.set("before_item_seq", String(beforeItemSeq));
     }
-    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (limit !== undefined) query.set("limit", String(limit));
     const suffix = query.size === 0 ? "" : `?${query.toString()}`;
     const raw = await this.fetch<unknown>(
       `${workBranchTranscriptPath(workId, branchId)}${suffix}`,
@@ -1541,6 +1611,12 @@ export class AstraClient {
     if (page.work_id !== workId || page.branch_id !== branchId) {
       throw new TypeError("Work transcript identity disagrees with the requested branch");
     }
+    if (beforeItemSeq !== undefined && page.items.some((item) => item.item_seq >= beforeItemSeq)) {
+      throw new TypeError("Work transcript items must precede the requested beforeItemSeq");
+    }
+    if (limit !== undefined && page.items.length > limit) {
+      throw new TypeError("Work transcript page exceeds the requested limit");
+    }
     return page;
   }
 
@@ -1549,9 +1625,10 @@ export class AstraClient {
     workId: string,
     options: { afterEventSeq?: number; limit?: number } = {},
   ): Promise<WorkEventPageV1> {
+    const { afterEventSeq } = options;
     if (
-      options.afterEventSeq !== undefined &&
-      (!Number.isSafeInteger(options.afterEventSeq) || options.afterEventSeq < 1)
+      afterEventSeq !== undefined &&
+      (!Number.isSafeInteger(afterEventSeq) || afterEventSeq < 1)
     ) {
       throw new TypeError("afterEventSeq must be a positive safe integer");
     }
@@ -1563,7 +1640,7 @@ export class AstraClient {
     }
     const raw = await this.fetch<unknown>(
       `${workEventsPath(workId)}${buildQueryString({
-        after_event_seq: options.afterEventSeq,
+        after_event_seq: afterEventSeq,
         limit: options.limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
@@ -1571,6 +1648,9 @@ export class AstraClient {
     const page = decodeWorkEventPageV1(raw);
     if (page.work_id !== workId) {
       throw new TypeError("Work event page belongs to a different Work");
+    }
+    if (page.requested_after_event_seq !== (afterEventSeq ?? null)) {
+      throw new TypeError("Work event page cursor does not match the request");
     }
     return page;
   }
@@ -1828,8 +1908,28 @@ export class AstraClient {
   }
 
   async listSessions(): Promise<SessionInfo[]> {
-    const raw = await this.fetch<SessionListWire>(PATH_SESSIONS);
-    return raw.sessions.map(normalizeSession);
+    const sessions: SessionInfo[] = [];
+    const seen = new Set<string>();
+    let cursor: RuntimeSessionListCursor | undefined;
+    for (;;) {
+      const page = await this.listRuntimeSessions({ cursor });
+      for (const session of page.sessions) sessions.push(normalizeSession(session));
+      const next = page.next_cursor;
+      if (next == null) return sessions;
+
+      // The cursor preserves microseconds that session.updated_at omits.
+      if (
+        page.sessions.length === 0 ||
+        typeof next.updated_at !== "string" || !next.updated_at.trim() ||
+        typeof next.session_id !== "string" || !next.session_id.trim()
+      ) {
+        throw new Error("Invalid session list cursor");
+      }
+      const key = JSON.stringify([next.updated_at, next.session_id]);
+      if (seen.has(key)) throw new Error("Repeated session list cursor");
+      seen.add(key);
+      cursor = next;
+    }
   }
 
   /** Raw runtime session list for clients that need pagination and metadata. */
@@ -2183,15 +2283,16 @@ export class AstraClient {
     if (mode === "reconcile-pause") query.set("reconcile_pause", "true");
     const path = `${chatRunStreamPath(runId)}?${query}`;
     const idle = new AbortController();
+    const replaySignal = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
     const timer = startSseIdleTimeout(60_000,
       () => idle.abort(new Error("Run replay made no progress for 60 seconds")));
     try {
       const response = await this.request(path, {
         headers: { Accept: "text/event-stream" },
-        signal: signal ? AbortSignal.any([signal, idle.signal]) : idle.signal,
-      });
+        signal: replaySignal,
+      }, { stream: true });
       if (!response.body) throw new Error("SSE response has no body");
-      return await readSseReplay(response.body, timer.progress);
+      return await readSseReplay(response.body, timer.progress, replaySignal);
     } finally {
       timer.dispose();
     }
@@ -2262,21 +2363,44 @@ export class AstraClient {
   // ─── Memory ─────────────────────────────────────────────────────────
 
   async memoryStore(entry: MemoryEntry): Promise<{ id: string }> {
-    return this.post<{ id: string }>(PATH_MEMORY_STORE, entry);
+    const response = await this.request(PATH_MEMORY_STORE, {
+      method: "POST",
+      body: JSON.stringify(entry),
+    });
+    let id: string | undefined;
+    if (response.status === 200 || response.status === 201) {
+      id = completedMemoryId(await response.json().catch(() => null));
+    } else {
+      // A 202 cannot confirm persistence, even if the body supplies an ID.
+      void response.body?.cancel().catch(() => undefined);
+    }
+    if (!id) {
+      throw new AstraApiError(
+        response.status,
+        "Memory store completion is unconfirmed. Check the write before retrying.",
+        PATH_MEMORY_STORE,
+        "memory_store_unconfirmed",
+        undefined,
+        false,
+      );
+    }
+    return { id };
   }
 
   async memorySearch(query: string, topK = 10): Promise<MemorySearchResult[]> {
-    return this.post<MemorySearchResult[]>(PATH_MEMORY_SEARCH, {
+    const raw = await this.post<unknown>(PATH_MEMORY_SEARCH, {
       query,
       top_k: topK,
     });
+    return normalizeMemorySearchResults(raw);
   }
 
   async memoryRetrieve(query: string, topK = 5): Promise<MemorySearchResult[]> {
-    return this.post<MemorySearchResult[]>(PATH_MEMORY_RETRIEVE, {
+    const raw = await this.post<unknown>(PATH_MEMORY_RETRIEVE, {
       query,
       top_k: topK,
     });
+    return normalizeMemorySearchResults(raw);
   }
 
   async memoryPurge(topic: string): Promise<void> {
@@ -2456,8 +2580,23 @@ export class AstraClient {
   }
 
   async listSkills(): Promise<SkillInfo[]> {
-    const raw = await this.listRuntimeSkills();
-    return (raw.skills ?? [])
+    let page = await this.listRuntimeSkills();
+    const skills = [...(page.skills ?? [])];
+    const seenCursors = new Set<string>();
+    while (page.next_cursor) {
+      const cursor = page.next_cursor;
+      if (!page.skills?.length) {
+        throw new Error("Skill catalog returned a cursor without skills");
+      }
+      const key = JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
+      if (seenCursors.has(key)) {
+        throw new Error("Skill catalog cycled its continuation cursor");
+      }
+      seenCursors.add(key);
+      page = await this.listRuntimeSkills({ cursor });
+      skills.push(...(page.skills ?? []));
+    }
+    return skills
       .map((s) => ({
         id: s.skill_id ?? s.skill_name ?? "",
         name: s.skill_name ?? s.skill_id ?? "",

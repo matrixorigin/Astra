@@ -2224,7 +2224,7 @@ fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
             | "idempotency_mismatch",
         ) => "The session changed. Run `/resume` to refresh it before retrying `/compact`.",
         Some("context_compaction_failed") => {
-            "The Server did not complete context compaction. Check the session before retrying."
+            "Compaction did not complete. Check /context, then continue chatting or retry /compact. If it persists, switch models with /model."
         }
         Some("session_unavailable" | "session_not_found") => {
             "The session is unavailable. Run `/resume` to choose a session."
@@ -2736,7 +2736,7 @@ fn show_memory_browser(
                 .with_command("/memory")
                 .with_results(results)
                 .with_tab_result(ViewResult::MemoryActions)
-                .with_footer_hint("Tab actions & types · Enter open · Type to filter · Esc close"),
+                .with_footer_hint("Enter open · Tab actions & types · Type to filter · /memory context · Esc close"),
         ),
         "/memory",
         bottom_pane,
@@ -5166,25 +5166,24 @@ fn background_task_notification(
     registry: &crate::edge_tools::background_tasks::BackgroundTaskRegistry,
     event: &crate::edge_tools::background_tasks::BgTaskEvent,
 ) -> Option<crate::cli::turn::local_run_control::RuntimeNotification> {
-    let mut content = crate::edge_tools::background_tasks::format_notification_xml(event);
-    if content.is_empty() {
+    use crate::edge_tools::background_tasks::BgTaskEvent;
+    let id = match event {
+        BgTaskEvent::Failed { id, .. }
+        | BgTaskEvent::Completed { id, .. }
+        | BgTaskEvent::Killed { id, .. } => id,
+        _ => return None,
+    };
+    // The TUI still renders the event even if task_output already delivered it.
+    if registry.terminal_acknowledged(id) {
         return None;
     }
-    let terminal_id = match event {
-        crate::edge_tools::background_tasks::BgTaskEvent::Failed { id, .. }
-        | crate::edge_tools::background_tasks::BgTaskEvent::Completed { id, .. }
-        | crate::edge_tools::background_tasks::BgTaskEvent::Killed { id, .. } => Some(id),
-        _ => None,
-    };
-    if let Some(execution) = terminal_id
-        .and_then(|id| registry.model_context(id))
-        .and_then(|context| {
-            context
-                .get("execution")
-                .and_then(serde_json::Value::as_object)
-                .cloned()
-        })
-    {
+    let mut content = crate::edge_tools::background_tasks::format_notification_xml(event);
+    if let Some(execution) = registry.model_context(id).and_then(|context| {
+        context
+            .get("execution")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+    }) {
         if astra_tools::execution_outcome::outcome_is_unknown(Some(&execution)) {
             content.push_str("\nExecution outcome is unknown and may have side effects; inspect state before retrying.");
         }
@@ -5196,19 +5195,13 @@ fn background_task_notification(
             content.push_str("\nProcess cleanup is unconfirmed.");
         }
     }
-    let complete_shell = match event {
-        crate::edge_tools::background_tasks::BgTaskEvent::Failed { id, .. }
-        | crate::edge_tools::background_tasks::BgTaskEvent::Completed { id, .. }
-            if registry.terminal_notification_is_complete(id) =>
-        {
-            Some(id.clone())
-        }
-        _ => None,
-    };
-    Some(crate::cli::turn::local_run_control::RuntimeNotification {
-        content,
-        complete_shell,
-    })
+    Some(
+        crate::cli::turn::local_run_control::RuntimeNotification::shell(
+            content,
+            id.clone(),
+            registry.terminal_notification_is_complete(id),
+        ),
+    )
 }
 
 /// Service tool-to-workbench background commands in every event-loop phase.
@@ -5239,7 +5232,21 @@ async fn refresh_background_task_surfaces(
     );
     let mut changed = false;
     if shared_due {
-        let xml = render_background_task_rows_xml(&rows);
+        // This cache is for active-run guidance, not the history panel.
+        // Retain whole fanout groups; never infer group state from child rows.
+        let guidance_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row.kind != crate::tui::bottom_pane::background_task_view::BackgroundTaskKind::Shell
+                    || !row.status.is_terminal()
+            })
+            .cloned()
+            .collect();
+        let xml = if guidance_rows.is_empty() {
+            String::new()
+        } else {
+            render_background_task_rows_xml(&guidance_rows)
+        };
         let mut cache = list_cache.write().await;
         if *cache != xml {
             *cache = xml;
@@ -9837,6 +9844,23 @@ async fn dispatch_bottom_pane_view_action(
             });
             frame_requester.schedule_frame();
         }
+        BottomPaneViewAction::DismissBackgroundTask { task_id } => {
+            if !background_registry.dismiss_terminal(&task_id) {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::warning(
+                    format!(
+                        "Shell warning for {task_id} was not dismissed because it no longer has a dismissible terminal warning. Task history and model delivery are unchanged."
+                    ),
+                ));
+            }
+            refresh_background_tasks_after_action(
+                background_registry,
+                backends.agent_spawner.as_ref(),
+                restored_local_agents,
+                bottom_pane,
+                frame_requester,
+            )
+            .await;
+        }
         BottomPaneViewAction::StopBackgroundTask { task_id } => {
             dispatch_background_task_stop(
                 &task_id,
@@ -10141,6 +10165,22 @@ fn transcript_session_id(requested: Option<String>, current: Option<String>) -> 
     requested.or(current)
 }
 
+// Keep a bare slash command paired with its eventual answer. If this
+// step added feedback, show it now even when a retry form or another
+// picker remains open. Otherwise the user cannot see why setup stopped.
+fn finish_model_setup_step(
+    pane: &BottomPane,
+    widget: &mut chat_widget::ChatWidget,
+    history_before: usize,
+    flush: impl FnOnce(&mut chat_widget::ChatWidget),
+) -> bool {
+    let pending = pane.has_active_view() || pane.pending_model_setup_read.is_some();
+    if !pending || widget.history().len() > history_before {
+        flush(widget);
+    }
+    pending
+}
+
 fn next_pending_deferred_slash_flush(result: &slash_dispatch::SlashResult) -> bool {
     matches!(result, slash_dispatch::SlashResult::Deferred)
 }
@@ -10441,10 +10481,14 @@ pub(crate) async fn run_tui_session(
     };
     let SessionStartupArtifacts {
         mut pipeline_modules,
-        mut edge_heartbeat_task,
+        edge_registration,
         shutdown_signal_rx,
         ..
     } = startup;
+    let (mut edge_heartbeat_task, registration_warning) = match edge_registration {
+        Ok(heartbeat) => (heartbeat, None),
+        Err(warning) => (None, Some(warning)),
+    };
     // An explicit launch flag is a session-local intent and wins over a
     // previously synced preference. Apply it after startup preference pull
     // but before transcript replay and the first turn so every surface sees
@@ -10809,6 +10853,9 @@ pub(crate) async fn run_tui_session(
     } else if let Some(notice) = state.perm_manager.workspace_trust_notice() {
         chat_widget.commit_system(history_cell::system::SystemCell::info(notice));
     }
+    if let Some(warning) = registration_warning {
+        chat_widget.commit_ephemeral_warning(warning);
+    }
 
     drop(startup_effect_tx);
     let mut status_indicator = status_indicator::StatusIndicator::new();
@@ -10998,6 +11045,7 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completed) = model_setup_tasks.join_next(), if !model_setup_tasks.is_empty() => {
+                let history_before = chat_widget.history().len();
                 if model_setup_view_open { bottom_pane.close_active_view(); model_setup_view_open = false; }
                 match completed {
                     Ok((owner, epoch, result)) if owner.is_current() && epoch == state.session_attachment_epoch => {
@@ -11046,21 +11094,19 @@ pub(crate) async fn run_tui_session(
                                 bottom_pane.clear_model_catalog();
                                 if status != "connected" {
                                     chat_widget.commit_system(history_cell::system::SystemCell::response(format!("ChatGPT authorization saved: {status}. Use /model manage to reconnect or choose another source.")));
-                                    pending_deferred_slash_flush = true;
-                                    frame_requester.schedule_frame();
-                                    continue;
+                                } else {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT connected. Loading models; Esc cancels model selection and keeps the connection."));
+                                    model_setup_phase.reset();
+                                    model_setup_cancel = tokio_util::sync::CancellationToken::new();
+                                    let api = api.clone();
+                                    let cancel = model_setup_cancel.clone();
+                                    let phase = model_setup_phase.clone();
+                                    let progress = model_setup_progress_tx.clone();
+                                    model_setup_tasks.spawn(async move {
+                                        let result = super::model_setup::run(super::model_setup::Action::Models(connection_id), api, owner.clone(), cancel, phase, progress).await;
+                                        (owner, epoch, result)
+                                    });
                                 }
-                                chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT connected. Loading models; Esc cancels model selection and keeps the connection."));
-                                model_setup_phase.reset();
-                                model_setup_cancel = tokio_util::sync::CancellationToken::new();
-                                let api = api.clone();
-                                let cancel = model_setup_cancel.clone();
-                                let phase = model_setup_phase.clone();
-                                let progress = model_setup_progress_tx.clone();
-                                model_setup_tasks.spawn(async move {
-                                    let result = super::model_setup::run(super::model_setup::Action::Models(connection_id), api, owner.clone(), cancel, phase, progress).await;
-                                    (owner, epoch, result)
-                                });
                             }
                             Ok(super::model_setup::Outcome::Models { connection_id, slugs, existing }) => {
                                 let mut choices: Vec<_> = existing.into_iter().map(|(id, name)|
@@ -11100,14 +11146,11 @@ pub(crate) async fn run_tui_session(
                                 choices.push(("Add a personal model".into(), None, super::model_setup::Action::Sources));
                                 super::model_setup::choices(&mut bottom_pane, "Your personal connections", choices);
                             }
-                            Ok(super::model_setup::Outcome::Saved { model_id, catalog }) => {
-                                let Ok(catalog) = catalog else {
-                                    bottom_pane.clear_model_catalog();
-                                    chat_widget.commit_system(history_cell::system::SystemCell::response("Model change saved. Could not refresh models; reopen /model to retry without saving again."));
-                                    pending_deferred_slash_flush = true;
-                                    frame_requester.schedule_frame();
-                                    continue;
-                                };
+                            Ok(super::model_setup::Outcome::Saved { catalog: Err(_), .. }) => {
+                                bottom_pane.clear_model_catalog();
+                                chat_widget.commit_system(history_cell::system::SystemCell::response("Model change saved. Could not refresh models; reopen /model to retry without saving again."));
+                            }
+                            Ok(super::model_setup::Outcome::Saved { model_id, catalog: Ok(catalog) }) => {
                                 bottom_pane.cache_model_catalog(catalog);
                                 let current_usable = super::model_setup::current_model_is_usable(
                                     state.model.as_ref(), bottom_pane.current_model_catalog(),
@@ -11148,7 +11191,12 @@ pub(crate) async fn run_tui_session(
                     Ok(_) => {},
                     Err(_) => chat_widget.commit_system(history_cell::system::SystemCell::error("Model setup task did not complete. Reopen /model.")),
                 }
-                pending_deferred_slash_flush = true;
+                pending_deferred_slash_flush = finish_model_setup_step(
+                    &bottom_pane, &mut chat_widget, history_before, |widget| {
+                        let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                        flush_chat_widget(&mut guard, widget, width);
+                    },
+                );
                 frame_requester.schedule_frame();
             }
             Some(progress) = login_progress_rx.recv() => {
@@ -12352,7 +12400,7 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
-                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::organize_memory_prompt());
+                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST.to_owned());
                                 if let Some(plan_goal) = continuation.is_none().then(|| slash_plan_goal(&text)).flatten() {
                                     let before = capture_plan_mode_ui_snapshot(&state);
                                     crate::cli::slash::slash_plan::ensure_local_plan_mode(
@@ -12810,8 +12858,6 @@ pub(crate) async fn run_tui_session(
                                         ) = Some(preinstalled_run_control.clone());
                                         let foreground_wait_control_for_ctrl_b =
                                             state.foreground_wait_control.clone();
-                                        let background_registry_turn_session_id =
-                                            state.session_id.clone();
                                         let background_registry_turn_model = state.model.as_deref().map(str::to_string);
                                         let bg_task_list_cache_for_turn =
                                             state.bg_task_list_cache.clone();
@@ -13244,7 +13290,7 @@ pub(crate) async fn run_tui_session(
                                                                 &receipt.intent_id, receipt.event_index,
                                                             );
                                                             if turn_projection_drained {
-                                                                let session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                let session = permission_control.bound_session_id();
                                                                 if let Some(session) = session {
                                                                     let _ = spawn_primary_guidance_reconciliation(
                                                                         api.clone().without_bearer_provider(), turn_model_owner.clone(),
@@ -13648,7 +13694,7 @@ pub(crate) async fn run_tui_session(
                                                                         }
                                                                         let (command, args) = slash_dispatch::resolved_slash(&queued_text);
                                                                         if !command.is_empty() {
-                                                                            let bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                            let bound_session = permission_control.bound_session_id();
                                                                             let session_id = bound_session.as_deref().or(turn_session_id.as_deref());
                                                                             let result = slash_dispatch::dispatch_panel(command, args, &mut slash_dispatch::PanelContext {
                                                                                 api: turn_api, profile, session_id, attachment_epoch: live_session_attachment_epoch, owner: &turn_model_owner,
@@ -14252,7 +14298,7 @@ pub(crate) async fn run_tui_session(
                                                     }
                                                     if let TuiAppEvent::SessionBound(session_id) = &ae {
                                                         permission_control.bind_session(session_id);
-                                                        let bound = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session);
+                                                        let bound = permission_control.bound_session_id();
                                                         let Some(epoch) = live_turn_attachment_epoch(
                                                             turn_session_id.as_deref(), turn_session_attachment_epoch,
                                                             bound.as_deref(), session_id,
@@ -14260,6 +14306,20 @@ pub(crate) async fn run_tui_session(
                                                             tracing::warn!("ignored conflicting session binding on active turn");
                                                             continue;
                                                         };
+                                                        if live_session_attachment_epoch != epoch {
+                                                            // A shell may have already finished before its
+                                                            // first session identity reached the foreground.
+                                                            background_registry.rebind_output_dir_for_new_tasks(
+                                                                background_task_output_dir(bound.as_deref()),
+                                                            );
+                                                            persist_background_task_projections_if_changed(
+                                                                &mut background_registry,
+                                                                bound.as_deref(),
+                                                                background_registry_turn_model.as_deref(),
+                                                                &mut background_task_projection_cache,
+                                                                Some(&file_writer),
+                                                            ).await;
+                                                        }
                                                         live_session_attachment_epoch = epoch;
                                                     }
                                                     if let TuiAppEvent::RunBound(run_id) = &ae
@@ -14303,7 +14363,7 @@ pub(crate) async fn run_tui_session(
                                                         // finalized by the immediately following
                                                         // TurnComplete/TurnError reducer.
                                                         turn_projection_drained = true;
-                                                        let session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                        let session = permission_control.bound_session_id();
                                                         let run_id = active_remote_run_rx.borrow().clone();
                                                         let auth = preinstalled_run_control.admitted_auth().borrow().clone();
                                                         if let (Some(session), Some(run_id), Some(auth)) = (session, run_id, auth) {
@@ -14650,7 +14710,7 @@ pub(crate) async fn run_tui_session(
                                                                 background_registry.owner_scope(),
                                                                 &local_agent_snapshot,
                                                                 &restored_local_agent_task_projections,
-                                                                background_registry_turn_session_id.as_deref(),
+                                                                permission_control.bound_session_id().as_deref(),
                                                                 background_registry_turn_model.as_deref(),
                                                                 &mut background_local_agent_projection_cache,
                                                                 Some(&file_writer),
@@ -14705,7 +14765,7 @@ pub(crate) async fn run_tui_session(
                                                     if background_commands_mutated || !bg_events.is_empty() {
                                                         persist_background_task_projections_if_changed(
                                                             &mut background_registry,
-                                                            background_registry_turn_session_id.as_deref(),
+                                                            permission_control.bound_session_id().as_deref(),
                                                             background_registry_turn_model.as_deref(),
                                                             &mut background_task_projection_cache,
                                                             Some(&file_writer),
@@ -14831,7 +14891,7 @@ pub(crate) async fn run_tui_session(
                                     };
 
                                     drop(active_remote_run_id);
-                                    let first_bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                    let first_bound_session = permission_control.bound_session_id();
                                     let presented_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
                                     let same_turn_scope = turn_model_owner == presented_owner && turn_model_owner.is_current() && model_selection_attachment_matches(
                                         turn_model_session.as_deref(), turn_model_epoch,
@@ -15119,25 +15179,40 @@ pub(crate) async fn run_tui_session(
                                             auxiliary_summary: turn_usage.and_then(
                                                 |usage| usage.usage_attribution.auxiliary_summary(),
                                             ),
-                                            input_usage_complete: primary_usage.input_complete,
+                                            measured_input_tokens: primary_usage.measured_input_tokens,
                                             usage_partial: turn_usage
                                                 .is_some_and(|_| {
                                                     primary_usage.observed && !primary_usage.complete
                                                 }),
                                             tools: turn_tool_count,
-                                            cumulative_tokens: turn_usage.map(|_| {
-                                                state
-                                                    .total_prompt_tokens
-                                                    .saturating_add(state.total_completion_tokens)
-                                                    .saturating_add(
-                                                        state.total_cache_creation_tokens,
-                                                    )
-                                                    .saturating_add(state.total_cache_read_tokens)
-                                            }),
+                                            // Session counters sum only disjoint lanes. A
+                                            // measured input can cover this turn without
+                                            // making that cumulative subtotal comparable.
+                                            cumulative_tokens: turn_usage
+                                                .and_then(|usage| usage.qualified_usage)
+                                                .and_then(|usage| usage.total_tokens())
+                                                .map(|_| {
+                                                    state
+                                                        .total_prompt_tokens
+                                                        .saturating_add(state.total_completion_tokens)
+                                                        .saturating_add(state.total_cache_creation_tokens)
+                                                        .saturating_add(state.total_cache_read_tokens)
+                                                }),
                                             cumulative_cost_usd: turn_usage
                                                 .and(state.total_session_cost),
                                         };
                                         finish_turn_projection(&mut chat_widget, ctx, &turn_result);
+                                        if turn_succeeded && same_turn_scope
+                                            && let Some(summary) = slash_dispatch::new_organization_summary(
+                                                &state,
+                                                bottom_pane.footer.recovered_request_context,
+                                                pre_cached_context_trace_turn_id.as_deref(),
+                                            )
+                                        {
+                                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                                format!("{summary} · /memory context"),
+                                            ));
+                                        }
                                     }
                                     // Flush everything new from the widget
                                     // (assistant cell + tool cells +
@@ -15360,6 +15435,7 @@ pub(crate) async fn run_tui_session(
                                     }
 
                                     if let bottom_pane::view::ViewResult::ModelSetup(action) = &result {
+                                        let history_before = chat_widget.history().len();
                                         model_picker_scope = None;
                                         use super::model_setup::Action;
                                         match action.clone() {
@@ -15392,7 +15468,12 @@ pub(crate) async fn run_tui_session(
                                                 chat_widget.commit_system(history_cell::system::SystemCell::info("Configuring your personal model…"));
                                             }
                                         }
-                                        pending_deferred_slash_flush = true;
+                                        pending_deferred_slash_flush = finish_model_setup_step(
+                                            &bottom_pane, &mut chat_widget, history_before, |widget| {
+                                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                                                flush_chat_widget(&mut guard, widget, width);
+                                            },
+                                        );
                                         bottom_pane.sync_popups();
                                         frame_requester.schedule_frame();
                                         continue;
@@ -17143,14 +17224,17 @@ mod tests {
             .await
             .unwrap();
             let notification = super::background_task_notification(&registry, &event).unwrap();
-            assert_eq!(notification.complete_shell.is_some(), complete);
+            assert!(notification.needs_delivery(&registry));
             if unknown {
                 assert!(notification.content.contains("outcome is unknown"));
                 assert!(notification.content.contains("cleanup is unconfirmed"));
             }
             let control = LocalRunControl::shared();
             control.accept_runtime_notification(notification).unwrap();
-            assert_eq!(control.runtime_notifications_for_request().len(), 1);
+            assert_eq!(
+                control.runtime_notifications_for_request(&registry).len(),
+                1
+            );
             assert!(registry.get(&task.id).unwrap().terminal_unobserved());
 
             // A failed turn returns its request facts to the next turn.
@@ -17160,7 +17244,7 @@ mod tests {
             control
                 .accept_runtime_notification(pending[0].clone())
                 .unwrap();
-            control.runtime_notifications_for_request();
+            control.runtime_notifications_for_request(&registry);
             for settled in control.commit_applied_runtime_notifications() {
                 settled.acknowledge(&registry);
             }
@@ -17168,6 +17252,20 @@ mod tests {
                 registry.get(&task.id).unwrap().terminal_unobserved(),
                 !complete
             );
+            // An explicit task_output delivery can win the race with the TUI
+            // tick, even for output too large to acknowledge by notification.
+            control
+                .accept_runtime_notification(pending[0].clone())
+                .unwrap();
+            registry.acknowledge_terminal(&task.id);
+            assert!(!pending[0].needs_delivery(&registry));
+            control.accept_runtime_notification("agent update").unwrap();
+            assert_eq!(
+                control.runtime_notifications_for_request(&registry),
+                ["agent update"]
+            );
+            assert!(super::background_task_notification(&registry, &event).is_none());
+            assert!(!super::background_task_event_system_messages(&[event]).is_empty());
         }
     }
 
@@ -24928,10 +25026,32 @@ mod tests {
             )
             .await
         );
-        assert_eq!(
-            cache.read().await.as_str(),
-            "<background_tasks count=\"0\" />"
-        );
+        assert!(cache.read().await.is_empty());
+        let mut shell = registry
+            .start_shell(
+                "retained command",
+                (temp.path().join("out"), temp.path().join("err"), None),
+                true,
+                false,
+                None,
+                |_, _| async {
+                    astra_tools::execution_outcome::ToolExecutionOutcome::error("failed".into())
+                },
+            )
+            .unwrap();
+        shell.wait().await.unwrap();
+        refresh_background_task_surfaces(
+            &mut registry,
+            &snapshot,
+            &[],
+            &cache,
+            &mut bottom_pane,
+            &mut next_refresh,
+            true,
+        )
+        .await;
+        assert!(cache.read().await.is_empty());
+        assert!(registry.get(&shell.id).unwrap().terminal_unobserved());
 
         assert!(
             !refresh_background_task_surfaces(
@@ -25349,6 +25469,153 @@ mod tests {
             row.output_tail.as_deref(),
             Some("line from previous session")
         );
+        assert!(
+            !row.can_dismiss(),
+            "a stale running projection has no confirmed terminal result"
+        );
+        assert!(!registry.dismiss_terminal("bg-shell-restored"));
+        assert_eq!(
+            status_line::BackgroundTaskCounts::from_rows(&rows).unsettled_shells,
+            1,
+            "a rejected dismissal must leave the warning visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_unsettled_completed_shell_dismisses_through_view_action() {
+        use bottom_pane::background_task_view::BackgroundTaskView;
+        use bottom_pane::view::BottomPaneView;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let temp = crate::tests::test_temp_dir();
+        let stdout = temp.path().join("completed.stdout");
+        let stderr = temp.path().join("completed.stderr");
+        std::fs::write(&stdout, "saved output\n").unwrap();
+        std::fs::write(&stderr, "").unwrap();
+        let id = "bg-shell-completed-unsettled";
+        let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            temp.path().join("registry"),
+        );
+        registry
+            .restore_shell_task_projection(
+                astra_services::session_workspace::BackgroundShellTaskProjection {
+                    terminal_facts: Some(
+                        astra_services::session_workspace::BackgroundShellTerminalFacts {
+                            unobserved: true,
+                            outcome_unknown: true,
+                            cleanup_unconfirmed: true,
+                        },
+                    ),
+                    id: id.into(),
+                    status: "completed".into(),
+                    title: "restored completed task".into(),
+                    started_at_ms: 1,
+                    ended_at_ms: Some(2),
+                    stdout_path: stdout.display().to_string(),
+                    stderr_path: stderr.display().to_string(),
+                    exit_code: Some(0),
+                    terminal_reason: None,
+                },
+            )
+            .unwrap();
+        wait_for_background_shell_preview(&mut registry, id).await;
+
+        let rows = background_task_rows(&mut registry);
+        assert!(rows[0].can_dismiss());
+        assert_eq!(
+            status_line::BackgroundTaskCounts::from_rows(&rows).unsettled_shells,
+            1
+        );
+        let output_ref = registry.get(id).unwrap().output_reference();
+        let mut source_view = BackgroundTaskView::new(rows.clone());
+        source_view.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let action = source_view
+            .take_action_request()
+            .expect("registry-projected dismissible row should emit an action")
+            .action;
+        assert!(matches!(
+            &action,
+            BottomPaneViewAction::DismissBackgroundTask { task_id } if task_id == id
+        ));
+
+        let mut pane = BottomPane::new();
+        let restored = [restored_local_agent_projection("running")];
+        let mixed_rows = background_task_rows_with_agents(&mut registry, None, &restored).await;
+        sync_background_task_footer_from_rows(&mut pane, &mixed_rows);
+        pane.push_view(Box::new(BackgroundTaskView::new_with_selected(
+            mixed_rows,
+            Some(id),
+        )));
+        let list = render_bottom_pane_text(&pane, 120, 20);
+        assert!(list.contains("review auth flow"), "{list}");
+        let _ = pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let before = render_bottom_pane_text(&pane, 120, 14);
+        assert!(before.contains("d dismiss"), "{before}");
+
+        let mut widget = chat_widget::ChatWidget::new("session");
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let observer = crate::tui::server_agent_observer::ServerAgentObserver::new(
+            api.clone(),
+            None,
+            Some("session"),
+        );
+        let (agent_workbench_tx, _rx) = tokio::sync::mpsc::channel(1);
+        dispatch_bottom_pane_view_action(
+            action,
+            &mut registry,
+            &observer,
+            &mut None,
+            ViewActionBackends {
+                agent_spawner: None,
+                api,
+                profile: None,
+                session_id: Some("session".into()),
+                session_attachment_epoch: 0,
+                turn_auth: None,
+                file_writer: None,
+                agent_workbench_tx,
+                native_delivery_refresh: Default::default(),
+            },
+            &restored,
+            &mut widget,
+            &mut pane,
+            &FrameRequester::test_dummy(),
+            120,
+            24,
+        )
+        .await;
+
+        let handle = registry.get(id).expect("dismissal retains task history");
+        assert!(handle.dismissed());
+        assert!(
+            handle.terminal_unobserved(),
+            "UI dismissal must not acknowledge model delivery"
+        );
+        assert_eq!(handle.exit_code, Some(0));
+        assert_eq!(handle.output_reference(), output_ref);
+        let rows = background_task_rows(&mut registry);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].dismissed);
+        assert!(!rows[0].can_dismiss());
+        assert!(
+            rows[0]
+                .output_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("saved output"))
+        );
+        assert!(status_line::BackgroundTaskCounts::from_rows(&rows).is_empty());
+        let after = render_bottom_pane_text(&pane, 120, 14);
+        assert!(after.contains("restored completed task"), "{after}");
+        assert!(!after.contains("d dismiss"), "{after}");
+        let _ = pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let list = render_bottom_pane_text(&pane, 120, 20);
+        assert!(list.contains("review auth flow"), "{list}");
+        let counts = pane
+            .footer
+            .bg_task_counts
+            .expect("restored agent remains visible");
+        assert_eq!(counts.unsettled_shells, 0);
+        assert_eq!(counts.unavailable_local_agents, 1);
     }
 
     #[tokio::test]
@@ -30106,6 +30373,39 @@ mod tests {
     }
 
     #[test]
+    fn streaming_root_transcript_preview_owns_markdown_link_leases() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta("Read [Astra](https://example.com).");
+        let item =
+            super::transcript_item_for_cell(TranscriptItemId::from_widget_id(1), &cell, 0, 80);
+        // The preview must own its rows' leases rather than relying on the
+        // source cell's replaceable live Markdown cache.
+        drop(cell);
+        let view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 80);
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        crate::tui::bottom_pane::view::BottomPaneView::render(&view, area, &mut buffer);
+        let uris = buffer
+            .content
+            .iter()
+            .filter_map(|cell| crate::cli::terminal_hyperlinks::split_link_marker(cell.symbol()).1)
+            .filter_map(|marker| crate::cli::terminal_hyperlinks::link_uri(marker.token))
+            .collect::<Vec<_>>();
+        assert!(
+            uris.iter().any(|uri| uri == "https://example.com"),
+            "the main-session preview must retain its own link lease: {uris:?}"
+        );
+        let visible = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(visible.contains("Read Astra."), "{visible}");
+    }
+
+    #[test]
     fn transcript_toggle_opens_empty_and_refreshes_live_content() {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
         let mut bottom_pane = BottomPane::new();
@@ -34099,6 +34399,56 @@ mod tests {
             transcript_session_id(None, Some("session-current".into())).as_deref(),
             Some("session-current")
         );
+    }
+
+    #[test]
+    fn model_setup_explains_unavailable_source_while_picker_stays_open() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        let message = super::super::model_setup::unavailable_message(
+            &serde_json::json!({"reason": "workspace_required"}),
+        );
+        widget.commit_system(history_cell::system::SystemCell::info(message));
+        super::super::model_setup::show_sources(&mut pane, false);
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(pending);
+        assert!(pane.has_active_view());
+        assert!(
+            render_history_batch_lines(&cells, 120)
+                .iter()
+                .any(|line| line.to_string().contains("astra auth workspace"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
+    }
+
+    #[test]
+    fn model_setup_feedback_flushes_denial_without_another_slash_command() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("");
+        let history_before = widget.history().len();
+        super::super::model_setup::show_sources(&mut pane, true);
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |_| {
+            panic!("picker still open")
+        });
+        assert!(pending);
+
+        pane.close_active_view();
+        widget.commit_system(history_cell::system::SystemCell::error("Source disabled"));
+        let mut cells = Vec::new();
+        let pending = finish_model_setup_step(&pane, &mut widget, history_before, |widget| {
+            cells = widget.drain_new_committed();
+        });
+        assert!(should_flush_ambient_commits(pending));
+        assert!(
+            render_history_batch_lines(&cells, 80)
+                .iter()
+                .any(|line| line.to_string().contains("Source disabled"))
+        );
+        assert!(widget.drain_new_committed().is_empty());
     }
 
     #[test]

@@ -63,6 +63,7 @@ class CiScopeTests(unittest.TestCase):
         source: str,
         destination: str,
         expected_scopes: set[str],
+        push_scopes: set[str] | None = None,
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -114,6 +115,7 @@ class CiScopeTests(unittest.TestCase):
                             **os.environ,
                             "GITHUB_EVENT_PATH": str(event_path),
                             "GITHUB_OUTPUT": str(output_path),
+                            "GITHUB_EVENT_NAME": "pull_request" if "pull_request" in event else "push",
                             "GITHUB_SHA": github_sha,
                         },
                         text=True, capture_output=True, check=True,
@@ -127,13 +129,15 @@ class CiScopeTests(unittest.TestCase):
                         )
                         if value == "true"
                     }
-                    self.assertEqual(enabled_scopes, expected_scopes)
+                    expected = push_scopes if "before" in event and push_scopes else expected_scopes
+                    self.assertEqual(enabled_scopes, expected)
 
     def test_sdk_to_web_rename_keeps_sdk_validation(self) -> None:
         self.assert_rename_selects_expected_scopes(
             "packages/sdk/src/moved.ts",
             "web/lib/moved.ts",
-            {"sdk", "web", "online_integration"},
+            {"sdk", "web"},
+            push_scopes={"sdk", "web", "online_integration", "ci_contracts", "moi_compatibility"},
         )
 
     def test_runtime_to_cli_rename_keeps_runtime_validation(self) -> None:
@@ -142,6 +146,8 @@ class CiScopeTests(unittest.TestCase):
             "crates/astra-cli/src/moved.rs",
             {
                 "rust",
+                "ci_contracts",
+                "moi_compatibility",
                 "test_runtime",
                 "test_cli",
                 "test_core",
@@ -202,6 +208,7 @@ class CiScopeTests(unittest.TestCase):
                     **os.environ,
                     "GITHUB_EVENT_PATH": str(event_path),
                     "GITHUB_OUTPUT": str(output_path),
+                    "GITHUB_EVENT_NAME": "pull_request",
                     "GITHUB_SHA": merge,
                 },
                 text=True,
@@ -272,28 +279,33 @@ class CiScopeTests(unittest.TestCase):
         scopes = classify(["./.agent/skills/verify_task/SKILL.md"])
         self.assertFalse(any(scopes.values()))
 
-    def test_sdk_change_also_validates_web_consumer(self) -> None:
-        scopes = classify(["packages/sdk/src/client.ts"])
-        self.assertFalse(scopes["test_core"])
-        self.assertTrue(scopes["sdk"])
-        self.assertTrue(scopes["web"])
-        self.assertFalse(scopes["rust"])
-        self.assertTrue(scopes["online_integration"])
-        self.assertFalse(scopes["online_core"])
+    def test_client_prs_keep_only_consumer_and_shared_contract_checks(self) -> None:
+        sdk = "packages/sdk/src/client.ts"
+        web = "web/app/page.tsx"
+        for paths, expected in (
+            ([sdk], {"sdk", "web"}),
+            ([web], {"web"}),
+            ([sdk, web, "docs/guide.md"], {"sdk", "web"}),
+            (["web/e2e/browser-session-recovery.mjs"], {"web", "online_integration"}),
+            (["web/app/e2e/browser-session/page.tsx"], {"web", "online_integration"}),
+            (["web/app/e2e/chat-view/page.tsx"], {"web"}),
+            ([web, "scripts/render_readme_diagrams.py"], {"web", "ci_contracts"}),
+            (["packages/sdk/src/explain-analyze-error-kinds.json"], {"sdk", "web", "test_core", "ci_contracts"}),
+        ):
+            with self.subTest(paths=paths):
+                self.assertEqual({k for k, v in classify(paths).items() if v}, expected)
 
-    def test_sdk_error_kinds_select_runtime_contract(self) -> None:
-        scopes = classify(["packages/sdk/src/explain-analyze-error-kinds.json"])
-        self.assertTrue(scopes["test_core"])
-        self.assertTrue(scopes["sdk"])
-        self.assertTrue(scopes["web"])
-
-    def test_web_change_selects_real_next_integration_without_unrelated_lanes(self) -> None:
-        scopes = classify(["web/app/page.tsx"])
-        self.assertTrue(scopes["web"])
-        self.assertFalse(scopes["sdk"])
-        self.assertFalse(scopes["rust"])
-        self.assertTrue(scopes["online_integration"])
-        self.assertFalse(scopes["online_core"])
+    def test_mixed_client_prs_and_pushes_keep_live_checks(self) -> None:
+        web = "web/app/page.tsx"
+        for path in ("crates/astra-cli/src/main.rs", "deployment/all-in-one/docker-compose.deps.yml",
+                     "scripts/ci/ci_scope.py", "unknown/input"):
+            with self.subTest(path=path):
+                scopes = classify([path, web])
+                self.assertTrue(scopes["ci_contracts"])
+                self.assertTrue(scopes["moi_compatibility"])
+                self.assertTrue(scopes["online_integration"])
+        push = classify(["README.md"], pull_request=False)
+        self.assertEqual({k for k, v in push.items() if v}, {"ci_contracts", "moi_compatibility"})
 
     def test_cli_source_only_selects_cli_tests(self) -> None:
         scopes = classify(["crates/astra-cli/src/main.rs"])
@@ -308,8 +320,7 @@ class CiScopeTests(unittest.TestCase):
                      "scripts/tui-reflow/package-lock.json"):
             with self.subTest(path=path):
                 scopes = classify([path])
-                self.assertTrue(scopes["test_cli"])
-                self.assertEqual(sum(scopes.values()), 1)
+                self.assertEqual({k for k, v in scopes.items() if v}, {"test_cli", "ci_contracts"})
         self.assertTrue(classify([".nvmrc"])["test_cli"])
         self.assertTrue(classify([".nvmrc"])["online_integration"])
 
@@ -372,9 +383,9 @@ class CiScopeTests(unittest.TestCase):
                 self.assertFalse(scopes["harness"])
                 self.assertFalse(scopes["rust"])
 
-    def test_unrelated_script_remains_lightweight(self) -> None:
+    def test_helper_scripts_only_select_ci_contracts(self) -> None:
         scopes = classify(["scripts/render_readme_diagrams.py"])
-        self.assertFalse(any(scopes.values()))
+        self.assertEqual({k for k, v in scopes.items() if v}, {"ci_contracts"})
 
     def test_cargo_lock_runs_rust_but_not_node(self) -> None:
         scopes = classify(["Cargo.lock"])

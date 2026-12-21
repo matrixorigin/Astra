@@ -81,14 +81,16 @@ pub struct CompletionSettlementState {
 }
 
 /// Exact bounded continuations still required before a terminal foreground
-/// fanout may enter synthesis. This is execution authority, not display state:
-/// admission must match both group and `(slot, offset)`.
+/// fanout may enter synthesis. Independent parent work remains available.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForegroundFanoutPagination {
     pub group_id: String,
     pub target_count: u64,
     pub pending_slots: BTreeMap<u64, u64>,
+    /// Only nonzero byte offsets have a delivered prefix to identify.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub result_versions: BTreeMap<u64, String>,
     /// Retained with its existing meaning for the strict checkpoint wire
     /// contract. This observation never closes the parent's tool authority.
     pub had_recoverable_issues: bool,
@@ -207,6 +209,7 @@ mod tests {
                 group_id: "group".into(),
                 target_count: 2,
                 pending_slots: BTreeMap::from([(0, 40), (1, 80)]),
+                result_versions: BTreeMap::from([(0, "a".into()), (1, "b".into())]),
                 had_recoverable_issues: false,
             }),
             text_only: true,

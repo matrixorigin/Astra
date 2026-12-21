@@ -82,6 +82,8 @@ pub(crate) fn spawn_file_writer(
         })
         .await;
         if let Some(error) = write_error {
+            // BufWriter retries buffered bytes on drop, even after a partial write.
+            let _ = writer.into_parts();
             return Err(error);
         }
         writer.flush()
@@ -108,7 +110,7 @@ async fn write_stream_events(
                     if !thinking.is_empty() {
                         let _ = emit(event_to_json(&StreamEvent::ThinkingChunk { model_item_id: thinking_model_item_id.clone(), text: std::mem::take(&mut thinking) }, owner), false);
                     }
-                    break;
+                    return;
                 };
                 match event {
                     StreamEvent::ThinkingChunk { model_item_id, text } => {
@@ -151,6 +153,12 @@ async fn write_stream_events(
             }
         }
     }
+
+    // The one-shot event file is a secondary copy. Closing its receiver
+    // would abort the primary SSE observer and could hide an identity change
+    // or a terminal result. Stop writing and encoding, but keep accepting
+    // events until the producer settles. The caller reports the first error.
+    while rx.recv().await.is_some() {}
 }
 
 fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
@@ -559,30 +567,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_optional_event_sink_stops_only_its_writer() {
-        let (tx, mut rx) = crate::cli::chat_stream::stream_event_channel();
-        tx.send(StreamEvent::Token {
-            model_item_id: None,
-            text: "first".into(),
-        })
-        .await
-        .unwrap();
-        tx.send(StreamEvent::Token {
-            model_item_id: None,
-            text: "second".into(),
-        })
-        .await
-        .unwrap();
+    async fn failed_event_file_drains_later_events_without_retrying_writes() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (failed, failure) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            let mut failed = Some(failed);
+            write_stream_events(&mut rx, &test_owner(), |_, _| {
+                failed
+                    .take()
+                    .expect("must not retry a failed write")
+                    .send(())
+                    .unwrap();
+                false
+            })
+            .await;
+        });
+        tx.send(StreamEvent::SessionBound("first".into()))
+            .await
+            .unwrap();
+        failure.await.unwrap();
+        // The writer has failed before either of these events arrives.
+        tx.send(StreamEvent::RunBound("run".into())).await.unwrap();
+        tx.send(StreamEvent::SessionBound("changed".into()))
+            .await
+            .unwrap();
         drop(tx);
-
-        let mut writes = 0;
-        write_stream_events(&mut rx, &test_owner(), |_, _| {
-            writes += 1;
-            false
-        })
-        .await;
-
-        assert_eq!(writes, 1, "a closed optional sink must not be retried");
+        writer.await.unwrap();
     }
 
     fn runtime_feedback_frame() -> astra_turn_core::context_feedback::RuntimeFeedbackFrame {

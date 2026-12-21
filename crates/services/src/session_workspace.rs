@@ -53,6 +53,13 @@ pub struct ContextTraceToolSurface {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextTraceMemorySignal {
+    /// Counts for the final request, distinct from a ranked retrieval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_excerpts: Option<usize>,
+    #[serde(default)]
+    pub history_results: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index_reused: bool,
     pub outcome: astra_turn_types::MemoryRetrievalOutcome,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub query: String,
@@ -141,6 +148,20 @@ impl ContextTraceSignal {
                 && memory.outcome != astra_turn_types::MemoryRetrievalOutcome::Complete
             {
                 parts.push(format!("memory: {}", memory.outcome.as_str()));
+            }
+            if let Some(count) = memory.prompt_excerpts {
+                let source = if memory.index_reused {
+                    " · index reused"
+                } else {
+                    ""
+                };
+                parts.push(format!("saved excerpts in prompt · {count}{source}"));
+            }
+            if memory.history_results > 0 {
+                parts.push(format!(
+                    "memory tool results in history · {}",
+                    memory.history_results
+                ));
             }
             if !memory.selected_memory_ids.is_empty() {
                 let detail = if !memory.query.is_empty() {
@@ -1841,6 +1862,9 @@ mod tests {
                 latency_ms: 18,
             }),
             memory: Some(ContextTraceMemorySignal {
+                prompt_excerpts: Some(1),
+                index_reused: true,
+                history_results: 2,
                 outcome: astra_turn_types::MemoryRetrievalOutcome::Complete,
                 query: "resume trace persistence".into(),
                 candidates_considered: 7,

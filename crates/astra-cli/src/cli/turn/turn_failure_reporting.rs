@@ -466,9 +466,31 @@ pub(crate) fn report_turn_failure(
                 details,
             ))
         });
+    let error_kind = failure
+        .partial
+        .failure_kind
+        .unwrap_or_else(|| astra_core::ClassifiedError::from(failure.error.clone()).kind);
+    // Use the same bounded projection for live continuation and journal replay.
+    let provider = failure
+        .partial
+        .error_metadata
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .and_then(astra_services::models::ModelErrorMetadata::from_details)
+        .map(|provider| serde_json::Value::Object(provider.wire_fields()));
+    let policy_guidance = provider
+        .as_ref()
+        .filter(|_| {
+            error_kind == astra_core::ErrorKind::ProviderFailure
+                && !failure.partial.prior_admission_ambiguous
+                && failure.partial.callback_failure.is_none()
+        })
+        .and_then(astra_turn_core::interruption::provider_policy_guidance);
     let user_error = delivery
         .as_ref()
-        .map_or(failure.error.as_str(), |(summary, _)| summary);
+        .map(|(summary, _)| summary.as_str())
+        .or(policy_guidance.as_deref())
+        .unwrap_or(&failure.error);
     if failure.partial.prior_admission_ambiguous {
         ui.show_error("  Server execution state is unknown: a dispatched request may have run without a confirmed outcome. Inspect the session before retrying; do not resend the message until its execution state is confirmed.");
     } else if failure.partial.callback_failure.is_some() {
@@ -517,7 +539,7 @@ pub(crate) fn report_turn_failure(
         ui.show_error(&format!(
             "  {} {}",
             crate::cli::theme::icon_err(),
-            failure.error
+            user_error
         ));
     }
     if let Some(observation) = failure.partial.cancel_context_not_saved
@@ -572,29 +594,18 @@ pub(crate) fn report_turn_failure(
         turn_start.elapsed().as_millis() as u64,
     );
     {
-        let error_kind = failure
-            .partial
-            .failure_kind
-            .unwrap_or_else(|| astra_core::ClassifiedError::from(failure.error.clone()).kind);
         let mut metadata = serde_json::json!({
             "error_kind": error_kind.as_str(),
             "retryable": error_kind.is_retryable(),
-            "guidance": error_kind.guidance(),
+            "guidance": policy_guidance.as_deref().unwrap_or_else(|| error_kind.guidance()),
             "stall_count": failure.partial.stall_events.len(),
             "verdict_count": failure.partial.verdict_events.len(),
             "has_local_runtime_checkpoint": failure.partial.last_heavy_checkpoint.is_some(),
             "partial_tool_calls": failure.partial.tool_calls_count,
             "tool_outcomes": failure.partial.tool_outcomes,
         });
-        // Persist the bounded diagnostic projection only, never raw provider fields.
-        if let Some(provider) = failure
-            .partial
-            .error_metadata
-            .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .and_then(astra_services::models::ModelErrorMetadata::from_details)
-        {
-            metadata["provider"] = provider.wire_fields().into();
+        if let Some(provider) = provider {
+            metadata["provider"] = provider;
         }
         if let Some((_, details)) = delivery {
             metadata["tool_delivery_details"] = details.into();
@@ -1149,8 +1160,14 @@ mod tests {
                 ..Default::default()
             };
             let failure = crate::TurnFailure {
-                error: "model overloaded".into(),
+                error: "provider failure".into(),
                 partial: crate::PartialTurnData {
+                    failure_kind: Some(astra_core::ErrorKind::ProviderFailure),
+                    error_metadata: Some(serde_json::json!({
+                        "source":"provider_response","stream_failure_reason":"provider_error_event",
+                        "provider_diagnostic":{"code":{"recognized":"cyber_policy"},"error_type":"missing","policy":"cybersecurity"},
+                        "message":"untrusted raw provider text"
+                    })),
                     tool_call_records: vec![
                         session_journal::ToolCallRecord {
                             name: "bash".into(),
@@ -1190,6 +1207,14 @@ mod tests {
             );
 
             let event = state.last_turn_event.as_ref().expect("turn_error event");
+            let metadata = event.metadata.as_ref().unwrap();
+            assert!(
+                metadata["guidance"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cybersecurity policy")
+            );
+            assert!(!metadata.to_string().contains("untrusted raw provider text"));
             assert_eq!(event.tool_count, expected_count);
             assert_eq!(event.tool_outcomes, expected_outcomes);
             assert_eq!(event.turn, Some(1));
@@ -1215,7 +1240,10 @@ mod tests {
                 state.history[0],
                 (
                     "show session metrics".to_string(),
-                    "[Previous turn failed: model overloaded]".to_string()
+                    format!(
+                        "[Previous turn failed: {}]",
+                        metadata["guidance"].as_str().unwrap()
+                    )
                 ),
                 "live continuation must use the same canonical TurnError projection as restart"
             );

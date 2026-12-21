@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use crate::cli::session::session_state::ContinuationAnchor;
 use astra_turn_core::context_assembly_trace::{
     ContextAssemblyTrace, MemoryInjection, MemoryRejection, MemorySelection, RejectionReason,
-    SkillInjection, VisibleTool,
+    SkillInjection, SystemPromptBreakdown, VisibleTool,
 };
 
 use ratatui::style::Color;
@@ -73,6 +73,7 @@ pub(crate) struct MemoryFocus {
     pub retrieval_latency_ms: u64,
     pub rejected: Vec<MemoryRejectionItem>,
     pub prompt_injected: Vec<InjectedMemoryItem>,
+    pub prompt_summary: Option<String>,
 }
 
 impl MemoryFocus {
@@ -89,7 +90,9 @@ impl MemoryFocus {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_retrieval_activity() && !self.has_prompt_injections()
+        self.prompt_summary.is_none()
+            && !self.has_retrieval_activity()
+            && !self.has_prompt_injections()
     }
 }
 
@@ -699,18 +702,24 @@ impl ContextBreakdown {
         self.limit > 0 || !self.categories.is_empty() || self.first_focusable_section().is_some()
     }
 
-    /// Build from the most recent full [`ContextAssemblyTrace`].
-    /// Equivalent to [`from_trace_with`] with an empty snapshot —
-    /// no content previews, just the counts the trace carries.
+    #[cfg(test)]
     pub fn from_trace(trace: &ContextAssemblyTrace) -> Self {
-        Self::from_trace_with(trace, &ContextSnapshot::default())
+        Self::from_trace_with(
+            trace,
+            &ContextSnapshot::default(),
+            Some(&trace.system_prompt),
+        )
     }
 
     /// Build from a trace plus auxiliary local evidence. The trace's history
     /// preview describes admission input; the snapshot adds
     /// environment, skill and session facts without attempting an ordinal
     /// join to local transcript cells.
-    pub fn from_trace_with(trace: &ContextAssemblyTrace, snap: &ContextSnapshot<'_>) -> Self {
+    pub fn from_trace_with(
+        trace: &ContextAssemblyTrace,
+        snap: &ContextSnapshot<'_>,
+        prompt: Option<&SystemPromptBreakdown>,
+    ) -> Self {
         let budget = &trace.token_budget;
         let limit = budget.max_tokens;
         let pct = |tokens: u32| -> f64 {
@@ -726,9 +735,9 @@ impl ContextBreakdown {
             (CategoryKind::Memory, budget.memory_tokens),
             (CategoryKind::History, budget.history_tokens),
             (CategoryKind::UserMessage, budget.user_message_tokens),
+            (CategoryKind::Unattributed, budget.unattributed_tokens()),
         ];
-        let attributed: u64 = raw.iter().map(|(_, tokens)| u64::from(*tokens)).sum();
-        let mut categories: Vec<Category> = raw
+        let categories: Vec<Category> = raw
             .into_iter()
             .filter(|(_, t)| *t > 0)
             .map(|(kind, tokens)| Category {
@@ -737,17 +746,6 @@ impl ContextBreakdown {
                 pct_of_limit: pct(tokens),
             })
             .collect();
-
-        // Provider-reported usage can exceed the estimated category breakdown.
-        // Keep that occupied context explicit instead of presenting it as free.
-        let unattributed = u64::from(budget.total_used).saturating_sub(attributed) as u32;
-        if unattributed > 0 {
-            categories.push(Category {
-                kind: CategoryKind::Unattributed,
-                tokens: unattributed,
-                pct_of_limit: pct(unattributed),
-            });
-        }
 
         let free_space_tokens = limit.saturating_sub(budget.total_used);
 
@@ -845,7 +843,7 @@ impl ContextBreakdown {
             })
             .unwrap_or_default();
 
-        let memory_focus = build_memory_focus(trace);
+        let memory_focus = build_memory_focus(trace, prompt);
         let prompt_signals = build_prompt_signals(trace);
         let session_summary = snap.session.clone();
         let compaction = build_compaction_summary(trace, snap);
@@ -905,7 +903,84 @@ fn build_compaction_summary(
     }
 }
 
-fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
+pub(crate) fn organization_scope(prompt: &SystemPromptBreakdown) -> Option<String> {
+    let scope = prompt.memory_organization?;
+    let messages = scope.user_messages;
+    let notes = prompt.admitted_memories()?.len();
+    Some(format!(
+        "Organize input · {messages} user message{}{} · {notes} saved preview{}{}",
+        if messages == 1 { "" } else { "s" },
+        if scope.history_limited {
+            " (partial history)"
+        } else {
+            ""
+        },
+        if notes == 1 { "" } else { "s" },
+        if scope.notes_limited {
+            " (partial view)"
+        } else {
+            ""
+        }
+    ))
+}
+
+pub(crate) fn memory_prompt_summary(prompt: &SystemPromptBreakdown) -> String {
+    use astra_turn_types::MemoryRetrievalOutcome::*;
+    let index = &prompt.memory_index;
+    let mut summary = if let Some(scope) = organization_scope(prompt) {
+        scope
+    } else if let Some(issue) = &prompt.memory_opening_issue {
+        issue.replace(char::is_control, " ")
+    } else {
+        match index.outcome {
+            NotAttempted if !prompt.repository_memories.is_empty() => "Saved excerpts included",
+            NotAttempted => "Index not checked",
+            Invalidated => "Saved notes changed · Previous index discarded",
+            Pending => "Index check still running",
+            Unavailable => "Index unavailable",
+            Partial => "Partial index",
+            Complete if index.available == 0 && index.reused => "Reused index · No eligible notes",
+            Complete if index.available == 0 => "Index checked · No eligible notes",
+            Complete if prompt.repository_memories.is_empty() => {
+                "Index available · No excerpts included"
+            }
+            Complete if index.reused => "Reused saved notes",
+            Complete => "Checked saved notes",
+        }
+        .to_owned()
+    };
+    let working = &prompt.compaction_memory;
+    summary.push_str(match working.outcome {
+        NotAttempted => "",
+        Pending => " · Checking session notes",
+        Invalidated => " · Session notes changed",
+        Unavailable => " · Session notes unavailable",
+        Partial => " · Partial session notes",
+        Complete if working.available == 0 => " · No matching session notes",
+        Complete => " · Session notes checked",
+    });
+    let history = &prompt.memory_history;
+    if history.results > 0 {
+        summary.push_str(&format!(
+            " · {} memory tool result{} in history",
+            history.results,
+            if history.results == 1 { "" } else { "s" }
+        ));
+        if history.incomplete {
+            summary.push_str(" · Partial details");
+        }
+    }
+    summary
+}
+
+fn build_memory_focus(
+    trace: &ContextAssemblyTrace,
+    prompt: Option<&SystemPromptBreakdown>,
+) -> MemoryFocus {
+    let prompt = prompt.filter(|p| p.memory_admission_recorded);
+    let excerpts = prompt
+        .and_then(SystemPromptBreakdown::admitted_memories)
+        .unwrap_or_default();
     let m = &trace.memory;
     let rejected: Vec<MemoryRejectionItem> = m
         .memories_rejected
@@ -916,20 +991,31 @@ fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
             reason: render_rejection_reason(&r.rejection_reason),
         })
         .collect();
-    let prompt_injected: Vec<InjectedMemoryItem> = trace
-        .system_prompt
-        .repository_memories
+    let prompt_injected: Vec<InjectedMemoryItem> = excerpts
         .iter()
         .filter(|mi: &&MemoryInjection| mi.tokens > 0)
         .map(|mi| InjectedMemoryItem {
             memory_id: mi.memory_id.clone(),
-            memory_type: mi.memory_type.clone(),
+            memory_type: if mi.is_topic {
+                format!("{} · Topic", mi.memory_type)
+            } else {
+                mi.memory_type.clone()
+            },
             tokens: mi.tokens,
             relevance: mi.relevance_score,
             preview: mi.content_preview.clone(),
         })
         .collect();
     MemoryFocus {
+        prompt_summary: prompt
+            .filter(|p| {
+                p.memory_index.outcome.was_attempted()
+                    || p.memory_organization.is_some()
+                    || p.compaction_memory.outcome.was_attempted()
+                    || p.memory_history.results > 0
+                    || p.memory_opening_issue.is_some()
+            })
+            .map(memory_prompt_summary),
         outcome: m.outcome,
         query: m.query.clone(),
         candidates_considered: m.candidates_considered,

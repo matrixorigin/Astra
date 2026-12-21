@@ -458,10 +458,29 @@ fn finish_direct_child_barrier_incomplete(state: &mut AgenticLoopState, reason: 
     }
 }
 
+fn unread_fanout_pages(state: &AgenticLoopState) -> bool {
+    state
+        .hooks
+        .completion_settlement
+        .foreground_fanout_pagination
+        .is_some()
+}
+
+fn fence_fanout_pages(state: &mut AgenticLoopState) {
+    if unread_fanout_pages(state) {
+        finish_direct_child_barrier_incomplete(
+            state,
+            "foreground fanout result pages remain unread",
+        );
+    }
+}
+
 pub(crate) async fn fence_direct_child_finalization<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
 ) {
+    // The group can outlive its direct children (including after restore).
+    fence_fanout_pages(state);
     let Some(owner) = host.direct_child_completion_owner(state) else {
         return;
     };
@@ -1018,7 +1037,7 @@ fn terminal_completion_disposition(
     state: &AgenticLoopState,
     committed_work_synthesis_authorized: bool,
 ) -> TerminalCompletionDisposition {
-    if missing_explicit_verification_hooks(state).is_err() {
+    if unread_fanout_pages(state) || missing_explicit_verification_hooks(state).is_err() {
         return TerminalCompletionDisposition::RoundSliceIncomplete;
     }
     // Canonical Work authority is independent of how the final review
@@ -1027,13 +1046,7 @@ fn terminal_completion_disposition(
     // the Work→Run split-brain by handing terminal authority back to the
     // generic workspace-intent guard.
     if committed_work_synthesis_authorized {
-        return if state
-            .hooks
-            .completion_settlement
-            .foreground_fanout_pagination
-            .is_none()
-            && super::lifecycle::unfinished_parallel_agent_ids(state).is_empty()
-        {
+        return if super::lifecycle::unfinished_parallel_agent_ids(state).is_empty() {
             TerminalCompletionDisposition::CommittedWorkSynthesis
         } else {
             // Canonical Work completion never overrides producer/process
@@ -1083,11 +1096,6 @@ fn terminal_completion_disposition(
     // completion authority.
     let bounded_synthesis_authorized = !active_work_attempt
         && !workspace_observation_is_quarantined(state)
-        && state
-            .hooks
-            .completion_settlement
-            .foreground_fanout_pagination
-            .is_none()
         && super::lifecycle::unfinished_parallel_agent_ids(state).is_empty()
         && matches!(pending_completion_action(state), Ok(None));
     if bounded_synthesis_authorized {
@@ -1105,6 +1113,8 @@ fn enforce_terminal_completion_disposition_before_success(
         finish_unavailable_verification(state, error);
         return true;
     }
+    // An ordinary stop with unread pages is incomplete, not budget exhaustion.
+    fence_fanout_pages(state);
     if disposition != TerminalCompletionDisposition::RoundSliceIncomplete
         || state.interruption.is_some()
     {
@@ -1496,7 +1506,8 @@ pub(crate) enum CompletionActionBoundary {
 }
 
 pub(crate) fn tool_terminal_requires_followup(state: &AgenticLoopState) -> bool {
-    workspace_observation_requires_terminal_incomplete(state)
+    unread_fanout_pages(state)
+        || workspace_observation_requires_terminal_incomplete(state)
         // A later tool's success template cannot replace the model's chance to
         // interpret that result after an earlier invocation went unconfirmed.
         || state.stall.tool_call_records.iter().any(|record| {
@@ -2214,6 +2225,7 @@ fn provider_turn_without_actionable_output(
 
 fn should_retry_textless_response(state: &AgenticLoopState, turn_result: &HostTurnResult) -> bool {
     provider_turn_without_actionable_output(state, turn_result)
+        && !unread_fanout_pages(state)
         && state.interruption.is_none()
         && state.remaining_turns > 0
         && state.hooks.completion_settlement.textless_response_retries
@@ -2374,9 +2386,7 @@ fn record_direct_llm_error_state(
     if state.interruption.is_some() {
         return;
     }
-    if let Some((kind, action)) =
-        astra_turn_core::interruption::interruption_from_error_kind(error.kind)
-    {
+    if let Some((kind, action)) = astra_turn_core::interruption::interruption_from_error(error) {
         let exhausted_safe_recovery = state.provider_adaptation.safe_recovery_attempted
             && matches!(
                 error.kind,
@@ -3248,6 +3258,7 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         // new value. Otherwise ReadOnly/MustMutate can leak across user
         // steering and make tool admission contradict the current request.
         state.canonical_turn_chain_id = Some(last_guidance.intent_id.clone());
+        state.error_recovery.unselected_carrier = None;
         state.turn_intent = None;
         state.task_profile.mutates_workspace = false;
         state.task_profile.verification_required = false;
@@ -3501,23 +3512,21 @@ fn runtime_feedback_run_usage(
     state: &AgenticLoopState,
     accum: &astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum,
 ) -> Option<astra_turn_core::token_accounting::TokenAccounting> {
-    accum.has_usage.then(|| {
-        if accum.usage_is_run_total {
-            astra_turn_core::token_accounting::TokenAccounting::from_fields(
-                accum.prompt_tokens,
-                accum.cache_read_tokens,
-                accum.cache_creation_tokens,
-                accum.completion_tokens,
-            )
-        } else {
-            astra_turn_core::token_accounting::TokenAccounting::from_fields(
-                state.total_prompt,
-                state.total_cache_read,
-                state.total_cache_creation,
-                state.total_completion,
-            )
-        }
-    })
+    // Feedback totals require all four disjoint lanes. Partial measurements
+    // remain available on the round itself, without a fictitious hit rate.
+    let usage = if accum.usage_is_run_total {
+        accum.accounted_usage()?
+    } else {
+        state.qualified_usage?
+    };
+    Some(
+        astra_turn_core::token_accounting::TokenAccounting::from_fields(
+            usage.input_tokens()?,
+            usage.cached_input_tokens()?,
+            usage.cache_creation_tokens()?,
+            usage.output_tokens()?,
+        ),
+    )
 }
 
 /// Record an `llm_round` event for an early-exit path (no tool calls).
@@ -3612,10 +3621,7 @@ fn record_observed_llm_round(
             purpose: state.inference_purpose,
             ttft_ms: turn_result.ttft_ms,
             duration_ms,
-            prompt_tokens: turn_result.accum.prompt_tokens,
-            completion_tokens: turn_result.accum.completion_tokens,
-            cache_read_tokens: turn_result.accum.cache_read_tokens,
-            cache_creation_tokens: turn_result.accum.cache_creation_tokens,
+            usage: turn_result.accum.qualified_usage,
             tool_calls_returned: tool_call_names.len() as u32,
             tool_call_names,
             finish_reason: finish_reason.map(Into::into),
@@ -3735,7 +3741,9 @@ fn refresh_context_pressure_advisory(state: &mut AgenticLoopState) {
         serde_json::json!({
             "schema": "runtime_policy_advisory.v1",
             "signal": "context_pressure_observed",
-            "evidence": {"token_pressure": pressure, "urgency": urgency},
+            // Keep exact samples in telemetry. Varying a float at every
+            // observation would append the entire context snapshot again.
+            "evidence": {"urgency": urgency},
             "authority": "advisory_evidence_only",
         }),
     );
@@ -4538,6 +4546,11 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     run_id: run_id.to_string(),
                     agent_id: state.self_agent_id.clone(),
                     model_id: model_id.to_string(),
+                    offering_id: state
+                        .hooks
+                        .admitted_model_execution
+                        .as_ref()
+                        .map(|execution| execution.offering_id.clone()),
                     topology: host.runtime_feedback_topology(),
                     request: state
                         .last_llm_context_manifest_trace
@@ -4587,15 +4600,24 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     .or_else(|| {
                         (state.max_turn_input_tokens > 0).then_some(state.max_turn_input_tokens)
                     });
-                let token_pressure = request_usage
-                    .map(|usage| usage.total_input())
+                let measured_input = turn_result.accum.measured_request_input_tokens();
+                let partial_cache_read = match request_usage {
+                    None => measured_input
+                        .zip(turn_result.accum.current_request_cache_read_tokens)
+                        .and_then(|(input, read)| {
+                            astra_turn_types::PromptCacheRead::new(input, read)
+                        }),
+                    Some(_) => None,
+                };
+                let token_pressure = measured_input
                     .filter(|&tokens| tokens > 0)
                     .or(estimated_input_tokens)
                     .zip(effective_input_limit_tokens)
                     .map(|(input, limit)| input as f64 / limit as f64);
-                let prompt_cache_identity = prompt_cache_identity_from_manifest(
-                    state.last_llm_context_manifest_trace.as_ref(),
-                );
+                let prompt_cache_identity = state
+                    .last_llm_context_manifest_trace
+                    .as_ref()
+                    .and_then(crate::turn::llm::context::dispatched_prompt_cache_identity);
                 let absolute_round_ceiling = state
                     .agentic_turn_budget
                     .hard_turn_limit
@@ -4619,6 +4641,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         effective_input_limit_tokens,
                         estimated_input_tokens,
                         estimated_cache_eligible_tokens,
+                        partial_cache_read,
                         token_pressure,
                         compaction_tier: state.compact_tier_applied,
                     },
@@ -4974,7 +4997,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
             // limit, context overflow) take priority — only fill when still empty.
             if state.interruption.is_none() {
                 if let Some((kind, action)) =
-                    astra_turn_core::interruption::interruption_from_error_kind(e.kind)
+                    astra_turn_core::interruption::interruption_from_error(&e)
                 {
                     state.interruption = Some(InterruptionRecord::new(
                         kind,
@@ -5514,14 +5537,6 @@ fn canonicalize_composite_observation_args(call: &mut serde_json::Value, tool_na
     );
 }
 
-fn prompt_cache_identity_from_manifest(
-    manifest: Option<&serde_json::Value>,
-) -> Option<astra_turn_types::PromptCacheIdentityV1> {
-    manifest
-        .and_then(|trace| trace.pointer("/wire/fingerprint/prompt_cache_identity"))
-        .and_then(|identity| serde_json::from_value(identity.clone()).ok())
-}
-
 fn prompt_cache_eligible_tokens_from_manifest(manifest: Option<&serde_json::Value>) -> Option<u64> {
     manifest
         .and_then(|trace| trace.pointer("/wire/cache_estimate/eligible_tokens"))
@@ -5830,21 +5845,9 @@ pub(crate) fn apply_completion_action_admission(
     admission
 }
 
-/// Third-tier observation for the parallel-batching layer. The prompt-side soft
-/// nudge fires when the trailing single-tool round streak hits
-/// `PARALLEL_BATCHING_NUDGE_THRESHOLD` (=6). If the model ignores the nudge
-/// and produces yet another single-tool round, the streak crosses the
-/// resolved `parallel_batching_force_streak` threshold (default 8, per-model
-/// overrides via `ModelPolicyProfile`) and we emit advisory evidence in the
-/// typed runtime lane.
+/// One optional observation per turn, without injecting a changing counter.
 pub(crate) const PARALLEL_BATCHING_FORCE_MARKER: &str = "## ⤴ Parallel Batching Observation";
 
-/// Trailing single-tool-round streak length at which the soft prompt nudge
-/// (=6) escalates into typed advisory evidence.
-/// Default for the threshold; the actual value used at runtime flows through
-/// `ToolPolicyConfig::effective_parallel_batching_force_streak` (and
-/// per-model overrides via `ModelPolicyProfile`).
-/// Must match `effective_parallel_batching_force_streak`'s zero-default.
 #[cfg(test)]
 pub(crate) const PARALLEL_BATCHING_FORCE_STREAK_THRESHOLD: usize =
     astra_config::runtime_config::DEFAULT_PARALLEL_BATCHING_FORCE_STREAK as usize;
@@ -5861,19 +5864,12 @@ pub(crate) fn should_emit_parallel_batching_advisory(
         return false;
     }
     let streak = crate::prompts::trailing_single_tool_round_streak(&state.messages);
-    streak >= threshold
+    streak >= threshold && !state.stall.work_unit_observations.has_active_wait()
 }
 
-pub(crate) fn parallel_batching_advisory_message(streak: usize, original_query: &str) -> String {
+pub(crate) fn parallel_batching_advisory_message() -> String {
     format!(
-        "{PARALLEL_BATCHING_FORCE_MARKER}\n\
-         Observation: the last {streak} rounds each ran exactly one tool. When \
-         calls are independent, that pattern may add avoidable latency, token use, \
-         and round-budget pressure. Possible next actions include answering from \
-         the evidence already gathered or batching independent calls. A further \
-         single-tool round remains appropriate when its input genuinely depends on \
-         the prior result.\n\n\
-         Original user query: {original_query}"
+        "{PARALLEL_BATCHING_FORCE_MARKER}\nRecent rounds used one tool at a time. Batch independent calls when useful. Keep dependent calls sequential."
     )
 }
 
@@ -6046,16 +6042,10 @@ pub(crate) fn cache_waste_advisory_message(
 
 fn update_turn_trace_collector(state: &mut AgenticLoopState, turn_result: &HostTurnResult) {
     if let Some(ref collector) = state.telemetry.turn_trace_collector {
-        if let Some(spt) = turn_result.accum.system_prompt_tokens {
-            collector.set_system_prompt_tokens(spt);
-        }
-        if let Some(ref breakdown_json) = turn_result.accum.system_prompt_breakdown
-            && let Ok(breakdown) = serde_json::from_value::<
-                astra_turn_core::context_assembly_trace::SystemPromptBreakdown,
-            >(breakdown_json.clone())
-        {
-            collector.record_system_prompt(breakdown);
-        }
+        collector.record_system_prompt(
+            turn_result.accum.system_prompt_tokens,
+            turn_result.accum.system_prompt_breakdown.as_ref(),
+        );
     }
 }
 
@@ -10681,34 +10671,23 @@ mod tests {
     #[test]
     fn local_runtime_feedback_uses_monotonic_ingested_run_usage() {
         let mut state = make_state();
-        state.total_prompt = 100;
-        state.total_cache_read = 300;
-        state.total_cache_creation = 4;
-        state.total_completion = 20;
-        let first_turn = ChatTurnSseAccum {
+        use astra_turn_types::CanonicalTokenUsage;
+        let round = ChatTurnSseAccum {
             has_usage: true,
-            prompt_tokens: 100,
-            cache_read_tokens: 300,
-            cache_creation_tokens: 4,
-            completion_tokens: 20,
             ..Default::default()
         };
-        let first = runtime_feedback_run_usage(&state, &first_turn).expect("first run usage");
-
-        state.total_prompt += 25;
-        state.total_cache_read += 75;
-        state.total_cache_creation += 1;
-        state.total_completion += 5;
-        let second_turn_with_admission_sidecar = ChatTurnSseAccum {
-            has_usage: true,
-            prompt_tokens: 25,
-            cache_read_tokens: 75,
-            cache_creation_tokens: 1,
-            completion_tokens: 5,
-            ..Default::default()
-        };
-        let second = runtime_feedback_run_usage(&state, &second_turn_with_admission_sidecar)
-            .expect("second run usage");
+        state.add_qualified_usage(Some(
+            CanonicalTokenUsage::new(Some(100), Some(300), Some(4), Some(20)).unwrap(),
+        ));
+        let first = runtime_feedback_run_usage(&state, &round).unwrap();
+        state.add_qualified_usage(Some(
+            CanonicalTokenUsage::new(Some(25), Some(75), Some(1), Some(5)).unwrap(),
+        ));
+        let second = runtime_feedback_run_usage(&state, &round).unwrap();
+        state.add_qualified_usage(Some(
+            CanonicalTokenUsage::new(None, Some(512), None, Some(10)).unwrap(),
+        ));
+        assert!(runtime_feedback_run_usage(&state, &round).is_none());
 
         assert_eq!(first.prompt, 100);
         assert_eq!(first.cache_read, 300);
@@ -11123,7 +11102,7 @@ mod tests {
             None
         );
         recorder.begin_llm_round("model", InferencePurpose::PrimaryAgent, "attempt-1", 0);
-        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, 0, 0, 0, 0, 12);
+        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, None, 12);
         assert_eq!(
             observed_provider_duration_ms(&recorder.events()[start..]),
             Some(12)
@@ -11133,7 +11112,7 @@ mod tests {
             observed_provider_duration_ms(&recorder.events()[start..]),
             None
         );
-        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, 0, 0, 0, 0, 0);
+        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, None, 0);
         assert_eq!(
             observed_provider_duration_ms(&recorder.events()[start..]),
             Some(12)
@@ -11163,34 +11142,6 @@ mod tests {
         assert_eq!(guard.turn_timings.len(), 1);
         assert_eq!(guard.turn_timings[0].turn, 6);
         assert_eq!(guard.turn_timings[0].llm_total_ms, Some(12));
-    }
-
-    #[test]
-    fn runtime_feedback_uses_typed_manifest_prompt_cache_identity() {
-        let identity = astra_turn_types::PromptCacheIdentityV1::from_prefixes(
-            &[serde_json::json!({"role": "system", "content": "stable"})],
-            &[],
-            "openai-stable-prefix-v1",
-        )
-        .expect("valid cache identity");
-        let manifest = serde_json::json!({
-            "wire": {
-                "fingerprint": {
-                    "prompt_cache_identity": identity.clone()
-                }
-            }
-        });
-        assert_eq!(
-            prompt_cache_identity_from_manifest(Some(&manifest)),
-            Some(identity)
-        );
-
-        let missing = serde_json::json!({"wire": {"fingerprint": {}}});
-        let malformed = serde_json::json!({
-            "wire": {"fingerprint": {"prompt_cache_identity": {"content_id": "invalid"}}}
-        });
-        assert_eq!(prompt_cache_identity_from_manifest(Some(&missing)), None);
-        assert_eq!(prompt_cache_identity_from_manifest(Some(&malformed)), None);
     }
 
     #[test]
@@ -12578,6 +12529,7 @@ mod tests {
             group_id: "fanout-1".into(),
             target_count: 2,
             pending_slots: std::collections::BTreeMap::from([(1, 1024)]),
+            result_versions: Default::default(),
             had_recoverable_issues: false,
         });
         assert_eq!(
@@ -13916,6 +13868,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provider_policy_interruption_preserves_verified_reason_without_suggesting_replay() {
+        for (code, verified) in [("cyber_policy", true), ("invalid_request_error", false)] {
+            let mut state = make_state();
+            let error = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderFailure, "untrusted provider message",
+            ).with_details_json(serde_json::json!({
+                "provider_diagnostic":{"code":{"recognized":code},"error_type":"missing","policy":"cybersecurity"}
+            }).to_string());
+            record_direct_llm_error_state(&mut state, &error);
+            let record = state.interruption.unwrap();
+            assert_eq!(
+                matches!(
+                    record.resume_action,
+                    ResumeAction::RequiresIntervention { .. }
+                ),
+                verified
+            );
+            assert_eq!(
+                record.user_message.contains("cybersecurity policy"),
+                verified
+            );
+            assert_eq!(
+                record.user_message.contains("Continue this session"),
+                !verified
+            );
+            assert!(!record.user_message.contains("untrusted"));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn provider_recovery_cooldown_yields_to_cancellation_and_work_deadline() {
         for cancel in [false, true] {
@@ -14354,6 +14336,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn artifact_spill_distinguishes_new_objectives_from_guidance_and_continuations() {
+        use astra_turn_types::{ObjectiveRelation, UserTurnSemantics};
+        use serde_json::json;
+
+        for (opening, relation, archive, fail_write) in [
+            (true, Some(ObjectiveRelation::Replace), true, false),
+            (true, None, true, false),
+            (true, None, false, true),
+            (true, Some(ObjectiveRelation::Continue), false, false),
+            (true, Some(ObjectiveRelation::Correct), false, false),
+            (true, Some(ObjectiveRelation::Refine), false, false),
+            (false, Some(ObjectiveRelation::Replace), false, false),
+            (false, None, false, false),
+        ] {
+            let mut host = MockHost::new(Vec::new());
+            host.history_artifact_error = fail_write;
+            let mut state = make_state();
+            state.max_turn_input_tokens = 4_096;
+            let mut first = json!({"role":"user", "content":"Inspect the files"});
+            astra_turn_types::mark_run_user_input(&mut first, "first", true);
+            state.messages = vec![
+                first,
+                json!({"role":"assistant", "tool_calls":[{"id":"read", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                json!({"role":"tool", "tool_call_id":"read", "content":"UNOBSERVED_RESULT ".repeat(2000)}),
+            ];
+            let run = if opening { "second" } else { "first" };
+            state.current_run_id = Some(run.into());
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            let mut input = json!({"role":"user", "content":"Review the deployment"});
+            astra_turn_types::mark_run_user_input(&mut input, run, opening);
+            if let Some(relation) = relation {
+                astra_turn_types::mark_user_turn_semantics(
+                    &mut input,
+                    UserTurnSemantics::new(relation, None),
+                );
+            }
+            state.messages.push(input.clone());
+            let before = state.messages.clone();
+            let result = spill_old_messages_to_artifact(&mut host, &mut state).await;
+            assert_eq!(
+                result.is_some(),
+                archive,
+                "{opening} {relation:?} {fail_write}"
+            );
+            if archive {
+                assert_eq!(state.messages.last(), Some(&input));
+                assert!(!state.messages.iter().any(|m| m["tool_call_id"] == "read"));
+                assert!(
+                    host.history_artifacts[0]
+                        .transcript_json
+                        .contains("UNOBSERVED_RESULT")
+                );
+            } else {
+                assert_eq!(state.messages, before);
+                assert!(host.history_artifacts.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_overflow_archives_completed_history_without_consuming_volatile_retry() {
+        use serde_json::json;
+
+        for kind in [
+            VolatileKind::OutputCapContinuation,
+            VolatileKind::CanonicalWorkEstablishmentRetry,
+        ] {
+            let mut host = MockHost::new(Vec::new());
+            host.terminal_provider_error = Some(astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ContextWindow,
+                "retry exceeded the provider input window",
+            ));
+            let mut state = make_state();
+            state.max_turn_input_tokens = 4_096;
+            let partial = json!({"role":"assistant", "content":"partial answer ".repeat(800)});
+            state.messages = vec![
+                json!({"role":"user", "content":"Inspect and report"}),
+                json!({"role":"assistant", "tool_calls":[{"id":"read", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                json!({"role":"tool", "tool_call_id":"read", "content":"old evidence ".repeat(1800)}),
+                partial.clone(),
+            ];
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            state.push_volatile_payload_for_active_attempt(kind, json!("retry this answer"));
+            let control = execute_turn_and_ingest_phase(
+                &mut host,
+                &mut state,
+                0,
+                TurnIterationPrep {
+                    quiet: true,
+                    turn_start_time: Instant::now(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(control, TurnExecutionControl::ContinueLoop));
+            assert_eq!(host.history_artifacts.len(), 1);
+            assert!(!state.messages.iter().any(|m| m["tool_call_id"] == "read"));
+            assert_eq!(state.messages.last(), Some(&partial));
+            let restored = state.lease_volatile_pending().unwrap();
+            assert!(restored.iter().any(|entry| entry.kind == kind));
+            state.commit_volatile_attempt_lease();
+            assert!(
+                spill_old_messages_to_artifact(&mut host, &mut state)
+                    .await
+                    .is_some()
+            );
+            assert!(!state.messages.contains(&partial));
+        }
+    }
+
+    #[tokio::test]
     async fn single_human_artifact_spill_preserves_public_evidence_and_rewrite_authority() {
         for admitted in [false, true] {
             let mut host = MockHost::new(Vec::new());
@@ -14502,6 +14595,7 @@ mod tests {
             uuid::Uuid::nil(),
             "长".repeat(2500)
         ))];
+        let mut first = None;
         for generation in 0..2 {
             for index in 0..14 {
                 state.messages.push(serde_json::json!({"role":"assistant", "content":format!("generation {generation} evidence {index}: {}", "detail ".repeat(500))}));
@@ -14520,15 +14614,153 @@ mod tests {
             let summary = history_summary_text(&state.messages[0]).unwrap();
             assert!(summary.contains("ONLY_PRIOR_FACT"));
             assert!(summary.len() < 6000);
-            assert_eq!(
+            let links =
                 astra_turn_core::cloud::history_summary::context_history_artifact_handles(summary)
-                    .count(),
-                1
+                    .collect::<Vec<_>>();
+            assert_eq!(links.len(), generation + 1);
+            assert_eq!(
+                links.last().copied(),
+                Some(first.get_or_insert_with(|| links[0].to_owned()).as_str())
             );
+            assert!(!summary.contains(&uuid::Uuid::nil().to_string()));
+            assert_eq!(summary.matches("[Context compressed — ").count(), 1);
             assert_eq!(state.messages.last(), before.last());
             let stored: Vec<Value> =
                 serde_json::from_str(&host.history_artifacts[generation].transcript_json).unwrap();
             assert_eq!(stored, before[..stored.len()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_artifact_spill_keeps_corrections_and_navigable_evidence_after_resume() {
+        use crate::server::context_history_artifact::{
+            expand_history_ref, persist, project_history_refs, resolve_request,
+        };
+        use astra_turn_core::cloud::history_summary::{
+            context_history_artifact_handles, history_summary_text,
+        };
+        use astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
+        use serde_json::json;
+
+        let mut host = MockHost::new(Vec::new());
+        let mut state = make_state();
+        state.max_turn_input_tokens = 4096;
+        let session = state.current_session_id.clone().unwrap();
+        let store = crate::server::explain_analyze_artifact::tests::MemoryStore::default();
+        let mut humans = Vec::new();
+        let mut snapshots = Vec::new();
+        for turn in 0..12 {
+            let request = match turn {
+                0 => "修改旧目标 alpha".to_owned(),
+                10 => "纠正：不要修改 alpha，只检查 beta".to_owned(),
+                11 => "[attention:now] 仅报告 beta，不写入".to_owned(),
+                _ => format!("第 {turn} 轮：继续核对依据"),
+            };
+            let human = json!({"role":"user", "content":request});
+            humans.push(human.clone());
+            let id = format!("read-{turn}");
+            state.messages.extend([
+                human,
+                json!({"role":"assistant", "tool_calls":[{"id":id, "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+                json!({"role":"tool", "tool_call_id":id, "content":format!("原始证据-{turn:02}: {}", "evidence ".repeat(2400))}),
+            ]);
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            if turn == 0 {
+                let pending = state.messages.clone();
+                assert!(
+                    spill_old_messages_to_artifact(&mut host, &mut state)
+                        .await
+                        .is_none()
+                );
+                assert_eq!(state.messages, pending);
+                let guidance = json!({"role":"user", "content":"只分析刚才的结果，不要重新运行"});
+                humans.push(guidance.clone());
+                state.messages.push(guidance);
+                let pending = state.messages.clone();
+                assert!(
+                    spill_old_messages_to_artifact(&mut host, &mut state)
+                        .await
+                        .is_none()
+                );
+                assert_eq!(state.messages, pending);
+                assert!(host.history_artifacts.is_empty());
+            }
+            state
+                .messages
+                .push(json!({"role":"assistant", "content":format!("observed {turn}")}));
+            let (freed, _) = spill_old_messages_to_artifact(&mut host, &mut state)
+                .await
+                .unwrap();
+            assert!(freed > 0);
+            state.messages = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(state.messages).unwrap();
+            assert!(
+                state
+                    .messages
+                    .iter()
+                    .filter(|m| astra_turn_types::is_human_user_message(m))
+                    .eq(&humans)
+            );
+            astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
+            let mut summaries = state.messages.iter().filter_map(history_summary_text);
+            let summary = summaries.next().unwrap();
+            assert!(summaries.next().is_none());
+            assert!(summary.len() < 700, "unbounded spill at {turn}: {summary}");
+            assert!(!summary.contains("alpha") && !summary.contains("beta"));
+            assert_eq!(summary.matches("[Spill observations]").count(), 1);
+            let links = context_history_artifact_handles(summary).collect::<Vec<_>>();
+            assert_eq!(links.len(), if turn == 0 { 1 } else { 2 });
+            snapshots.push(links[0].to_owned());
+            assert_eq!(*links.last().unwrap(), snapshots[0]);
+            let id = links[0]
+                .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+                .unwrap();
+            persist(&store, "owner", id, host.history_artifacts.pop().unwrap())
+                .await
+                .unwrap();
+        }
+
+        // Follow the provider's abbreviated shortcut, then walk every intermediate
+        // snapshot using only the prior link actually returned by the reader.
+        let mut view = state.messages.clone();
+        project_history_refs(&mut view, &state.messages);
+        let text = view.iter().find_map(history_summary_text).unwrap();
+        let mut lookup =
+            json!({"artifact":text.split_whitespace().last().unwrap(), "find":"原始证据-00"});
+        assert!(lookup["artifact"].as_str().unwrap().contains("/ref-"));
+        expand_history_ref(&mut lookup, &state.messages);
+        assert_eq!(lookup["artifact"], snapshots[0]);
+        assert!(
+            resolve_request(Some(&store), "owner", &session, &lookup)
+                .await
+                .unwrap()
+                .contains("原始证据-00")
+        );
+        assert!(
+            resolve_request(Some(&store), "owner", "another-session", &lookup)
+                .await
+                .is_err()
+        );
+        let mut link = snapshots.last().unwrap().clone();
+        for turn in (0..snapshots.len()).rev() {
+            assert_eq!(link, snapshots[turn]);
+            let needle = format!("原始证据-{turn:02}");
+            let args = json!({"artifact":link, "find":needle});
+            let hit = resolve_request(Some(&store), "owner", &session, &args)
+                .await
+                .unwrap();
+            assert!(hit.contains(&needle));
+            if turn > 0 {
+                let page =
+                    resolve_request(Some(&store), "owner", &session, &json!({"artifact":link}))
+                        .await
+                        .unwrap();
+                // The reader envelope identifies the current artifact before
+                // the transcript's backward link. Never follow that self-link.
+                link = context_history_artifact_handles(&page)
+                    .find(|handle| *handle != link)
+                    .unwrap()
+                    .to_owned();
+            }
         }
     }
 
@@ -14841,6 +15073,20 @@ mod tests {
             &state,
             PARALLEL_BATCHING_FORCE_STREAK_THRESHOLD
         ));
+        use astra_core::work_unit::{WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus};
+        let wait = WorkUnitObservation::new(
+            "task",
+            "shell",
+            WorkUnitStatus::Running,
+            1,
+            WorkUnitObservationMode::Wait,
+        )
+        .unwrap();
+        state.stall.work_unit_observations.observe(&wait);
+        assert!(!should_emit_parallel_batching_advisory(
+            &state,
+            PARALLEL_BATCHING_FORCE_STREAK_THRESHOLD
+        ));
     }
 
     #[test]
@@ -14905,65 +15151,6 @@ mod tests {
         ));
     }
 
-    // ─── Cascade-invariant + per-model resolver wiring ─────────────────────
-
-    /// The runtime hard-advisory force MUST stay strictly above the
-    /// prompt-layer soft nudge so the soft→hard cascade is preserved. If the
-    /// resolved force ever drops to ≤ nudge, the runtime will inject a hard
-    /// `user`-role advisory before the model has had any chance to
-    /// self-correct on the soft prompt nudge — that inverts the intended
-    /// failure-mode escalation.
-    #[test]
-    fn parallel_batching_force_default_above_nudge_threshold() {
-        let cfg = astra_config::runtime_config::ToolPolicyConfig::default();
-        let resolved = cfg.effective_parallel_batching_force_streak() as usize;
-        assert!(
-            resolved > crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-            "force streak {resolved} must stay strictly greater than nudge \
-             threshold {} so the soft→hard cascade is preserved",
-            crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD
-        );
-    }
-
-    #[test]
-    fn parallel_batching_force_min_tracks_runtime_nudge_plus_one() {
-        assert_eq!(
-            astra_config::runtime_config::MIN_PARALLEL_BATCHING_FORCE_STREAK as usize,
-            crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD + 1,
-            "config floor must stay exactly one round above the runtime nudge \
-             threshold so the soft→hard cascade stays aligned across crates"
-        );
-    }
-
-    /// The same invariant, but exercised through `resolve_for_model` with
-    /// every built-in profile. Catches a regression where someone sets a
-    /// per-model override below the nudge threshold or lets the config/runtime
-    /// floors drift apart across crates.
-    #[test]
-    fn parallel_batching_force_per_model_above_nudge_threshold() {
-        let cfg = astra_config::runtime_config::ToolPolicyConfig::default();
-        for model in &[
-            "claude-opus-4-7",
-            "claude-sonnet-4-6",
-            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-            "gpt-5",
-            "deepseek-v4-flash",
-            "deepseek-v4-flash-anthropic",
-            "MiniMax-M2.7",
-            "unknown-model-id",
-        ] {
-            let policy = cfg.resolve_for_model(Some(*model));
-            assert!(
-                policy.parallel_batching_force_streak as usize
-                    > crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-                "model={model} resolved force={} must stay strictly greater \
-                 than nudge threshold {} so the soft→hard cascade is preserved",
-                policy.parallel_batching_force_streak,
-                crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-            );
-        }
-    }
-
     /// End-to-end wiring: the runtime guard MUST consume the *resolved*
     /// per-model threshold rather than the global default. This pins the
     /// chain `state.policy_model_name → resolve_for_model →
@@ -15001,34 +15188,6 @@ mod tests {
             assert_eq!(
                 delivered, should_emit,
                 "streak={streak} must use the admitted model policy"
-            );
-        }
-    }
-
-    /// Per-profile clamp invariant: a user that sets
-    /// `parallel_batching_force_streak = 1` (or any value at/below
-    /// `PARALLEL_BATCHING_NUDGE_THRESHOLD`) MUST land above the nudge
-    /// threshold after `apply_profile`'s clamp, otherwise the runtime
-    /// advisory arrives before the prompt-layer nudge and the intended
-    /// progression is silently inverted.
-    #[test]
-    fn parallel_batching_force_per_profile_clamp_above_nudge() {
-        for low in 1..=crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD as u32 {
-            let mut cfg = astra_config::runtime_config::ToolPolicyConfig::default();
-            cfg.model_profiles
-                .push(astra_config::runtime_config::ModelPolicyProfile {
-                    model_match: "haiku".to_string(),
-                    parallel_batching_force_streak: low,
-                    ..Default::default()
-                });
-            let policy = cfg.resolve_for_model(Some("us.anthropic.claude-haiku-4-5-20251001-v1:0"));
-            assert!(
-                (policy.parallel_batching_force_streak as usize)
-                    > crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
-                "per-profile force={low} resolved to {} but must be > nudge threshold {} \
-                 to preserve the soft→hard cascade",
-                policy.parallel_batching_force_streak,
-                crate::prompts::PARALLEL_BATCHING_NUDGE_THRESHOLD,
             );
         }
     }
@@ -16857,6 +17016,7 @@ mod tests {
                 group_id: "old-group".into(),
                 target_count: 1,
                 pending_slots: std::collections::BTreeMap::from([(0, 1024)]),
+                result_versions: Default::default(),
                 had_recoverable_issues: false,
             },
         );
@@ -18014,8 +18174,8 @@ mod tests {
                 let entry = delivered[0];
                 assert_eq!(entry.payload["evidence"]["urgency"], urgency);
                 assert_eq!(
-                    entry.payload["evidence"]["token_pressure"],
-                    tokens as f64 / 100_000.0
+                    entry.payload["evidence"],
+                    serde_json::json!({"urgency":urgency})
                 );
                 assert_eq!(entry.payload["authority"], "advisory_evidence_only");
                 let edge = super::super::host::volatile_injection_edge_profile(entry);
@@ -18060,7 +18220,11 @@ mod tests {
             .expect("policy must reach provider")
             .payload;
         assert_eq!(payload["entries"][0]["signal"], "round_activity");
-        assert_eq!(payload["entries"][0]["stage"], "converge");
+        assert_eq!(
+            payload["entries"][0]["recommendation"],
+            "review_task_progress"
+        );
+        assert!(payload["entries"][0].get("stage").is_none());
         assert!(payload["entries"][0].get("instruction").is_none());
     }
 
@@ -18122,6 +18286,16 @@ mod tests {
         state.current_run_id = Some("run-1".to_string());
         state.session_turn = 6;
         state.policy_model_name = Some("test-model".to_string());
+        state.hooks.admitted_model_execution =
+            Some(astra_services::AdmittedModelExecution::from_endpoint(
+                "offer-feedback".into(),
+                "test-model".into(),
+                "openai".into(),
+                "http://provider.test/v1/chat/completions".into(),
+                String::new(),
+                None,
+                128_000,
+            ));
         state.turn_event_buffer = Some(TurnEventBuffer::begin_turn(
             state.current_session_id.as_deref(),
             state.session_turn,
@@ -18140,6 +18314,9 @@ mod tests {
         let sess = state.pipeline_session.as_ref().unwrap();
         assert_eq!(sess.turns_completed(), 1);
         assert_eq!(sess.stats.turns_executed, 1);
+        let identity = &sess.latest_runtime_feedback().unwrap().identity;
+        assert_eq!(identity.model_id, "test-model");
+        assert_eq!(identity.offering_id.as_deref(), Some("offer-feedback"));
 
         let mut buffer = state
             .turn_event_buffer
@@ -18166,6 +18343,47 @@ mod tests {
                 .and_then(|turn| turn.as_u64()),
             Some(6)
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_feedback_uses_final_measured_input_for_partial_provider_usage() {
+        let mut state = make_state();
+        state.current_session_id = Some("session-1".into());
+        state.current_run_id = Some("run-1".into());
+        state.policy_model_name = Some("test-model".into());
+        state.max_turn_input_tokens = 100_000;
+        state.pipeline_session = Some(astra_turn_core::pipeline_session::PipelineSession::new(
+            Default::default(),
+        ));
+
+        let mut turn = text_result("Hello", 0, 12, None);
+        let accum = &mut turn.response.accum;
+        accum.cache_read_tokens = 120_000;
+        accum.current_request_usage = None;
+        accum.current_request_input_tokens = Some(80_000);
+        accum.current_request_cache_read_tokens = Some(60_000);
+
+        let mut host = MockHost::new(vec![turn]);
+        execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await
+        .unwrap();
+        let frame = state
+            .pipeline_session
+            .as_ref()
+            .unwrap()
+            .latest_runtime_feedback()
+            .unwrap();
+        assert_eq!(frame.context.token_pressure, Some(0.8));
+        assert_eq!(frame.cache_hit_ratio(), Some(0.75));
+        assert_eq!(frame.request_usage, None);
     }
 
     #[tokio::test]
@@ -18232,14 +18450,29 @@ pub(super) async fn spill_old_messages_to_artifact(
     host: &mut dyn AgenticLoopHost,
     state: &mut AgenticLoopState,
 ) -> Option<(u64, usize)> {
-    use crate::turn::cloud::compaction::{prepare_conversation_summary, summary_spill_count};
+    use crate::turn::cloud::compaction::{
+        SummaryCoverage, budgeted_summary_tail, prepare_archive_summary,
+        summary_spill_count_with_coverage,
+    };
     if !host.context_history_artifacts_available(state) {
         return None;
     }
-    let keep =
+    let preferred =
         (state.messages.len() * SPILL_KEEP_NUMERATOR / SPILL_KEEP_DENOMINATOR).max(SPILL_MIN_KEEP);
+    let keep = budgeted_summary_tail(
+        &state.messages,
+        state.max_turn_input_tokens,
+        preferred,
+        &state.volatile_pending,
+        SummaryCoverage::ExactArchive,
+    );
     // The exact artifact reference is prepared and measured below, before I/O.
-    let count = summary_spill_count(&state.messages, keep, |_| 0);
+    let count = summary_spill_count_with_coverage(
+        &state.messages,
+        keep,
+        SummaryCoverage::ExactArchive,
+        |_| 0,
+    );
     if count == 0 {
         return None;
     }
@@ -18252,22 +18485,26 @@ pub(super) async fn spill_old_messages_to_artifact(
         host.admitted_context_history(),
         count,
     )?;
-    let handle = &source.handle;
-    let summary = build_spill_summary(&state.messages[..count]);
-    let reference = astra_turn_core::cloud::history_summary::history_summary_message(format!(
-        "[Context compressed — {count} earlier messages]\n\n{summary}\n\nExact transcript: {handle}\nRecover earlier details through the authorized artifact reader in the current tool surface."
-    ));
-    let (candidate, sent_prefix) = prepare_conversation_summary(
-        &state.messages,
-        count,
-        reference,
-        state.pinned_tool_schema_tokens as usize,
-        state.max_turn_input_tokens,
-        crate::prompts::measured_prompt_tokens_from_manifest(
-            state.last_llm_context_manifest_trace.as_ref(),
-        ),
-        state.last_request_message_count,
-    )?;
+    use astra_turn_core::cloud_summary::{EARLIEST_LINK, SPILL_LINK, earliest_summary_source};
+    let prefix = &state.messages[..count];
+    let summary = build_spill_summary(prefix);
+    let reference = format!(
+        "[Context compressed — {count} earlier messages]\n\n{summary}\n{SPILL_LINK}{}",
+        source.handle,
+    );
+    let prepare = |text| {
+        prepare_archive_summary(
+            state,
+            count,
+            astra_turn_core::cloud::history_summary::history_summary_message(text),
+        )
+    };
+    // A shortcut must never prevent a useful archive. The linked source
+    // contains the previous summary even when only the latest URI fits.
+    let (candidate, sent_prefix) = earliest_summary_source(prefix)
+        .filter(|handle| *handle != source.handle)
+        .and_then(|handle| prepare(format!("{reference}{EARLIEST_LINK}{handle}")))
+        .or_else(|| prepare(reference))?;
     if let Some((id, history)) = source.snapshot {
         tokio::select! {
             biased;

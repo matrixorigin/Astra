@@ -78,6 +78,10 @@ pub struct ToolInvocationMetadata<'a> {
     /// Server-issued command ceiling, distinct from the delivery deadline
     /// that also reserves time to publish the settled result.
     pub command_timeout_cap_ms: Option<u64>,
+    /// Server-issued executor policy for one edge callback. `None` preserves
+    /// ordinary local execution; callback decoders use `Some(Auto)` for legacy
+    /// events so a parent's Danger mode cannot become a child's ceiling.
+    pub executor_permission_mode: Option<astra_turn_types::PermissionMode>,
     pub delegation_model_admission: Option<&'a astra_turn_types::DelegationModelAdmission>,
 }
 
@@ -466,6 +470,7 @@ mod tests {
                     admission_source: Some(ToolInvocationAdmissionSource::Policy),
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,

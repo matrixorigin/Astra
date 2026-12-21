@@ -83,6 +83,7 @@ pub struct RunOutcome {
     pub stderr: String,
     pub session_id: Option<String>,
     pub run_id: Option<String>,
+    /// Count reported by the CLI terminal envelope, summed across turns.
     pub tool_calls_count: u32,
     pub tools_used: Vec<String>,
     pub completion_tokens: u64,
@@ -103,8 +104,12 @@ pub struct RunOutcome {
     pub turn_rounds: u32,
     /// Number of tool calls that hit the idempotency cache.
     pub cache_hits: u32,
-    /// Total tool calls (for computing cache rate = cache_hits / total).
+    /// Tool calls observed in step events, the denominator for cache hits.
     pub total_tool_calls: u32,
+    /// Multi-turn cases sum each turn's larger observation. Neither raw
+    /// source can reconstruct this total when their coverage alternates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_tool_calls: Option<u32>,
     /// Time to first token in ms (from JSON envelope).
     pub ttft_ms: u64,
     /// Machine-readable terminal state from `astra chat --json`.
@@ -140,7 +145,19 @@ impl RunOutcome {
     /// The terminal summary and step-event archive overlap. A partial source
     /// must not lower the observed total used by budgets and their diagnostics.
     pub(crate) fn observed_tool_calls(&self) -> u32 {
-        self.total_tool_calls.max(self.tool_calls_count)
+        self.tool_calls_count
+            .max(self.total_tool_calls)
+            .max(self.merged_tool_calls.unwrap_or_default())
+    }
+
+    pub(crate) fn merge_tool_counts(&mut self, turn: &Self) {
+        self.merged_tool_calls = Some(
+            self.observed_tool_calls()
+                .saturating_add(turn.observed_tool_calls()),
+        );
+        self.tool_calls_count = self.tool_calls_count.saturating_add(turn.tool_calls_count);
+        self.total_tool_calls = self.total_tool_calls.saturating_add(turn.total_tool_calls);
+        self.cache_hits = self.cache_hits.saturating_add(turn.cache_hits);
     }
 
     /// A local failure has no physical execution to bind, inspect, or cancel.
@@ -578,6 +595,7 @@ pub(crate) fn parse_json_outcome(stdout: &str, model: &str) -> RunOutcome {
                 turn_rounds: 0,
                 cache_hits: 0,
                 total_tool_calls: 0,
+                merged_tool_calls: None,
                 ttft_ms: 0,
                 final_state: None,
                 interruption_kind: None,
@@ -717,6 +735,7 @@ pub(crate) fn parse_json_outcome(stdout: &str, model: &str) -> RunOutcome {
         stream_capture: None,
         cache_hits: 0,
         total_tool_calls: 0,
+        merged_tool_calls: None,
         ttft_ms: v.get("ttft_ms").and_then(|x| x.as_u64()).unwrap_or(0),
         final_state: v
             .get("final_state")
@@ -798,13 +817,21 @@ pub(crate) fn parse_strict_cli_outcome(stdout: &str, model: &str) -> Result<RunO
         .get("cache")
         .and_then(serde_json::Value::as_object)
         .ok_or("terminal outcome missing object 'cache'")?;
-    let cache_valid = cache.get("hit").is_some_and(serde_json::Value::is_boolean)
-        && cache
-            .get("read_tokens")
-            .is_some_and(serde_json::Value::is_u64)
-        && cache
-            .get("creation_tokens")
-            .is_some_and(serde_json::Value::is_u64);
+    // The CLI preserves unknown reads as null after an unmetered attempt,
+    // even if a retry completed the task. Keep the typed terminal and journal.
+    let read = cache.get("read_tokens").and_then(serde_json::Value::as_u64);
+    let hit = cache.get("hit");
+    if !matches!(
+        (hit, read),
+        (Some(serde_json::Value::Null), Some(0))
+            | (Some(serde_json::Value::Bool(false)), Some(0))
+            | (Some(serde_json::Value::Bool(true)), Some(1..))
+    ) || !cache
+        .get("creation_tokens")
+        .is_some_and(serde_json::Value::is_u64)
+    {
+        return Err("terminal outcome has invalid cache hit or token counts".into());
+    }
     let class_counts_valid = object
         .get("tool_result_class_counts")
         .and_then(serde_json::Value::as_object)
@@ -842,14 +869,13 @@ pub(crate) fn parse_strict_cli_outcome(stdout: &str, model: &str) -> Result<RunO
             .get("success")
             .is_some_and(serde_json::Value::is_boolean)
         && has_string_or_null
-        && cache_valid
         && class_counts_valid
         && llm_rounds_valid;
     if !fields_valid {
         return Err(
             "terminal outcome missing or mistyping required typed fields: \
              trace_id/request_id/run_id/session_id, text, final_state, interruption_kind, \
-             tool_result_class_counts, prompt_tokens/fresh_prompt_tokens, cache, \
+             tool_result_class_counts, prompt_tokens/fresh_prompt_tokens, \
              completion_tokens, llm_rounds, tool_calls_count, tools_used, exit_code, \
              success, persistence_error, error_kind"
                 .to_string(),
@@ -931,7 +957,6 @@ pub(crate) fn parse_strict_cli_outcome(stdout: &str, model: &str) -> Result<RunO
     if outcome.server_admission_not_dispatched
         && (!outcome.is_pre_execution_failure()
             || object["prompt_tokens"].as_u64() != Some(0)
-            || object["cache"]["hit"].as_bool() != Some(false)
             || object["cache"]["read_tokens"].as_u64() != Some(0)
             || object["cache"]["creation_tokens"].as_u64() != Some(0)
             || object
@@ -997,6 +1022,7 @@ fn invalid_json_envelope(model: &str, payload: &str, reason: &str) -> RunOutcome
         turn_rounds: 0,
         cache_hits: 0,
         total_tool_calls: 0,
+        merged_tool_calls: None,
         ttft_ms: 0,
         final_state: None,
         interruption_kind: None,
@@ -1229,6 +1255,61 @@ mod tests {
             "success": true,
             "error_kind": null
         })
+    }
+
+    #[test]
+    fn strict_terminal_keeps_session_after_unmetered_attempt_and_validates_cache_evidence() {
+        use serde_json::json;
+
+        let mut terminal = strict_outcome_fixture();
+        terminal["llm_rounds"] = json!(2);
+        terminal["cache"]["hit"] = json!(null);
+        let outcome = parse_strict_cli_outcome(&terminal.to_string(), "m").unwrap();
+        assert_eq!(
+            outcome.session_id.as_deref(),
+            terminal["session_id"].as_str()
+        );
+        assert_eq!(outcome.exit_code, 0);
+        for (hit, read) in [
+            (json!(null), 9),
+            (json!(false), 9),
+            (json!(true), 0),
+            (json!("true"), 9),
+        ] {
+            terminal["cache"]["hit"] = hit;
+            terminal["cache"]["read_tokens"] = json!(read);
+            assert!(
+                parse_strict_cli_outcome(&terminal.to_string(), "m")
+                    .unwrap_err()
+                    .contains("cache")
+            );
+        }
+        terminal["cache"]["hit"] = json!(true);
+        assert_eq!(
+            parse_strict_cli_outcome(&terminal.to_string(), "m")
+                .unwrap()
+                .cached_input_tokens,
+            9
+        );
+        terminal["cache"].as_object_mut().unwrap().remove("hit");
+        assert!(parse_strict_cli_outcome(&terminal.to_string(), "m").is_err());
+
+        let mut rejected = strict_outcome_fixture();
+        rejected["cache"]["hit"] = json!(null);
+        rejected["exit_code"] = json!(1);
+        rejected["success"] = json!(false);
+        rejected["run_id"] = json!(null);
+        rejected["text"] = json!("");
+        rejected["final_state"] = json!("failed");
+        rejected["error_kind"] = json!("tool_unavailable");
+        rejected["server_admission_not_dispatched"] = json!(true);
+        assert!(
+            parse_strict_cli_outcome(&rejected.to_string(), "m")
+                .unwrap()
+                .is_pre_execution_failure()
+        );
+        rejected["cache"] = json!({"hit":true,"read_tokens":1,"creation_tokens":0});
+        assert!(parse_strict_cli_outcome(&rejected.to_string(), "m").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { getEdgeStatus, updateChatWorkspaceSelection } from "@/lib/api/chats";
 import { isNotFoundError } from "@/lib/api/errors";
 import type { ChatDetail, WorkspaceSelection } from "@/lib/api/types";
@@ -81,7 +81,7 @@ function storeWorkspaceSelectionState(
 
 export interface UseWorkspaceSelectionParams {
   detail: ChatDetail;
-  setDetail: (detail: ChatDetail) => void;
+  setDetail: Dispatch<SetStateAction<ChatDetail>>;
 }
 
 export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
@@ -100,36 +100,80 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
     null,
   );
 
-  const previousWorkspaceRef = useRef(workspaceSelectionState);
-  const workspaceSelectionRequestRef = useRef(0);
+  const savesRef = useRef({
+    chatId: detail.chat.id,
+    latestRequestId: 0,
+    latestPending: false,
+    confirmedRequestId: 0,
+    confirmed: workspaceSelectionState,
+    detailEcho: undefined as WorkspaceSelectionState | undefined,
+  });
+  if (savesRef.current.chatId !== detail.chat.id) {
+    savesRef.current = {
+      chatId: detail.chat.id,
+      latestRequestId: 0,
+      latestPending: false,
+      confirmedRequestId: 0,
+      confirmed: workspaceSelectionStateFromDetail(detail),
+      detailEcho: undefined,
+    };
+  }
+
+  useLayoutEffect(() => () => {
+    // Invalidate closures, not just a mounted flag: Strict Mode can run
+    // cleanup followed by setup on the same instance.
+    savesRef.current = { ...savesRef.current, latestPending: false, detailEcho: undefined };
+  }, []);
 
   const setWorkspaceSelection = useCallback(
     (selection: WorkspaceSelection | null) => {
-      const previous = previousWorkspaceRef.current;
-      const next = { selection, explicit: Boolean(selection) };
-      const requestId = workspaceSelectionRequestRef.current + 1;
-      workspaceSelectionRequestRef.current = requestId;
-      previousWorkspaceRef.current = next;
-      setWorkspaceSelectionState(next);
-      storeWorkspaceSelectionState(detail.chat.id, next);
-      void updateChatWorkspaceSelection(detail.chat.id, selection)
+      const saves = savesRef.current;
+      const chatId = detail.chat.id;
+      if (saves.chatId !== chatId) return;
+      const requestId = ++saves.latestRequestId;
+      saves.latestPending = true;
+      setWorkspaceSelectionState({ selection, explicit: Boolean(selection) });
+
+      const applyConfirmed = (mergeDetail: boolean) => {
+        const confirmed = saves.confirmed;
+        if (mergeDetail) {
+          // Acknowledgments carry only workspace data, not a newer chat
+          // snapshot. Remember our own merge so synchronization can't fence
+          // unrelated pending writes as if an outside snapshot arrived.
+          saves.detailEcho = confirmed;
+          setDetail((current) => current.chat.id === chatId ? {
+            ...current,
+            workspaceSelection: confirmed.selection ?? undefined,
+            workspaceSelectionExplicit: confirmed.explicit,
+          } : current);
+        }
+        setWorkspaceSelectionState(confirmed);
+        storeWorkspaceSelectionState(chatId, confirmed);
+      };
+      void updateChatWorkspaceSelection(chatId, selection)
         .then((updated) => {
-          if (workspaceSelectionRequestRef.current !== requestId) {
-            return;
+          if (savesRef.current !== saves) return;
+          if (updated.chat.id !== chatId) throw new Error("Failed to save the selected environment.");
+          if (requestId < saves.confirmedRequestId) return;
+          const confirmedSelection = updated.workspaceSelectionExplicit === false
+            ? null : updated.workspaceSelection ?? null;
+          saves.confirmedRequestId = requestId;
+          saves.confirmed = { selection: confirmedSelection, explicit: Boolean(confirmedSelection) };
+          if (requestId === saves.latestRequestId) saves.latestPending = false;
+          if (saves.latestPending) {
+            // Keep the newer optimistic choice visible, but persist a
+            // rollback target that the server has actually acknowledged.
+            storeWorkspaceSelectionState(chatId, saves.confirmed);
+          } else {
+            applyConfirmed(true);
           }
-          const updatedState = workspaceSelectionStateFromDetail(updated);
-          setDetail(updated);
-          setWorkspaceSelectionState(updatedState);
-          storeWorkspaceSelectionState(updated.chat.id, updatedState);
-          previousWorkspaceRef.current = updatedState;
         })
         .catch((error) => {
-          if (workspaceSelectionRequestRef.current !== requestId) {
-            return;
-          }
-          setWorkspaceSelectionState(previous);
-          storeWorkspaceSelectionState(detail.chat.id, previous);
-          previousWorkspaceRef.current = previous;
+          if (savesRef.current !== saves || saves.latestRequestId !== requestId) return;
+          saves.latestPending = false;
+          // Restore visible and stored preference; a rejected save cannot
+          // write an older workspace into an independently refreshed detail.
+          applyConfirmed(false);
           addToast(
             `Environment was not updated. ${
               error instanceof Error
@@ -164,13 +208,23 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
     }
   }, []);
 
-  // Sync detail → localStorage
+  // A same-chat server snapshot can update the fallback while the newer
+  // optimistic workspace remains visible.
   useEffect(() => {
-    const nextState =
-      detail.workspaceSelection && detail.workspaceSelectionExplicit !== false
-        ? { selection: detail.workspaceSelection, explicit: true }
-        : readStoredWorkspaceSelectionState(detail.chat.id);
-    setWorkspaceSelectionState(nextState);
+    const saves = savesRef.current;
+    if (saves.chatId !== detail.chat.id) return;
+    const echo = saves.detailEcho;
+    saves.detailEcho = undefined;
+    if (echo && (echo.selection ?? undefined) === detail.workspaceSelection &&
+        echo.explicit === detail.workspaceSelectionExplicit) return;
+    if (saves.latestPending && detail.workspaceSelection === undefined &&
+        detail.workspaceSelectionExplicit === undefined) return;
+    const nextState = saves.latestPending && detail.workspaceSelectionExplicit === false
+      ? { selection: null, explicit: false }
+      : workspaceSelectionStateFromDetail(detail);
+    saves.confirmedRequestId = saves.latestRequestId;
+    saves.confirmed = nextState;
+    if (!saves.latestPending) setWorkspaceSelectionState(nextState);
     storeWorkspaceSelectionState(detail.chat.id, nextState);
   }, [
     detail.chat.id,

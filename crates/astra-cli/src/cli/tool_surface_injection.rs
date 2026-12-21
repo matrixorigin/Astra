@@ -97,7 +97,7 @@ mod tests {
         assert_eq!(all_schemas.len(), 1);
         assert_eq!(tool_schema_name(&all_schemas[0]), Some("skill"));
         assert!(registry.schema_by_name("skill").is_some());
-        let query = json!({"query":"select:discover_skills"});
+        let query = json!({"names":["discover_skills"]});
         let before = executor.execute("tool_search", &query).await;
         let before: Value = serde_json::from_str(&before).unwrap();
         assert!(before["matches"].as_array().unwrap().is_empty());

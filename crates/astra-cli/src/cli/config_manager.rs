@@ -2,6 +2,7 @@
 //!
 //! Extracted from `command_router.rs` as part of the god-module refactor (P0-2).
 
+use super::permission_manager::PermissionMode;
 use super::theme;
 use crate::cli::cli_config::cli_args::{ConfigCmd, ConfigVersionCmd};
 use crate::cli::cli_config::cli_utils::{
@@ -38,6 +39,38 @@ fn read_settings_from(
 
 fn read_settings() -> Result<serde_json::Map<String, serde_json::Value>, String> {
     read_settings_from(None)
+}
+
+// The generic mode parser deliberately excludes Danger. Only an exact
+// selection in the user settings can authorize it without the launch flag.
+fn parse_user_permission_mode(value: &str) -> Result<PermissionMode, String> {
+    match value {
+        "danger_full_access" => Ok(PermissionMode::DangerFullAccess),
+        _ => value.parse().map_err(|_| {
+            "invalid permission_mode in user settings: expected auto, bypass, plan, accept_edits, prompt, deny, or danger_full_access".to_owned()
+        }),
+    }
+}
+
+/// Resolving a relative root against the current workspace would give
+/// project files the authority of user settings.
+fn check_permission_settings_path() -> Result<(), String> {
+    if !settings_path(None)?.is_absolute() {
+        return Err("permission_mode requires an absolute user settings path. Set ASTRA_LOCAL_STATE_ROOT to an absolute path or unset it.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn read_config_permission_mode() -> Result<Option<PermissionMode>, String> {
+    let settings = read_settings()?;
+    let Some(value) = settings.get("permission_mode") else {
+        return Ok(None);
+    };
+    check_permission_settings_path()?;
+    let mode = value
+        .as_str()
+        .ok_or("permission_mode in user settings must be a string")?;
+    parse_user_permission_mode(mode).map(Some)
 }
 
 /// Read `default_model` from settings.json, if set.
@@ -143,42 +176,62 @@ pub(crate) async fn resolve_optional_remote_session_id(
     }
 }
 
-pub(crate) fn latest_artifact_id(body: &str) -> Result<String, String> {
-    let json: serde_json::Value = serde_json::from_str(body)
-        .map_err(|error| format!("Invalid latest artifact response: {error}"))?;
-    json.get("artifact_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| "Latest artifact response missing artifact_id".to_string())
-}
-
-pub(crate) fn resolve_download_output_path(
+/// The authenticated latest-artifact response already includes its payload.
+/// Borrow it verbatim so large captures need no second request or JSON copy.
+pub(crate) fn save_latest_capture(
+    body: &str,
+    session_id: &str,
+    kind: &str,
     output: Option<&std::path::Path>,
-    suggested_name: &str,
-) -> std::path::PathBuf {
-    // Sanitize server-supplied filename: strip directory components and reject traversal.
-    let safe_name = std::path::Path::new(suggested_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .unwrap_or("download.json");
-    match output {
-        Some(path) if path.is_dir() => path.join(safe_name),
-        Some(path) => path.to_path_buf(),
-        None => std::path::PathBuf::from(safe_name),
-    }
-}
+) -> Result<std::path::PathBuf, String> {
+    use astra_thin_client::paths::is_safe_path_segment;
+    use std::io::Write;
+    use std::path::Path;
 
-pub(crate) fn write_downloaded_capture(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    #[derive(serde::Deserialize)]
+    struct Capture<'a> {
+        artifact_id: &'a str,
+        session_id: &'a str,
+        artifact_kind: &'a str,
+        status: &'a str,
+        #[serde(borrow)]
+        content: &'a serde_json::value::RawValue,
     }
-    std::fs::write(path, bytes).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+
+    let capture: Capture<'_> =
+        serde_json::from_str(body).map_err(|_| "Invalid latest artifact response".to_string())?;
+    if capture.session_id != session_id
+        || capture.artifact_kind != kind
+        || !is_safe_path_segment(kind)
+        || !is_safe_path_segment(capture.artifact_id)
+    {
+        return Err("Latest artifact does not match the requested capture".into());
+    }
+    if !astra_services::session_artifact_store::session_artifact_raw_payload_is_available(
+        capture.status,
+    ) || capture.content.get() == "null"
+    {
+        return Err("Capture content is unavailable or expired".into());
+    }
+    let name = format!("{kind}_{}.json", capture.artifact_id);
+    let path = match output {
+        Some(dir) if dir.is_dir() => dir.join(name),
+        Some(path) => path.to_path_buf(),
+        None => name.into(),
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(capture.content.get().as_bytes())?;
+        file.persist(&path)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("Failed to save capture to {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn write_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
@@ -205,7 +258,7 @@ pub(crate) const KNOWN_SETTINGS: &[(&str, &str)] = &[
     ("theme", "Color theme (auto/dark/light)"),
     (
         "permission_mode",
-        "Default permission mode (auto/plan/accept_edits/prompt/deny)",
+        "Default permission mode (auto/bypass/plan/accept_edits/prompt/deny/danger_full_access). Danger disables approvals and executor sandboxing",
     ),
 ];
 
@@ -533,6 +586,9 @@ pub(crate) fn format_policy_output(
 
 fn config_list() -> Result<(), String> {
     let settings = read_settings()?;
+    if settings.contains_key("permission_mode") {
+        check_permission_settings_path()?;
+    }
     let path = settings_path(None)?;
 
     if settings.is_empty() {
@@ -567,6 +623,9 @@ fn config_list() -> Result<(), String> {
 }
 
 fn config_get(key: &str) -> Result<(), String> {
+    if key == "permission_mode" {
+        check_permission_settings_path()?;
+    }
     let settings = read_settings()?;
     match settings.get(key) {
         Some(val) => {
@@ -588,6 +647,10 @@ fn config_get(key: &str) -> Result<(), String> {
 }
 
 fn config_set(key: &str, value: &str) -> Result<(), String> {
+    if key == "permission_mode" {
+        check_permission_settings_path()?;
+        parse_user_permission_mode(value)?;
+    }
     let mut settings = read_settings()?;
 
     // Parse value: try bool, then number, then keep as string
@@ -614,6 +677,31 @@ fn config_set(key: &str, value: &str) -> Result<(), String> {
 mod config_cli_tests {
     use super::{KNOWN_SETTINGS, read_config_api_url_from};
     use crate::cli::arg_render::apply_system_prompt;
+
+    #[test]
+    fn user_permission_mode_accepts_only_canonical_values() {
+        use super::{PermissionMode, parse_user_permission_mode};
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Prompt,
+            PermissionMode::Deny,
+            PermissionMode::DangerFullAccess,
+        ] {
+            assert_eq!(parse_user_permission_mode(&mode.to_string()).unwrap(), mode);
+        }
+        for invalid in [
+            "",
+            "ask",
+            "danger-full-access",
+            " danger_full_access",
+            "true",
+        ] {
+            assert!(parse_user_permission_mode(invalid).is_err());
+        }
+    }
 
     #[test]
     fn read_settings_missing_file_returns_empty() {

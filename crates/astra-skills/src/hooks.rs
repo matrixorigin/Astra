@@ -180,11 +180,11 @@ pub struct ToolEventHook {
     pub condition: Option<String>,
 }
 
-fn default_hook_timeout() -> u32 {
+pub fn default_hook_timeout() -> u32 {
     10
 }
 
-fn shell_hook_policy_error(command: &str) -> Option<String> {
+pub fn shell_hook_policy_error(command: &str) -> Option<String> {
     let risks = shell_hook_risks(command);
     if risks.is_empty() {
         return None;

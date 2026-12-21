@@ -4,10 +4,10 @@
 //! Fake-IP DNS (Clash/mihomo, Surge, sing-box) answers every lookup with an
 //! address from `198.18.0.0/15` and routes the connection by hostname. The
 //! SSRF guard cannot judge such an answer, so it blocks it by default. When
-//! the user opts in through the user-level `[web_fetch]` configuration, the
+//! allowed by a user policy or the local CLI execution mode, the
 //! fetch goes to the fake address and the VPN resolves and picks the real
 //! destination. Astra cannot observe that destination. A DNS-over-HTTPS lookup
-//! screens out hosts whose public answer is private; it is not proof of where
+//! in screened mode rejects hosts with private answers but cannot prove where
 //! the VPN connects, because a host may answer the resolver and the VPN
 //! differently.
 //!
@@ -45,15 +45,22 @@ pub(super) fn is_ipv6_fake_candidate(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v6) if FAKE_IPV6_RANGE.contains(&v6))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FakeIpPolicy {
     ranges: Vec<Ipv4Net>,
-    resolvers: Vec<url::Url>,
+    check: DestinationCheck,
+}
+
+#[derive(Debug, Clone)]
+enum DestinationCheck {
+    Doh(Vec<url::Url>),
+    // Configuration alone never grants trust, including on standalone Edge.
+    LocalVpn { authorized: bool },
 }
 
 impl FakeIpPolicy {
-    /// Build the policy selected by configuration. `Ok(None)` means the user
-    /// has not opted in.
+    /// An explicit block yields no policy. An omitted mode starts blocked
+    /// and can follow the local CLI permission on each invocation.
     pub fn from_config(config: &WebFetchConfig) -> Result<Option<Self>, String> {
         if config.fake_ip == FakeIpMode::Block {
             return Ok(None);
@@ -67,6 +74,17 @@ impl FakeIpPolicy {
                 .map(|raw| parse_fake_ip_range(raw))
                 .collect::<Result<_, _>>()?
         };
+        if config.fake_ip == FakeIpMode::Inherit {
+            if !config.doh_resolvers.is_empty() {
+                return Err(
+                    "doh_resolvers requires web_fetch.fake_ip = \"allow_doh_screened\"".into(),
+                );
+            }
+            return Ok(Some(Self {
+                ranges,
+                check: DestinationCheck::LocalVpn { authorized: false },
+            }));
+        }
         if config.doh_resolvers.is_empty() {
             return Err(
                 "web_fetch.fake_ip = \"allow_doh_screened\" requires at least one doh_resolvers entry"
@@ -79,15 +97,22 @@ impl FakeIpPolicy {
             .enumerate()
             .map(|(index, raw)| parse_doh_resolver(index, raw))
             .collect::<Result<_, _>>()?;
-        Ok(Some(Self { ranges, resolvers }))
+        Ok(Some(Self {
+            ranges,
+            check: DestinationCheck::Doh(resolvers),
+        }))
     }
 
     #[cfg(test)]
     pub(super) fn for_test(resolvers: Vec<url::Url>) -> Self {
         Self {
             ranges: vec![FAKE_IP_RANGE],
-            resolvers,
+            check: DestinationCheck::Doh(resolvers),
         }
+    }
+
+    pub(super) fn trusts_vpn(&self) -> bool {
+        matches!(self.check, DestinationCheck::LocalVpn { authorized: true })
     }
 
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
@@ -97,7 +122,7 @@ impl FakeIpPolicy {
         }
     }
 
-    /// Pass `host` only when a configured resolver gives complete, consistent
+    /// In screened mode pass `host` only when a resolver gives complete, consistent
     /// answers for both address families and no reported address is in an
     /// Astra-blocked range. Fails closed when no resolver does. Passing does not bind the
     /// VPN's destination; see the module documentation.
@@ -106,11 +131,18 @@ impl FakeIpPolicy {
     /// response or the other family's query failed: a later resolver must not
     /// be able to outvote evidence that has already been seen.
     pub(super) async fn screen(&self, host: &str) -> Result<(), SsrfBlockReason> {
+        let resolvers = match &self.check {
+            DestinationCheck::Doh(resolvers) => resolvers,
+            DestinationCheck::LocalVpn { authorized: true } => return Ok(()),
+            DestinationCheck::LocalVpn { authorized: false } => {
+                return Err(SsrfBlockReason::FakeIpNotEnabled);
+            }
+        };
         let mut name = Name::from_ascii(host).map_err(|_| SsrfBlockReason::FakeIpNoDohAnswer)?;
         name.set_fqdn(true);
         let mut failures = Vec::new();
         let mut empty_answers = 0;
-        for (index, resolver) in self.resolvers.iter().enumerate() {
+        for (index, resolver) in resolvers.iter().enumerate() {
             let (v4, v6) = resolve_via_doh(resolver, &name).await;
             let real: Vec<IpAddr> = v4.addrs.iter().chain(&v6.addrs).copied().collect();
             if real.iter().any(|ip| is_private_ip(*ip)) {
@@ -133,11 +165,28 @@ impl FakeIpPolicy {
             };
             failures.push(format!("{}: {failure}", resolver_label(index, resolver)));
         }
-        if empty_answers == self.resolvers.len() {
+        if empty_answers == resolvers.len() {
             Err(SsrfBlockReason::FakeIpNoDohAnswer)
         } else {
             Err(SsrfBlockReason::FakeIpDohUnavailable(failures.join("; ")))
         }
+    }
+}
+
+impl super::FetchNetwork {
+    /// Apply the default network policy for this CLI invocation. Never
+    /// promote a shared policy or carry a parent invocation's authorization.
+    pub fn for_cli_invocation(&self, danger_full_access: bool) -> Self {
+        let mut network = self.clone();
+        if network.transport == super::FetchTransport::LocalEnvironment
+            && let Ok(Some(policy)) = &mut network.fake_ip
+            && matches!(policy.check, DestinationCheck::LocalVpn { authorized } if authorized != danger_full_access)
+        {
+            Arc::make_mut(policy).check = DestinationCheck::LocalVpn {
+                authorized: danger_full_access,
+            };
+        }
+        network
     }
 }
 
@@ -425,8 +474,16 @@ mod tests {
 
     use super::*;
     use crate::web_fetch::{
-        FetchError, FetchNetwork, resolve_and_validate_host, validate_resolved_addrs,
+        FetchError, FetchNetwork, resolve_and_validate_host, validate_resolved_target,
     };
+
+    async fn validate_resolved_addrs(
+        host: &str,
+        addrs: Vec<SocketAddr>,
+        policy: Option<&FakeIpPolicy>,
+    ) -> Result<Vec<SocketAddr>, FetchError> {
+        validate_resolved_target(host, addrs, policy, "https").await
+    }
 
     /// How a DoH fixture misanswers queries for one record type.
     #[derive(Clone, Copy, Debug)]
@@ -811,6 +868,124 @@ mod tests {
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains("secret"), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_local_cli_danger_can_trust_inherited_fake_ip_answers() {
+        let settings = WebFetchConfig {
+            fake_ip_ranges: vec!["198.18.0.0/24".into()],
+            ..Default::default()
+        };
+        let local = FetchNetwork::local_environment(
+            FakeIpPolicy::from_config(&settings).map(|opt| opt.map(Arc::new)),
+        );
+        let danger = local.for_cli_invocation(true);
+        let fake = addrs(&["198.18.0.10", "198.18.0.11"]);
+        for network in [
+            &local,
+            &local.for_cli_invocation(false),
+            &danger.for_cli_invocation(false),
+        ] {
+            let error = validate_resolved_addrs(
+                "target.example",
+                fake.clone(),
+                network.fake_ip.as_ref().unwrap().as_deref(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(reason(error), SsrfBlockReason::FakeIpNotEnabled);
+        }
+        for network in [
+            FetchNetwork::direct_pinned(),
+            FetchNetwork::local_environment(
+                FakeIpPolicy::from_config(&config(FakeIpMode::Block, &[], &[]))
+                    .map(|opt| opt.map(Arc::new)),
+            ),
+        ] {
+            let scoped = network.for_cli_invocation(true);
+            let error = validate_resolved_addrs(
+                "target.example",
+                fake.clone(),
+                scoped.fake_ip.as_ref().unwrap().as_deref(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(reason(error), SsrfBlockReason::FakeIpNotEnabled);
+        }
+        let policy = danger.fake_ip.as_ref().unwrap().as_deref();
+        assert_eq!(
+            validate_resolved_addrs("target.example", fake.clone(), policy)
+                .await
+                .unwrap(),
+            fake
+        );
+        for answer in [
+            &["198.18.1.1"][..],
+            &["198.18.0.1", "93.184.216.34"],
+            &["198.18.0.1", "127.0.0.1"],
+            &["169.254.169.254"],
+            &["10.0.0.1"],
+            &["2001:2::1"],
+        ] {
+            assert!(
+                matches!(
+                    validate_resolved_addrs("target.example", addrs(answer), policy).await,
+                    Err(FetchError::SsrfBlocked(_))
+                ),
+                "{answer:?}"
+            );
+        }
+        assert!(matches!(
+            resolve_and_validate_host("https://198.18.0.10/", policy).await,
+            Err(FetchError::SsrfBlocked(_))
+        ));
+        for host in [
+            "printer",
+            "example.internal.",
+            "test.localhost.",
+            "metadata.google.internal",
+        ] {
+            let error = validate_resolved_addrs(host, fake.clone(), policy)
+                .await
+                .unwrap_err();
+            assert_eq!(reason(error), SsrfBlockReason::PrivateAddress);
+        }
+        for (scheme, port) in [("http", 443), ("http", 80), ("https", 8443)] {
+            let mut answer = fake.clone();
+            for addr in &mut answer {
+                addr.set_port(port);
+            }
+            let error = validate_resolved_target("target.example", answer, policy, scheme)
+                .await
+                .unwrap_err();
+            assert_eq!(reason(error), SsrfBlockReason::LocalVpnRequiresHttps);
+        }
+    }
+
+    #[tokio::test]
+    async fn danger_preserves_screening_and_rejects_incomplete_settings() {
+        let bad = config(
+            FakeIpMode::Inherit,
+            &[],
+            &["https://resolver.example/dns-query"],
+        );
+        assert!(FakeIpPolicy::from_config(&bad).is_err());
+        let bad = config(FakeIpMode::Inherit, &["10.0.0.0/8"], &[]);
+        assert!(FakeIpPolicy::from_config(&bad).is_err());
+        let resolver = doh(ResponseCode::NoError, &["10.0.0.1"], &[]).await;
+        let screened = FetchNetwork::local_environment(Ok(Some(Arc::new(policy(&[&resolver])))))
+            .for_cli_invocation(true);
+        let error = validate_resolved_addrs(
+            "target.example",
+            addrs(&["198.18.0.1"]),
+            screened.fake_ip.as_ref().unwrap().as_deref(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            reason(error),
+            SsrfBlockReason::FakeIpRealAddressPrivate(_)
+        ));
     }
 
     #[tokio::test]

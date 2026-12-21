@@ -217,13 +217,20 @@ fn done_event(tokens: u64) -> String {
     format!("{usage}{done}")
 }
 
-fn completed_run_event(run_id: &str) -> String {
-    sse_line(&serde_json::json!({
+fn completed_run_event(run_id: &str, request: Option<(Value, u64)>) -> String {
+    let mut event = serde_json::json!({
         "type": "run_finished",
         "run_id": run_id,
         "status": "completed",
         "owner_generation": 1
-    }))
+    });
+    if let Some((identity, tokens)) = request {
+        event["last_request_context"] = serde_json::json!({
+            "window":{"used_tokens":tokens,"limit_tokens":8192,"source":"provider_reported"},
+            "request_identity":identity
+        });
+    }
+    sse_line(&event)
 }
 
 fn turn_complete_event(run_id: &str, assistant_text: &str) -> String {
@@ -252,8 +259,15 @@ fn turn_complete_event(run_id: &str, assistant_text: &str) -> String {
 }
 
 /// Emit completion and usage for the fixture's Server-owned run.
-fn server_terminal_event(run_id: &str, assistant_text: &str, tokens: u64) -> String {
-    completed_run_event(run_id) + &turn_complete_event(run_id, assistant_text) + &done_event(tokens)
+fn server_terminal_event(
+    run_id: &str,
+    assistant_text: &str,
+    tokens: u64,
+    identity: Option<Value>,
+) -> String {
+    completed_run_event(run_id, identity.map(|id| (id, tokens)))
+        + &turn_complete_event(run_id, assistant_text)
+        + &done_event(tokens)
 }
 
 const RECORDED_ACTION_TEXT: &str = "The recorded answer.";
@@ -277,7 +291,7 @@ fn completed_action(run_id: &str, end: ActionStreamEnd) -> String {
     };
     let mut body = action_output(answer_run, RECORDED_ACTION_TEXT, true);
     if end != ActionStreamEnd::BeforeRunFinished {
-        body.push_str(&completed_run_event(run_id));
+        body.push_str(&completed_run_event(run_id, None));
     }
     if matches!(
         end,
@@ -315,15 +329,28 @@ fn error_event(msg: &str) -> String {
 
 // ─── Scenario bodies ─────────────────────────────────────────────────────────
 
-fn body_complete(run_id: &str, text: &str, explain: bool) -> String {
-    let mut s = String::new();
-    s.push_str(&session_info(run_id));
+fn body_complete(
+    run_id: &str,
+    text: &str,
+    explain: bool,
+    events: impl IntoIterator<Item = Value>,
+) -> String {
+    let mut s = session_info(run_id);
+    let mut identity = None;
+    for event in events {
+        if event["type"] == "context_meta" && event["run_id"] == run_id {
+            identity = event
+                .pointer("/context_manifest_trace/request_identity")
+                .cloned();
+        }
+        s.push_str(&sse_line(&event));
+    }
     s.push_str(&text_delta(text));
     s.push_str(&text_done(run_id, text));
     if explain {
         s.push_str(&mock_explain_facts(run_id));
     }
-    s.push_str(&server_terminal_event(run_id, text, 200));
+    s.push_str(&server_terminal_event(run_id, text, 200, identity));
     s
 }
 
@@ -381,7 +408,7 @@ fn body_tool_then_complete(agent_id: &str, turn: u32) -> String {
     let mut s = session_info("mock-run-tool");
     s.push_str(&text_delta(&msg));
     s.push_str(&text_done("mock-run-tool", &msg));
-    s.push_str(&server_terminal_event("mock-run-tool", &msg, 200));
+    s.push_str(&server_terminal_event("mock-run-tool", &msg, 200, None));
     s
 }
 
@@ -400,30 +427,32 @@ fn body_background_then_question(round: u32, foreground: bool) -> String {
         let message = "Which option should I choose?";
         body.push_str(&text_delta(message));
         body.push_str(&text_done("mock-run-tool", message));
-        body.push_str(&server_terminal_event("mock-run-tool", message, 200));
+        body.push_str(&server_terminal_event("mock-run-tool", message, 200, None));
     }
     body
 }
 
-async fn body_slow(
-    agent_id: &str,
-    turn: u32,
-    held_response_release: Option<&tokio::sync::Notify>,
-    scenario: MockScenario,
-    explain: bool,
-) -> String {
-    match held_response_release {
+async fn body_slow(agent_id: &str, turn: u32, state: &ServerState, explain: bool) -> String {
+    match &state.held_response_release {
         Some(release) => release.notified().await,
         None => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
     }
-    let text = match (scenario, turn) {
+    let text = match (state.scenario, turn) {
         (MockScenario::SlowWithFirstAnswer(text), 1) => text.to_owned(),
         _ => format!(
             "Task completed by {agent_id} (turn {turn}). \
              I have finished the assigned work successfully."
         ),
     };
-    body_complete(&format!("mock-run-{turn}"), &text, explain)
+    // The held response starts streaming only after release. Include any
+    // queued events between session binding and the final answer.
+    let mut events = state.live_events.lock().await;
+    body_complete(
+        &format!("mock-run-{turn}"),
+        &text,
+        explain,
+        std::iter::from_fn(|| events.try_recv().ok()),
+    )
 }
 
 fn server_message(body: &Value) -> Option<&str> {
@@ -606,6 +635,11 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                         ),
                     ));
                 }
+            }
+            if !pending.is_empty()
+                && let Some(release) = &state.held_response_release
+            {
+                release.notified().await;
             }
             let body = match state.scenario {
                 MockScenario::ToolThenComplete => body_tool_then_complete(
@@ -918,7 +952,9 @@ fn server_orchestration_response(state: ServerState) -> Response<axum::body::Bod
                 roll_tool_ledger_root(EMPTY_TOOL_LEDGER_ROOT, 1, call, "succeeded"),
                 true,
             );
-            for line in server_terminal_event(root, message, 140)
+            let identity =
+                serde_json::json!({"request_id":root,"request_hash":"mock","round":1,"attempt":0});
+            for line in server_terminal_event(root, message, 140, Some(identity))
                 .lines()
                 .filter_map(|line| line.strip_prefix("data: "))
             {
@@ -1108,14 +1144,7 @@ async fn handle_chat_turn(
         }
         MockScenario::Slow | MockScenario::SlowWithFirstAnswer(_) => {
             let explain = request_body["explain"].as_bool() == Some(true);
-            let body = body_slow(
-                &agent_id,
-                turn,
-                state.held_response_release.as_deref(),
-                state.scenario,
-                explain,
-            )
-            .await;
+            let body = body_slow(&agent_id, turn, &state, explain).await;
             state
                 .completed_slow_runs
                 .lock()
@@ -1132,6 +1161,7 @@ async fn handle_chat_turn(
             &format!("mock-run-{turn}"),
             "Message received after the session became available.",
             false,
+            [],
         ),
         MockScenario::CompletedAction { end, .. } => {
             let run = format!("mock-run-{turn}");
@@ -1152,7 +1182,7 @@ async fn handle_chat_turn(
             if root_answers {
                 body.push_str(&text_done(&run, answer));
             }
-            body + &completed_run_event(&run)
+            body + &completed_run_event(&run, None)
                 + &turn_complete_event(&run, answer)
                 + "data: [DONE]\n\n"
         }
@@ -1799,8 +1829,12 @@ impl MockLlmServer {
             MockScenario::AgentThenComplete
                 | MockScenario::FanoutThenComplete
                 | MockScenario::FanoutPartialThenComplete
+                | MockScenario::BackgroundThenQuestion
         ) {
-            return Err("held orchestration requires an agent or fanout scenario".to_string());
+            return Err(
+                "held orchestration requires an agent, fanout or background task scenario"
+                    .to_string(),
+            );
         }
         Self::start_inner(scenario, true, hold_binding, routes).await
     }

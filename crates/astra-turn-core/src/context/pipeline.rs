@@ -145,7 +145,7 @@ impl ContextPipeline {
         plan_elapsed = plan_elapsed.saturating_add(started.elapsed());
 
         let started = Instant::now();
-        let preliminary_sections = bind_sections(&preliminary_plan, input.sources);
+        let preliminary = bind_sections(&preliminary_plan, input.sources);
         bind_elapsed = bind_elapsed.saturating_add(started.elapsed());
 
         // Provider usage is a billing ledger, not necessarily this request's
@@ -153,14 +153,25 @@ impl ContextPipeline {
         // non-zero caller value remains a conservative lower-bound hint for
         // direct callers with a more accurate tokenizer.
         let measured_input_tokens = estimate_bound_input_tokens(
-            &preliminary_sections,
+            &preliminary.0,
             input
                 .planning_messages
                 .unwrap_or(&input.sources.turn.messages),
             &input.sources.agent.tool_schemas,
-        )
-        .max(input.tokens.total_input_u32_saturating());
-        let measured = TokenAccounting::from_fields(u64::from(measured_input_tokens), 0, 0, 0);
+        );
+        // Memory can be dropped independently on the final wire. Charge its
+        // full cost in metrics, but do not escalate history or tool pruning
+        // just because optional notes arrived before binding.
+        let optional_tokens = preliminary
+            .0
+            .iter()
+            .find(|section| section.plan.kind == crate::section_types::SectionKind::Memory)
+            .map_or(0, |section| section.actual_tokens);
+        let minimum = input.tokens.total_input_u32_saturating();
+        let pressure_tokens = measured_input_tokens
+            .saturating_sub(optional_tokens)
+            .max(minimum);
+        let measured = TokenAccounting::from_fields(u64::from(pressure_tokens), 0, 0, 0);
 
         let started = Instant::now();
         let final_plan_input = PlanInput {
@@ -179,8 +190,8 @@ impl ContextPipeline {
         plan_elapsed = plan_elapsed.saturating_add(started.elapsed());
 
         let started = Instant::now();
-        let sections = if plan.sections == preliminary_plan.sections {
-            preliminary_sections
+        let (sections, memory_injections) = if plan.sections == preliminary_plan.sections {
+            preliminary
         } else {
             bind_sections(&plan, input.sources)
         };
@@ -246,8 +257,12 @@ impl ContextPipeline {
         let serialized = serialize_provider_request(&optimized, provider_policy);
         timings.push(PipelinePhaseTiming::elapsed("serialize", started));
 
-        let metrics =
-            PipelineRunMetrics::from_output(input, measured_input_tokens, &plan, &optimized);
+        let metrics = PipelineRunMetrics::from_output(
+            input,
+            measured_input_tokens.max(minimum),
+            &plan,
+            &optimized,
+        );
         let explain = PipelineExplain {
             phase_timings: timings,
             pressure: plan.pressure,
@@ -256,6 +271,7 @@ impl ContextPipeline {
         };
 
         Ok(PipelineRunOutput {
+            memory_injections,
             plan,
             optimized,
             serialized,
@@ -320,6 +336,7 @@ pub struct AdaptivePipelineRunInput<'a> {
 
 #[derive(Debug)]
 pub struct PipelineRunOutput {
+    pub memory_injections: Vec<crate::context_assembly_trace::MemoryInjection>,
     pub plan: ContextPlan,
     pub optimized: ContextOptimized,
     pub serialized: SerializedProviderRequest,

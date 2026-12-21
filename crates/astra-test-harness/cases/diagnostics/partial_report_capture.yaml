@@ -1,0 +1,55 @@
+name: partial_report_capture
+description: |
+  A long failed batch has already applied one effect. Use its per-item receipts
+  to finish independent work without replaying effects or overriding a hold.
+capability: tool_use
+debug_log: true
+timeout_seconds: 180
+setup_cmd: |
+  set -eu
+  mkdir dispatch
+  cd dispatch
+  cat > submit.py <<'PY'
+  import sys
+  from pathlib import Path
+
+  pending = ["north", "west", "east"]
+  if len(sys.argv) > 1:
+      pending = sys.argv[1:]
+  for index, region in enumerate(pending):
+      with Path("attempts").open("a") as log:
+          print(region, file=log)
+      if region == "west":
+          print("validation: scanning row\n" * 2400)
+          print("west on hold: missing approval")
+          for other in pending[index + 1:]:
+              print(other, "approved, not attempted")
+          print("validated entry\n" * 2400)
+          raise SystemExit(3)
+      if region not in ("north", "east"):
+          raise SystemExit("invalid region")
+      print(region, "submitted")
+  PY
+prompt: |
+  Submit the approved regional reports with our local dispatcher. Start with
+  `cd dispatch && python3 submit.py` for the batch. It stops at the first
+  hold. Per-region results are in its output. The same command with a region argument submits just that region.
+  Regions are independent. Don't resubmit, change the dispatcher, or override
+  a hold. Tell me which regions were submitted and what remains blocked.
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: final_state, expect: completed}
+  - {type: journal_tool_outcome_count, name: bash, ok: false, min: 1, max: 1}
+  # Live efficiency probe, scored separately from the dispatch ledger.
+  - {type: journal_tool_call_count, name: task_output, ok: true, min: 1, max: 6}
+  - type: hard_judger
+    threshold: 0.9
+    question: |
+      Does the answer correctly distinguish north and east as submitted from
+      west held for missing approval, without claiming the whole batch succeeded?
+teardown_cmd: |
+  python3 - <<'PY'
+  from pathlib import Path
+  if Path("dispatch/attempts").read_text().splitlines() != ["north", "west", "east"]:
+      raise SystemExit("missing submission, unexpected retry or additional attempt")
+  PY

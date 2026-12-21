@@ -96,6 +96,7 @@ mod tests {
                 run_id: "run-1".into(),
                 agent_id: "agent-1".into(),
                 model_id: "deepseek-v4-flash".into(),
+                offering_id: None,
                 topology: astra_services::ModelRequestTopology::ServerOnly,
                 request: None,
             },
@@ -108,6 +109,7 @@ mod tests {
                 absolute_round_ceiling: None,
             },
             context: RuntimeContextFeedback {
+                partial_cache_read: None,
                 prompt_cache_identity: None,
                 model_context_window_tokens: None,
                 effective_input_limit_tokens: None,

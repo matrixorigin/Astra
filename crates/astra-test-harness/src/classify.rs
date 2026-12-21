@@ -99,6 +99,10 @@ pub fn classify(outcome: &RunOutcome, criteria_results: &[CriterionResult]) -> F
         };
     }
 
+    if outcome_is_rate_limited(outcome) {
+        return FailureClass::InfraRateLimit;
+    }
+
     let stderr = &outcome.stderr;
 
     if outcome.error_kind.as_deref() == Some("auth")
@@ -124,10 +128,6 @@ pub fn classify(outcome: &RunOutcome, criteria_results: &[CriterionResult]) -> F
 
     if stderr.contains("is inactive (connectivity failed or disabled)") {
         return FailureClass::InfraModelInactive;
-    }
-
-    if outcome_is_rate_limited(outcome) {
-        return FailureClass::InfraRateLimit;
     }
 
     if stderr.contains("HTTP 400")
@@ -298,30 +298,23 @@ pub fn classify(outcome: &RunOutcome, criteria_results: &[CriterionResult]) -> F
     FailureClass::Unknown
 }
 
-/// A rate-limit classification requires typed failed terminal evidence.
-/// Successful answers may legitimately discuss rate limits and must never be
-/// relabelled as infrastructure failures by substring matching.
+/// Only the CLI terminal envelope can authorize a rate-limit retry. A failed
+/// turn has an error kind but no interruption. A deadline or an earlier
+/// throttled attempt does not prove that replaying the task is safe.
 pub(crate) fn outcome_is_rate_limited(outcome: &RunOutcome) -> bool {
-    if outcome.exit_code == 0
-        || !matches!(
-            outcome.final_state.as_deref(),
-            Some("interrupted") | Some("failed")
-        )
-    {
+    if outcome.exit_code <= 0 || outcome.exit_code == 124 {
         return false;
     }
-    let diagnostic = outcome.stderr.to_ascii_lowercase();
-    let text_signal = diagnostic.contains("too many requests")
-        || diagnostic.contains("rate_limit")
-        || diagnostic.contains("rate limit")
-        || diagnostic.contains("[rate_limit]")
-        || (diagnostic.contains("429")
-            && (diagnostic.contains("error") || diagnostic.contains("http")));
-    let typed_signal = outcome.interruption_kind.as_deref().is_some_and(|kind| {
-        let kind = kind.to_ascii_lowercase();
-        kind.contains("rate") || kind.contains("quota") || kind.contains("429")
-    });
-    text_signal && typed_signal
+    match outcome.final_state.as_deref() {
+        Some("failed") => {
+            outcome.error_kind.as_deref() == Some(astra_core::ErrorKind::RateLimit.as_str())
+        }
+        Some("interrupted") => {
+            outcome.interruption_kind.as_deref()
+                == Some(astra_turn_core::interruption::InterruptionKind::RateLimited.label())
+        }
+        _ => false,
+    }
 }
 
 /// Returns a one-line suggested action for the failure class.
@@ -378,7 +371,7 @@ fn timeout_has_execution_progress(
     criteria_results: &[CriterionResult],
 ) -> bool {
     if outcome.turn_rounds > 0
-        || outcome.tool_calls_count > 0
+        || outcome.observed_tool_calls() > 0
         || stream_has_execution_progress(&outcome.stderr)
     {
         return true;
@@ -699,22 +692,19 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_429() {
-        let outcome = make_outcome()
-            .with_exit_code(1)
+    fn rate_limits_follow_the_terminal_envelope_even_without_stderr() {
+        let failed = make_outcome()
+            .with_exit_code(3)
+            .with_final_state("failed")
+            .with_error_kind("rate_limit");
+        let interrupted = make_outcome()
+            .with_exit_code(5)
             .with_final_state("interrupted")
-            .with_interruption_kind("rate_limit")
-            .with_stderr("error: 429 Too many requests");
-        assert_eq!(classify(&outcome, &[]), FailureClass::InfraRateLimit);
-
-        let successful_discussion = make_outcome()
-            .with_exit_code(0)
-            .with_final_state("completed")
-            .with_stderr("investigation found a rate limit implementation");
-        assert_ne!(
-            classify(&successful_discussion, &[]),
-            FailureClass::InfraRateLimit
-        );
+            .with_error_kind("partial")
+            .with_interruption_kind("rate_limited");
+        for outcome in [failed, interrupted] {
+            assert_eq!(classify(&outcome, &[]), FailureClass::InfraRateLimit);
+        }
     }
 
     #[test]

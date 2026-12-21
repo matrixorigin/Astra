@@ -5,21 +5,38 @@ use astra_runtime::turn::run_control::{RunControlStatus, RunStatusProvider};
 use astra_turn_types::{UserIntentDelivery, UserIntentStatus};
 use serde_json::Value;
 
+use crate::edge_tools::background_tasks::BackgroundTaskRegistry;
+
 const MAX_USER_INTENT_CHARS: usize = 20_000;
 
-/// A runtime message and, when complete, the shell fact it conveys.
+/// Even a truncated preview has an identity, but only a complete one can
+/// acknowledge delivery on behalf of a successful turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RuntimeNotification {
     pub(crate) content: String,
-    pub(crate) complete_shell: Option<String>,
+    shell_task_id: Option<String>,
+    complete: bool,
 }
 
 impl RuntimeNotification {
-    pub(crate) fn acknowledge(
-        &self,
-        registry: &crate::edge_tools::background_tasks::BackgroundTaskRegistry,
-    ) {
-        if let Some(id) = &self.complete_shell {
+    pub(crate) fn shell(content: String, id: String, complete: bool) -> Self {
+        Self {
+            content,
+            shell_task_id: Some(id),
+            complete,
+        }
+    }
+
+    pub(crate) fn needs_delivery(&self, registry: &BackgroundTaskRegistry) -> bool {
+        self.shell_task_id
+            .as_deref()
+            .is_none_or(|id| !registry.terminal_acknowledged(id))
+    }
+
+    pub(crate) fn acknowledge(&self, registry: &BackgroundTaskRegistry) {
+        if self.complete
+            && let Some(id) = &self.shell_task_id
+        {
             registry.acknowledge_terminal(id);
         }
     }
@@ -29,7 +46,8 @@ impl From<String> for RuntimeNotification {
     fn from(content: String) -> Self {
         Self {
             content,
-            complete_shell: None,
+            shell_task_id: None,
+            complete: false,
         }
     }
 }
@@ -268,10 +286,17 @@ impl LocalRunControl {
     /// Retain the exact request facts until enclosing settlement succeeds.
     /// Auth/session retries reuse this same owner and must replay earlier facts;
     /// notifications arriving after this snapshot remain pending for next time.
-    pub(crate) fn runtime_notifications_for_request(&self) -> Vec<String> {
+    pub(crate) fn runtime_notifications_for_request(
+        &self,
+        registry: &BackgroundTaskRegistry,
+    ) -> Vec<String> {
         let mut guard = recover_mutex_lock(&self.state);
         let admitted = std::mem::take(&mut guard.pending_runtime_notifications);
-        guard.applied_runtime_notifications.extend(admitted);
+        guard.applied_runtime_notifications.extend(
+            admitted
+                .into_iter()
+                .filter(|notification| notification.needs_delivery(registry)),
+        );
         guard
             .applied_runtime_notifications
             .iter()

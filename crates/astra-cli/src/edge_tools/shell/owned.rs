@@ -1,6 +1,7 @@
 //! One shell invocation, independent of the foreground presentation lifetime.
 use super::*;
 use astra_sandbox::{ProcessEnd, ProcessIoLimits, ProcessOutput};
+use astra_tools::shell_output_capture::CaptureStream;
 use std::sync::Arc;
 
 // Keep this presentation projection bounded and derived from canonical facts;
@@ -39,9 +40,7 @@ pub(super) struct OwnedShellInvocation {
     pub(super) renderer: BashOutputRenderer,
     pub(super) args: Value,
     pub(super) workdir: astra_tools::shell_ops::PreparedBashWorkdir,
-    pub(super) output_limit: usize,
     pub(super) retain_for_task: bool,
-    pub(super) task_output_available: bool,
     pub(super) admission_deadline: Option<std::time::Instant>,
 }
 
@@ -98,7 +97,7 @@ impl OwnedShellInvocation {
         if let (Some(input), Some(process_input)) = (input, process.input()) {
             input.send_replace(Some(process_input));
         }
-        let preview_limit = self.output_limit.saturating_mul(2).max(16_384);
+        let preview_limit = self.renderer.output_limit.saturating_mul(2).max(16_384);
         let retain_tail = self.capture.is_none();
         let (mut stdout_preview, mut stderr_preview) = (
             astra_text_utils::live_redaction::OutputPreview::new(preview_limit, retain_tail),
@@ -165,41 +164,33 @@ impl OwnedShellInvocation {
                     })
                 })
         });
+        let tail = |stream| capture.as_ref().and_then(|c| c.preview_tail(stream));
         let (mut stdout_preview, stdout_capped, stdout_non_utf8) =
-            stdout_preview.finish(incomplete);
+            stdout_preview.finish_with_capture(incomplete, || tail(CaptureStream::Stdout));
         let (mut stderr_preview, stderr_capped, stderr_non_utf8) =
-            stderr_preview.finish(incomplete);
-        // A text result cannot represent arbitrary bytes faithfully, even
-        // when the stream is small enough to fit inline.
-        let non_utf8_output = stdout_non_utf8
-            || stderr_non_utf8
-            || std::str::from_utf8(&stdout_preview).is_err()
-            || std::str::from_utf8(&stderr_preview).is_err()
-            || (retain_tail
-                && (stdout_capped || stderr_capped)
-                && (String::from_utf8_lossy(&stdout_preview).contains('\u{fffd}')
-                    || String::from_utf8_lossy(&stderr_preview).contains('\u{fffd}')));
-        let display_budget = self
-            .output_limit
-            .min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS / 2)
-            .saturating_sub(1024);
-        let presentation_truncated = retain_tail
-            && (stdout_capped
-                || stderr_capped
-                || stdout_preview.len().saturating_add(stderr_preview.len()) > display_budget);
+            stderr_preview.finish_with_capture(incomplete, || tail(CaptureStream::Stderr));
+        let non_utf8_output = stdout_non_utf8 || stderr_non_utf8;
+        let inline_limit = self.renderer.inline_limit();
+        // A partial capture already needs a recovery notice. Complete streams
+        // can use the whole limit if their rendered result fits.
+        let display_budget = self.renderer.preview_budget();
+        let presentation_truncated = (stdout_capped
+            || stderr_capped
+            || non_utf8_output
+            || capture_failed
+            || !terminal
+                .as_ref()
+                .is_ok_and(|t| matches!(t.end, ProcessEnd::Exited)))
+            && stdout_preview.len().saturating_add(stderr_preview.len()) > display_budget;
         if presentation_truncated {
-            // Bound each stream separately before combining them so a long
-            // stdout cannot hide a later stderr diagnostic, or vice versa.
-            let budget = display_budget / 2;
-            for preview in [&mut stdout_preview, &mut stderr_preview] {
-                let text = String::from_utf8_lossy(preview);
-                let safe =
-                    astra_text_utils::credential_redaction::redact_credentials_for_display(&text).0;
-                *preview = astra_text_utils::credential_redaction::truncate_redacted_head_tail(
-                    &safe, budget,
-                )
-                .into_bytes();
-            }
+            let (stdout, stderr, _) = astra_tools::shell_ops::shell_stream_previews(
+                &String::from_utf8_lossy(&stdout_preview),
+                &String::from_utf8_lossy(&stderr_preview),
+                display_budget,
+                display_budget,
+            );
+            stdout_preview = stdout.into_bytes();
+            stderr_preview = stderr.into_bytes();
         }
         let whitespace_only_output = (!stdout_preview.is_empty() || !stderr_preview.is_empty())
             && String::from_utf8_lossy(&stdout_preview).trim().is_empty()
@@ -227,7 +218,10 @@ impl OwnedShellInvocation {
                     (&terminal.end, terminal.status)
                 {
                     self.renderer.render_bash_outcome(
-                        &self.config.command,
+                        self.args
+                            .get("command")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&self.config.command),
                         std::process::Output {
                             status,
                             stdout: stdout_preview,
@@ -370,14 +364,7 @@ impl OwnedShellInvocation {
             || rendered_truncated
             || non_utf8_output
             || whitespace_only_output
-            || capture.as_ref().is_some_and(|capture| {
-                capture.captured_bytes()
-                    > self
-                        .output_limit
-                        .min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS)
-                        as u64
-            })
-            || outcome.output.len() > astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
+            || outcome.output.len() > inline_limit;
         if needs_more_output {
             let fields = outcome.tool_result_fields.get_or_insert_default();
             if capture.is_some() {
@@ -386,7 +373,7 @@ impl OwnedShellInvocation {
                     json!({"complete": streams_complete && !capture_failed && !capture_truncated}),
                 );
             }
-            if self.task_output_available {
+            if self.renderer.task_output_available {
                 fields.insert("task_output_retained".into(), json!(true));
             }
             let note = if capture_failed {
@@ -395,26 +382,42 @@ impl OwnedShellInvocation {
                 "Captured output reached its 50 MiB limit."
             } else if !streams_complete {
                 "Command output is incomplete."
+            } else if capture.is_some() {
+                "Preview truncated. Capture complete."
             } else {
                 "Command output is truncated."
             };
-            let preview = astra_text_utils::credential_redaction::truncate_redacted_head_tail(
-                &outcome.output,
-                self.output_limit
-                    .min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS / 2),
-            );
-            outcome.output = format!("[{note}]\n{}\n\n{preview}", terminal_facts(&outcome));
-            if !self.task_output_available {
-                outcome
-                    .output
-                    .insert_str(0, "[additional output is unavailable]\n");
-            }
+            let mut header = String::new();
             if non_utf8_output {
-                outcome.output.insert_str(
-                    0,
-                    "[Output may contain non-UTF-8 bytes; text display may be lossy.]\n",
-                );
+                header
+                    .push_str("[Output may contain non-UTF-8 bytes; text display may be lossy.]\n");
             }
+            if !self.renderer.task_output_available {
+                header.push_str("[additional output is unavailable]\n");
+            }
+            header.push_str(&format!("[{note}]\n{}\n\n", terminal_facts(&outcome)));
+            // Stream previews already share a budget. Charge only the actual
+            // header and the pending reader notice when adding exit facts.
+            let budget = inline_limit.saturating_sub(header.len() + self.renderer.reader_reserve());
+            outcome.output =
+                header + &astra_tools::shell_ops::bounded_shell_output(&outcome.output, budget);
+        }
+        // Only the final representation knows how much room remains after
+        // stream diagnostics, terminal facts and the mandatory reader notice.
+        if streams_complete
+            && let Some(code) =
+                exit_semantics::observed_failure_code(outcome.tool_result_fields.as_ref())
+        {
+            let reserve = if needs_more_output {
+                self.renderer.reader_reserve()
+            } else {
+                0
+            };
+            exit_semantics::append_shell_exit_hint(
+                &mut outcome.output,
+                code,
+                inline_limit.saturating_sub(reserve),
+            );
         }
         if self.retain_for_task
             && let Some(capture) = capture
@@ -530,7 +533,7 @@ fn delivered_shell_outcome(
             }) {
                 if registry.retain_completed_output(&task.id) {
                     delivered.output = format!(
-                        "[Captured output: task_output(task_id=\"{}\") while retained; if deferred, select task_output with tool_search before invoke_tool. Output may expire or be incomplete.]\n{}",
+                        "[Captured output: task_output(task_id=\"{}\") while retained. Use pattern for one literal with context or offset=0 to page. Select task_output if deferred.]\n{}",
                         task.id, delivered.output
                     );
                     delivered

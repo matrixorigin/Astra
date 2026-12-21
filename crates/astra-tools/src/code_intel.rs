@@ -158,23 +158,42 @@ pub fn extract_symbols(source: &str, lang: Language) -> Vec<Symbol> {
     symbols
 }
 
-/// Generate a module outline (signatures only, no bodies).
-pub fn generate_outline(source: &str, lang: Language) -> String {
-    let symbols = extract_symbols(source, lang);
-    let mut lines = Vec::new();
+/// Large-file previews prioritize navigation; an explicit outline requests signatures.
+#[derive(Clone, Copy)]
+pub enum OutlineDetail {
+    Names,
+    Signatures,
+}
 
-    for sym in symbols {
+pub(crate) fn generate_outline(
+    source: &str,
+    lang: Language,
+    source_lines: std::ops::RangeInclusive<usize>,
+    detail: OutlineDetail,
+) -> (String, Vec<usize>) {
+    use std::fmt::Write;
+
+    let mut output = String::new();
+    let mut starts = Vec::new();
+    // Parse once in original coordinates, including scopes outside the window.
+    for sym in extract_symbols(source, lang)
+        .into_iter()
+        .filter(|sym| source_lines.contains(&sym.start_line))
+    {
+        starts.push(sym.start_line);
+        if !output.is_empty() {
+            output.push('\n');
+        }
         let indent = if sym.parent.is_some() { "  " } else { "" };
-        lines.push(format!(
-            "{}L{}: {} {}",
-            indent,
-            sym.start_line,
-            sym.kind.as_str(),
-            sym.signature
-        ));
+        let _ = write!(output, "{indent}L{}: ", sym.start_line);
+        match detail {
+            OutlineDetail::Names => {
+                let _ = write!(output, "{} {}", sym.kind.as_str(), sym.name);
+            }
+            OutlineDetail::Signatures => output.push_str(&sym.signature),
+        }
     }
-
-    lines.join("\n")
+    (output, starts)
 }
 
 /// Find symbols matching a name pattern.
@@ -888,30 +907,26 @@ fn get_child_text(node: tree_sitter::Node, kind: &str, source: &str) -> Option<S
 }
 
 fn get_signature_line(node: tree_sitter::Node, source: &str) -> String {
-    let start = node.start_position();
-    let end = node.end_position();
-
-    // Get the first line of the node
-    let lines: Vec<&str> = source.lines().collect();
-    if start.row < lines.len() {
-        let first_line = lines[start.row].trim();
-        // Truncate at opening brace for multi-line signatures
-        if let Some(brace_pos) = first_line.find('{') {
-            return first_line[..brace_pos].trim().to_string();
-        }
-        // If no brace on first line, might be a multi-line sig — take first line
-        if first_line.len() > 100 {
-            // Find a valid char boundary at or before byte 100
-            let mut end = 100;
-            while !first_line.is_char_boundary(end) && end > 0 {
-                end -= 1;
-            }
-            return format!("{}...", &first_line[..end]);
-        }
-        return first_line.to_string();
+    // Tree-sitter already provides byte offsets. Splitting the entire file for
+    // each declaration is quadratic and conflates declarations on one line.
+    let declaration = node
+        .parent()
+        .filter(|p| {
+            p.kind() == "export_statement" && p.start_position().row == node.start_position().row
+        })
+        .unwrap_or(node);
+    let first = source[declaration.byte_range()]
+        .lines()
+        .next()
+        .unwrap_or_default();
+    if let Some((signature, _)) = first.split_once('{') {
+        return signature.trim().to_owned();
     }
-
-    format!("(lines {}-{})", start.row + 1, end.row + 1)
+    let first = first.trim();
+    if first.len() > 100 {
+        return format!("{}...", &first[..first.floor_char_boundary(100)]);
+    }
+    first.to_owned()
 }
 
 // ─── Call Graph Extraction ───────────────────────────────────────────────────
@@ -2382,9 +2397,27 @@ pub struct Config {
     name: String,
 }
 "#;
-        let outline = generate_outline(source, Language::Rust);
+        let (outline, _) = generate_outline(
+            source,
+            Language::Rust,
+            1..=source.lines().count(),
+            OutlineDetail::Signatures,
+        );
         assert!(outline.contains("fn parse_config"));
         assert!(outline.contains("struct Config"));
+    }
+
+    #[test]
+    fn outline_uses_each_declaration_span_on_shared_lines() {
+        let source = "// λ\r\nexport function first() {} export function second() {}";
+        let (outline, _) = generate_outline(
+            source,
+            Language::TypeScript,
+            2..=2,
+            OutlineDetail::Signatures,
+        );
+        assert!(outline.contains("export function first()"), "{outline}");
+        assert!(outline.contains("export function second()"), "{outline}");
     }
 
     #[test]

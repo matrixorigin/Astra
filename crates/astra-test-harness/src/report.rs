@@ -704,10 +704,10 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
             (0_u128, 0_u128),
             |(read, input), run| {
                 let usage =
-                    crate::criteria::primary_execution_cache_usage(&physical_executions(run))?;
+                    crate::criteria::primary_execution_cache_read(&physical_executions(run))?;
                 Some((
                     read + u128::from(usage.cache_read_tokens),
-                    input + u128::from(usage.checked_total_input_tokens()?),
+                    input + u128::from(usage.input_tokens),
                 ))
             },
         )
@@ -746,7 +746,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
         },
     };
     s.push_str(&format!(
-        "total={} passed={} failed={} cancelled={} unavailable={} | observed root tokens: {} fresh-in/{}out cache-read={} cache-write={} (not full model cost) | {} | {} | wall: {}m{}s (sum: {}m{}s)\n\n",
+        "total={} passed={} failed={} cancelled={} unavailable={} | observed root token subtotals: {} fresh-in/{}out cache-read={} cache-write={} (not full model cost) | {} | {} | wall: {}m{}s (sum: {}m{}s)\n\n",
         report.total(),
         report.passed(),
         report.failed(),
@@ -763,6 +763,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
         sum_dur / 1000 / 60,
         sum_dur / 1000 % 60,
     ));
+    s.push_str("tools and tools/pass count observed requests. See execution details for executed, suppressed and deferred calls.\n");
     s.push_str("child-provider-usage coverage: not certified; whole-child cost unknown\n\n");
     for run in &report.runs {
         let marker = match run.status {
@@ -781,7 +782,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
             run.case_name,
             run.model,
             run.outcome.exit_code,
-            run.outcome.tool_calls_count,
+            run.outcome.observed_tool_calls(),
             run.outcome.duration_ms,
             run.outcome.turn_rounds,
         ));
@@ -795,6 +796,16 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
             ));
         }
         if let Some(ref class) = run.failure_class {
+            let errors = physical_executions(run)
+                .into_iter()
+                .flat_map(crate::explain_capture::observed_provider_failures)
+                .collect::<std::collections::BTreeSet<_>>();
+            if !errors.is_empty() {
+                s.push_str(&format!(
+                    "    observed provider errors: {}\n",
+                    errors.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
             s.push_str(&format!(
                 "    class: {} → {}\n",
                 class,
@@ -825,7 +836,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 step.duration_ms,
                 step.outcome.prompt_tokens,
                 step.outcome.completion_tokens,
-                step.outcome.tool_calls_count,
+                step.outcome.observed_tool_calls(),
             ));
             if run.session.is_none()
                 && let Some(journal) = run.step_journal(&step.outcome)
@@ -1067,7 +1078,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 e.pass_tokens += tok;
                 e.pass_dur_ms += r.outcome.duration_ms;
                 e.pass_turns += r.outcome.turn_rounds as u64;
-                e.pass_tools += r.outcome.tool_calls_count as u64;
+                e.pass_tools += u64::from(r.outcome.observed_tool_calls());
             }
         }
         s.push_str("=== model comparison ===\n");
@@ -1403,6 +1414,7 @@ mod tests {
             turn_rounds: 0,
             cache_hits: 0,
             total_tool_calls: 0,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,
@@ -1516,6 +1528,62 @@ mod tests {
             render(&report, Format::Text, false)
                 .contains("mean-primary-request-cache-read=unknown")
         );
+    }
+
+    #[test]
+    fn timeout_reports_observed_provider_errors_without_promoting_partial_evidence() {
+        use astra_turn_types::{
+            ExplainAnalyzeDecisionDetailV1, ExplainAnalyzeNodeKindV1, ExplainAnalyzeOutcomeV1,
+            ExplainAnalyzeTransitionV1,
+        };
+
+        let mut report = mk_report_passed();
+        let run = &mut report.runs[0];
+        run.status = CaseRunStatus::Failed;
+        run.outcome = crate::exec::test_support::cache_outcome("run", 10, 0)
+            .with_exit_code(124)
+            .with_final_state("interrupted")
+            .with_interruption_kind("timeout");
+        run.outcome.turn_rounds = 1;
+        let capture = run.outcome.explain_capture.as_mut().unwrap();
+        capture.snapshot_pending = true;
+        let receipt = capture
+            .events
+            .iter_mut()
+            .find(|e| {
+                e.kind == ExplainAnalyzeNodeKindV1::ProviderAttempt
+                    && e.transition == ExplainAnalyzeTransitionV1::Finished
+            })
+            .unwrap();
+        let original = receipt.clone();
+        receipt.usage = None;
+        receipt.outcome = Some(ExplainAnalyzeOutcomeV1::Failed);
+        receipt.decision_detail = Some(ExplainAnalyzeDecisionDetailV1::Failure {
+            error_kind: astra_core::ErrorKind::RateLimit,
+        });
+        assert!(receipt.is_valid());
+        assert!(capture.canonical_graph().is_none());
+
+        let class = crate::classify::classify(&run.outcome, &[]);
+        assert_eq!(
+            class,
+            crate::classify::FailureClass::EfficiencyBoundsExceeded
+        );
+        run.failure_class = Some(class);
+        let signal = "observed provider errors: rate_limit";
+        assert!(render(&report, Format::Text, false).contains(signal));
+
+        report.runs[0].outcome.run_id = Some("other".into());
+        assert!(!render(&report, Format::Text, false).contains(signal));
+        report.runs[0].outcome.run_id = Some("run".into());
+        report.runs[0]
+            .outcome
+            .explain_capture
+            .as_mut()
+            .unwrap()
+            .events
+            .push(original);
+        assert!(!render(&report, Format::Text, false).contains(signal));
     }
 
     #[test]
@@ -2101,7 +2169,7 @@ mod tests {
         };
         let out = render_text(&r, false);
         assert!(
-            out.contains("observed root tokens: 0 fresh-in/0out"),
+            out.contains("observed root token subtotals: 0 fresh-in/0out"),
             "missing token summary: {out}"
         );
         assert!(out.contains("root-usage-coverage=unknown (1 execution(s))"));
@@ -2122,7 +2190,7 @@ mod tests {
         });
 
         let output = render_text(&report, false);
-        assert!(output.contains("observed root tokens: 12 fresh-in/4out"));
+        assert!(output.contains("observed root token subtotals: 12 fresh-in/4out"));
         assert!(output.contains("root-usage-coverage=2/2 provider-reported, 0 unavailable"));
         assert!(!output.contains("task tokens:"));
     }
@@ -2182,7 +2250,7 @@ mod tests {
         report.runs[0].outcome.completion_tokens = 5;
 
         let output = render_text(&report, false);
-        assert!(output.contains("observed root tokens: 18 fresh-in/5out"));
+        assert!(output.contains("observed root token subtotals: 18 fresh-in/5out"));
         assert!(output.contains(
             "root-usage-coverage=1/2 provider-reported, 1 unavailable; 1 execution(s) unknown"
         ));
@@ -2221,7 +2289,7 @@ mod tests {
         ];
 
         let output = render_text(&report, false);
-        assert!(output.contains("observed root tokens: 5 fresh-in/3out"));
+        assert!(output.contains("observed root token subtotals: 5 fresh-in/3out"));
         assert!(output.contains(
             "root-usage-coverage=1/1 provider-reported, 0 unavailable; 1 execution(s) unknown"
         ));
@@ -2275,7 +2343,7 @@ mod tests {
         let out = render_text(&r, false);
         assert!(
             out.contains(
-                "observed root tokens: 200 fresh-in/50out cache-read=800 cache-write=0 (not full model cost)"
+                "observed root token subtotals: 200 fresh-in/50out cache-read=800 cache-write=0 (not full model cost)"
             ),
             "reported root cache counts must remain visible: {out}"
         );
@@ -2916,7 +2984,7 @@ mod tests {
         use crate::case::Capability::*;
         // gpt-4: pass easy(d1), fail hard(d4) — when passes: 500ms, 150tok, 2 turns
         // qwen:  pass both — easy: 300ms 120tok 1 turn; hard: 2000ms 1900tok 5 turns
-        let r = SuiteReport {
+        let mut r = SuiteReport {
             runs: vec![
                 mk_run_full(
                     "easy",
@@ -2973,6 +3041,9 @@ mod tests {
             ],
             ..Default::default()
         };
+        // Step events cover five calls. The terminal envelope observed three.
+        // Both views describe the same run, so do not sum them.
+        r.runs[0].outcome.total_tool_calls = 5;
         let out = render_text(&r, false);
 
         assert!(
@@ -2982,6 +3053,14 @@ mod tests {
         assert!(
             out.contains("qwen") && out.contains("gpt-4"),
             "both models:\n{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("case=easy model=gpt-4") && line.contains("tools=5 "))
+        );
+        assert!(
+            out.lines()
+                .any(|line| line.contains("gpt-4: pass=") && line.contains("tools/pass=5.0"))
         );
         // Must show pass rate (not just weighted %)
         assert!(out.contains("pass="), "must show raw pass count:\n{out}");

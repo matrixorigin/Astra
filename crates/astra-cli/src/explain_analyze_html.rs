@@ -1226,6 +1226,7 @@ mod tests {
         estimated.round_index = Some(0);
         estimated.attempt_index = Some(0);
         estimated.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: ExplainAnalyzeUsageBasisV1::RuntimeEstimated,
             fresh_input_tokens: Some(1_000),
             cache_read_tokens: None,

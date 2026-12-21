@@ -7,6 +7,20 @@ Skills and tools define model-facing capabilities. The capability system owns ro
 
 ## Skills
 
+Interactive CLI chat leaves skill selection to the primary model. It keeps
+TurnIntent admission and sets `execution_policy.skill_auto_route` to
+`disabled` to avoid a second, serial routing judgment. Other API callers
+retain their existing policy. Explicit skill requests and applicable
+instructions take precedence. Otherwise a skill should add guidance the
+agent needs. A familiar topic alone does not require activation. Load the
+skill separately before dependent actions. The shared loop holds unrelated
+calls before dispatch for both client and server activation. Existing
+execution receipts retain priority. Each held call gets one suppressed
+result. Discovery and resource reads alone do not trigger this boundary.
+
+Known commands, paths and supplied instructions can be used directly.
+Investigate missing facts as needed, with normal permissions and verification.
+
 A skill is a packaged capability with:
 
 - instructions;
@@ -95,9 +109,31 @@ require integers; compression thresholds accept fractional numbers. The
 shared governor owns supported paths, ranges and drift limits; schemas and executor
 admission must agree with that contract. Numeric strings are rejected.
 
-Resident tools expose a small stable `tools[]` contract. `tool_search` selects
-deferred invocation contracts into canonical conversation evidence; it does not
-inject their schemas into later `tools[]` requests. Invoke selected tools through
+Resident tools expose a small stable `tools[]` contract. Call them directly
+for ordinary arguments. For deferred tools or additional arguments, copy one
+to eight names from the catalog into
+`tool_search`, for example `{"names":["symbols","reflect"]}` when both are
+listed. Invalid lists are rejected before dispatch. MCP names are case
+sensitive. Only an unambiguous provider-declared alias can expand a name.
+
+The catalog budget includes the instructions and both tags. An oversized
+name can be skipped to fit a shorter one. If no names fit, the entire block
+is omitted. When a tool is missing, use a visible alternative or explain
+the limitation. A larger context window can make more names available.
+
+The result records the selection in `names` and the canonical names in
+`resolved`. Use the contracts in `matches`. Entries in `missing`, including
+those with several candidates in `ambiguous`, grant no activation.
+
+Deliver a complete selection or leave activation unchanged. The serialized
+result fits within 16,000 bytes for a batch or 64 KiB for one requested and
+matched tool. Split a batch that exceeds the budget. If a single definition
+still cannot fit, use an available alternative or explain the limitation.
+Summarization follows JSON Schema subschemas and leaves literal data in
+`const`, `enum` and `default` intact, including keys named `description`.
+
+Selection keeps the contracts in conversation history without adding their
+schemas to later `tools[]` requests. Invoke selected tools through
 the resident `invoke_tool` carrier and reuse the selection across turns while
 its contract and capability remain current. Selection is knowledge, not a
 permission grant: request projection and execution still enforce current provider
@@ -172,7 +208,10 @@ delivery path. Cleanup protects dispatches while their run is active and for
 the existing retention interval after the run's last update, so a long-running
 request does not lose its callback window immediately when its run ends.
 Local-only execution may have no durable dispatch to inspect.
-`agent.wait` admits a current-run input wait with an optional bounded timeout.
+`agent.wait` observes the current run. It takes an optional bounded timeout
+and no `agent_id`.
+A parent with no independent work can include the wait in the same batch as
+a launch or reply. A failed sibling returns control without parking the parent.
 The shared loop waits after sibling tools settle, releases execution capacity,
 and applies child results, semantic messages, or user guidance through its
 existing input boundary. It does not turn `get_result` into a wait or add a
@@ -185,12 +224,17 @@ contract for custom topic, depth, horizon, source policy, context inclusion or
 format; these advanced options remain supported without repeating their schemas
 in every request.
 
-`memory`, `reflect`, and `notify` use existing deferred activation by default;
-their execution and authorization contracts remain unchanged. `introspect`
-stays resident for immediate execution and artifact recovery. This allocation
-keeps complete delegation controls within the unchanged 8 KiB default schema
-budget. It adds activation when a utility is first needed; it does not imply
-that every workload is cheaper. Explicitly pinned utility tools remain supported.
+`memory` exposes a compact schema for ordinary reads and saves when admitted.
+Select the full contract for corrections, deletion or advanced options.
+`reflect` and `notify` remain deferred by default. `introspect` stays resident
+for immediate execution and artifact recovery.
+
+Regression tests measure the serialized default tool list after provider
+conversion, with limits of 12,544 bytes for native action unions and 10 KiB
+for the fallback format. On providers supporting action unions, shared value constraints
+live on the parent object. Each branch specifies its action, allowed fields,
+and required arguments without repeating nested schemas and instructions.
+The runtime validates calls against the admitted contract.
 
 ## Relationship
 
@@ -214,7 +258,7 @@ descriptor digest. Thus identical source descriptors have stable names across
 runs, while same-name capabilities remain distinct. Conflicting full receipts
 at a short key are rejected, never overwritten or automatically renamed.
 A Tool selection enters through
-`tool_search(select:...)`; a Skill selection enters through
+`tool_search(names=["..."])`; a Skill selection enters through
 `skill(skill_name=...)`. The display title is not an invocation name. Both paths
 resolve the selection against runtime custody and policy before reading or
 executing the capability. A stable name is not a grant: each run still needs its
@@ -236,7 +280,10 @@ model argument or part of the durable capability identity.
 
 For a selected source Skill, `skill(resource_path=...)` reads a package-relative
 text resource through the same custody and policy checks, with a 64 KiB content
-limit. Absolute paths, traversal and URLs are rejected. Resource reads do not
+limit. When a server-resolved resource exceeds the inline Skill budget, the
+model receives a JSON handle for the sanitized result. It can read windows
+with `introspect`. If retention fails, the result reports a delivery error.
+Absolute paths, traversal and URLs are rejected. Resource reads do not
 activate the Skill again or register additional execution authority. Source
 discovery remains with its admitted discovery tool; `discover_skills` searches
 only an admitted, enumerable directory.
@@ -353,23 +400,93 @@ visibility or granting authority; repeating a query may return the same names.
 The prompt index may omit names to fit its budget, and a current search result
 can supply the exact name or alias for activation.
 
-When the admitted directory belongs to the client, search uses that directory
-and requires the client's declared search contract. A Server directory does not
-substitute for a missing client contract. Each durable client skill/search request carries
-its admitted canonical names separately from model arguments. Missing or malformed
-authority is rejected; an empty scope denies public activation. Public activation
-checks both the current catalog selector and the resolved canonical identity,
-including before an already-loaded receipt. Trusted composable steps retain their
-manifest and composition admission checks.
+The registry resolves ordinary names and aliases without regard to ASCII case.
+Canonical names take precedence over aliases. Discovery selects the provider
+and the first execution loads from that provider, including MCP. A failed
+load can be retried. Each discovery pass binds local names to its own file
+index. A refresh publishes that index with the catalog, so cold loads during
+a slow external refresh still use the files selected by the visible catalog.
+Capability Source selection keys retain their own exact matching rules.
 
-CLI admissions keep fork-skill dispatch on the Server-owned execution. The CLI
-retains skill discovery and inline tool callbacks; it does not construct a second
-fork-skill executor or invocation ledger.
+The CLI directory can contain both local skills and Server references. Search
+uses the whole admitted directory and requires the client's search contract.
+Only client-owned entries authorize a client invocation. Each durable request
+carries the appropriate canonical names separately from model arguments.
+Missing or malformed authority is rejected. An empty scope denies public
+activation. The client checks the selector, resolved identity and execution
+owner even for an already-loaded receipt. Trusted composable steps retain
+their manifest and composition admission checks.
+
+A Server reference in `edge_skills` supplies a bounded canonical name for
+routing. It grants no access and supplies no executable content. On first use
+the Server uses the same HOME-first precedence and authenticated database
+lookup as `GET /skills/{name}`. It checks public visibility again when
+loading the definition. This reuses the CLI's
+discovery work without another catalog scan. Explicit bindings and scoped
+policies keep their own resolvers. A hosted fork runs in its Server child,
+and the parent receives only the result. A missing resolver never transfers
+execution to a local callback.
+
+Server-installed skills keep their typed definitions and verification
+directories through execution. Database skills use one decoder for both
+direct selection and CLI discovery. A published HTTP skill requires the
+remote type and endpoint set by the publishing service. Its schemas and
+header declarations remain subject to runtime validation. Publisher metadata
+cannot grant trust, run hooks, invoke hidden steps or access Server files
+for verification. Unsupported executable declarations reject the load.
+
+Refresh a local catalog if the loaded skill has changed visibility,
+activation paths, execution mode, restrictions, composition or checks
+since discovery. Description edits alone keep the entry usable. A trusted
+pipeline can still invoke an internal composable step after refresh.
+
+## Skill execution
+
+An omitted or blank `task` uses the current user request on both CLI and
+Server. The client receives this fallback separately from the recorded model
+arguments. An explicit task takes precedence. Reading a resource neither
+receives the fallback nor activates the skill.
+
+For inline instructions, `allowed_tools` describes the intended workflow.
+It cannot load a schema or grant permission. A Server fork can further
+restrict the tools available to its child. Forks require an isolated executor.
+A local callback without one rejects the invocation before running hooks or
+exposing instructions. Astra never moves a local skill to a Server implicitly.
 
 When a fork executor returns an error, the shared invocation reports failure
 without inline activation or a success hook. A child may already have performed
 effects before its result transport or durable settlement fails; the error does
 not authorize repeating the work in the parent context.
+
+Only successful invocations that pass the applicable checks may activate a
+skill. The same rule governs automatic selection and explicit calls. A
+pipeline step consumes one level of depth. The earlier of the inherited
+deadline and the step timeout covers resolution and execution. A confirmed
+optional failure lets later steps run without certifying the pipeline.
+An unconfirmed outcome stops dispatch even for an optional step. Explicit
+and automatic invocations share the same result and journal path, including
+failed calls. Each fork in a pipeline carries its own step identity.
+
+Automatic routing assigns its invocation ID before dispatch. The receipt
+and the isolated child's invocation ledger use that same ID so replay can
+recover the original result. A timeout during admission rejects the step.
+After dispatch, a lost response body, timeout or cancellation can leave
+the outcome unknown. Replay also preserves uncertainty when the original
+fork is unresolved, the same invocation ID has conflicting inputs, or the
+result envelope is missing. Even an optional step stops the pipeline in
+these cases, without activating the skill or attributing Work. A confirmed
+failure, such as a response rejected for exceeding the size limit, still
+follows the step's normal failure policy.
+
+MCP and read-only invocations skip lifecycle hooks. Each lifecycle phase has
+a ten-second budget. A timed-out pre-invocation hook stops the skill. A
+timed-out follow-up reports a warning and preserves the execution result.
+Shell hooks discard standard output and error. Cancellation terminates the
+child and, on Unix, its process group. Server cancellation also interrupts
+skill lookup, resource reads, remote calls and fork waits. It stops the
+pipeline even at an optional step. The tool journal distinguishes a pending
+call rejected before execution from one cancelled after dispatch with no
+confirmed outcome. Check for partial effects before retrying the latter.
 
 ## Observability
 
@@ -426,3 +543,21 @@ slot-coverage meaning, not task completeness or full-byte delivery. Individual
 child summaries carry lifecycle and collection counts without claiming that all
 group results were delivered. Paging and interrupted-result recovery keep their
 existing identities and limits.
+
+### Shell output and tool-result recovery
+
+The model receives up to 16 KiB of Bash or PowerShell output, measured in
+UTF-8 bytes including truncation and recovery notices. Bash budgets redacted
+streams separately from the raw capture limit. Exit status and diagnostics
+take priority over optional advice. CLI Bash labels stderr even on success
+and samples both ends of long streams whether or not task capture is available.
+When retained, larger output can be read with `task_output`. Other tools keep
+their own budgets.
+
+For a session tool-result handle, `introspect(artifact=…)` returns up to
+32 KiB by default. Use `find` for a focused literal lookup (2 KiB by default)
+or set `max_bytes` for a smaller or larger window up to 64 KiB. Follow the
+returned byte cursor. Every page verifies the full digest, capturing only
+the requested window during that pass. An intact page stays inline without a
+second artifact write. A lossy projection or a tighter final round budget
+still triggers retention for recovery. Each request verifies its own source.

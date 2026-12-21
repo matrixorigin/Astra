@@ -2136,6 +2136,12 @@ pub struct RunInputOpening {
 }
 
 impl RunInputOpening {
+    // Control operations such as manual compaction carry Context authority
+    // without supplying a user message. Never index them for input recovery.
+    fn has_user_input(&self) -> bool {
+        !self.original_input.is_empty() || !self.image_parts.is_empty()
+    }
+
     pub fn user_content(&self) -> serde_json::Value {
         crate::image_input::user_content(&self.original_input, &self.image_parts)
     }
@@ -14975,34 +14981,69 @@ impl DatabaseRunStateStore {
         tx: &mut Transaction<'_, MySql>,
         record: &DurableRunRecord,
         retry_scope: &str,
-        null_shape: &[bool],
+        tenant_id: Option<&str>,
         encoded_opening: Option<&EncodedRunOpening>,
     ) -> Result<sqlx::mysql::MySqlQueryResult, sqlx::Error> {
-        let recovery_scope = record
-            .opening
-            .loaded()
-            .map_err(sqlx::Error::Protocol)?
-            .and_then(DurableRunOpening::context_authority)
-            .map(crate::session_context_coordinator::RunContextAuthority::input_recovery_scope);
-        let recovery_bytes = recovery_scope.as_ref().and(encoded_opening).map(|opening| {
-            (opening.events_json.len() + opening.context_json.as_ref().map_or(0, String::len))
-                as i64
-        });
-        let input_bytes = record
+        let recovery_input = record
             .opening
             .loaded()
             .map_err(sqlx::Error::Protocol)?
             .and_then(DurableRunOpening::input)
-            .filter(|input| input.context_authority.is_some())
-            // Encoded images already count toward recovery_bytes and its I/O and memory limits.
-            // The input budget measures textual context tokens.
+            .filter(|input| input.context_authority.is_some() && input.has_user_input());
+        let recovery_scope = recovery_input
+            .and_then(|input| input.context_authority.as_ref())
+            .map(crate::session_context_coordinator::RunContextAuthority::input_recovery_scope);
+        let recovery_bytes = recovery_input.and(encoded_opening).map(|opening| {
+            (opening.events_json.len() + opening.context_json.as_ref().map_or(0, String::len))
+                as i64
+        });
+        // Encoded images count toward recovery bytes. Only text uses the input budget.
+        let input_bytes = recovery_input
             .map(|input| astra_turn_types::json_serialized_len(&input.original_input))
             .transpose()
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
             .map(|bytes| bytes as i64);
+        let work_binding_present = record.work_binding.is_some();
+        let work_item_present = record
+            .work_binding
+            .as_ref()
+            .and_then(DurableWorkRunBinding::item)
+            .is_some();
+        let run_insert_null_shape = [
+            tenant_id.is_some(),
+            record.parent_run_id.is_some(),
+            record.delegation_id.is_some(),
+            record.agent_id.is_some(),
+            record.retry_of.is_some(),
+            record.waiting_for.is_some(),
+            record.current_checkpoint.is_some(),
+            record.current_checkpoint.is_some(),
+            record.current_checkpoint.is_some(),
+            record.error_code.is_some(),
+            record.error_message.is_some(),
+            record.agent_binding_id.is_some(),
+            record.agent_binding_name.is_some(),
+            record.agent_binding_schema_version.is_some(),
+            record.model_offering_id.is_some(),
+            record.resolved_model_name.is_some(),
+            record.runtime_profile.is_some(),
+            record.start_request_fingerprint.is_some(),
+            record.opening_hash.is_some(),
+            record.context_admission_hash.is_some(),
+            recovery_scope.is_some(),
+            recovery_bytes.is_some(),
+            input_bytes.is_some(),
+            work_binding_present,
+            work_binding_present,
+            work_binding_present,
+            work_item_present,
+            work_item_present,
+            work_item_present,
+        ];
+
         let insert_sql = matrixone_statement_with_null_shape(
             "INSERT INTO agent_runs
-             (run_id, user_id, session_id, parent_run_id, root_run_id, ancestor_path, depth,
+             (run_id, user_id, session_id, tenant_id, parent_run_id, root_run_id, ancestor_path, depth,
               delegation_id, agent_id, retry_of, retry_scope, status, waiting_for,
               owner_pod_id, owner_lease_expires_at, run_generation, last_event_idx, last_guidance_event_idx,
               checkpoint_version, current_checkpoint_id, current_checkpoint_hash, error_code, error_message,
@@ -15013,13 +15054,14 @@ impl DatabaseRunStateStore {
               work_id, work_branch_id, work_graph_revision,
               work_item_id, work_item_revision, work_item_attempt_id,
               created_at, updated_at, terminal_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(6), INTERVAL ? MICROSECOND), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6), NOW(6), CASE WHEN CAST(? AS SIGNED) = 1 THEN NOW(6) ELSE NULL END)",
-            null_shape.iter().copied(),
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(6), INTERVAL ? MICROSECOND), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(6), NOW(6), CASE WHEN CAST(? AS SIGNED) = 1 THEN NOW(6) ELSE NULL END)",
+            run_insert_null_shape,
         );
         sqlx::query(insert_sql)
             .bind(&record.run_id)
             .bind(&record.user_id)
             .bind(&record.session_id)
+            .bind(tenant_id)
             .bind(&record.parent_run_id)
             .bind(record.root_run_id.as_deref().unwrap_or(&record.run_id))
             .bind(record.ancestor_path.as_deref().unwrap_or(&record.run_id))
@@ -16352,7 +16394,10 @@ impl DatabaseRunStateStore {
             .map_err(|error| RunAdmissionError::Persistence(error.to_string()))?;
         let requirement =
             crate::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation;
-        if let Some(scope) = provider_scope {
+        let tenant_id = provider_scope
+            .as_ref()
+            .and_then(|scope| scope.tenant_id.as_deref());
+        if let Some(scope) = &provider_scope {
             scope.authorize(
                 provider_owner.as_ref(),
                 self.scope_encryptor.as_deref(),
@@ -16459,43 +16504,6 @@ impl DatabaseRunStateStore {
                 .prepared_opening(hash)
                 .map_err(RunAdmissionError::Persistence)?;
         }
-        let work_binding_present = record.work_binding.is_some();
-        let work_item_present = record
-            .work_binding
-            .as_ref()
-            .and_then(DurableWorkRunBinding::item)
-            .is_some();
-        let run_insert_null_shape = [
-            record.parent_run_id.is_some(),
-            record.delegation_id.is_some(),
-            record.agent_id.is_some(),
-            record.retry_of.is_some(),
-            record.waiting_for.is_some(),
-            record.current_checkpoint.is_some(),
-            record.current_checkpoint.is_some(),
-            record.current_checkpoint.is_some(),
-            record.error_code.is_some(),
-            record.error_message.is_some(),
-            record.agent_binding_id.is_some(),
-            record.agent_binding_name.is_some(),
-            record.agent_binding_schema_version.is_some(),
-            record.model_offering_id.is_some(),
-            record.resolved_model_name.is_some(),
-            record.runtime_profile.is_some(),
-            record.start_request_fingerprint.is_some(),
-            record.opening_hash.is_some(),
-            record.context_admission_hash.is_some(),
-            record.context_admission_hash.is_some(),
-            record.context_admission_hash.is_some(),
-            record.context_admission_hash.is_some(),
-            work_binding_present,
-            work_binding_present,
-            work_binding_present,
-            work_item_present,
-            work_item_present,
-            work_item_present,
-        ];
-
         // The INSERT commits the owner, generation and initial lease together
         // with the run, session slot and opening events. MatrixOne can give a
         // different pooled connection an older CN snapshot, so a second UPDATE
@@ -16507,7 +16515,7 @@ impl DatabaseRunStateStore {
                 &mut tx,
                 &record,
                 &retry_scope,
-                &run_insert_null_shape,
+                tenant_id,
                 encoded_opening.as_ref(),
             )
             .await
@@ -17187,7 +17195,7 @@ impl DatabaseRunStateStore {
             })?;
             let marker: Option<i64> = sqlx::query_scalar(
                 "SELECT CAST(cancellation_requested_at IS NOT NULL AS SIGNED)
-                 FROM agent_runs FORCE INDEX (PRIMARY)
+                 FROM agent_runs FORCE INDEX (uq_agent_runs_owner_run)
                  WHERE user_id = ? AND run_id = ?
                    AND status IN ('running', 'waiting', 'paused') LIMIT 1",
             )
@@ -17265,7 +17273,7 @@ impl DatabaseRunStateStore {
             deadline.at,
             sqlx::query_scalar::<_, i64>(
                 "SELECT CAST(cancellation_requested_at IS NOT NULL AS SIGNED)
-                 FROM agent_runs FORCE INDEX (PRIMARY)
+                 FROM agent_runs FORCE INDEX (uq_agent_runs_owner_run)
                  WHERE user_id = ? AND run_id = ? LIMIT 1",
             )
             .bind(user_id)
@@ -31084,8 +31092,10 @@ mod tests {
             } else {
                 json!([{"type":"text","text":text},part])
             };
+            assert!(loaded.has_user_input());
             assert_eq!(loaded.user_content(), expected);
         }
+        assert!(!opening_context_fixture(String::new()).has_user_input());
         let legacy: RunInputOpening =
             serde_json::from_value(json!({"original_input":"old","context_authority":null}))
                 .unwrap();
@@ -33936,6 +33946,90 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要独立 MatrixOne 服务及 ASTRA_TEST_DB_IT=1"]
+    async fn database_trace_tenant_survives_child_retry_lease_and_cancel_ack_loss() {
+        let (store, pool) = setup_database_run_state_store_it().await;
+        let key = Arc::new(crate::auth::FernetTokenEncryptor::new("trace-tenant-test").unwrap());
+        let store = store.with_scope_encryptor(key.clone());
+        let user = format!("provider_authorized:moi:{}", Uuid::new_v4());
+        let session = Uuid::new_v4().to_string();
+        let tenant = Uuid::new_v4().to_string();
+        let proof = key.sign_provider_session_scope(&user, &session, "moi", &tenant);
+        sqlx::query(
+            "INSERT INTO agent_sessions (user_id, session_id, tenant_id, metadata)
+                     VALUES (?, ?, ?, ?)",
+        )
+        .bind(&user)
+        .bind(&session)
+        .bind(&tenant)
+        .bind(json!({(crate::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof}).to_string())
+        .execute(pool.get())
+        .await
+        .unwrap();
+        let root_id = Uuid::new_v4().to_string();
+        let child_id = Uuid::new_v4().to_string();
+        let retry_id = Uuid::new_v4().to_string();
+        let scoped = |mut record: DurableRunRecord, scope: &str| {
+            record.user_id = user.clone();
+            record.session_id = session.clone();
+            record.events = vec![make_event(
+                "run_started",
+                json!({
+                    "run_id":record.run_id,
+                    "provider_run_owner":{"provider_id":"moi","provider_scope_id":scope}
+                }),
+            )];
+            record
+        };
+        let wrong = scoped(durable_run_record(&root_id), &Uuid::new_v4().to_string());
+        assert!(store.insert_run(wrong).await.is_err());
+        let root = scoped(durable_run_record(&root_id), &tenant);
+        store.insert_run(root).await.unwrap();
+        let child = scoped(durable_child_run_record(&child_id, &root_id), &tenant);
+        store.insert_run(child).await.unwrap();
+        let mut retry = scoped(durable_child_run_record(&retry_id, &root_id), &tenant);
+        retry.retry_of = Some(child_id.clone());
+        store.insert_run(retry).await.unwrap();
+        let rows = || async {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT run_id, tenant_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f')
+                 FROM agent_runs WHERE user_id=? AND session_id=? ORDER BY run_id",
+            )
+            .bind(&user)
+            .bind(&session)
+            .fetch_all(pool.get())
+            .await
+            .unwrap()
+        };
+        let original = rows().await;
+        assert_eq!(original.len(), 3);
+        assert!(original.iter().all(|(_, id, _)| id == &tenant));
+        assert!(
+            store
+                .renew_owner_lease(&user, &session, &root_id, 0, &[STATUS_RUNNING], None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .with_cancellation_marker_commit_ack_loss_once()
+                .request_run_cancellation(&user, &root_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(rows().await, original);
+        for id in [&retry_id, &child_id, &root_id] {
+            cleanup_database_run_fixture(&pool, &user, id).await;
+        }
+        sqlx::query("DELETE FROM agent_sessions WHERE user_id=? AND session_id=?")
+            .bind(&user)
+            .bind(&session)
+            .execute(pool.get())
+            .await
+            .unwrap();
     }
 
     async fn database_session_lock_wait_timeout(connection: &mut sqlx::MySqlConnection) -> i64 {

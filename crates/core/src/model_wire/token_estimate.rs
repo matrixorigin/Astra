@@ -17,37 +17,59 @@ use serde_json::Value;
 /// estimate. All non-ASCII text not classified as emoji uses the dense-script
 /// estimate; this avoids brittle Unicode block allowlists.
 pub fn estimate_str_tokens(s: &str) -> usize {
-    let mut dense_unicode_tokens: usize = 0;
-    let mut emoji_tokens: usize = 0;
-    let mut ascii_bytes: usize = 0;
-
+    let mut cost = TextCost::default();
     for ch in s.chars() {
+        cost.add(ch);
+    }
+    cost.tokens(ascii_divisor(s))
+}
+
+/// Longest UTF-8 prefix that fits the same estimate as `estimate_str_tokens`.
+pub fn prefix_within_tokens(s: &str, budget: usize) -> &str {
+    let mut cost = TextCost::default();
+    let mut divisor = 4;
+    let mut leading = true;
+    for (offset, ch) in s.char_indices() {
+        if leading && !ch.is_ascii_whitespace() {
+            divisor = ascii_divisor(&s[offset..]);
+            leading = false;
+        }
+        cost.add(ch);
+        if cost.tokens(divisor) > budget {
+            return &s[..offset];
+        }
+    }
+    s
+}
+
+#[derive(Default)]
+struct TextCost {
+    ascii: usize,
+    dense: usize,
+    emoji: usize,
+}
+
+impl TextCost {
+    fn add(&mut self, ch: char) {
         if ch.is_ascii() {
-            ascii_bytes += ch.len_utf8();
+            self.ascii += 1;
         } else if is_emoji_like(ch) {
-            emoji_tokens += 1;
+            self.emoji += 1;
         } else {
-            dense_unicode_tokens += 1;
+            self.dense += 1;
         }
     }
 
-    // Dense Unicode scripts: ~1.5 tokens per char (3*n/2).
-    let dense_unicode_total = (dense_unicode_tokens * 3).div_ceil(2);
-    // Emoji: ~2.5 tokens each (5*n/2)
-    let emoji_total = (emoji_tokens * 5).div_ceil(2);
+    fn tokens(&self, divisor: usize) -> usize {
+        (self.dense * 3).div_ceil(2) + (self.emoji * 5).div_ceil(2) + self.ascii / divisor
+    }
+}
 
-    // JSON-like content: ~2 bytes/token. Regular text: ~4 bytes/token.
-    // Trim leading whitespace before peeking — tool results often have
-    // newlines or spaces before the opening brace.
-    let first = s
-        .as_bytes()
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .copied()
-        .unwrap_or(0);
-    let ascii_divisor = if first == b'{' || first == b'[' { 2 } else { 4 };
-
-    dense_unicode_total + emoji_total + ascii_bytes / ascii_divisor
+fn ascii_divisor(text: &str) -> usize {
+    match text.bytes().find(|b| !b.is_ascii_whitespace()) {
+        Some(b'{' | b'[') => 2,
+        _ => 4,
+    }
 }
 
 fn is_emoji_like(ch: char) -> bool {
@@ -191,7 +213,9 @@ pub fn continuation_metadata_bytes(message: &Value) -> usize {
         .map_or(0, json_string_bytes)
 }
 
-fn json_string_bytes(value: &Value) -> usize {
+/// Lower bound on serialized size. Counts unescaped keys and strings only,
+/// without scanning large strings, allocating or changing replay metadata.
+pub fn json_string_bytes(value: &Value) -> usize {
     match value {
         Value::String(value) => value.len(),
         Value::Array(values) => values
@@ -210,6 +234,25 @@ fn json_string_bytes(value: &Value) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounded_prefix_matches_full_estimator_at_every_boundary() {
+        for text in [
+            "plain text followed by 猫🚲",
+            "       [1, 2]",
+            "  {猫}",
+            "éé🎉x",
+            "",
+        ] {
+            for budget in 0..=estimate_str_tokens(text) {
+                let prefix = prefix_within_tokens(text, budget);
+                assert!(estimate_str_tokens(prefix) <= budget);
+                if let Some(next) = text[prefix.len()..].chars().next() {
+                    assert!(estimate_str_tokens(&text[..prefix.len() + next.len_utf8()]) > budget);
+                }
+            }
+        }
+    }
 
     #[test]
     fn user_image_encoding_is_not_prompt_text() {

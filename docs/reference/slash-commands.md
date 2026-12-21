@@ -266,18 +266,48 @@ token usage, and failure reasons appear as gaps in the record.
 
 To turn conversational memory off or back on, open `/config`, filter for
 `memory.enabled`, toggle **Use memory in conversations**, and save to **User**.
-The change applies from the next turn. When enabled, a new interactive chat
-can use up to five saved preference excerpts in its first model request.
-Turning it off keeps existing records
-and chat history. You can still manage entries explicitly with `/memory`.
+The change applies from the next turn. When enabled, Astra can reuse up to
+five saved preference excerpts and three matching project excerpts across
+requests. Short topic hints from the same pages help Astra find other
+notes without loading their full text. Chat continues if the check is still running. For a repository
+decision, give Astra the exact Git root name. Linked worktrees share project
+hints. Separate clones in different directories have different hints, even
+with the same name.
+After moving a checkout, use `/memory` to find an older note.
+Turning memory off keeps existing records and chat history. You can still
+manage entries explicitly with `/memory`.
 
-Use `/memory organize` in an existing chat to ask the current model to
-save explicitly stated lasting preferences and project decisions or correct matching notes.
-It starts a regular turn and may write memories. Searching, reading and
-correcting records can take several model requests. During a running
-turn it queues behind the current task. It requires memory enabled in
-`/config` and is unavailable in Plan mode. It takes no arguments.
-Check the results with `/memory` or `/memory search <project>`.
+Use `/memory context` or choose **Last prompt** from the **Tab** menu to
+see which saved excerpts reached the last request of the completed turn,
+including session notes supplied to `/memory organize`. Rows marked **Topic**
+show the start of a note. Select one to prepare a full read. The view distinguishes
+reused notes, a checked window with no eligible notes, a check that was
+skipped or still running, and a failed or partial check. Session notes checked
+after compaction have their own status. Earlier memory tool results are
+listed separately when they remain in the request. They may
+refer to notes that have since changed or been deleted.
+
+This local view makes no service or model request. Select a note and press
+**Enter** to prepare `/memory show`. Submit it to check the current record
+with your current permissions. “Memory details unavailable” means the trace
+cannot confirm what was included. An empty preview cannot establish that
+storage is empty.
+Use `/memory search <topic>` to look further.
+
+Use `/memory organize` after settling a lasting preference or project decision.
+The current model compares recent conversation excerpts with saved notes
+from this session. It can look up related notes, save a new decision, correct
+an existing one or explain why nothing changed. It does not scan every past
+chat or remove records. After a successful review the CLI shows how many
+user messages and saved previews reached the model and flags a partial view.
+Open `/memory context` to inspect those previews.
+Looking up details and writing can take several
+model requests. A busy chat queues the command behind the current task.
+
+The command takes no arguments. Enable memory in `/config` and leave Plan
+mode first. If the initial memory check fails, the command stops without
+writing. If a later change is unconfirmed, check `/memory` or
+`/memory search <topic>` before trying again. Earlier saves can still apply.
 
 Interactive tool completions show confirmed saves, corrections and removals.
 A pending or unconfirmed change can be checked with `/memory` before trying
@@ -288,7 +318,9 @@ Open `/memory` and press **Tab** to search all memories, organize this chat
 or browse by type. If the list or search has no results, the actions open
 automatically. Choose an action with **Enter**, review the command and
 press **Enter** again to run it. Typing in the list filters the current page.
-Open a memory with **Enter**. Press **Delete** to prepare its deletion command.
+List and search results mark shortened previews with `…`. Press **Enter** for
+the full memory, or run `astra memory show <full-id>` from the shell.
+Press **Delete** to prepare its deletion command.
 Review the ID and press **Enter** to submit, or **Esc** to cancel.
 
 Other TUI actions are `/memory search [--type <type>] <query>`,

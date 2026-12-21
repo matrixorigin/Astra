@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -150,7 +151,9 @@ pub struct DefaultToolExecutor {
     approval_gate: Option<Arc<dyn ToolApprovalGate>>,
     progress_callback: Option<Arc<dyn ToolProgressCallback>>,
     bash_preflight: Option<crate::shell_ops::BashPreflight>,
+    local_rtk: bool,
     protected_write_workspace: Option<Arc<std::fs::File>>,
+    danger_full_access: Arc<AtomicBool>,
 
     convergence_tracker: crate::workspace_observation::DesiredStateConvergenceTracker,
     convergence_authority: Arc<str>,
@@ -164,7 +167,9 @@ impl DefaultToolExecutor {
             approval_gate: None,
             progress_callback: None,
             bash_preflight: None,
+            local_rtk: false,
             protected_write_workspace: None,
+            danger_full_access: Arc::new(AtomicBool::new(false)),
 
             convergence_tracker: Default::default(),
             convergence_authority: Arc::from(uuid::Uuid::new_v4().to_string()),
@@ -197,11 +202,41 @@ impl DefaultToolExecutor {
         self
     }
 
+    /// Set the process/session danger-full-access mode shared by clones.
+    pub fn set_danger_full_access(&self, enabled: bool) {
+        self.danger_full_access.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Select danger-full-access for one delegated executor without changing
+    /// the parent executor or any other invocation.
+    pub fn with_danger_full_access(mut self, enabled: bool) -> Self {
+        self.danger_full_access = Arc::new(AtomicBool::new(enabled));
+        self
+    }
+
+    pub fn danger_full_access(&self) -> bool {
+        self.danger_full_access.load(Ordering::Relaxed)
+    }
+
     /// Apply the selected execution host's Bash path policy before launch,
     /// including Bash calls made through this executor's script RPC bridge.
     pub fn with_bash_preflight(mut self, preflight: crate::shell_ops::BashPreflight) -> Self {
         self.bash_preflight = Some(preflight);
         self
+    }
+
+    /// Enable optional host RTK discovery only for user-owned execution.
+    /// Server and shared executor constructors leave host tools alone.
+    pub fn with_local_rtk(mut self) -> Self {
+        self.local_rtk = true;
+        self
+    }
+
+    fn bash_options(&self) -> crate::shell_ops::BashOptions {
+        crate::shell_ops::BashOptions {
+            danger_full_access: self.danger_full_access(),
+            local_rtk: self.local_rtk,
+        }
     }
 
     /// Pin the Runner workspace used for a later one-time write approval.
@@ -224,13 +259,14 @@ impl DefaultToolExecutor {
         }
         let mut context = self.ctx.clone();
         context.cancel_token = Some(Arc::new(cancel.clone()));
-        crate::shell_ops::execute_bash_with_environment(
+        crate::shell_ops::execute_bash_with_environment_with_access(
             &context,
             args,
             environment,
             self.bash_preflight,
             approval,
             self.protected_write_workspace.as_deref(),
+            self.bash_options(),
         )
         .await
     }
@@ -293,7 +329,8 @@ impl DefaultToolExecutor {
         }
 
         // ── Approval gate ────────────────────────────────────────────
-        if let Some(gate) = &self.approval_gate
+        if !self.danger_full_access()
+            && let Some(gate) = &self.approval_gate
             && gate.requires_approval_for(name, args)
         {
             let request_id = uuid::Uuid::new_v4().to_string();
@@ -337,7 +374,12 @@ impl DefaultToolExecutor {
         // spawn and evidence so a path alias
         // cannot be retargeted between those phases.
         let bash_workdir = if name == "bash" {
-            match crate::shell_ops::resolve_bash_workdir(&self.ctx.workspace_root, args, None) {
+            match crate::shell_ops::resolve_bash_workdir_with_access(
+                &self.ctx.workspace_root,
+                args,
+                None,
+                self.danger_full_access(),
+            ) {
                 Ok(workdir) => Some(workdir),
                 Err(error) => return ToolResult::error(error.to_string()),
             }
@@ -723,6 +765,7 @@ impl DefaultToolExecutor {
                 self.bash_preflight,
                 approval,
                 self.protected_write_workspace.as_deref(),
+                self.bash_options(),
             ).await,
             "grep" => crate::shell_ops::grep(&self.ctx, args).await,
             "glob" => crate::shell_ops::glob(&self.ctx, args).await,
@@ -1117,7 +1160,7 @@ mod tests {
             );
         }
         let result = exec
-            .execute("tool_search", &serde_json::json!({"query":"select:bash"}))
+            .execute("tool_search", &serde_json::json!({"names":["bash"]}))
             .await;
         let selected: Value = serde_json::from_str(&result.output).unwrap();
         assert!(!result.is_error);
@@ -1671,16 +1714,13 @@ mod tests {
     async fn dispatch_tool_search() {
         let (_tmp, exec) = test_executor();
         let result = exec
-            .execute(
-                "tool_search",
-                &serde_json::json!({"query": "select:read_file"}),
-            )
+            .execute("tool_search", &serde_json::json!({"names":["read_file"]}))
             .await;
         assert!(!result.is_error);
     }
 
     #[tokio::test]
-    async fn dispatch_tool_search_missing_query_returns_structured_error() {
+    async fn dispatch_tool_search_missing_names_returns_structured_error() {
         let (_tmp, exec) = test_executor();
         let result = exec.execute("tool_search", &serde_json::json!({})).await;
 
@@ -1792,27 +1832,35 @@ mod tests {
         for i in 0..96 {
             std::fs::File::create(dir.path().join(format!("item-{i}"))).unwrap();
         }
-        let (mut client, mut transport) = tokio::io::duplex(1);
-        let token = CancellationToken::new();
-        let args = serde_json::json!({"path":"missing"});
-        let mut command = std::pin::pin!(ToolExecutor::execute_with_cancel(
-            &exec,
-            "read_file",
-            &args,
-            Some(&token)
-        ));
-        assert!(futures::poll!(&mut command).is_pending());
-        client.write_u8(1).await.unwrap();
-        let receive_stop = async {
-            transport.read_u8().await.unwrap();
-            token.cancel();
-        };
-        let (result, ()) = tokio::join!(command, receive_stop);
-        assert!(result.is_error);
-        assert_eq!(
-            serde_json::from_str::<Value>(&result.output).unwrap()["status"],
-            "cancelled"
-        );
+        for (tool, args) in [
+            ("read_file", serde_json::json!({"path":"missing"})),
+            (
+                "grep",
+                serde_json::json!({"path":"missing","pattern":"item"}),
+            ),
+            ("glob", serde_json::json!({"path":"missing","pattern":"*"})),
+        ] {
+            let (mut client, mut transport) = tokio::io::duplex(1);
+            let token = CancellationToken::new();
+            let mut command = std::pin::pin!(ToolExecutor::execute_with_cancel(
+                &exec,
+                tool,
+                &args,
+                Some(&token)
+            ));
+            assert!(futures::poll!(&mut command).is_pending());
+            client.write_u8(1).await.unwrap();
+            let receive_stop = async {
+                transport.read_u8().await.unwrap();
+                token.cancel();
+            };
+            let (result, ()) = tokio::join!(command, receive_stop);
+            assert!(result.is_error);
+            assert_eq!(
+                serde_json::from_str::<Value>(&result.output).unwrap()["status"],
+                "cancelled"
+            );
+        }
     }
 
     #[tokio::test]

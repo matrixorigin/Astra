@@ -132,6 +132,27 @@ pub fn build_recovery_message_with_evidence(
     avoidance_advised: &[&str],
     evidence: Option<&astra_core::ToolFailureEvidence>,
 ) -> String {
+    build_recovery_message_for_surface(
+        tool_name,
+        error_str,
+        category,
+        avoidance_advised,
+        evidence,
+        &|_| true,
+    )
+}
+
+pub(crate) fn build_recovery_message_for_surface(
+    tool_name: &str,
+    error_str: &str,
+    category: ErrorCategory,
+    avoidance_advised: &[&str],
+    evidence: Option<&astra_core::ToolFailureEvidence>,
+    can_suggest: &dyn Fn(&str) -> bool,
+) -> String {
+    let missing_resource = || {
+        format!("⚠ {tool_name} found no such resource. If it should exist, check the path or name.")
+    };
     if category == ErrorCategory::ToolOutcomeUnknown
         || evidence.is_some_and(|e| e.cause == astra_core::ToolFailureCause::OutcomeUnknown)
     {
@@ -165,11 +186,7 @@ pub fn build_recovery_message_with_evidence(
                     "⚠ {tool_name} has no available executor/provider for this turn. Do NOT retry the identical call; reconnect or select an explicitly bound capability."
                 );
             }
-            astra_core::ToolFailureCause::ResourceMissing => {
-                return format!(
-                    "⚠ {tool_name} could not find the requested resource. Verify the structured path/name before making one corrected call."
-                );
-            }
+            astra_core::ToolFailureCause::ResourceMissing => return missing_resource(),
             astra_core::ToolFailureCause::ResourceExhausted => {
                 return format!(
                     "⚠ {tool_name} hit a system resource limit. Reduce scope or resource pressure before trying again; do not repeat the identical call."
@@ -201,7 +218,7 @@ pub fn build_recovery_message_with_evidence(
                 }
                 if evidence.is_observed_command_exit() {
                     return format!(
-                        "⚠ {tool_name} returned a nonzero command status. Use the exit code and output to distinguish a negative result from a failed command. If a prerequisite prevented the intended check, try another available way to run it. Before repeating a state-changing command, check what it already changed."
+                        "⚠ {tool_name} exited nonzero. Distinguish a negative result from a failed step using the output. Check partial effects before retrying only unfinished work."
                     );
                 }
                 return format!(
@@ -270,11 +287,7 @@ pub fn build_recovery_message_with_evidence(
              Do NOT retry — check credentials or use a different approach.",
             tool_name
         ),
-        ErrorCategory::ToolNotFound => format!(
-            "⚠ {} failed: resource not found. \
-             Verify the path/name is correct before retrying.",
-            tool_name
-        ),
+        ErrorCategory::ToolNotFound => missing_resource(),
         ErrorCategory::ToolInvalidArgs | ErrorCategory::InvalidRequest => {
             if ask_user_invalid_args {
                 "⚠ ask_user failed: invalid questionnaire arguments. You chose ask_user because user clarification is required. Retry the SAME ask_user tool immediately with corrected questionnaire args. Do NOT continue implementation, guess defaults, or act as if the user already answered. Use a top-level `questions` array, for example: {\"questions\":[{\"header\":\"Scope\",\"question\":\"Which scope should we ship first?\",\"options\":[\"Core flow\",\"Full workflow\"],\"allow_freeform\":true}]}.".to_string()
@@ -366,23 +379,13 @@ pub fn build_recovery_message_with_evidence(
         );
     }
 
-    if !alternatives.is_empty() {
-        const SHELL_TOOLS: &[&str] = &["bash", "powershell"];
-        let filtered: Vec<&str> = if write_file_invalid_args {
-            // Missing-args errors should steer the model to retry write_file, but legitimate
-            // editing alternatives (str_replace, multi_edit) must still be visible.
-            // Only suppress shell escalation paths.
-            alternatives
-                .iter()
-                .map(String::as_str)
-                .filter(|t| !SHELL_TOOLS.contains(t))
-                .collect()
-        } else {
-            alternatives.iter().map(String::as_str).collect()
-        };
-        if !filtered.is_empty() {
-            msg.push_str(&format!(" Alternatives: [{}].", filtered.join(", ")));
-        }
+    let available: Vec<_> = alternatives
+        .iter()
+        .map(String::as_str)
+        .filter(|name| can_suggest(name))
+        .collect();
+    if !available.is_empty() {
+        msg.push_str(&format!(" Alternatives: [{}].", available.join(", ")));
     }
     if tool_name == "read_file" && category == ErrorCategory::ResourceLimit {
         msg.push_str("\n\nThe read target is too large for one call. Use start_line/end_line, a narrower path, or a search tool before reading the full content. do NOT switch to bash just to read it.");
@@ -926,6 +929,28 @@ mod tests {
     // ── Recovery messages (8 original tests merged into 3) ──
 
     #[test]
+    fn recovery_reuses_health_and_only_names_available_alternatives() {
+        let msg = build_recovery_message_for_surface(
+            "read_file",
+            "",
+            ErrorCategory::Network,
+            &["grep"],
+            None,
+            &|name| matches!(name, "list_dir" | "grep"),
+        );
+        assert!(msg.contains("Alternatives: [list_dir]."), "{msg}");
+        let none = build_recovery_message_for_surface(
+            "write_file",
+            "",
+            ErrorCategory::Network,
+            &[],
+            None,
+            &|_| false,
+        );
+        assert!(!none.contains("Alternatives:"), "{none}");
+    }
+
+    #[test]
     fn recovery_message_includes_alternatives() {
         let msg = build_recovery_message("multi_edit", "timeout", ErrorCategory::Network, &[]);
         assert!(msg.contains("write_file"));
@@ -1007,16 +1032,9 @@ mod tests {
             &[],
             Some(&evidence),
         );
-        assert!(message.contains("nonzero command status"), "{message}");
-        assert!(
-            message.contains("distinguish a negative result"),
-            "{message}"
-        );
-        assert!(message.contains("another available way"), "{message}");
-        assert!(
-            message.contains("check what it already changed"),
-            "{message}"
-        );
+        assert!(message.contains("exited nonzero"), "{message}");
+        assert!(message.contains("negative result"), "{message}");
+        assert!(message.contains("partial effects"), "{message}");
         assert!(!message.contains("invalid arguments"), "{message}");
         assert!(!message.contains("correct the command"), "{message}");
     }
@@ -1035,7 +1053,7 @@ mod tests {
                 Some(&evidence),
             );
             assert!(message.contains("does not confirm a command exit status"));
-            assert!(!message.contains("returned a nonzero"));
+            assert!(!message.contains("exited nonzero"));
         }
     }
 
@@ -1055,7 +1073,7 @@ mod tests {
                 build_recovery_message_with_evidence("bash", "partial", kind, &[], Some(&evidence));
             assert!(message.contains(expected), "{message}");
             assert!(message.contains("side effects may be partial"), "{message}");
-            assert!(!message.contains("nonzero command status"), "{message}");
+            assert!(!message.contains("exited nonzero"), "{message}");
         }
     }
 

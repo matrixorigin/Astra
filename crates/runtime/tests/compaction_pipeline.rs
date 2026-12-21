@@ -216,6 +216,45 @@ fn default_factory_trigger_is_strict_for_every_context_window() {
     }
 }
 
+#[tokio::test]
+async fn request_duplicates_preserve_plain_text_prefix_under_pressure() {
+    use astra_runtime::turn::cloud::memoria_compact::{
+        MemoriaCompactConfig, MemoriaCompactParams, compact_with_memoria,
+    };
+    use astra_turn_core::compaction_types::CompactionTier;
+
+    let content = "same tool rejection with recovery instructions. ".repeat(12);
+    let mut previous = Vec::new();
+    for rounds in 1..=4 {
+        let history = duplicate_session("invoke_tool", rounds, &content);
+        let projected = compact_with_memoria(
+            &history,
+            Some("prefix-test"),
+            &MemoriaCompactConfig::default(),
+            &MemoriaCompactParams {
+                budget_tokens: 1,
+                tier: CompactionTier::CompactHistory,
+                ..Default::default()
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .messages;
+        assert!(
+            projected.starts_with(&previous),
+            "prefix changed at round {rounds}"
+        );
+        assert_eq!(projected[3], history[3]);
+        for result in projected.iter().skip(5).step_by(2) {
+            assert_eq!(result["_astra_duplicate_output_call_id"], "c0");
+        }
+        assert_tool_pairs_closed(&projected);
+        previous = projected;
+    }
+}
+
 #[test]
 fn exact_duplicates_preserve_every_invocation_and_attribution() {
     for name in [

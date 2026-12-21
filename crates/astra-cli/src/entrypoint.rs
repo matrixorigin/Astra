@@ -95,7 +95,12 @@ fn workspace_dotenv_cannot_select_trusted_state_roots() {
 
 pub fn run() -> i32 {
     match astra_core::process_runtime::build_process_runtime() {
-        Ok(runtime) => runtime.block_on(run_async()),
+        Ok(runtime) => runtime.block_on(async {
+            let result = run_async().await;
+            astra_credentials::native::drain_native_refresh(std::time::Duration::from_secs(20))
+                .await;
+            result
+        }),
         Err(error) => {
             eprintln!("Error: unable to initialize Astra runtime: {error}");
             3
@@ -127,6 +132,10 @@ async fn run_async() -> i32 {
         }
     };
     if let Err(error) = cli.validate_external_message_shorthand() {
+        eprintln!("Error: {error}");
+        return 2;
+    }
+    if let Err(error) = cli.validate_permission_options() {
         eprintln!("Error: {error}");
         return 2;
     }
@@ -273,6 +282,15 @@ async fn run_async() -> i32 {
         api = api.with_bearer_provider(binding);
     }
 
+    let permission_mode = match cli
+        .resolve_launch_permission_mode(cli::config_manager::read_config_permission_mode)
+    {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return 2;
+        }
+    };
     let Cli {
         api_url: _,
         profile,
@@ -282,6 +300,7 @@ async fn run_async() -> i32 {
         continue_last,
         resume,
         yes: auto_approve,
+        dangerously_bypass_approvals_and_sandbox: _,
         system_prompt,
         allowed_tools,
         disallowed_tools,
@@ -331,6 +350,7 @@ async fn run_async() -> i32 {
             return 1;
         }
     };
+    cli_context.permission_mode = permission_mode;
     // Preserve the historical process-wide signal for call sites that still
     // construct SessionState directly instead of going through CliContext.
     if auto_approve {
@@ -858,26 +878,13 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "invalid permission mode in CliContext")]
-    fn session_state_invalid_permission_mode_does_not_fallback_to_prompt() {
-        let context = cli::cli_config::cli_context::CliContext::from_launch_options(
-            false,
-            &[],
-            &[],
-            &[],
-            false,
-            None,
-            None,
-        )
-        .expect("cli context")
-        .with_permission_mode(Some("bogus".into()));
-
-        let _ = initialize_session_state(None, None, &context);
+    fn invalid_permission_mode_is_rejected_before_session_initialization() {
+        assert!(Cli::try_parse_from(["astra", "chat", "--permission-mode", "bogus"]).is_err());
     }
 
     #[test]
     fn session_state_cli_context_permission_mode_overrides_auto_approve() {
-        let context = cli::cli_config::cli_context::CliContext::from_launch_options(
+        let mut context = cli::cli_config::cli_context::CliContext::from_launch_options(
             false,
             &[],
             &[],
@@ -886,8 +893,8 @@ mod tests {
             None,
             None,
         )
-        .expect("cli context")
-        .with_permission_mode(Some("plan".into()));
+        .expect("cli context");
+        context.permission_mode = Some(permission_manager::PermissionMode::Plan);
 
         let state = initialize_session_state(None, None, &context);
 

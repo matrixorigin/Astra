@@ -247,6 +247,13 @@ pub struct RecordedRunOutput {
     pub usage: Option<(u64, u64)>,
 }
 
+/// Observed together on one Server request. This is telemetry, not admission.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderToolSurface {
+    pub visible_tools: Vec<String>,
+    pub deferred_available: Option<u32>,
+}
+
 /// State collected from one `/chat/turn` SSE stream (excluding edge executor bookkeeping).
 #[derive(Debug, Clone, Default)]
 pub struct ChatTurnSseAccum {
@@ -259,6 +266,7 @@ pub struct ChatTurnSseAccum {
     /// local turn commit; otherwise restart silently reconstructs a different
     /// conversation from the server's canonical transcript.
     pub applied_user_intents: Vec<StreamAppliedUserIntent>,
+    pub guidance_replies: Vec<crate::complete::GuidanceReply>,
     /// Exact-root coordination observations for transcript persistence only.
     /// These are not provider messages or execution authority.
     pub transcript_evidence: Vec<astra_turn_types::AgentTranscriptEvidence>,
@@ -314,6 +322,9 @@ pub struct ChatTurnSseAccum {
     /// Inclusive input for the latest physical request, independent of
     /// whether every pricing lane and output token count was reported.
     pub current_request_input_tokens: Option<u64>,
+    /// Read lane of that same physical request. The public cache_read_tokens
+    /// counter can span retries and cannot be divided by the final input.
+    pub current_request_cache_read_tokens: Option<u64>,
     pub error_message: Option<String>,
     pub error_code: Option<String>,
     pub error_metadata: Option<Value>,
@@ -337,7 +348,9 @@ pub struct ChatTurnSseAccum {
     /// the runtime. Thin clients assemble only the Edge-owned portion of the
     /// request, so their preflight report is not authoritative after the
     /// server merges server-owned tools such as the Work lifecycle surface.
-    pub provider_visible_tools: Option<Vec<String>>,
+    pub first_provider_visible_tools: Option<Vec<String>>,
+    /// The context trace follows the latest surface, unlike first selection.
+    pub latest_provider_tools: Option<ProviderToolSurface>,
     /// Distinct compactions observed while assembling or retrying this request.
     pub context_compactions: Vec<ContextCompactionObservation>,
     /// Per-turn injection-channel fingerprints captured from the
@@ -580,12 +593,19 @@ impl ChatTurnSseAccum {
             let [fresh, read, created, output] = fields.map(|field| usage.get(field)?.as_u64());
             astra_turn_types::RequestTokenUsage::try_new(fresh?, read?, created?, output?).ok()
         });
+        self.current_request_cache_read_tokens =
+            usage.and_then(|usage| usage.get(fields[1])?.as_u64());
         self.current_request_input_tokens = total
             .and_then(Value::as_u64)
             .filter(|tokens| i64::try_from(*tokens).is_ok());
     }
 
-    /// Reconcile the usage lanes with the terminal evidence of the last physical request.
+    fn clear_prompt_evidence(&mut self) {
+        self.system_prompt_breakdown = None;
+        self.system_prompt_tokens = None;
+    }
+
+    /// Reconcile prompt and usage evidence with the last physical request.
     pub fn apply_terminal_request_context(
         &mut self,
         context: &astra_turn_types::TerminalRequestContext,
@@ -600,11 +620,17 @@ impl ChatTurnSseAccum {
                 .and_then(Value::as_str)
                 == Some(identity.request_id.as_str())
         });
+        // Progress is lossy. A reliable terminal may be the first evidence
+        // of a newer request, even when the token totals are identical.
+        if !same_request {
+            self.clear_prompt_evidence();
+        }
         if measured.is_none()
             || self.measured_request_input_tokens() != measured
             || !(self.usage_is_run_total || same_request)
         {
             self.current_request_usage = None;
+            self.current_request_cache_read_tokens = None;
         }
         self.current_request_input_tokens = measured;
     }
@@ -903,6 +929,7 @@ pub enum ChatTurnEdgePending {
     ToolRequest {
         work_attribution: Option<astra_services::runs::WorkInvocationAttribution>,
         admitted_skill_names: Option<Vec<String>>,
+        skill_task: Option<String>,
         session_id: String,
         run_id: String,
         turn_chain_id: String,
@@ -913,6 +940,9 @@ pub enum ChatTurnEdgePending {
         /// because a later exchange can otherwise clear or replace it before
         /// this request executes.
         read_only_execution: bool,
+        /// Server-issued executor policy for this exact invocation. Unlike the
+        /// foreground mode, a delegated child may only tighten this ceiling.
+        executor_permission_mode: astra_turn_types::PermissionMode,
         /// Absolute UTC deadline issued by the server.  This remains stable
         /// across batching, local queueing, and SSE replay.
         execution_deadline_unix_ms: u64,
@@ -1659,6 +1689,10 @@ fn apply_one_event(
                 edge_pending.push(ChatTurnEdgePending::ToolRequest {
                     work_attribution,
                     admitted_skill_names,
+                    skill_task: event
+                        .get("skill_task")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     session_id: event
                         .get("session_id")
                         .and_then(Value::as_str)
@@ -1680,6 +1714,13 @@ fn apply_one_event(
                         .get("read_only_execution")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    // Legacy events carry no invocation policy. Fail closed to
+                    // Auto rather than inheriting a Danger foreground executor.
+                    executor_permission_mode: event
+                        .get("executor_permission_mode")
+                        .cloned()
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .unwrap_or(astra_turn_types::PermissionMode::Auto),
                     execution_deadline_unix_ms,
                     execution_timeout_ms,
                     execution_deadline_at: tool_request_execution_deadline(
@@ -1788,6 +1829,12 @@ fn apply_one_event(
                 match parse_server_loop_execution_summary(event) {
                     Some(summary) => {
                         receipt_failure = remote_tool_receipt_failure(accum, &summary);
+                        if receipt_failure.is_none() {
+                            accum.guidance_replies = event
+                                .get("guidance_replies")
+                                .and_then(|value| serde::Deserialize::deserialize(value).ok())
+                                .unwrap_or_default();
+                        }
                         accum.server_execution_summary = Some(summary);
                     }
                     None => {
@@ -2020,6 +2067,7 @@ fn apply_one_event(
                     )
                     .ok()
                 })();
+                accum.current_request_cache_read_tokens = validated.cached_input_tokens();
                 accum.current_request_input_tokens = event
                     .get("input_total_tokens")
                     .or_else(|| nested.and_then(|usage| usage.get("input_total_tokens")))
@@ -2168,21 +2216,24 @@ fn apply_one_event(
             accum.attempt_error_supersession_eligible = false;
         }
         "context_meta" => {
-            // Descendant progress cannot replace the physical root's context budget.
-            if event
-                .get("run_id")
-                .and_then(Value::as_str)
-                .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
+            // Only live root progress can update the prompt. A delayed frame
+            // cannot restore evidence discarded at settlement.
+            if accum.run_terminal.is_some()
+                || event
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
             {
                 return;
             }
-            if let Some(t) = event.get("system_prompt_tokens").and_then(|v| v.as_u64()) {
-                accum.system_prompt_tokens = Some(t as u32);
-            }
-            if let Some(b) = event.get("system_prompt_breakdown") {
-                accum.system_prompt_breakdown = Some(b.clone());
-            }
-            if let Some(trace) = event.get("context_manifest_trace") {
+            // Keep the breakdown, token estimate and identity from one event.
+            accum.system_prompt_tokens = event
+                .get("system_prompt_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|t| u32::try_from(t).ok());
+            accum.system_prompt_breakdown = event.get("system_prompt_breakdown").cloned();
+            let manifest = event.get("context_manifest_trace");
+            if let Some(trace) = manifest {
                 // Progress loss may hide preparation. A changed request ID
                 // also severs the previous physical usage and cache split.
                 let request_id = trace.pointer("/request_identity/request_id");
@@ -2195,20 +2246,31 @@ fn apply_one_event(
                 {
                     accum.current_request_usage = None;
                     accum.current_request_input_tokens = None;
+                    accum.current_request_cache_read_tokens = None;
                 }
-                accum.context_manifest_trace = Some(trace.clone());
             }
-            if accum.provider_visible_tools.is_none()
-                && let Some(tools) = event.get("visible_tools").and_then(Value::as_array)
-            {
-                let mut names = tools
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                let mut seen = std::collections::HashSet::new();
-                names.retain(|name| seen.insert(name.clone()));
-                accum.provider_visible_tools = Some(names);
+            accum.context_manifest_trace = manifest.cloned();
+            if let Some(tools) = event.get("visible_tools").and_then(Value::as_array) {
+                let latest = accum.latest_provider_tools.get_or_insert_default();
+                latest.deferred_available = event
+                    .get("deferred_available")
+                    .and_then(Value::as_u64)
+                    .and_then(|count| u32::try_from(count).ok());
+                // The surface normally stays identical over many tool rounds.
+                let names = tools.iter().filter_map(Value::as_str);
+                if !names
+                    .clone()
+                    .eq(latest.visible_tools.iter().map(String::as_str))
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    latest.visible_tools = names
+                        .filter(|&name| seen.insert(name))
+                        .map(str::to_owned)
+                        .collect();
+                }
+                accum
+                    .first_provider_visible_tools
+                    .get_or_insert_with(|| latest.visible_tools.clone());
             }
             if let Some(compactions) = event.get("compactions").and_then(Value::as_array) {
                 for value in compactions {
@@ -2472,6 +2534,8 @@ fn apply_one_event(
                             );
                         if let Some(context) = terminal.last_request_context.as_ref() {
                             accum.apply_terminal_request_context(context);
+                        } else {
+                            accum.clear_prompt_evidence();
                         }
                         accum.run_terminal = Some(terminal);
                         edge_pending.clear();
@@ -4446,6 +4510,42 @@ mod tests {
     }
 
     #[test]
+    fn guidance_replies_preserve_only_committed_visible_text_in_the_current_run() {
+        let mut user = serde_json::json!({"role":"user", "content":"question"});
+        astra_turn_types::mark_run_user_input(&mut user, "r", false);
+        astra_turn_types::mark_turn_message(&mut user, "guide");
+        let mut reply = serde_json::json!({
+            "role":"assistant", "content":"answer", "model_item_id":"item",
+            "tool_calls":[{"arguments":"private"}], "_astra_responses":["private"], "reasoning":"private"
+        });
+        astra_turn_types::mark_turn_message(&mut reply, "guide");
+        let mut other = reply.clone();
+        other["model_item_id"] = serde_json::json!("other");
+        astra_turn_types::mark_turn_message(&mut other, "different");
+        let mut last = reply.clone();
+        last["model_item_id"] = serde_json::json!("final");
+        let history = [user, reply.clone(), reply, other, last];
+        assert!(crate::complete::guidance_replies(&history, "other", None).is_empty());
+        let replies = crate::complete::guidance_replies(&history, "r", Some("final"));
+        let wire = serde_json::to_string(&replies).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert!(!wire.contains("private"));
+        let extra = format!(
+            r#"{},"guidance_replies":{}"#,
+            tool_receipt_fragment("r", 1, 1, 1, true),
+            wire
+        );
+        let mut stale = ChatTurnSseAccum::default();
+        dispatch_bound_server_terminal(&mut stale, extra.clone(), 2);
+        assert!(stale.guidance_replies.is_empty());
+        let mut accum = ChatTurnSseAccum::default();
+        dispatch_bound_server_terminal(&mut accum, extra, 1);
+        assert_eq!(accum.guidance_replies.len(), 1);
+        assert_eq!(accum.guidance_replies[0].text, "answer");
+        assert_eq!(accum.guidance_replies[0].intent_id, "guide");
+    }
+
+    #[test]
     fn server_owned_terminal_accepts_zero_requests_and_discards_malformed_feedback() {
         for suffix in [
             format!(
@@ -5149,7 +5249,7 @@ mod tests {
                     "schema_admitted_by_server": true,
                     "execution_timeout_ms": 300000,
                     "execution_deadline_unix_ms": 1700000300000_u64,
-                    "tool": tool, "args": {}
+                    "tool": tool, "args": {}, "skill_task": "current task"
                 });
                 if let Some(scope) = scope.clone() {
                     event["admitted_skill_names"] = scope;
@@ -5165,11 +5265,13 @@ mod tests {
                 if accepted {
                     let ChatTurnEdgePending::ToolRequest {
                         admitted_skill_names,
+                        skill_task,
                         ..
                     } = &pending[0]
                     else {
                         panic!("expected tool request")
                     };
+                    assert_eq!(skill_task.as_deref(), Some("current task"));
                     assert_eq!(
                         serde_json::to_value(admitted_skill_names).unwrap(),
                         scope.unwrap()
@@ -6757,7 +6859,10 @@ mod context_manifest_trace_sse_tests {
 
     #[test]
     fn context_meta_sse_parses_context_manifest_trace() {
-        let mut accum = ChatTurnSseAccum::default();
+        let mut accum = ChatTurnSseAccum {
+            system_prompt_breakdown: Some(json!({"memory_admission_recorded": true})),
+            ..Default::default()
+        };
         let mut effects = Vec::new();
         let trace = json!({
             "source": "llm_context",
@@ -6773,6 +6878,7 @@ mod context_manifest_trace_sse_tests {
         dispatch_chat_turn_sse_event_block(&block, &mut accum, &mut effects);
 
         assert_eq!(accum.system_prompt_tokens, Some(42));
+        assert!(accum.system_prompt_breakdown.is_none());
         assert_eq!(accum.context_manifest_trace, Some(trace));
     }
 
@@ -6802,10 +6908,56 @@ mod context_manifest_trace_sse_tests {
     }
 
     #[test]
+    fn terminal_seals_prompt_evidence_for_the_final_request() {
+        let identity = json!({"request_id":"A","request_hash":"hash","round":1,"attempt":0});
+        let window = json!({"used_tokens":100,"limit_tokens":500,"source":"provider_reported"});
+        let prompt =
+            json!({"memory_admission_recorded":true,"repository_memories":[{"memory_id":"first"}]});
+        for (context, keep) in [
+            (json!({"window":window,"request_identity":identity}), true),
+            (
+                json!({"window":window,"request_identity":{"request_id":"B","request_hash":"hash","round":2,"attempt":0}}),
+                false,
+            ),
+            (json!({"window":window}), false),
+            (Value::Null, false),
+        ] {
+            let mut accum = ChatTurnSseAccum {
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            };
+            // A saturated progress lane can drop all metadata for B while
+            // the reliable terminal still identifies the last request.
+            for event in [
+                json!({"type":"context_meta","context_manifest_trace":{"request_identity":identity},
+                    "system_prompt_tokens":42,"system_prompt_breakdown":prompt}),
+                json!({"type":"run_finished","run_id":"run-1","status":"completed","last_request_context":context}),
+                // A late progress frame cannot override the terminal's decision.
+                json!({"type":"context_meta","run_id":"run-1","system_prompt_tokens":99,
+                    "system_prompt_breakdown":{"memory_admission_recorded":true,"repository_memories":[]}}),
+            ] {
+                dispatch_chat_turn_sse_event_block(
+                    &format!("data: {event}\n\n"),
+                    &mut accum,
+                    &mut Vec::new(),
+                );
+            }
+            assert!(accum.run_terminal.is_some());
+            assert_eq!(
+                accum.system_prompt_breakdown.as_ref(),
+                keep.then_some(&prompt),
+                "{context}"
+            );
+            assert_eq!(accum.system_prompt_tokens, keep.then_some(42));
+        }
+    }
+
+    #[test]
     fn changed_request_manifest_invalidates_equal_total_from_an_older_cache_split() {
         let mut accum = ChatTurnSseAccum {
             run_id: Some("run-1".into()),
             current_request_input_tokens: Some(100),
+            current_request_cache_read_tokens: Some(90),
             current_request_usage: Some(
                 astra_turn_types::RequestTokenUsage::try_new(10, 90, 0, 2).unwrap(),
             ),
@@ -6837,27 +6989,31 @@ mod context_manifest_trace_sse_tests {
         }
         assert_eq!(accum.measured_request_input_tokens(), Some(100));
         assert_eq!(accum.current_request_usage, None);
+        assert_eq!(accum.current_request_cache_read_tokens, None);
     }
 
     #[test]
-    fn context_meta_sse_captures_first_exact_provider_tool_surface() {
+    fn context_meta_keeps_first_selection_separate_from_latest_tool_surface() {
         let mut accum = ChatTurnSseAccum::default();
         let mut effects = Vec::new();
         dispatch_chat_turn_sse_event_block(
-            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"start_work\",\"agent\",\"agent\"]}\n\n",
+            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"start_work\",\"agent\",\"agent\"],\"deferred_available\":7}\n\n",
             &mut accum,
             &mut effects,
         );
         dispatch_chat_turn_sse_event_block(
-            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"bash\"]}\n\n",
+            "data: {\"type\":\"context_meta\",\"visible_tools\":[\"bash\"],\"deferred_available\":0}\n\n",
             &mut accum,
             &mut effects,
         );
 
         assert_eq!(
-            accum.provider_visible_tools,
+            accum.first_provider_visible_tools,
             Some(vec!["start_work".to_string(), "agent".to_string()])
         );
+        let latest = accum.latest_provider_tools.unwrap();
+        assert_eq!(latest.visible_tools, ["bash"]);
+        assert_eq!(latest.deferred_available, Some(0));
     }
 
     #[test]

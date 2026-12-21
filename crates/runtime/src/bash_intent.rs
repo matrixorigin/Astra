@@ -15,11 +15,8 @@
 //!
 //! The parser is intentionally conservative: it only reports a read target
 //! when the path is unambiguous (positional argument to a known pure-read
-//! verb such as `cat`/`head`/`tail`/`sed -n`/`wc`/`nl`/`od`/`xxd`/`file`/
-//! `stat`/`less`/`more`). Ambiguous verbs like `grep`, `awk`, `find` are
-//! skipped on purpose: a false-positive registration (registering something
-//! that isn't a real file) is harmless, but a false-positive *classification*
-//! of a mutating command as read-only would be dangerous.
+//! verb such as `cat` or `head`). Metadata and counts (`stat`, `file`, `wc`)
+//! do not deliver file contents and cannot establish edit provenance.
 
 /// Result of analysing a single bash command.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -215,16 +212,12 @@ struct ReadVerbSpec {
 
 fn read_verb_spec(verb: &str) -> Option<ReadVerbSpec> {
     Some(match verb {
-        "cat" | "nl" | "od" | "xxd" | "less" | "more" | "file" | "stat" => ReadVerbSpec {
+        "cat" | "nl" | "od" | "xxd" | "less" | "more" => ReadVerbSpec {
             value_flags: &[],
             switch_prefixes: &["-"],
         },
         "head" | "tail" => ReadVerbSpec {
             value_flags: &["-n", "-c", "--lines", "--bytes"],
-            switch_prefixes: &["-"],
-        },
-        "wc" => ReadVerbSpec {
-            value_flags: &[],
             switch_prefixes: &["-"],
         },
         // `sed -n '<script>' FILE` is a pure read. `sed -i` is already
@@ -471,7 +464,9 @@ mod tests {
             ("head -n 50 src/main.rs", &["src/main.rs"], false),
             ("head -n50 src/main.rs", &["src/main.rs"], false),
             ("tail --lines=20 log.txt", &["log.txt"], false),
-            ("wc -l src/main.rs", &["src/main.rs"], false),
+            ("wc -l src/main.rs", &[], false),
+            ("stat src/main.rs", &[], false),
+            ("file src/main.rs", &[], false),
             ("sed -n '80,140p' lifecycle.rs", &["lifecycle.rs"], false),
         ];
         for (cmd, expected, is_mutating) in cases {

@@ -288,14 +288,16 @@ impl ExplainAnalyzeContextMetricsV1 {
     }
 }
 
-/// Provider-reported or estimated token lanes for one physical provider
-/// attempt. `None` means unavailable, not zero. Cache lanes retain the source
-/// provider's overlap semantics; consumers must not assume the lanes are
-/// additive or disjoint.
+/// Token evidence for one physical attempt. Absent lanes are unknown. An
+/// inclusive provider total can measure cache reuse without proving the split
+/// between fresh input and cache writes. Never add the total to those lanes.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExplainAnalyzeTokenUsageV1 {
     pub basis: ExplainAnalyzeUsageBasisV1,
+    /// Reported only when the normalized input partition is incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,7 +309,37 @@ pub struct ExplainAnalyzeTokenUsageV1 {
 }
 
 impl ExplainAnalyzeTokenUsageV1 {
+    pub(crate) fn input_partition(&self) -> Option<crate::NormalizedPromptCacheUsage> {
+        Some(crate::NormalizedPromptCacheUsage::new(
+            self.fresh_input_tokens?,
+            self.cache_read_tokens?,
+            self.cache_creation_tokens?,
+        ))
+    }
+
+    pub(crate) fn cache_read(&self) -> Option<crate::PromptCacheRead> {
+        let input = self
+            .measured_input_tokens
+            .or_else(|| self.input_partition()?.checked_total_input_tokens())?;
+        crate::PromptCacheRead::new(input, self.cache_read_tokens?)
+    }
+
     pub fn is_valid(&self) -> bool {
+        if let Some(total) = self.measured_input_tokens {
+            let lanes = [
+                self.fresh_input_tokens,
+                self.cache_read_tokens,
+                self.cache_creation_tokens,
+            ];
+            return self.basis == ExplainAnalyzeUsageBasisV1::ProviderPartial
+                && i64::try_from(total).is_ok()
+                && lanes.contains(&None)
+                && lanes
+                    .into_iter()
+                    .flatten()
+                    .try_fold(0_u64, u64::checked_add)
+                    .is_some_and(|known| known <= total);
+        }
         self.fresh_input_tokens.is_some()
             || self.cache_read_tokens.is_some()
             || self.cache_creation_tokens.is_some()
@@ -867,6 +899,7 @@ mod tests {
         event.duration_ms = Some(73);
         event.outcome = Some(ExplainAnalyzeOutcomeV1::Succeeded);
         event.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
             fresh_input_tokens: Some(310),
             cache_read_tokens: Some(120),
@@ -1045,6 +1078,7 @@ mod tests {
         event.duration_ms = Some(15);
         event.outcome = Some(ExplainAnalyzeOutcomeV1::Succeeded);
         event.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: ExplainAnalyzeUsageBasisV1::RuntimeEstimated,
             fresh_input_tokens: None,
             cache_read_tokens: None,
@@ -1156,6 +1190,7 @@ mod tests {
             assembly: None,
         });
         mixed.usage = Some(ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: ExplainAnalyzeUsageBasisV1::ProviderExact,
             fresh_input_tokens: Some(100),
             cache_read_tokens: None,

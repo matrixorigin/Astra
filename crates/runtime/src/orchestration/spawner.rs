@@ -221,10 +221,8 @@ fn effective_spawn_allowed_tools(
 ) -> Result<Vec<String>, String> {
     let profile_defaults = astra_turn_core::tool_allowlist::normalize_tool_names(profile_defaults);
     let profile_is_unrestricted = profile_defaults.contains("*");
-    let execution_tool = execution_tool
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty())
-        .map(str::to_ascii_lowercase);
+    let execution_tool =
+        execution_tool.and_then(astra_turn_core::tool_allowlist::normalize_tool_name);
     let requested = requested.map(astra_turn_core::tool_allowlist::normalize_tool_names);
     let mut tools: Vec<String> = match requested {
         None => profile_defaults.into_iter().collect(),
@@ -255,23 +253,6 @@ fn effective_spawn_allowed_tools(
     tools.sort_unstable();
     tools.dedup();
     Ok(tools)
-}
-
-/// Add the static coordination contract to a child persona prompt.
-///
-/// Run/agent IDs are runtime metadata, not instructions.  Keeping them out of
-/// the system prompt lets sibling children with the same persona share the
-/// provider's stable prefix cache; mailbox routing still resolves the typed
-/// `to="parent"` target from the child context.
-fn parent_coordination_addendum(agent_prompt: &str) -> String {
-    format!(
-        "{}\n\n## Parent coordination\n\
-         The runtime owns your run identity and parent routing; use `to=\"parent\"` for the typed parent target. \
-         Stay within the delegated task boundary. Parent communication is a typed protocol: whenever the brief requires a parent answer, your next action MUST be `agent(action=\"send_message\", to=\"parent\", message_type=\"question\", message=...)`; `ask_user` addresses the human, not your parent. Never put a question to the parent in ordinary text or in the terminal result: plain text cannot create a request ID and cannot be answered. Use parent messages only when you are blocked, need a decision, discover information that materially changes the parent plan, or have a concise milestone worth acting on. \
-         A question is asynchronous coordination, never proof of completion. After `queued`, continue independent work or use `agent(action=\"wait\")` for bounded observation if the answer is needed. Use the exact request ID and actual sender identity; report unanswered questions and incomplete delegated work truthfully. \
-         Routine tool-by-tool progress does not need reporting. Complete the entire delegated brief before returning: every explicit operation, condition, and requested output is required. Do not return an intermediate calculation, partial checklist, plan, or first step as the terminal result. Before finishing, verify that the result answers the full brief; if something remains incomplete, state exactly what remains and why. Return only the answer, evidence, or decision the parent needs. Honor the brief's requested output format exactly; persona and summary defaults must not add explanation or formatting. Otherwise keep a one-shot result to one line when sufficient. Do not paste file contents, diffs, or large logs into the result—store detailed artifacts where the task requires them and summarize the relevant evidence. Your terminal result is delivered to the parent automatically.",
-        agent_prompt,
-    )
 }
 
 /// Stable cause and proven origin shared by descendant cancellation and
@@ -971,6 +952,15 @@ pub struct DirectChildCompletion {
     pub applied_user_intents: Vec<crate::turn::agentic_loop::host::AppliedUserIntent>,
 }
 
+/// Run-qualified evidence. Preparing a page must not mutate collection state.
+pub(super) struct PendingCollection {
+    parent_run_id: String,
+    pub(super) agent_id: String,
+    pub(super) run_id: String,
+    fanout: bool,
+    event: Option<TraceEvent>,
+}
+
 #[derive(Debug)]
 enum DirectChildSlot {
     Pending {
@@ -992,10 +982,7 @@ impl DirectChildSlot {
         };
         let consumed = Self::Consumed {
             run_id: child.run_id.clone(),
-            status_fingerprint: direct_child_result_fingerprint(
-                &child.status,
-                &child.applied_user_intents,
-            ),
+            status_fingerprint: child.status_fingerprint(),
             result: None,
         };
         let Self::Pending { child, .. } = std::mem::replace(self, consumed) else {
@@ -1053,13 +1040,24 @@ fn direct_child_result_fingerprint(
             error,
             finish_reason,
             partial_result,
-        } => serde_json::to_writer(
-            &mut writer,
-            &(
-                ("failed", error, finish_reason, partial_result),
-                applied_user_intents,
-            ),
-        ),
+        } => {
+            // Live failures use the status as their reason; recovery can refine it
+            // to an error code. Hash the same delivery identity in both paths,
+            // including replay against checkpointed notifications. If no error
+            // was supplied, the reason itself may be the only new evidence.
+            let reason = if error.trim().is_empty() {
+                finish_reason.as_deref()
+            } else {
+                Some(astra_core::STATUS_FAILED)
+            };
+            serde_json::to_writer(
+                &mut writer,
+                &(
+                    ("failed", error, reason, partial_result),
+                    applied_user_intents,
+                ),
+            )
+        }
         AgentStatus::Waiting { reason } => {
             serde_json::to_writer(&mut writer, &(("waiting", reason), applied_user_intents))
         }
@@ -1083,6 +1081,10 @@ fn direct_child_result_fingerprint(
 }
 
 impl DirectChildCompletion {
+    pub(super) fn status_fingerprint(&self) -> String {
+        direct_child_result_fingerprint(&self.status, &self.applied_user_intents)
+    }
+
     fn result_text(&self) -> &str {
         self.status.retained_output().unwrap_or_default()
     }
@@ -1113,7 +1115,7 @@ impl DirectChildCompletion {
             "parent_agent_id": self.parent_agent_id,
             "applied_user_intents": self.applied_user_intents,
             "applied_user_intents_coverage": if self.applied_user_intents.is_empty() { "unknown" } else { "partial" },
-            "status_fingerprint": direct_child_result_fingerprint(&self.status, &self.applied_user_intents),
+            "status_fingerprint": self.status_fingerprint(),
             "result": inline_result,
             "result_sha256": format!("{:x}", Sha256::digest(inline_result.as_bytes())),
             "result_bytes": result.len(),
@@ -1156,8 +1158,16 @@ struct FanoutParentState {
     retired_group: Option<AgentFanoutGroupProjection>,
     /// Stable default result survives projection eviction, but not the last
     /// parent owner. Repeated reads need no durable refresh or collection.
-    terminal_result: Option<String>,
+    terminal_result: Option<CachedFanoutResult>,
     result_generation: u64,
+}
+
+#[derive(Debug)]
+struct CachedFanoutResult {
+    // Owner reads collect. A read-only page is reusable only by that observer
+    // and only while the owner's collection revision is unchanged.
+    observer: Option<(String, u64)>,
+    body: String,
 }
 
 #[derive(Debug)]
@@ -1553,16 +1563,26 @@ impl FanoutParentAdmission {
                 DirectChildSlot::Consumed {
                     run_id,
                     status_fingerprint,
-                    ..
+                    result,
                 } if authoritative_correction
                     && state.status.is_terminal()
-                    && *run_id == state.run_id
-                    && *status_fingerprint
-                        != direct_child_result_fingerprint(
+                    && *run_id == state.run_id =>
+                {
+                    if *status_fingerprint
+                        == direct_child_result_fingerprint(
                             &state.status,
                             &state.applied_user_intents,
-                        ) =>
-                {
+                        )
+                    {
+                        // Make a refined failure code available to get_result without
+                        // reopening delivery or interrupting an active parent round.
+                        if let Some(retained) = result
+                            && retained.status != state.status
+                        {
+                            Arc::make_mut(retained).status.clone_from(&state.status);
+                        }
+                        return;
+                    }
                     *slot = DirectChildSlot::Pending {
                         child: DirectChildCompletion {
                             agent_id: state.agent_id.clone(),
@@ -2897,6 +2917,11 @@ pub trait PreparedSpawn: Send {
         None
     }
 
+    /// 本地执行器无需等待持久化。服务端将这次提交留到子 Run 准入成功后。
+    fn schedule_spawn_trace(&mut self, submit: Box<dyn FnOnce() + Send>) {
+        submit();
+    }
+
     /// Consume the prepared request and register controls synchronously at the
     /// spawner's atomic handle boundary. No I/O starts before the returned
     /// execution future is polled by the child supervisor.
@@ -3002,6 +3027,19 @@ pub trait SpawnAgentExecutor: Send + Sync {
     #[cfg(any(test, feature = "e2e-hooks"))]
     async fn execute(&self, _config: SpawnRunConfig) -> Result<SpawnRunResult, String> {
         Err("execution must consume a prepared spawn".into())
+    }
+
+    /// Read the capability admission for the exact live parent generation.
+    /// In-process executors outside the Server admission boundary have no
+    /// such snapshot. Server executors must reject unavailable admission.
+    async fn admitted_parent_capabilities(
+        &self,
+        _parent: &astra_services::runs::DurableRunRecord,
+        _delegation_id: &str,
+        _slot_briefs: &[astra_services::delegation_model_requirement::DelegationSlotBrief],
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<crate::server::delegation::engine::AdmittedParentCapabilities>, String> {
+        Ok(None)
     }
 
     /// Attach an already-admitted delegated child to the same executor control
@@ -3290,8 +3328,8 @@ struct LifecycleActivityGuard {
 /// child reservations.
 pub(crate) struct SpawnCapacityReservation {
     _parent: Arc<FanoutParentAdmission>,
-    group_id: Option<String>,
-    owner_id: Option<String>,
+    group_id: String,
+    owner_id: String,
     reservations: Arc<std::sync::Mutex<HashMap<String, SpawnCapacityReservationState>>>,
 }
 
@@ -3327,24 +3365,22 @@ impl SpawnCapacityReservationState {
 }
 
 impl SpawnCapacityReservation {
-    pub(crate) fn owner_id(&self) -> Option<&str> {
-        self.owner_id.as_deref()
+    pub(crate) fn owner_id(&self) -> &str {
+        &self.owner_id
     }
 }
 
 impl Drop for SpawnCapacityReservation {
     fn drop(&mut self) {
-        if let Some(group_id) = self.group_id.as_ref() {
-            let mut reservations = self
-                .reservations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if reservations
-                .get(group_id)
-                .is_some_and(|state| Some(state.owner_id.as_str()) == self.owner_id.as_deref())
-            {
-                reservations.remove(group_id);
-            }
+        let mut reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reservations
+            .get(&self.group_id)
+            .is_some_and(|state| state.owner_id == self.owner_id)
+        {
+            reservations.remove(&self.group_id);
         }
     }
 }
@@ -3451,18 +3487,9 @@ pub struct DynamicAgentSpawner {
     prefix_store: Option<Arc<dyn PrefixCaptureSink>>,
     /// Optional DB-first trace writer for Web/server lifecycle events.
     trace_writer: Option<Arc<dyn TraceEventWriter>>,
-    /// Optional cap on the number of agents that may be active
-    /// concurrently. `None` (the default) preserves the historical
-    /// unlimited behavior. When `Some(n)`, the (n+1)-th spawn while n
-    /// are still active rejects with
-    /// [`SpawnError::ConcurrencyLimitExceeded`] before any side
-    /// effects (no mailbox, no executor, no journal write).
-    ///
-    /// Why a soft reject and not a queue: queueing would let a slow
-    /// child block the user's prompt indefinitely; the LLM is the
-    /// queue (it sees the rejection in the tool result and can retry
-    /// or re-plan).
-    max_concurrent_agents: Option<usize>,
+    /// Shared by this tree's dynamic spawns and fanout reservations.
+    /// Reject excess work before dispatch instead of queuing child futures.
+    max_concurrent_agents: usize,
     /// Capacity reserved by a validated fanout batch but not yet consumed by
     /// its concrete child states. The reservation mutex is process-local
     /// lifecycle state, not a ledger.
@@ -3474,6 +3501,7 @@ pub struct DynamicAgentSpawner {
     /// fails closed when a durable snapshot exceeds the bound instead of
     /// allowing a restart to grow process-local state without limit.
     fanout_groups: Arc<RwLock<HashMap<String, AgentFanoutGroupProjection>>>,
+    pub(super) deliveries: Arc<super::agent_tool::AgentDeliveryEscrow>,
     fanout_parents: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<FanoutParentAdmission>>>>,
     /// Strong parent ownership lasts only while a bounded projection or an
     /// executing parent/tool still needs its admission history.
@@ -3652,8 +3680,9 @@ impl DynamicAgentSpawner {
             completion_notifiers: Arc::new(RwLock::new(HashMap::new())),
             prefix_store: None,
             trace_writer: None,
-            max_concurrent_agents: None,
+            max_concurrent_agents: astra_turn_core::parallel_tool_exec::max_concurrent_agents(),
             spawn_capacity_reservations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            deliveries: Default::default(),
             fanout_groups: Arc::new(RwLock::new(HashMap::new())),
             fanout_parents: Arc::new(std::sync::Mutex::new(HashMap::new())),
             fanout_group_owners: Arc::new(RwLock::new(HashMap::new())),
@@ -5288,19 +5317,10 @@ impl DynamicAgentSpawner {
         self
     }
 
-    /// Cap the number of agents that may be active concurrently.
-    ///
-    /// `cap == 0` is rejected at the API boundary (no spawns would ever
-    /// succeed); pass `None` via the default state to disable the cap
-    /// entirely. The cap is on currently-active agents only — completed
-    /// archives don't count, so a long-lived session never accumulates a
-    /// permanent block.
+    /// Override the active dynamic child limit for this tree. Archived children
+    /// no longer consume capacity.
     pub fn with_max_concurrent_agents(mut self, cap: usize) -> Self {
-        debug_assert!(
-            cap > 0,
-            "max_concurrent_agents=0 disables all spawns; pass None to disable the cap entirely"
-        );
-        self.max_concurrent_agents = Some(cap.max(1));
+        self.max_concurrent_agents = cap.max(1);
         self
     }
 
@@ -5354,17 +5374,20 @@ impl DynamicAgentSpawner {
     /// Result observation is session-scoped; admission and cancellation stay
     /// bound to the exact parent run. Retain the owner through an async read so
     /// an evicted terminal receipt and its cache cannot disappear mid-render.
-    pub async fn fanout_group_for_session_result(
+    /// Only a genuine miss authorizes another source of historical results.
+    /// Ambiguous IDs and invalid ownership must fail closed, not look absent.
+    pub async fn resolve_session_fanout_result(
         &self,
         current_parent: &Arc<FanoutParentAdmission>,
         group_id: &str,
-    ) -> Option<(Arc<FanoutParentAdmission>, AgentFanoutGroupProjection)> {
+    ) -> Result<Option<(Arc<FanoutParentAdmission>, AgentFanoutGroupProjection)>, &'static str>
+    {
         if !astra_core::sync_poison::recover_mutex_lock(&self.fanout_parents)
             .get(current_parent.parent_run_id())
             .and_then(std::sync::Weak::upgrade)
             .is_some_and(|owner| Arc::ptr_eq(&owner, current_parent))
         {
-            return None;
+            return Err("Invalid fanout parent binding");
         }
         if let Some(group) = astra_core::sync_poison::recover_mutex_lock(&current_parent.state)
             .retired_group
@@ -5372,19 +5395,21 @@ impl DynamicAgentSpawner {
             .filter(|group| group.group_id == group_id)
             .cloned()
         {
-            return Some((Arc::clone(current_parent), group));
+            return Ok(Some((Arc::clone(current_parent), group)));
         }
         let groups = self.fanout_groups.read().await;
         let live = groups.get(group_id).cloned();
         let mut found = if let Some(group) = live {
+            let parent_id = group.parent_run_id.clone().ok_or("Missing fanout parent")?;
             let owner = self
                 .fanout_group_owners
                 .read()
                 .await
-                .get(&(group.parent_run_id.clone()?, group_id.to_string()))
-                .map(|owner| Arc::clone(&owner._admission))?;
+                .get(&(parent_id, group_id.to_string()))
+                .map(|owner| Arc::clone(&owner._admission))
+                .ok_or("Missing fanout owner")?;
             if Arc::ptr_eq(&owner, current_parent) {
-                return Some((owner, group));
+                return Ok(Some((owner, group)));
             }
             Some((owner, group))
         } else {
@@ -5409,12 +5434,12 @@ impl DynamicAgentSpawner {
                     continue;
                 }
                 if found.is_some() {
-                    return None;
+                    return Err("Ambiguous fanout group_id across parent runs");
                 }
                 found = Some((owner, group));
             }
         }
-        found
+        Ok(found)
     }
 
     /// Snapshot every currently active fanout as producer-owned work truth.
@@ -5787,20 +5812,29 @@ impl DynamicAgentSpawner {
         &self,
         parent_run_id: &str,
         group_id: &str,
+        observer: Option<(&str, u64)>,
     ) -> Option<String> {
         let parent = self.fanout_parent(parent_run_id);
         let state = astra_core::sync_poison::recover_mutex_lock(&parent.state);
         state
             .terminal_result
             .as_ref()
-            .filter(|_| state.group_id.as_deref() == Some(group_id))
-            .cloned()
+            .filter(|cached| {
+                state.group_id.as_deref() == Some(group_id)
+                    && cached
+                        .observer
+                        .as_ref()
+                        .map(|(id, revision)| (id.as_str(), *revision))
+                        == observer
+            })
+            .map(|cached| cached.body.clone())
     }
 
     pub async fn cache_terminal_fanout_result(
         &self,
         parent_run_id: &str,
         group_id: &str,
+        observer: Option<(&str, u64)>,
         expected_generation: u64,
         result: String,
     ) {
@@ -5814,7 +5848,10 @@ impl DynamicAgentSpawner {
                 .or(state.retired_group.as_ref())
                 .is_some_and(|group| group.group_id == group_id && group.is_terminal())
         {
-            state.terminal_result = Some(result);
+            state.terminal_result = Some(CachedFanoutResult {
+                observer: observer.map(|(id, revision)| (id.to_owned(), revision)),
+                body: result,
+            });
         }
     }
 
@@ -6211,7 +6248,7 @@ impl DynamicAgentSpawner {
             )
             .map_err(SpawnError::InvalidInput)?;
         group
-            .record_spawn_accepted_with_run(identity.slot_index, agent_id, Some(run_id.to_string()))
+            .record_spawn_accepted(identity.slot_index, agent_id, run_id)
             .map_err(SpawnError::InvalidInput)?;
         group.touch();
         self.invalidate_fanout_result(parent_run_id);
@@ -6308,6 +6345,19 @@ impl DynamicAgentSpawner {
             .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
         self.publish_fanout_group(group);
         Ok(())
+    }
+
+    fn occupied_spawn_slots(
+        active: &HashMap<String, SpawnedAgentState>,
+        reservations: &HashMap<String, SpawnCapacityReservationState>,
+    ) -> usize {
+        let children = active
+            .values()
+            .filter(|child| child.capacity_admission == ChildCapacityAdmission::Dynamic)
+            .count();
+        reservations.values().fold(children, |used, group| {
+            used.saturating_add(group.remaining_slots.len())
+        })
     }
 
     fn fanout_capacity_owner_error(
@@ -6495,27 +6545,34 @@ impl DynamicAgentSpawner {
         }
     }
 
-    async fn mark_fanout_result_collected(&self, state: &SpawnedAgentState) {
-        let Some(identity) = state.fanout_slot.as_ref() else {
-            return;
-        };
+    // A retained direct child can outlive its archive without ever having a
+    // group. Only a matching slot and run can prove duplicate collection.
+    async fn mark_fanout_result_collected(
+        &self,
+        parent_run_id: &str,
+        agent_id: &str,
+        child_run_id: &str,
+    ) -> Option<bool> {
+        // The parent's group and slot identities outlive the bounded agent archive.
+        let parent = self.fanout_parent(parent_run_id);
         let mut groups = self.fanout_groups.write().await;
-        let parent = self.fanout_parent(&state.parent_run_id);
         let mut parent = astra_core::sync_poison::recover_mutex_lock(&parent.state);
-        if let Some(group) = groups
-            .get_mut(&identity.group_id)
-            .filter(|group| group.parent_run_id.as_deref() == Some(&state.parent_run_id))
-            .or_else(|| {
-                parent
-                    .retired_group
-                    .as_mut()
-                    .filter(|group| group.group_id == identity.group_id)
-            })
-        {
-            group.mark_result_collected(&state.agent_id);
+        let group = parent
+            .group_id
+            .as_ref()
+            .and_then(|id| groups.get_mut(id))
+            .filter(|group| group.parent_run_id.as_deref() == Some(parent_run_id))
+            .or(parent.retired_group.as_mut())?;
+        let revision = group.revision;
+        if !group.mark_result_collected(agent_id, child_run_id) {
+            return None;
+        }
+        let changed = group.revision != revision;
+        if changed {
             group.touch();
             self.publish_fanout_group(group);
         }
+        Some(changed)
     }
 
     /// Enable journal persistence for agent lifecycle events.
@@ -6601,16 +6658,18 @@ impl DynamicAgentSpawner {
         format!("trace:{kind}:{hash}")
     }
 
-    async fn write_trace_event(&self, event: TraceEvent) {
-        let Some(writer) = self.trace_writer.as_ref() else {
-            return;
-        };
+    fn write_trace_event(&self, event: TraceEvent) {
+        if let Some(writer) = &self.trace_writer {
+            Self::dispatch_trace_event(Arc::clone(writer), event);
+        }
+    }
+
+    fn dispatch_trace_event(writer: Arc<dyn TraceEventWriter>, event: TraceEvent) {
         // Trace persistence is observational. It must not sit between an
         // accepted child state and installation of its cancellation handle,
         // or a slow database can make the child impossible for a group
         // deadline to seize. Keep the write bounded and off the lifecycle
         // critical path.
-        let writer = Arc::clone(writer);
         tokio::spawn(async move {
             match tokio::time::timeout(AGENT_TRACE_WRITE_TIMEOUT, writer.write(event)).await {
                 Ok(Ok(())) => {}
@@ -6645,14 +6704,15 @@ impl DynamicAgentSpawner {
         }
     }
 
-    async fn emit_agent_spawned_trace(
+    fn schedule_agent_spawned_trace(
         &self,
+        preparation: &mut dyn PreparedSpawn,
         state: &SpawnedAgentState,
         model_configuration: &serde_json::Value,
         workspace_mutation: astra_config::user_profile::WorkspaceMutationIntent,
         workspace_mutation_source: &str,
     ) {
-        let Some(trace) = state.trace_context.as_ref() else {
+        let (Some(trace), Some(writer)) = (&state.trace_context, &self.trace_writer) else {
             return;
         };
         let mut event = TraceEvent::new(
@@ -6686,10 +6746,12 @@ impl DynamicAgentSpawner {
         });
         Self::merge_execution_metadata(&mut metadata, state.execution_metadata.as_ref());
         event.metadata = metadata;
-        self.write_trace_event(event).await;
+        let writer = Arc::clone(writer);
+        preparation
+            .schedule_spawn_trace(Box::new(move || Self::dispatch_trace_event(writer, event)));
     }
 
-    async fn emit_agent_terminal_trace(
+    fn emit_agent_terminal_trace(
         &self,
         state: &SpawnedAgentState,
         status: &str,
@@ -6728,7 +6790,7 @@ impl DynamicAgentSpawner {
         });
         Self::merge_execution_metadata(&mut metadata, state.execution_metadata.as_ref());
         event.metadata = metadata;
-        self.write_trace_event(event).await;
+        self.write_trace_event(event);
     }
     /// Check if an executor is configured.
     pub fn has_executor(&self) -> bool {
@@ -7085,14 +7147,6 @@ impl DynamicAgentSpawner {
         }
         let parent_state = astra_core::sync_poison::recover_mutex_lock(&parent.state);
         parent.check_committed_state(&parent_state, Some(group_id), false)?;
-        if self.max_concurrent_agents.is_none() {
-            return Ok(SpawnCapacityReservation {
-                _parent: Arc::clone(&parent),
-                group_id: None,
-                owner_id: None,
-                reservations: Arc::clone(&self.spawn_capacity_reservations),
-            });
-        }
         let mut reservations = self
             .spawn_capacity_reservations
             .lock()
@@ -7102,22 +7156,12 @@ impl DynamicAgentSpawner {
                 "fanout group '{group_id}' already owns a capacity reservation"
             )));
         }
-        let reserved: usize = reservations
-            .values()
-            .map(|state| state.remaining_slots.len())
-            .sum();
-        if let Some(limit) = self.max_concurrent_agents {
-            let occupied = active_agents
-                .values()
-                .filter(|state| state.capacity_admission == ChildCapacityAdmission::Dynamic)
-                .count()
-                .saturating_add(reserved);
-            if occupied.saturating_add(count) > limit {
-                return Err(SpawnError::ConcurrencyLimitExceeded {
-                    active: occupied,
-                    limit,
-                });
-            }
+        let occupied = Self::occupied_spawn_slots(&active_agents, &reservations);
+        if occupied.saturating_add(count) > self.max_concurrent_agents {
+            return Err(SpawnError::ConcurrencyLimitExceeded {
+                active: occupied,
+                limit: self.max_concurrent_agents,
+            });
         }
         let owner_id = Uuid::new_v4().to_string();
         reservations.insert(
@@ -7136,8 +7180,8 @@ impl DynamicAgentSpawner {
         drop(cancellation_fence);
         Ok(SpawnCapacityReservation {
             _parent: parent,
-            group_id: Some(group_id.to_string()),
-            owner_id: Some(owner_id),
+            group_id: group_id.to_string(),
+            owner_id,
             reservations: Arc::clone(&self.spawn_capacity_reservations),
         })
     }
@@ -7489,7 +7533,7 @@ impl DynamicAgentSpawner {
         context: &SpawnContext,
         parent: Arc<FanoutParentAdmission>,
         reservation_owner_id: Option<&str>,
-        preparation: Box<dyn PreparedSpawn>,
+        mut preparation: Box<dyn PreparedSpawn>,
         launch_handoff_owned: Arc<std::sync::atomic::AtomicBool>,
         execution_deadline: Option<astra_services::runs::ExecutionDeadlineAuthority>,
     ) -> Result<SpawnAgentOutput, SpawnError> {
@@ -7876,22 +7920,14 @@ impl DynamicAgentSpawner {
                     )
                 })
             });
-            let reserved_total: usize = reservations
-                .values()
-                .map(|reservation| reservation.remaining_slots.len())
-                .sum();
-            let capacity_rejection = if deadline_rejection || reservation_rejection.is_some() {
-                None
-            } else {
-                self.max_concurrent_agents.and_then(|limit| {
-                    let occupied = active_agents
-                        .values()
-                        .filter(|state| state.capacity_admission == ChildCapacityAdmission::Dynamic)
-                        .count()
-                        .saturating_add(reserved_total);
-                    (!reserved_for_slot && occupied >= limit).then_some((occupied, limit))
-                })
-            };
+            let capacity_rejection =
+                if deadline_rejection || reservation_rejection.is_some() || reserved_for_slot {
+                    None
+                } else {
+                    let occupied = Self::occupied_spawn_slots(&active_agents, &reservations);
+                    (occupied >= self.max_concurrent_agents)
+                        .then_some((occupied, self.max_concurrent_agents))
+                };
             if reservation_rejection.is_none()
                 && !deadline_rejection
                 && capacity_rejection.is_none()
@@ -8117,13 +8153,13 @@ impl DynamicAgentSpawner {
             model_configuration["prepared_execution"] = serde_json::to_value(identity)
                 .expect("prepared execution is credential-free structured evidence");
         }
-        self.emit_agent_spawned_trace(
+        self.schedule_agent_spawned_trace(
+            preparation.as_mut(),
             &spawned_state_for_trace,
             &model_configuration,
             workspace_mutation,
             workspace_mutation_source,
-        )
-        .await;
+        );
         self.publish_background_agent(&spawned_state_for_trace);
 
         // 6b. Reconstruct the inherited prefix payload for the
@@ -8177,12 +8213,6 @@ impl DynamicAgentSpawner {
             super::permission_sync::PermissionSyncContext::shared(inherited_permissions.clone());
 
         // 8. Build run config
-        // Keep the child system prompt reusable across runs.  Run/agent
-        // identities are already carried by the runtime context and the
-        // mailbox resolver understands the typed `to="parent"` target; putting
-        // random IDs in this system text would make every fanout child a new
-        // provider-cache prefix without adding execution authority.
-        let coordination_addendum = parent_coordination_addendum(&agent_def.system_prompt_addendum);
         let run_config = SpawnRunConfig {
             max_output_tokens: input.max_output_tokens,
             run_id: run_id.clone(),
@@ -8193,7 +8223,7 @@ impl DynamicAgentSpawner {
             agent_type: input.agent_type.clone(),
             description: input.description.clone(),
             task: input.prompt.clone(),
-            system_prompt_addendum: coordination_addendum,
+            system_prompt_addendum: agent_def.system_prompt_addendum,
             resolved_model_selection,
             requested_model_policy: input.requested_model_policy.clone(),
             delegated_model_requirements,
@@ -9808,15 +9838,13 @@ impl DynamicAgentSpawner {
                         tracing::warn!(target: "fanout", %agent_id, "child settlement journal exceeded its local bound")
                     }
                 }
-                spawner
-                    .emit_agent_terminal_trace(
-                        &state,
-                        &status,
-                        finish_reason.as_deref(),
-                        output.as_deref(),
-                        error.as_deref(),
-                    )
-                    .await;
+                spawner.emit_agent_terminal_trace(
+                    &state,
+                    &status,
+                    finish_reason.as_deref(),
+                    output.as_deref(),
+                    error.as_deref(),
+                );
             };
             let parent_transport = async {
                 if let Some(addr) = messaging_address {
@@ -10068,7 +10096,7 @@ impl DynamicAgentSpawner {
         }
     }
 
-    pub async fn record_agent_result_collected(
+    pub(super) async fn prepare_agent_collection(
         &self,
         parent_run_id: &str,
         parent_agent_id: &str,
@@ -10077,69 +10105,82 @@ impl DynamicAgentSpawner {
         child_status: &AgentStatus,
         parent_trace: Option<&TraceContext>,
         accepted_child: Option<&DirectChildCompletion>,
-    ) {
-        // The caller's parent-run owner qualified the accepted snapshot.
-        // Recovered display-level parent agent IDs are not read authority.
+    ) -> Option<PendingCollection> {
         if accepted_child.is_some_and(|child| child.agent_id != agent_id) {
-            return;
+            return None;
         }
+        // Only an accepted parent-owned snapshot can outlive the archive.
         let state = self
-            .get_agent_state_any(agent_id)
+            .with_agent_state(agent_id, |state| {
+                (
+                    state.run_id.clone(),
+                    state.parent_run_id == parent_run_id,
+                    state.fanout_slot.is_some(),
+                    state.trace_context.clone(),
+                    state.execution_metadata.clone(),
+                )
+            })
             .await
-            .filter(|state| accepted_child.is_none_or(|child| state.run_id == child.run_id));
-        if let Some(state) = state.as_ref() {
-            self.mark_fanout_result_collected(state).await;
+            .filter(|(run, ..)| accepted_child.is_none_or(|child| child.run_id == *run));
+        let (child_run_id, owned, fanout, trace, execution_metadata) = match state {
+            Some(state) => state,
+            None => (accepted_child?.run_id.clone(), true, true, None, None),
+        };
+        if !owned {
+            return None;
         }
-        // Historical session reads are observations, not a collection action
-        // by the original parent. The read tool has its own invocation trace;
-        // do not write a child lifecycle event under a different parent run.
-        if state
+        let event = trace
             .as_ref()
-            .is_some_and(|state| parent_run_id != state.parent_run_id)
+            .or_else(|| accepted_child.and(parent_trace))
+            .map(|trace| {
+                let tool_key = tool_call_id.unwrap_or("");
+                let mut event = TraceEvent::new(
+                    Self::trace_event_id("agent_collect", &[parent_run_id, tool_key, agent_id]),
+                    trace.session_id.clone(),
+                    trace.user_id.clone(),
+                    "agent_result_collected",
+                    "agent_lifecycle",
+                )
+                .with_turn_context(trace);
+                event.run_id = Some(parent_run_id.to_string());
+                event.parent_run_id = None;
+                event.agent_id = Some(parent_agent_id.to_string());
+                event.parent_agent_id = None;
+                event.tool_call_id = tool_call_id.map(ToString::to_string);
+                event.parent_event_id = Some(trace.root_event_id.clone());
+                let mut metadata = serde_json::json!({
+                    "child_agent_id": agent_id,
+                    "child_run_id": child_run_id,
+                    "child_status": Self::agent_status_trace_label(child_status),
+                });
+                Self::merge_execution_metadata(&mut metadata, execution_metadata.as_ref());
+                event.metadata = metadata;
+                event
+            });
+        Some(PendingCollection {
+            parent_run_id: parent_run_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            run_id: child_run_id,
+            fanout: fanout || accepted_child.is_some(),
+            event,
+        })
+    }
+
+    pub(super) async fn record_agent_result_collected(&self, collection: PendingCollection) {
+        if collection.fanout
+            && let Some(false) = self
+                .mark_fanout_result_collected(
+                    &collection.parent_run_id,
+                    &collection.agent_id,
+                    &collection.run_id,
+                )
+                .await
         {
             return;
         }
-        let child_run_id = accepted_child
-            .map(|child| child.run_id.as_str())
-            .or_else(|| state.as_ref().map(|state| state.run_id.as_str()));
-        let Some(child_run_id) = child_run_id else {
-            return;
-        };
-        let Some(trace) = state
-            .as_ref()
-            .and_then(|state| state.trace_context.as_ref())
-            .or_else(|| accepted_child.and(parent_trace))
-        else {
-            return;
-        };
-        let tool_key = tool_call_id.unwrap_or("");
-        let mut event = TraceEvent::new(
-            Self::trace_event_id("agent_collect", &[parent_run_id, tool_key, agent_id]),
-            trace.session_id.clone(),
-            trace.user_id.clone(),
-            "agent_result_collected",
-            "agent_lifecycle",
-        )
-        .with_turn_context(trace);
-        event.run_id = Some(parent_run_id.to_string());
-        event.parent_run_id = None;
-        event.agent_id = Some(parent_agent_id.to_string());
-        event.parent_agent_id = None;
-        event.tool_call_id = tool_call_id.map(ToString::to_string);
-        event.parent_event_id = Some(trace.root_event_id.clone());
-        let mut metadata = serde_json::json!({
-            "child_agent_id": agent_id,
-            "child_run_id": child_run_id,
-            "child_status": Self::agent_status_trace_label(child_status),
-        });
-        Self::merge_execution_metadata(
-            &mut metadata,
-            state
-                .as_ref()
-                .and_then(|state| state.execution_metadata.as_ref()),
-        );
-        event.metadata = metadata;
-        self.write_trace_event(event).await;
+        if let Some(event) = collection.event {
+            self.write_trace_event(event);
+        }
     }
 
     /// Wait for a background agent to complete. Returns immediately if
@@ -10159,7 +10200,7 @@ impl DynamicAgentSpawner {
     /// still tracked anywhere we treat it as a timeout; otherwise the caller
     /// gave us an id that was never registered.
     async fn classify_wait_failure(&self, agent_id: &str) -> WaitForAgentOutcome {
-        if self.get_agent_state_any(agent_id).await.is_some() {
+        if self.with_agent_state(agent_id, |_| ()).await.is_some() {
             WaitForAgentOutcome::TimedOut
         } else {
             WaitForAgentOutcome::Unknown
@@ -10279,6 +10320,7 @@ impl DynamicAgentSpawner {
             trace_writer: self.trace_writer.clone(),
             max_concurrent_agents: self.max_concurrent_agents,
             spawn_capacity_reservations: Arc::clone(&self.spawn_capacity_reservations),
+            deliveries: Arc::clone(&self.deliveries),
             fanout_groups: Arc::clone(&self.fanout_groups),
             fanout_parents: Arc::clone(&self.fanout_parents),
             fanout_group_owners: Arc::clone(&self.fanout_group_owners),
@@ -10691,17 +10733,25 @@ impl DynamicAgentSpawner {
         self.active_agents.read().await.get(agent_id).cloned()
     }
 
-    /// Get state of a specific agent, including archived completed agents.
-    pub async fn get_agent_state_any(&self, agent_id: &str) -> Option<SpawnedAgentState> {
-        if let Some(state) = self.active_agents.read().await.get(agent_id).cloned() {
-            return Some(state);
+    /// Project only what the reader needs, without cloning a completed body.
+    pub(super) async fn with_agent_state<T>(
+        &self,
+        agent_id: &str,
+        project: impl FnOnce(&SpawnedAgentState) -> T,
+    ) -> Option<T> {
+        if let Some(state) = self.active_agents.read().await.get(agent_id) {
+            return Some(project(state));
         }
         self.completed_agents
             .read()
             .await
             .iter()
             .find(|state| state.agent_id == agent_id)
-            .cloned()
+            .map(project)
+    }
+
+    pub async fn get_agent_state_any(&self, agent_id: &str) -> Option<SpawnedAgentState> {
+        self.with_agent_state(agent_id, Clone::clone).await
     }
 
     /// Get history of completed agents (both active and archived).
@@ -11068,6 +11118,9 @@ fn build_permission_summary(context: &SpawnContext) -> PermissionSummary {
     summary.mode = match inherited.mode {
         super::permission_sync::PermissionMode::Auto => "auto".to_string(),
         super::permission_sync::PermissionMode::Bypass => "bypass".to_string(),
+        super::permission_sync::PermissionMode::DangerFullAccess => {
+            "danger_full_access".to_string()
+        }
         super::permission_sync::PermissionMode::Plan => "plan".to_string(),
         super::permission_sync::PermissionMode::AcceptEdits => "accept_edits".to_string(),
         super::permission_sync::PermissionMode::Prompt => "prompt".to_string(),
@@ -11249,6 +11302,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn direct_child_failure_refinement_preserves_delivery_but_new_evidence_reopens_it() {
+        for consumed in [false, true] {
+            let spawner = DynamicAgentSpawner::new(mock_router());
+            let parent = spawner.fanout_parent("root");
+            let mut child = completed_test_state(999);
+            child.parent_run_id = "root".into();
+            let live = project_subrun_status_to_spawn(
+                astra_core::STATUS_FAILED,
+                Some("bad request".into()),
+            );
+            child.status = AgentStatus::Failed {
+                error: live.error.unwrap(),
+                finish_reason: Some(live.finish_reason),
+                partial_result: String::new(),
+            };
+            parent.register_direct_child(&child);
+            let initial = parent.pending_direct_children()[0].notification(1024);
+            if consumed {
+                assert_eq!(parent.take_completed_direct_children().len(), 1);
+            }
+            let mut durable = durable_run(&child.run_id, 1, astra_core::STATUS_FAILED);
+            durable.error_message = Some("bad request".into());
+            durable.error_code = Some("invalid_request".into());
+            child.status = durable_agent_status(&durable);
+            parent.publish_direct_child(&child, true);
+            assert_eq!(
+                parent.take_completed_direct_children().len(),
+                usize::from(!consumed)
+            );
+            let retained = parent
+                .retained_direct_child_result(&child.agent_id)
+                .unwrap();
+            assert_eq!(retained.status, child.status);
+            assert_eq!(
+                retained.notification(1024)["status_fingerprint"],
+                initial["status_fingerprint"]
+            );
+            for (error, partial) in [
+                ("bad request", "late output"),
+                ("different failure", "late output"),
+            ] {
+                child.status = AgentStatus::Failed {
+                    error: error.into(),
+                    finish_reason: Some("invalid_request".into()),
+                    partial_result: partial.into(),
+                };
+                parent.publish_direct_child(&child, true);
+                assert_eq!(
+                    parent.take_completed_direct_children()[0].status,
+                    child.status
+                );
+                parent.publish_direct_child(&child, true);
+                assert!(!parent.has_pending_direct_children());
+            }
+        }
+    }
+
+    #[test]
     fn direct_child_status_fingerprint_covers_result_beyond_display_preview() {
         let prefix = "x".repeat(4096);
         let first = AgentStatus::Completed {
@@ -11308,10 +11419,10 @@ pub(crate) mod tests {
             (
                 AgentStatus::Failed {
                     error: text.clone(),
-                    finish_reason: Some(text.clone()),
+                    finish_reason: Some("failed".into()),
                     partial_result: String::new(),
                 },
-                json!(["failed", text, text, ""]),
+                json!(["failed", text, "failed", ""]),
             ),
             (
                 AgentStatus::Waiting {
@@ -12124,34 +12235,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert!(!send_started.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn parent_coordination_prompt_is_stable_across_child_identities() {
-        let persona = "\nYou are an exploration agent.";
-        let first = parent_coordination_addendum(persona);
-        let second = parent_coordination_addendum(persona);
-        assert_eq!(first, second);
-        assert!(first.contains("runtime owns your run identity"));
-        assert!(first.contains("to=\"parent\""));
-        assert!(first.contains("message_type=\"question\""));
-        assert!(first.contains("next action MUST be"));
-        assert!(first.contains("Never put a question to the parent in ordinary text"));
-        assert!(first.contains("A question is asynchronous coordination"));
-        assert!(first.contains("After `queued`, continue independent work"));
-        assert!(first.contains("`agent(action=\"wait\")` for bounded observation"));
-        assert!(first.contains("exact request ID and actual sender identity"));
-        assert!(first.contains("`ask_user` addresses the human"));
-        assert!(first.contains("Return only the answer, evidence, or decision"));
-        assert!(first.contains("Honor the brief's requested output format exactly"));
-        assert!(
-            first.contains("persona and summary defaults must not add explanation or formatting")
-        );
-        assert!(first.contains("Complete the entire delegated brief"));
-        assert!(first.contains("Do not return an intermediate calculation"));
-        assert!(first.contains("Do not paste file contents, diffs, or large logs"));
-        assert!(!first.contains("run_id"));
-        assert!(!first.contains("agent_id"));
     }
 
     struct PendingTerminalTransport {
@@ -14007,13 +14090,14 @@ pub(crate) mod tests {
                     .cache_terminal_fanout_result(
                         "result-parent-0",
                         "result-group-0",
+                        None,
                         old_generation,
                         "stale render".into(),
                     )
                     .await;
                 assert!(
                     ctx.spawner
-                        .cached_terminal_fanout_result("result-parent-0", "result-group-0")
+                        .cached_terminal_fanout_result("result-parent-0", "result-group-0", None)
                         .await
                         .is_none(),
                     "durable correction must discard the previous cached response"
@@ -14097,36 +14181,20 @@ pub(crate) mod tests {
         assert!(futures_util::poll!(&mut query).is_pending());
         let groups = spawner.fanout_groups.write().await;
         tokio::time::advance(Duration::from_secs(1)).await;
-        // The child read has timed out and captured Running. Block its inner
-        // group lookup, then queue the real finalizer behind that lookup.
-        assert!(futures_util::poll!(&mut query).is_pending());
-        let result = SpawnRunResult {
-            agent_id: agent_id.into(),
-            applied_user_intents: Vec::new(),
-            run_id: start["agents"][0]["run_id"].as_str().unwrap().into(),
-            committed_frontier: None,
-            status: "completed".into(),
-            finish_reason: "normal".into(),
-            cancellation_origin: CancellationOrigin::Unverified,
-            output: Some("review complete".into()),
-            error: None,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            tool_calls: 0,
-            turns_completed: 0,
-            permission_summary: None,
-            permission_requests: 0,
-            permission_requests_approved: 0,
-            tools_blocked: 0,
+        // Queue the terminal projection first, without yet publishing the
+        // child archive. FIFO makes the one aggregate lookup see Completed
+        // after the timed-out child observation has already captured Running.
+        let mut completed = spawner.get_agent_state_any(agent_id).await.unwrap();
+        completed.status = AgentStatus::Completed {
+            result: "review complete".into(),
+            finish_reason: Some("normal".into()),
         };
-        let finalize = spawner.finalize_background_agent(agent_id, Ok(&result));
-        tokio::pin!(finalize);
-        assert!(futures_util::poll!(&mut finalize).is_pending());
-        drop(groups);
-        // FIFO locking lets the old child lookup finish, while the renderer's
-        // refreshed summary waits behind the terminal write.
+        let publish = spawner.record_fanout_terminal_state(&completed);
+        tokio::pin!(publish);
+        assert!(futures_util::poll!(&mut publish).is_pending());
         assert!(futures_util::poll!(&mut query).is_pending());
-        assert!(finalize.await);
+        drop(groups);
+        publish.await;
         let rendered: serde_json::Value = serde_json::from_str(&query.await).unwrap();
         assert_eq!(rendered["status"], "completed_with_issues", "{rendered}");
         assert_eq!(rendered["active"], 0);
@@ -14425,15 +14493,16 @@ pub(crate) mod tests {
         let third_parent = spawner.fanout_parent("third-parent");
         assert!(
             spawner
-                .fanout_group_for_session_result(&third_parent, "review")
+                .resolve_session_fanout_result(&third_parent, "review")
                 .await
-                .is_none(),
+                .is_err(),
             "a bare reused ID must not select the unrelated live owner"
         );
         for (parent, expected) in [(&old_parent, "old-parent"), (&new_parent, "new-parent")] {
             let (_, group) = spawner
-                .fanout_group_for_session_result(parent, "review")
+                .resolve_session_fanout_result(parent, "review")
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(group.parent_run_id.as_deref(), Some(expected));
         }
@@ -17859,6 +17928,7 @@ pub(crate) mod tests {
         let executor = Arc::new(GatedBoundedCancellationExecutor::new());
         let spawner = Arc::new(
             DynamicAgentSpawner::new(mock_router())
+                .with_max_concurrent_agents(DESCENDANTS)
                 .with_executor(Arc::clone(&executor) as Arc<dyn SpawnAgentExecutor>),
         );
         for _ in 0..DESCENDANTS {
@@ -17910,10 +17980,12 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn durable_cancellation_scheduler_gives_independent_sessions_progress() {
+        const FIRST_CHILDREN: usize = 12;
         let first_executor = Arc::new(GatedBoundedCancellationExecutor::new());
         let second_executor = Arc::new(GatedBoundedCancellationExecutor::new());
         let first = Arc::new(
             DynamicAgentSpawner::new(mock_router())
+                .with_max_concurrent_agents(FIRST_CHILDREN)
                 .with_executor(Arc::clone(&first_executor) as Arc<dyn SpawnAgentExecutor>),
         );
         let second = Arc::new(
@@ -17925,7 +17997,7 @@ pub(crate) mod tests {
         second.set_cancellation_capacity_for_test(shared_capacity);
         let second_waiting = Arc::new(tokio::sync::Notify::new());
         second.set_cancellation_capacity_waiting_hook_for_test(Some(Arc::clone(&second_waiting)));
-        for _ in 0..12 {
+        for _ in 0..FIRST_CHILDREN {
             let _ = launch_pending_child(&first, ROOT_RUN_ID).await;
         }
         let _ = launch_pending_child(&second, ROOT_RUN_ID).await;
@@ -17934,7 +18006,7 @@ pub(crate) mod tests {
             first
                 .cancel_descendants_of_parent_run_for_user(ROOT_RUN_ID)
                 .await,
-            12
+            FIRST_CHILDREN
         );
         tokio::time::timeout(Duration::from_secs(1), async {
             while first_executor
@@ -20212,13 +20284,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "owner-0",
                 "finished-0",
+                None,
                 spawner.fanout_result_generation("owner-0"),
                 "retired result".into(),
             )
             .await;
         assert_eq!(
             spawner
-                .cached_terminal_fanout_result("owner-0", "finished-0")
+                .cached_terminal_fanout_result("owner-0", "finished-0", None)
                 .await
                 .as_deref(),
             Some("retired result")
@@ -20436,13 +20509,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 planned_generation,
                 "stale planned render".into(),
             )
             .await;
         assert!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .is_none(),
             "settling the final planned slot must reject an in-flight old render"
@@ -20451,20 +20525,21 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 spawner.fanout_result_generation("parent-a"),
                 "parent-a result".into(),
             )
             .await;
         assert_eq!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .as_deref(),
             Some("parent-a result")
         );
         assert!(
             spawner
-                .cached_terminal_fanout_result("parent-b", "cached-group")
+                .cached_terminal_fanout_result("parent-b", "cached-group", None)
                 .await
                 .is_none(),
             "a reused group id under another parent must not receive stale output"
@@ -20482,13 +20557,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 stale_generation,
                 "stale render".into(),
             )
             .await;
         assert!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .is_none(),
             "a late render must not undo cache invalidation even while the group stays terminal"
@@ -20497,13 +20573,14 @@ pub(crate) mod tests {
             .cache_terminal_fanout_result(
                 "parent-a",
                 "cached-group",
+                None,
                 spawner.fanout_result_generation("parent-a"),
                 "new render".into(),
             )
             .await;
         assert_eq!(
             spawner
-                .cached_terminal_fanout_result("parent-a", "cached-group")
+                .cached_terminal_fanout_result("parent-a", "cached-group", None)
                 .await
                 .as_deref(),
             Some("new render")
@@ -20738,7 +20815,7 @@ pub(crate) mod tests {
                 .reserve_spawn_capacity(&group_id, 1, &context.parent_run_id)
                 .await
                 .unwrap();
-            let owner = reservation.owner_id().unwrap().to_string();
+            let owner = reservation.owner_id().to_string();
             spawner
                 .publish_fanout_fixture(
                     &group_id,
@@ -20859,7 +20936,7 @@ pub(crate) mod tests {
             .reserve_spawn_capacity(group_id, 1, &context.parent_run_id)
             .await
             .unwrap();
-        let owner = reservation.owner_id().unwrap().to_string();
+        let owner = reservation.owner_id().to_string();
         drop(group_lock);
         rejected.await.unwrap();
 
@@ -20890,7 +20967,7 @@ pub(crate) mod tests {
             .reserve_spawn_capacity("stable-owner", 1, &context.parent_run_id)
             .await
             .unwrap();
-        let owner = reservation.owner_id().unwrap().to_string();
+        let owner = reservation.owner_id().to_string();
         let mut input = make_bg_input();
         input.fanout_group_id = Some("stable-owner".to_string());
         input.fanout_target_count = Some(1);
@@ -20924,22 +21001,16 @@ pub(crate) mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn spawn_unlimited_when_no_cap_configured() {
-        // No cap configured (the historical default) → never errors.
-        let factory = BlockingExecutorFactory::new();
-        let spawner = DynamicAgentSpawner::new(mock_router())
-            .with_executor(factory as Arc<dyn SpawnAgentExecutor>);
-
-        for i in 0..6 {
-            let mut input = make_bg_input();
-            input.description = format!("bg-{i}");
-            let result = spawner.spawn(input, &make_bg_context()).await;
-            assert!(
-                result.is_ok(),
-                "spawn #{i} must succeed when no cap is configured, got {result:?}"
-            );
-        }
+    #[test]
+    fn fresh_spawners_and_clones_share_the_configured_limit() {
+        let spawner = DynamicAgentSpawner::new(mock_router());
+        let configured = astra_turn_core::parallel_tool_exec::max_concurrent_agents();
+        assert_eq!(spawner.max_concurrent_agents, configured);
+        assert_eq!(spawner.clone_for_task().max_concurrent_agents, configured);
+        assert_eq!(
+            spawner.with_max_concurrent_agents(0).max_concurrent_agents,
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21691,6 +21762,222 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn fanout_pages_use_parent_results_after_archive_eviction() {
+        use crate::orchestration::agent_tool::{
+            handle_agent_fanout_tool, tests::test_spawn_context,
+        };
+        let spawner = Arc::new(
+            DynamicAgentSpawner::new(mock_router())
+                .with_executor(Arc::new(ImmediateSuccessExecutor)),
+        );
+        let owner = test_spawn_context(Arc::clone(&spawner), None);
+        let start = handle_agent_fanout_tool(&json!({"action":"start", "group_id":"evicted", "target_count":2,
+            "slots":[{"description":"one","prompt":"first"},{"description":"two","prompt":"second"}]}), Some(&owner)).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&start).unwrap()["status"],
+            "started",
+            "{start}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                owner.fanout_admission.take_completed_direct_children();
+                if spawner.completed_agents.read().await.len() == 2
+                    && !owner.fanout_admission.has_pending_direct_children()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        spawner.completed_agents.write().await.clear();
+        let raw = handle_agent_fanout_tool(
+            &json!({"action":"get_results","group_id":"evicted","slot_index":0}),
+            Some(&owner),
+        )
+        .await;
+        let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(page["results"][0]["result"]["result"], "ok", "{raw}");
+        assert_eq!(page["provenance"]["normal_results_available"], 2, "{raw}");
+        assert_eq!(page["fanout"]["collected"], 1, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn historical_fanout_reads_do_not_collect_another_parent_run() {
+        use crate::orchestration::agent_tool::{
+            handle_agent_fanout_tool, handle_agent_get_result_action, tests::test_spawn_context,
+        };
+
+        struct ImmediateOutcomeExecutor(bool);
+        #[async_trait]
+        impl SpawnAgentExecutor for ImmediateOutcomeExecutor {
+            async fn execute(&self, config: SpawnRunConfig) -> Result<SpawnRunResult, String> {
+                if self.0 {
+                    Err("child failed".into())
+                } else {
+                    ImmediateSuccessExecutor.execute(config).await
+                }
+            }
+        }
+
+        for (retired, failed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let spawner = Arc::new(
+                DynamicAgentSpawner::new(mock_router())
+                    .with_executor(Arc::new(ImmediateOutcomeExecutor(failed))),
+            );
+            let mut owner = test_spawn_context(Arc::clone(&spawner), None);
+            owner.agent_id = "shared-parent-agent".into();
+            let mut spawn_context = make_bg_context_with_parent(&owner.run_id);
+            spawn_context.parent_agent_id = owner.agent_id.clone();
+            let mut input = make_bg_input();
+            input.fanout_group_id = Some("historical-read".into());
+            input.fanout_target_count = Some(1);
+            input.fanout_slot_index = Some(0);
+            let agent_id = match spawner.spawn(input, &spawn_context).await.unwrap() {
+                SpawnAgentOutput::Launched { agent_id, .. } => agent_id,
+            };
+            let status = spawner
+                .wait_for_agent(&agent_id, Duration::from_secs(2))
+                .await
+                .expect("child reaches a terminal status");
+            let expected_status = if failed { "failed" } else { "completed" };
+            assert_eq!(
+                DynamicAgentSpawner::agent_status_trace_label(&status),
+                expected_status
+            );
+
+            if retired {
+                for index in 0..MAX_FANOUT_GROUPS {
+                    let group_id = format!("eviction-filler-{index}");
+                    let parent_run_id = format!("eviction-parent-{index}");
+                    spawner
+                        .publish_fanout_fixture(&group_id, &group_id, 1, None, &parent_run_id, None)
+                        .await
+                        .unwrap();
+                }
+                assert!(spawner.fanout_group("historical-read").await.is_none());
+            }
+            let before = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .expect("owner retains the group");
+            let assert_uncollected = |group: &AgentFanoutGroupProjection| {
+                assert_eq!(group.summary().collected, 0);
+                assert_eq!(group.summary().uncollected, 1);
+                assert!(!group.slots[0].result_collected);
+            };
+            assert_uncollected(&before);
+
+            // The display-level agent ID is the same across turns; only the
+            // run ID distinguishes this session observation from collection.
+            let mut observer = owner.clone();
+            observer.run_id = "later-parent-run".into();
+            observer.fanout_admission = spawner.fanout_parent(&observer.run_id);
+            let observed = handle_agent_fanout_tool(
+                &json!({"action": "get_results", "group_id": "historical-read"}),
+                Some(&observer),
+            )
+            .await;
+            let observed: serde_json::Value = serde_json::from_str(&observed).unwrap();
+            assert_eq!(
+                observed["results"][0]["result"]["status"], expected_status,
+                "{observed}"
+            );
+            assert_eq!(observed["fanout"]["collected"], 0, "{observed}");
+            let after_observation = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_uncollected(&after_observation);
+
+            let observed =
+                handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&observer))
+                    .await;
+            let observed: serde_json::Value = serde_json::from_str(&observed).unwrap();
+            assert_eq!(observed["status"], expected_status, "{observed}");
+            let after_child_read = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_uncollected(&after_child_read);
+
+            let accepted = owner
+                .fanout_admission
+                .take_completed_direct_children()
+                .pop()
+                .expect("the parent receives the exact child");
+            assert_eq!(accepted.agent_id, agent_id);
+            if let Some(pending) = spawner
+                .prepare_agent_collection(
+                    &observer.run_id,
+                    &observer.agent_id,
+                    &agent_id,
+                    None,
+                    &status,
+                    None,
+                    Some(&accepted),
+                )
+                .await
+            {
+                spawner.record_agent_result_collected(pending).await;
+            }
+            let mut stale = accepted.as_ref().clone();
+            stale.run_id.push_str("-different-run");
+            if let Some(pending) = spawner
+                .prepare_agent_collection(
+                    &owner.run_id,
+                    &owner.agent_id,
+                    &agent_id,
+                    None,
+                    &status,
+                    None,
+                    Some(&stale),
+                )
+                .await
+            {
+                spawner.record_agent_result_collected(pending).await;
+            }
+            let after_mismatches = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_uncollected(&after_mismatches);
+
+            // Recovery may change display IDs; the same parent run still owns
+            // the result, including an actually delivered failed child result.
+            owner.agent_id = "recovered-parent-display".into();
+            let collected = handle_agent_fanout_tool(
+                &json!({"action": "get_results", "group_id": "historical-read"}),
+                Some(&owner),
+            )
+            .await;
+            let collected: serde_json::Value = serde_json::from_str(&collected).unwrap();
+            assert_eq!(
+                collected["results"][0]["result"]["status"], expected_status,
+                "{collected}"
+            );
+            let after_collection = spawner
+                .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                .await
+                .unwrap();
+            assert_eq!(after_collection.summary().collected, 1);
+            assert_eq!(after_collection.summary().uncollected, 0);
+            assert!(after_collection.slots[0].result_collected);
+            handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&owner)).await;
+            assert_eq!(
+                spawner
+                    .fanout_group_for_parent_run_and_id(&owner.run_id, "historical-read")
+                    .await
+                    .unwrap()
+                    .revision,
+                after_collection.revision,
+                "repeated collection must be idempotent"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn fanout_group_tracks_terminal_cancel_and_result_collection() {
         let spawner = DynamicAgentSpawner::new(mock_router())
             .with_executor(Arc::new(ImmediateSuccessExecutor) as Arc<dyn SpawnAgentExecutor>);
@@ -21706,9 +21993,11 @@ pub(crate) mod tests {
             .wait_for_agent(&agent_id, std::time::Duration::from_secs(2))
             .await
             .expect("fanout child should complete");
-        spawner
-            .record_agent_result_collected("root", "root", &agent_id, None, &status, None, None)
-            .await;
+        let pending = spawner
+            .prepare_agent_collection("root", "root", &agent_id, None, &status, None, None)
+            .await
+            .unwrap();
+        spawner.record_agent_result_collected(pending).await;
 
         let groups = spawner.list_fanout_groups().await;
         let summary = groups[0].summary();

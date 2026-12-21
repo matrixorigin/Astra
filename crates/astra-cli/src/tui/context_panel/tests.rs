@@ -2,7 +2,10 @@
 
 #![cfg(test)]
 
-use super::model::{CategoryKind, ContextBreakdown, PressureBand, summarize_session_read_activity};
+use super::model::{
+    CategoryKind, ContextBreakdown, PressureBand, memory_prompt_summary,
+    summarize_session_read_activity,
+};
 use astra_turn_core::context_assembly_trace::{
     ContextAssemblyTrace, HistorySelectionTrace, MemoryInjection, MemoryRejection, MemorySelection,
     MemorySource, PromptContextSignals, PromptGuidanceSignals, RejectionReason, SkillInjection,
@@ -322,6 +325,36 @@ fn history_summary_is_empty_when_trace_has_no_history_data() {
 // ─── Memory focus ─────────────────────────────────────────────────
 
 #[test]
+fn memory_summary_distinguishes_empty_unavailable_and_budgeted_out() {
+    use astra_turn_types::MemoryRetrievalOutcome;
+    let mut prompt = SystemPromptBreakdown {
+        memory_admission_recorded: true,
+        ..Default::default()
+    };
+    assert_eq!(memory_prompt_summary(&prompt), "Index not checked");
+    prompt.memory_index.outcome = MemoryRetrievalOutcome::Unavailable;
+    assert_eq!(memory_prompt_summary(&prompt), "Index unavailable");
+    prompt.memory_index.outcome = MemoryRetrievalOutcome::Complete;
+    assert!(memory_prompt_summary(&prompt).contains("No eligible notes"));
+    prompt.memory_index.available = 1;
+    assert!(memory_prompt_summary(&prompt).contains("No excerpts included"));
+    prompt.memory_index.reused = true;
+    prompt
+        .repository_memories
+        .push(MemoryInjection::from_excerpt("p", "profile", "short", 0.0));
+    prompt.memory_history.results = 2;
+    prompt.memory_history.incomplete = true;
+    let summary = memory_prompt_summary(&prompt);
+    assert!(summary.contains("Reused saved notes"));
+    assert!(summary.contains("2 memory tool results in history"));
+    assert!(summary.contains("Partial details"));
+    prompt.compaction_memory.outcome = MemoryRetrievalOutcome::Complete;
+    assert!(memory_prompt_summary(&prompt).contains("No matching session notes"));
+    prompt.compaction_memory.outcome = MemoryRetrievalOutcome::Unavailable;
+    assert!(memory_prompt_summary(&prompt).contains("Session notes unavailable"));
+}
+
+#[test]
 fn memory_focus_carries_query_candidates_and_latency() {
     let mut t = trace(100_000, 1_000, 0, 1_000, 0, 0);
     t.memory.query = "benchmark optimization".into();
@@ -383,8 +416,10 @@ fn memory_rejection_reasons_render_human_readable() {
 fn repository_memories_lifted_from_system_prompt() {
     let mut t = trace(100_000, 2_000, 0, 500, 0, 0);
     t.system_prompt = SystemPromptBreakdown {
+        memory_admission_recorded: true,
         repository_memories: vec![
             MemoryInjection {
+                is_topic: false,
                 memory_id: "repo-1".into(),
                 memory_type: "repository".into(),
                 tokens: 180,
@@ -392,6 +427,7 @@ fn repository_memories_lifted_from_system_prompt() {
                 content_preview: "# Project guide".into(),
             },
             MemoryInjection {
+                is_topic: false,
                 memory_id: "zero".into(),
                 memory_type: "repository".into(),
                 tokens: 0,
@@ -447,7 +483,7 @@ fn skills_fall_back_to_last_turn_selected_skills_when_trace_silent() {
     let t = trace(100_000, 1_000, 0, 0, 0, 0);
     let mut snap = ContextSnapshot::default();
     snap.selected_skills = vec!["review_changes".into(), "verify_task".into()];
-    let b = ContextBreakdown::from_trace_with(&t, &snap);
+    let b = ContextBreakdown::from_trace_with(&t, &snap, None);
     let names: Vec<&str> = b.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["review_changes", "verify_task"]);
     assert!(
@@ -473,7 +509,7 @@ fn selected_skills_do_not_override_trace_injected_skills() {
     };
     let mut snap = ContextSnapshot::default();
     snap.selected_skills = vec!["fallback_ignored".into()];
-    let b = ContextBreakdown::from_trace_with(&t, &snap);
+    let b = ContextBreakdown::from_trace_with(&t, &snap, None);
     let names: Vec<&str> = b.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["real_from_trace"]);
 }
@@ -510,7 +546,7 @@ fn session_summary_flows_through_snapshot() {
         diagnostics_context: None,
         read_activity: Default::default(),
     });
-    let b = ContextBreakdown::from_trace_with(&t, &snap);
+    let b = ContextBreakdown::from_trace_with(&t, &snap, None);
     let s = b.session_summary.expect("session populated");
     assert_eq!(s.turn, 5);
     assert!((s.total_cost.unwrap() - 0.1234).abs() < 1e-9);

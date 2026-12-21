@@ -64,6 +64,31 @@ class CapacityGates(unittest.TestCase):
                 self.assertEqual(result.returncode, expected)
                 self.assertEqual(json.loads(result.stdout)["eligible_single_process_ingestion_rate"], expected == 0)
 
+    def test_cli_rejects_wrong_types_for_capacity_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.json"
+            for key, invalid in (
+                ("source_unchanged_during_run", "false"),
+                ("measurement_complete", "false"),
+                ("duration_eligible_for_sustained_claim", "false"),
+                ("measurement_complete", 1),
+                ("schema_version", True),
+                ("schema_version", 1.0),
+            ):
+                with self.subTest(key=key, invalid=invalid):
+                    data = evidence()
+                    target = data if key == "source_unchanged_during_run" else data["result"]
+                    target[key] = invalid
+                    path.write_text(json.dumps(data))
+                    result = subprocess.run(
+                        [sys.executable, str(Path(__file__).with_name("ingestion_capacity_report.py")), str(path)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    report = json.loads(result.stdout)
+                    self.assertIs(report["eligible_single_process_ingestion_rate"], False)
+                    self.assertEqual(report["failures"], ["malformed evidence (ValueError)"])
+
     def test_clean_sustained_profile_is_eligible(self):
         self.assertTrue(evaluate(evidence())["eligible_single_process_ingestion_rate"])
 

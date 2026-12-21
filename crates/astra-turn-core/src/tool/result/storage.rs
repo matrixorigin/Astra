@@ -10,12 +10,13 @@
 //! the handle through runtime-owned artifact APIs.
 
 use std::{
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use astra_services::session_artifact_store::SESSION_TOOL_RESULT_ARTIFACT_URI_PREFIX;
+use astra_services::session_journal::{ToolResultArtifactDescriptor, ToolResultDocumentKind};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,10 +55,6 @@ fn safe_filename_stem(tool_call_id: &str) -> String {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-/// Tool results larger than this (in chars) are persisted to disk.
-/// Default 30 000 chars ≈ ~7 500 tokens.
-pub const PERSIST_THRESHOLD_CHARS: usize = 30_000;
 
 /// Maximum new tool-result artifact body, including any storage envelope.
 pub const TOOL_RESULT_ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -333,12 +330,6 @@ pub fn check_tool_document_size(actual_bytes: usize) -> Result<(), ToolResultPer
     Ok(())
 }
 
-struct PersistedWrite {
-    replacement: String,
-    byte_len: u64,
-    content_sha256: String,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunBoundArtifactHandle {
@@ -420,31 +411,58 @@ pub fn persist_tool_document_with_descriptor(
     document_kind: astra_services::session_journal::ToolResultDocumentKind,
     model_preview: Option<&str>,
 ) -> Result<PersistedToolResult, ToolResultPersistenceError> {
-    if !is_valid_tool_result_run_id(run_id) || tool_call_id.trim().is_empty() {
-        return Err(ToolResultPersistenceError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "run_id and tool_call_id must be valid non-empty identifiers",
-        )));
-    }
-    let persisted = persist_tool_document(
-        session_dir,
-        run_id,
-        tool_call_id,
-        tool_name,
-        content,
-        document_kind,
-        model_preview,
-    )?;
+    let descriptor = document_descriptor(run_id, tool_call_id, content, document_kind)?;
+    persist_document(session_dir, descriptor, tool_name, content, model_preview)
+}
+
+/// Request-only projection. A descriptor may describe a different (e.g. already
+/// abbreviated) body. Never publish those bytes under the original identity.
+pub fn project_tool_result_for_request(
+    session_dir: &Path,
+    message: &Value,
+    tool_name: &str,
+    preview: &str,
+) -> Option<PersistedToolResult> {
+    let content = message.get("content")?.as_str()?;
+    let descriptor = if message.get(TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD).is_some() {
+        let descriptor = tool_result_artifact_descriptor(message)?;
+        check_tool_document_size(content.len()).ok()?;
+        if descriptor.byte_len != content.len() as u64
+            || descriptor.content_sha256 != format!("{:x}", Sha256::digest(content.as_bytes()))
+        {
+            return None;
+        }
+        descriptor
+    } else {
+        document_descriptor(
+            tool_result_run_id(message)?,
+            message.get("tool_call_id")?.as_str()?,
+            content,
+            ToolResultDocumentKind::Result,
+        )
+        .ok()?
+    };
+    persist_document(session_dir, descriptor, tool_name, content, Some(preview)).ok()
+}
+
+fn persist_document(
+    session_dir: &Path,
+    descriptor: ToolResultArtifactDescriptor,
+    tool_name: &str,
+    content: &str,
+    model_preview: Option<&str>,
+) -> Result<PersistedToolResult, ToolResultPersistenceError> {
+    publish_document(session_dir, &descriptor, content)?;
+    let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
     Ok(PersistedToolResult {
-        replacement: persisted.replacement,
-        descriptor: astra_services::session_journal::ToolResultArtifactDescriptor {
-            document_kind,
-            version: astra_services::session_journal::TOOL_RESULT_ARTIFACT_DESCRIPTOR_VERSION,
-            call_id: tool_call_id.to_string(),
-            run_id: run_id.to_string(),
-            byte_len: persisted.byte_len,
-            content_sha256: persisted.content_sha256,
-        },
+        replacement: build_replacement(
+            &descriptor.call_id,
+            tool_name,
+            content,
+            &artifact_uri,
+            model_preview,
+        ),
+        descriptor,
     })
 }
 
@@ -465,18 +483,8 @@ pub fn persist_tool_result_for_compaction(
     content: &str,
 ) -> Result<PersistedToolResult, ToolResultPersistenceError> {
     let prepared = prepare_tool_result_for_compaction(run_id, tool_call_id, tool_name, content)?;
-    let persisted = persist_tool_result(session_dir, run_id, tool_call_id, tool_name, content)?;
-    Ok(PersistedToolResult {
-        replacement: prepared.replacement,
-        descriptor: astra_services::session_journal::ToolResultArtifactDescriptor {
-            document_kind: Default::default(),
-            version: astra_services::session_journal::TOOL_RESULT_ARTIFACT_DESCRIPTOR_VERSION,
-            call_id: tool_call_id.to_string(),
-            run_id: run_id.to_string(),
-            byte_len: persisted.byte_len,
-            content_sha256: persisted.content_sha256,
-        },
-    })
+    publish_document(session_dir, &prepared.descriptor, content)?;
+    Ok(prepared)
 }
 
 /// Prepare the exact compact recovery projection without touching disk.
@@ -489,27 +497,12 @@ pub fn prepare_tool_result_for_compaction(
     tool_name: &str,
     content: &str,
 ) -> Result<PersistedToolResult, ToolResultPersistenceError> {
-    check_tool_document_size(content.len())?;
-    if !is_valid_tool_result_run_id(run_id) || tool_call_id.trim().is_empty() {
-        return Err(ToolResultPersistenceError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "run_id and tool_call_id must be valid non-empty identifiers",
-        )));
-    }
-    let persisted_bytes = content.as_bytes();
-    let byte_len = u64::try_from(persisted_bytes.len()).map_err(|_| {
-        ToolResultPersistenceError::Io(io::Error::other(
-            "persisted tool result exceeds supported byte length",
-        ))
-    })?;
-    let descriptor = astra_services::session_journal::ToolResultArtifactDescriptor {
-        document_kind: Default::default(),
-        version: astra_services::session_journal::TOOL_RESULT_ARTIFACT_DESCRIPTOR_VERSION,
-        call_id: tool_call_id.to_string(),
-        run_id: run_id.to_string(),
-        byte_len,
-        content_sha256: format!("{:x}", Sha256::digest(persisted_bytes)),
-    };
+    let descriptor = document_descriptor(
+        run_id,
+        tool_call_id,
+        content,
+        ToolResultDocumentKind::Result,
+    )?;
     let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
     Ok(PersistedToolResult {
         replacement: build_compact_replacement(tool_call_id, tool_name, &artifact_uri),
@@ -517,100 +510,59 @@ pub fn prepare_tool_result_for_compaction(
     })
 }
 
-fn persist_tool_result(
-    session_dir: &Path,
+fn document_descriptor(
     run_id: &str,
     tool_call_id: &str,
-    tool_name: &str,
     content: &str,
-) -> Result<PersistedWrite, ToolResultPersistenceError> {
-    persist_tool_document(
-        session_dir,
-        run_id,
-        tool_call_id,
-        tool_name,
-        content,
-        astra_services::session_journal::ToolResultDocumentKind::Result,
-        None,
-    )
-}
-
-fn persist_tool_document(
-    session_dir: &Path,
-    run_id: &str,
-    tool_call_id: &str,
-    tool_name: &str,
-    content: &str,
-    document_kind: astra_services::session_journal::ToolResultDocumentKind,
-    model_preview: Option<&str>,
-) -> Result<PersistedWrite, ToolResultPersistenceError> {
+    document_kind: ToolResultDocumentKind,
+) -> Result<ToolResultArtifactDescriptor, ToolResultPersistenceError> {
     check_tool_document_size(content.len())?;
-    if !is_valid_tool_result_run_id(run_id) {
+    if !is_valid_tool_result_run_id(run_id) || tool_call_id.trim().is_empty() {
         return Err(ToolResultPersistenceError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "run_id is not a valid durable identifier",
+            "run_id and tool_call_id must be valid non-empty identifiers",
         )));
     }
-    let persisted_bytes = content.as_bytes();
-    let byte_len = u64::try_from(persisted_bytes.len()).map_err(|_| {
-        ToolResultPersistenceError::Io(io::Error::other(
-            "persisted tool result exceeds supported byte length",
-        ))
-    })?;
-    let content_sha256 = format!("{:x}", Sha256::digest(persisted_bytes));
-    let descriptor = astra_services::session_journal::ToolResultArtifactDescriptor {
+    Ok(ToolResultArtifactDescriptor {
         document_kind,
         version: astra_services::session_journal::TOOL_RESULT_ARTIFACT_DESCRIPTOR_VERSION,
         call_id: tool_call_id.to_string(),
         run_id: run_id.to_string(),
-        byte_len,
-        content_sha256: content_sha256.clone(),
-    };
-    let (manifest, digest) = encoded_artifact_manifest(&descriptor);
+        byte_len: content.len() as u64,
+        content_sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
+    })
+}
+
+fn publish_document(
+    session_dir: &Path,
+    descriptor: &ToolResultArtifactDescriptor,
+    content: &str,
+) -> Result<(), ToolResultPersistenceError> {
+    let (manifest, digest) = encoded_artifact_manifest(descriptor);
     if manifest.len() > MAX_ARTIFACT_MANIFEST_BYTES {
         return Err(ToolResultPersistenceError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             "tool-result manifest exceeds the descriptor size limit",
         )));
     }
-    let authoritative_path =
-        run_scoped_document_path(session_dir, run_id, tool_call_id, document_kind);
-    match write_immutable_result(&authoritative_path, persisted_bytes) {
-        Ok(()) => {}
-        Err(ImmutableWriteError::IdentityConflict) => {
-            return Err(ToolResultPersistenceError::IdentityConflict {
-                run_id: run_id.to_string(),
-                call_id: tool_call_id.to_string(),
-                document_kind,
-            });
-        }
-        Err(ImmutableWriteError::Io(error)) => {
-            return Err(ToolResultPersistenceError::Io(error));
-        }
-    }
-    match write_immutable_result(&artifact_manifest_path(session_dir, &digest), &manifest) {
-        Ok(()) => {}
-        Err(ImmutableWriteError::IdentityConflict) => {
-            return Err(ToolResultPersistenceError::IdentityConflict {
-                run_id: run_id.to_string(),
-                call_id: tool_call_id.to_string(),
-                document_kind,
-            });
-        }
-        Err(ImmutableWriteError::Io(error)) => return Err(ToolResultPersistenceError::Io(error)),
-    }
-    let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
-    Ok(PersistedWrite {
-        replacement: build_replacement(
-            tool_call_id,
-            tool_name,
-            content,
-            &artifact_uri,
-            model_preview,
-        ),
-        byte_len,
-        content_sha256,
-    })
+    let path = run_scoped_document_path(
+        session_dir,
+        &descriptor.run_id,
+        &descriptor.call_id,
+        descriptor.document_kind,
+    );
+    write_immutable_result(&path, content.as_bytes())
+        .and_then(|()| {
+            write_immutable_result(&artifact_manifest_path(session_dir, &digest), &manifest)
+        })
+        .map_err(|error| match error {
+            ImmutableWriteError::IdentityConflict => ToolResultPersistenceError::IdentityConflict {
+                run_id: descriptor.run_id.clone(),
+                call_id: descriptor.call_id.clone(),
+                document_kind: descriptor.document_kind,
+            },
+            ImmutableWriteError::Io(error) => ToolResultPersistenceError::Io(error),
+        })
 }
 
 fn run_scoped_result_path(session_dir: &Path, run_id: &str, tool_call_id: &str) -> PathBuf {
@@ -667,6 +619,18 @@ fn write_immutable_result_with(
             "run-scoped result path has no parent",
         ))
     })?;
+    // A concurrent publisher (or a failed directory sync) may have left a
+    // complete, file-synced link without a durable directory entry. Replay
+    // cannot skip the directory barrier, but needs no temp write/file fsync.
+    match verify_immutable_replay(path, content) {
+        Ok(()) => {
+            return std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(ImmutableWriteError::Io);
+        }
+        Err(ImmutableWriteError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     std::fs::create_dir_all(parent).map_err(ImmutableWriteError::Io)?;
     let file_name = path.file_name().ok_or_else(|| {
         ImmutableWriteError::Io(io::Error::new(
@@ -955,8 +919,8 @@ pub fn parse_tool_result_artifact_projection(content: &str) -> Option<&str> {
     None
 }
 
-fn read_result_window(
-    file: &mut std::fs::File,
+fn decode_result_window(
+    bytes: &[u8],
     total_bytes: usize,
     offset: usize,
     max_bytes: usize,
@@ -970,26 +934,7 @@ fn read_result_window(
         });
     }
 
-    // Models occasionally retain an offset copied from a bounded preview
-    // instead of the previous window's `next_offset`.  Treat that as a
-    // recoverable cursor defect, not as a tool failure: seek back to the
-    // beginning of the scalar containing the requested byte.  Flooring is
-    // deliberate — it may repeat a few bytes, but it can never silently lose
-    // evidence.  The returned `next_offset` is a canonical cursor for the
-    // next request.
-    let offset = floor_persisted_utf8_boundary(file, offset)?;
-    file.seek(SeekFrom::Start(offset as u64))
-        .map_err(|error| format!("failed to seek persisted result: {error}"))?;
-
-    // Read a few extra bytes so a UTF-8 scalar straddling `max_bytes` can
-    // still make forward progress without returning malformed text.
-    let available = total_bytes.saturating_sub(offset);
-    let read_len = available.min(max_bytes.saturating_add(3));
-    let mut bytes = vec![0_u8; read_len];
-    file.read_exact(&mut bytes)
-        .map_err(|error| format!("failed to read persisted result: {error}"))?;
-
-    let budget = available.min(max_bytes);
+    let budget = bytes.len().min(max_bytes);
     let mut consumed = match std::str::from_utf8(&bytes[..budget]) {
         Ok(_) => budget,
         Err(error) if error.error_len().is_some() => {
@@ -1020,6 +965,14 @@ fn read_result_window(
         next_offset: offset.saturating_add(consumed),
         total_bytes,
     })
+}
+
+/// Reserve a small part of a search page for the subject preceding a hit.
+/// The literal itself takes priority, even in very short pages.
+pub fn literal_search_lookbehind(needle: &str, max_bytes: usize) -> usize {
+    (max_bytes / 4)
+        .min(256)
+        .min(max_bytes.saturating_sub(needle.len()))
 }
 
 fn read_verified_persisted_result_window(
@@ -1061,10 +1014,14 @@ fn read_verified_persisted_result_window(
     }
     let mut file = std::fs::File::open(&file_path)
         .map_err(|error| format!("failed to open persisted result: {error}"))?;
-    // Search during the existing integrity pass. Retain only a possible
-    // cross-chunk prefix and never return a hit or miss before verification.
+    // Search during the integrity pass. Carry enough for a split match and
+    // its subject, never returning a hit or miss before verification.
     let finder = find.map(memchr::memmem::Finder::new);
-    let mut start = find.is_none().then_some(offset);
+    let lookbehind = find.map_or(0, |needle| literal_search_lookbehind(needle, max_bytes));
+    // Keep a three-byte lookbehind for arbitrary UTF-8 offsets. The bytes
+    // returned below come from the hash pass, never from a second file read.
+    let mut start = find.is_none().then_some(offset.saturating_sub(3));
+    let mut window = Vec::with_capacity(total.min(max_bytes + 6));
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut consumed = 0;
@@ -1082,48 +1039,41 @@ fn read_verified_persisted_result_window(
             && consumed > offset
         {
             let from = offset.saturating_sub(base);
-            start = finder.find(&buffer[from..end]).map(|pos| base + from + pos);
-            carry = (finder.needle().len() - 1).min(end - from);
-            buffer.copy_within(end - carry..end, 0);
+            start = finder.find(&buffer[from..end]).map(|pos| {
+                let hit = from + pos;
+                let mut begin = from + pos.saturating_sub(lookbehind);
+                while begin < hit && buffer[begin] & 0xc0 == 0x80 {
+                    begin += 1;
+                }
+                base + begin
+            });
+            if start.is_none() {
+                carry = (lookbehind + finder.needle().len() - 1).min(end - from);
+                buffer.copy_within(end - carry..end, 0);
+            }
+        }
+        if let Some(pos) = start {
+            let from = pos.saturating_sub(base);
+            let len = (max_bytes + 6 - window.len()).min(end.saturating_sub(from));
+            if len > 0 {
+                window.extend_from_slice(&buffer[from..from + len]);
+            }
+            carry = 0;
         }
     }
     if format!("{:x}", digest.finalize()) != descriptor.content_sha256 {
         return Err("persisted tool-result digest does not match its handle".to_string());
     }
-    start
-        .map(|pos| read_result_window(&mut file, total, pos, max_bytes))
-        .transpose()
-}
-
-/// Return the greatest UTF-8 boundary at or before `offset` without loading
-/// the whole artifact.  A UTF-8 scalar is at most four bytes, so at most three
-/// one-byte probes are required.  The caller has already checked that
-/// `offset <= total_bytes`.
-fn floor_persisted_utf8_boundary(file: &mut std::fs::File, offset: usize) -> Result<usize, String> {
-    if offset == 0 {
-        return Ok(0);
+    let Some(pos) = start else {
+        return Ok(None);
+    };
+    // Floor a copied mid-scalar cursor, so continuation can repeat a few
+    // bytes but never silently skip evidence.
+    let mut skip = offset.saturating_sub(pos);
+    while skip > 0 && window.get(skip).is_some_and(|b| b & 0xc0 == 0x80) {
+        skip -= 1;
     }
-
-    let mut candidate = offset;
-    for _ in 0..3 {
-        file.seek(SeekFrom::Start(candidate as u64))
-            .map_err(|error| format!("failed to inspect UTF-8 boundary: {error}"))?;
-        let mut byte = [0_u8; 1];
-        file.read_exact(&mut byte)
-            .map_err(|error| format!("failed to inspect UTF-8 boundary: {error}"))?;
-        if byte[0] & 0b1100_0000 != 0b1000_0000 {
-            return Ok(candidate);
-        }
-        candidate = candidate.saturating_sub(1);
-        if candidate == 0 {
-            return Ok(0);
-        }
-    }
-
-    // A valid UTF-8 scalar cannot have more than three continuation bytes.
-    // Returning the conservative floor lets the normal UTF-8 validation below
-    // produce the authoritative corruption error if the artifact is invalid.
-    Ok(candidate)
+    decode_result_window(&window[skip..], total, pos + skip, max_bytes).map(Some)
 }
 
 pub fn artifact_find(args: &Value) -> Result<Option<&str>, String> {
@@ -1172,10 +1122,12 @@ pub fn resolve_session_tool_result_artifact_request(
         Ok(find) => find,
         Err(error) => return Some(Err(error)),
     };
-    let max_bytes = if find.is_some() && args.get("max_bytes").is_none() {
-        2048
-    } else {
-        max_bytes
+    // Keep literal lookups focused. Sequential recovery amortizes the
+    // full digest pass over a larger page without changing other artifacts.
+    let max_bytes = match (args.get("max_bytes"), find) {
+        (Some(_), _) => max_bytes,
+        (None, Some(_)) => 2048,
+        (None, None) => 32 * 1024,
     };
 
     Some(read_verified_persisted_result_window(session_dir, &descriptor, offset, max_bytes, find).map(
@@ -1265,8 +1217,24 @@ fn build_replacement(
     preview_override: Option<&str>,
 ) -> String {
     let total_chars = persisted_content.chars().count();
+    let byte_limit = super::sanitize::model_result_byte_budget(tool_name);
+    // A call ID is also retained in the typed descriptor. An unusually long
+    // display ID must not crowd out the verified handle or the preview.
+    let tool_call_id = if byte_limit.is_some_and(|limit| tool_call_id.len() > limit / 2) {
+        "[see artifact descriptor]"
+    } else {
+        tool_call_id
+    };
     let default_preview;
-    let preview = if let Some(preview) = preview_override {
+    let preview = if let Some(limit) = byte_limit {
+        let available =
+            astra_tools::shell_ops::shell_preview_budget(limit).saturating_sub(tool_call_id.len());
+        default_preview = astra_tools::shell_ops::bounded_shell_output(
+            preview_override.unwrap_or(persisted_content),
+            available,
+        );
+        &default_preview
+    } else if let Some(preview) = preview_override {
         preview
     } else {
         default_preview = model_preview(tool_name, persisted_content, TOOL_RESULT_PREVIEW_CHARS);
@@ -1275,7 +1243,8 @@ fn build_replacement(
 
     // Try to cut at a newline for cleaner preview
     let preview = if let Some(nl_pos) = preview.rfind('\n') {
-        if preview_override.is_none()
+        if byte_limit.is_none()
+            && preview_override.is_none()
             && tool_name != "task_output"
             && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2
         {
@@ -1318,9 +1287,15 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 /// taking the first bytes alone therefore turns a recoverable result into an
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
-fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
+pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
     let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
-        return truncate_preview(persisted, budget);
+        return if tool_name == "task_output" {
+            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                persisted, budget,
+            )
+        } else {
+            truncate_preview(persisted, budget)
+        };
     };
     // Keep observation controls ahead of the unbounded log, regardless of
     // the JSON map's key order. The artifact retains the original document.
@@ -1330,6 +1305,18 @@ fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
         // A delegated task title can itself be longer than the preview.
         // The ID identifies the task and the title remains in the artifact.
         object.remove("title");
+        // The terminal error often repeats the captured log. Keep its typed
+        // facts and a bounded explanation before allocating space to output.
+        if let Some(Value::String(error)) = object
+            .get_mut("execution")
+            .and_then(|execution| execution.get_mut("error"))
+            && error.chars().count() > budget / 5
+        {
+            *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                error,
+                budget / 5,
+            );
+        }
         let controls = Value::Object(object).to_string();
         let header = format!("{controls}\nOutput preview:\n");
         let remaining = budget.saturating_sub(header.chars().count());
@@ -1339,7 +1326,7 @@ fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
             &output,
             remaining.saturating_sub(64),
         );
-        return if sample.chars().count() <= remaining {
+        return if remaining > 0 && sample.chars().count() <= remaining {
             format!("{header}{sample}")
         } else {
             truncate_preview(&controls, budget)
@@ -1449,7 +1436,7 @@ mod tests {
     #[test]
     fn large_result_persisted_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        let content = "x".repeat(PERSIST_THRESHOLD_CHARS + 100);
+        let content = format!("BEGIN{}END", "x".repeat(32 * 1024));
         let persisted = persist_tool_result_with_descriptor(
             dir.path(),
             "run-large",
@@ -1491,9 +1478,13 @@ mod tests {
                 .unwrap(),
             content
         );
-        assert!(
-            replacement.chars().count()
-                <= astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS
+        assert!(replacement.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        assert!(replacement.contains("BEGIN") && replacement.contains("END"));
+        assert!(replacement.contains("[output truncated]"));
+        assert_eq!(
+            super::super::sanitize::truncate_tool_result_for_model("bash", replacement),
+            *replacement,
+            "the model projection must preserve the complete recovery handle and preview"
         );
     }
 
@@ -1903,6 +1894,54 @@ mod tests {
     }
 
     #[test]
+    fn immutable_replay_verifies_bytes_without_writing_a_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("immutable");
+        write_immutable_result(&path, b"exact").unwrap();
+        let replay = |bytes: &[u8]| {
+            write_immutable_result_with(&path, bytes, |_, _| panic!("rewrote immutable bytes"))
+        };
+        replay(b"exact").unwrap();
+        assert!(matches!(
+            replay(b"other"),
+            Err(ImmutableWriteError::IdentityConflict)
+        ));
+    }
+
+    #[test]
+    fn request_projection_reuses_only_exact_recoverable_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut message =
+            serde_json::json!({"role":"tool", "tool_call_id":"call", "content":"evidence"});
+        mark_tool_result_run_id(&mut message, Some("run")).unwrap();
+        let project = |message: &Value| {
+            project_tool_result_for_request(dir.path(), message, "read_file", "preview")
+        };
+        let stored = project(&message).unwrap();
+        mark_tool_result_artifact_descriptor(&mut message, Some(&stored.descriptor)).unwrap();
+        assert_eq!(project(&message).unwrap(), stored);
+
+        let unused = tempfile::tempdir().unwrap();
+        for (field, value) in [
+            ("tool_call_id", "other"),
+            (TOOL_RESULT_RUN_ID_FIELD, "other"),
+            ("content", "tampered"),
+        ] {
+            let mut invalid = message.clone();
+            invalid[field] = Value::from(value);
+            assert!(
+                project_tool_result_for_request(unused.path(), &invalid, "read_file", "preview")
+                    .is_none()
+            );
+        }
+        assert!(!tool_results_dir(unused.path()).exists());
+        let path = run_scoped_result_path(dir.path(), "run", "call");
+        std::fs::write(&path, "tampered").unwrap();
+        assert!(project(&message).is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "tampered");
+    }
+
+    #[test]
     fn partial_temp_write_failure_never_publishes_an_immutable_identity() {
         let dir = tempfile::tempdir().unwrap();
         let artifact = run_scoped_result_path(dir.path(), "run-partial", "call-partial");
@@ -1942,7 +1981,7 @@ mod tests {
     #[test]
     fn persisted_result_storage_does_not_assume_reader_authority() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let content = "bounded evidence\n".repeat(PERSIST_THRESHOLD_CHARS);
+        let content = "bounded evidence\n".repeat(2 * TOOL_RESULT_PREVIEW_CHARS);
         let stored = persist_tool_result_with_descriptor(
             dir.path(),
             "run-reader-authority",
@@ -1980,7 +2019,7 @@ mod tests {
     fn task_output_preview_keeps_control_fields_before_long_logs() {
         let result = serde_json::json!({
             "task_id": "build", "title": "long job ".repeat(TOOL_RESULT_PREVIEW_CHARS),
-            "output": format!("LOG_HEAD{}LOG_TAIL", "x".repeat(PERSIST_THRESHOLD_CHARS)),
+            "output": format!("LOG_HEAD{}LOG_TAIL", "x".repeat(2 * TOOL_RESULT_PREVIEW_CHARS)),
             "status": "running", "terminal": false, "output_revision": 771, "wait_result": "output"
         });
         let replacement = persist_tool_result_with_descriptor(
@@ -2010,7 +2049,7 @@ mod tests {
 
         let content = format!(
             "page head\n{}\npage tail marker",
-            "body ".repeat(PERSIST_THRESHOLD_CHARS)
+            "body ".repeat(2 * TOOL_RESULT_PREVIEW_CHARS)
         );
         let value = serde_json::json!({
             "url": "https://example.test/news",
@@ -2052,10 +2091,7 @@ mod tests {
             "results": rows
         })
         .to_string();
-        assert!(
-            content.chars().count() > PERSIST_THRESHOLD_CHARS,
-            "test setup must cross persistence threshold"
-        );
+        assert!(content.len() > TOOL_RESULT_PREVIEW_CHARS);
 
         let persisted = persist_tool_result_with_descriptor(
             &dir,
@@ -2384,6 +2420,64 @@ mod tests {
     }
 
     #[test]
+    fn artifact_default_window_delivers_a_medium_result_in_one_verified_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "line 01\n".repeat(4096);
+        let persisted =
+            persist_tool_result_with_descriptor(dir.path(), "run", "call", "bash", &content)
+                .unwrap();
+        let handle = session_tool_result_artifact_uri_for_descriptor(&persisted.descriptor);
+        let read = |args| {
+            resolve_session_tool_result_artifact_request(dir.path(), &args)
+                .unwrap()
+                .unwrap()
+        };
+        let page = read(serde_json::json!({"artifact":handle}));
+        assert!(
+            page.contains(&content) && page.contains("Complete."),
+            "received {} bytes",
+            page.len()
+        );
+        let small = read(serde_json::json!({"artifact":handle,"max_bytes":64}));
+        assert!(small.contains("offset=64, max_bytes=64"));
+    }
+
+    #[test]
+    fn artifact_search_keeps_the_subject_with_the_hit_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let subject = "西区审批：";
+        let needle = "pending";
+        let start = 64 * 1024 - subject.len() - 2;
+        let source = format!(
+            "{}😀{subject}{needle} {}",
+            "x".repeat(start),
+            "z".repeat(100)
+        );
+        let stored =
+            persist_tool_result_with_descriptor(dir.path(), "run", "call", "bash", &source)
+                .unwrap();
+        let hit = source.find(needle).unwrap();
+        let page = |offset, budget| {
+            read_verified_persisted_result_window(
+                dir.path(),
+                &stored.descriptor,
+                offset,
+                budget,
+                Some(needle),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        // There is room for the subject, but only part of the preceding emoji.
+        let first = page(0, 4 * (subject.len() + 1));
+        assert!(first.content.starts_with(&format!("{subject}{needle}")));
+        assert_eq!(first.content, source[first.offset..first.next_offset]);
+        assert!(first.content.len() <= 4 * (subject.len() + 1));
+        assert_eq!(page(hit - 3, 64).offset, hit - 3);
+        assert_eq!(page(0, needle.len()).content, needle);
+    }
+
+    #[test]
     fn artifact_find_verifies_cross_chunk_literals_and_respects_the_cursor() {
         let dir = tempfile::tempdir().unwrap();
         let start = 64 * 1024 - 2;
@@ -2531,7 +2625,7 @@ mod tests {
     #[test]
     fn sanitizes_tool_call_id_for_filesystem() {
         let dir = tempfile::tempdir().unwrap();
-        let content = "z".repeat(PERSIST_THRESHOLD_CHARS + 10);
+        let content = "z".repeat(TOOL_RESULT_PREVIEW_CHARS + 10);
         let call_id = "call/../../etc/passwd";
         let persisted = persist_tool_result_with_descriptor(
             dir.path(),

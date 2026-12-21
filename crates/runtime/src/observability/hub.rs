@@ -322,9 +322,25 @@ pub fn on_context_assembled(session: &mut ObservabilitySession, trace: ContextAs
 }
 
 pub fn latest_context_trace_signal(session: &ObservabilitySession) -> Option<ContextTraceSignal> {
-    let trace = session.context_traces.last()?;
-    let timing = session.turn_timings.last().cloned();
+    let mut signal = context_trace_signal_from_trace(session.context_traces.last()?);
+    signal.timing = session
+        .turn_timings
+        .last()
+        .map(|timing| ContextTraceTimingSignal {
+            turn: timing.turn,
+            context_assembly_ms: timing.context_assembly_ms,
+            ttft_ms: timing.ttft_ms,
+            llm_total_ms: timing.llm_total_ms,
+            tool_execution_ms: timing.tool_execution_ms,
+            total_ms: timing.total_ms,
+        });
 
+    Some(signal)
+}
+
+/// Use one summary for a committed CLI trace, a resumed session and the
+/// runtime observability ring. Never copy prompt previews into the workspace.
+pub fn context_trace_signal_from_trace(trace: &ContextAssemblyTrace) -> ContextTraceSignal {
     let tool_surface = (!trace.tools.visible_tools.is_empty() || trace.tools.tools_available > 0)
         .then(|| ContextTraceToolSurface {
             tools_available: trace.tools.tools_available,
@@ -337,12 +353,23 @@ pub fn latest_context_trace_signal(session: &ObservabilitySession) -> Option<Con
             surface_scope: "latest_round".to_string(),
             latency_ms: trace.tools.surface_latency_ms,
         });
-    let memory = (!trace.memory.query.trim().is_empty()
+    let prompt = &trace.system_prompt;
+    let admitted = prompt.admitted_memories();
+    let index = prompt.memory_index;
+    let history_results = prompt.memory_history.results;
+    let lookups = index.outcome.combine(prompt.compaction_memory.outcome);
+    let memory = (lookups.was_attempted()
+        || admitted.is_some_and(|notes| !notes.is_empty())
+        || history_results > 0
+        || !trace.memory.query.trim().is_empty()
         || !trace.memory.memories_selected.is_empty()
         || trace.memory.candidates_considered > 0
         || trace.memory.outcome.was_attempted())
     .then(|| ContextTraceMemorySignal {
-        outcome: trace.memory.outcome,
+        outcome: trace.memory.outcome.combine(lookups),
+        prompt_excerpts: admitted.map(<[_]>::len),
+        history_results,
+        index_reused: index.reused,
         query: trace.memory.query.trim().chars().take(160).collect(),
         candidates_considered: trace.memory.candidates_considered,
         selected_memory_ids: trace
@@ -368,24 +395,15 @@ pub fn latest_context_trace_signal(session: &ObservabilitySession) -> Option<Con
             budget_pressure: trace.token_budget.budget_pressure,
             compression_triggered: trace.token_budget.compression_triggered,
         });
-    let timing = timing.map(|timing| ContextTraceTimingSignal {
-        turn: timing.turn,
-        context_assembly_ms: timing.context_assembly_ms,
-        ttft_ms: timing.ttft_ms,
-        llm_total_ms: timing.llm_total_ms,
-        tool_execution_ms: timing.tool_execution_ms,
-        total_ms: timing.total_ms,
-    });
-
-    Some(ContextTraceSignal {
+    ContextTraceSignal {
         turn_id: trace.turn_id.clone(),
         captured_at: Some(chrono::DateTime::<chrono::Utc>::from(trace.timestamp).to_rfc3339()),
         tool_surface,
         memory,
         history,
         budget,
-        timing,
-    })
+        timing: None,
+    }
 }
 
 /// Hook called after tool execution.
@@ -407,6 +425,43 @@ pub fn on_turn_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_memory_summary_tracks_final_delivery_without_copying_content() {
+        use astra_turn_core::context_assembly_trace::{MemoryInjection, PromptMemoryLookup};
+        let mut trace = ContextAssemblyTrace::default();
+        assert!(context_trace_signal_from_trace(&trace).memory.is_none());
+        trace.system_prompt.memory_index = PromptMemoryLookup {
+            outcome: astra_turn_types::MemoryRetrievalOutcome::Complete,
+            available: 3,
+            reused: true,
+        };
+        trace.system_prompt.repository_memories = vec![MemoryInjection::from_excerpt(
+            "preference-id",
+            "profile",
+            "private note",
+            0.0,
+        )];
+        trace.system_prompt.memory_history.results = 2;
+        assert_eq!(
+            context_trace_signal_from_trace(&trace)
+                .memory
+                .unwrap()
+                .prompt_excerpts,
+            None
+        );
+        trace.system_prompt.memory_admission_recorded = true;
+        let signal = context_trace_signal_from_trace(&trace);
+        let memory = signal.memory.as_ref().unwrap();
+        assert!(memory.index_reused);
+        assert_eq!(memory.prompt_excerpts, Some(1));
+        assert_eq!(memory.history_results, 2);
+        assert!(signal.preview().contains("index reused"));
+        assert!(signal.preview().contains("memory tool results in history"));
+        let serialized = serde_json::to_string(&signal).unwrap();
+        assert!(!serialized.contains("preference-id"));
+        assert!(!serialized.contains("private note"));
+    }
 
     #[test]
     fn with_storage_persists_feedback_signals_across_hub_restart() {

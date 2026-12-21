@@ -20,16 +20,16 @@ pub(crate) use context::{
     estimate_single_message_tokens, estimate_wire_input_tokens,
     measured_prompt_tokens_from_manifest,
 };
+#[cfg(test)]
+pub(crate) use system::static_sections_for_test;
 pub use system::{
-    CacheScope, DeferredToolsPromptBlock, PARALLEL_BATCHING_NUDGE_THRESHOLD, PromptOverrides,
-    PromptSection, PromptTokenBucket, STALL_NUDGE, SYSTEM_PROMPT_BASE,
-    build_deferred_tool_names_prompt_block_with_budget,
+    CacheScope, DeferredToolsPromptBlock, PromptOverrides, PromptSection, PromptTokenBucket,
+    STALL_NUDGE, SYSTEM_PROMPT_BASE, build_deferred_tool_names_prompt_block_with_budget,
     build_deferred_tools_prompt_block_with_budget, build_deferred_tools_section_with_budget,
     build_pipeline_static_sections, build_skill_listing_section,
     build_skill_listing_section_for_model, build_skill_listing_section_with_caps,
     build_skill_listing_section_with_context_window_and_caps, default_overrides_dir,
-    execution_round_limit_guidance, load_overrides, parallel_batching_nudge_directive,
-    tool_round_guidance_trace, trailing_single_tool_round_streak,
+    execution_round_limit_guidance, load_overrides, trailing_single_tool_round_streak,
 };
 pub(crate) use system::{
     DURABLE_WORK_ATTEMPT_CONTINUATION_INSTRUCTION, DURABLE_WORK_ATTEMPT_FRAME_INSTRUCTION,
@@ -92,16 +92,12 @@ mod tests {
         );
     }
 
-    /// Discovery Before Access guidance prevents LLMs from guessing file paths.
     #[test]
-    fn prompt_includes_discovery_before_access() {
+    fn planning_distinguishes_supplied_entries_from_unknown_paths() {
         let sections = system::static_sections_for_test(None);
-        assert!(
-            sections
-                .planning_protocol
-                .text
-                .contains("Discover unknown paths before reading")
-        );
+        let planning = &sections.planning_protocol.text;
+        assert!(planning.contains("Use known paths, commands and supplied instructions directly"));
+        assert!(planning.contains("Discover unknown paths before reading"));
     }
 
     // ── Token estimation & context budget tests ──

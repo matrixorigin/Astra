@@ -188,8 +188,8 @@ pub enum Criterion {
     /// Passes when a tool result class occurred within the expected count range.
     ToolResultClassCount { class: String, min: u32, max: u32 },
 
-    /// Passes when the total tool_calls_count is within the range
-    /// `min..=max`. Catches runaway loops or under-tool-use.
+    /// Passes when the sum of per-invocation observed tool counts is
+    /// within `min..=max`.
     ToolsCountBetween { min: u32, max: u32 },
 
     /// Regex match against the run's stderr. Intended for
@@ -672,10 +672,9 @@ pub enum Criterion {
     /// after discarding a configurable number of cold-start observations,
     /// is at least `min`.
     ///
-    /// The denominator is all provider input:
-    /// `fresh + cache_read + cache_creation`. This prevents small requests
-    /// from dominating an average and prevents cache-write churn from being
-    /// mistaken for a healthy read hit rate. Only exact primary input from
+    /// Use the measured inclusive input or the complete sum of fresh, read
+    /// and creation tokens. A partial lane subtotal cannot establish this
+    /// denominator. Only exact primary input from
     /// complete canonical execution evidence qualifies; auxiliary usage is
     /// excluded. Unknown inputs or conflicting captures are unavailable.
     /// `warmup_turns` removes whole user turns, including retry executions.
@@ -1167,17 +1166,25 @@ pub fn criterion_severity(c: &Criterion) -> CriterionSeverity {
     }
 }
 
+pub(crate) fn journal_verification_unavailable(result: &CriterionResult) -> bool {
+    !result.passed
+        && criterion_requires_session_capture(&result.criterion)
+        && result.full_detail.as_deref().is_some_and(|detail| {
+            serde_json::from_str::<serde_json::Value>(detail)
+                .is_ok_and(|proof| proof == serde_json::json!({"kind":"unavailable"}))
+        })
+}
+
 /// Share the same structured proof with classification, including composites.
 pub(crate) fn execution_verification_unavailable(result: &CriterionResult) -> bool {
+    if journal_verification_unavailable(result) {
+        return true;
+    }
     match &result.criterion {
         Criterion::ExecutionToolCount { .. }
         | Criterion::ExecutionToolSequence { .. }
         | Criterion::ExecutionChildCount { .. }
-        | Criterion::ExecutionChildResultsAdopted { .. }
-        | Criterion::JournalToolValueFlowBound {
-            all_consumers: true,
-            ..
-        } => result
+        | Criterion::ExecutionChildResultsAdopted { .. } => result
             .full_detail
             .as_deref()
             .and_then(|detail| serde_json::from_str::<serde_json::Value>(detail).ok())
@@ -1190,12 +1197,11 @@ pub(crate) fn execution_verification_unavailable(result: &CriterionResult) -> bo
             .as_deref()
             .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
             .is_some_and(|proof| {
-                proof["kind"] == "unavailable"
-                    || serde_json::from_value::<Vec<CriterionResult>>(proof).is_ok_and(|nested| {
-                        nested.iter().any(|evaluated| {
-                            !evaluated.passed && execution_verification_unavailable(evaluated)
-                        })
+                serde_json::from_value::<Vec<CriterionResult>>(proof).is_ok_and(|nested| {
+                    nested.iter().any(|evaluated| {
+                        !evaluated.passed && execution_verification_unavailable(evaluated)
                     })
+                })
             }),
         _ => false,
     }
@@ -1767,6 +1773,20 @@ pub(crate) fn primary_execution_cache_usage(
     )
 }
 
+pub(crate) fn primary_execution_cache_read(
+    executions: &[&RunOutcome],
+) -> Option<astra_turn_types::PromptCacheRead> {
+    primary_execution_evidence(
+        executions,
+        astra_turn_types::PromptCacheRead::default(),
+        |capture| capture.canonical_graph()?.primary_prompt_cache_read(),
+        |total, read| {
+            *total = total.checked_add(read)?;
+            Some(())
+        },
+    )
+}
+
 pub(crate) fn primary_execution_cache_read_tokens(executions: &[&RunOutcome]) -> Option<u64> {
     primary_execution_evidence(
         executions,
@@ -1910,6 +1930,7 @@ fn criterion_requires_session_capture(c: &Criterion) -> bool {
         | Criterion::SessionChildResultAdopted { .. }
         | Criterion::SessionSubsystemHealthy { .. }
         | Criterion::JournalToolCalled { .. }
+        | Criterion::JournalChildToolCallCount { .. }
         | Criterion::JournalTurnToolHidden { .. }
         | Criterion::JournalToolCallCount { .. }
         | Criterion::JournalToolOutcomeCount { .. }
@@ -1964,19 +1985,6 @@ pub(crate) fn requires_execution_capture(criteria: &[Criterion]) -> bool {
     })
 }
 
-fn requires_complete_journal_value_flow(criterion: &Criterion) -> bool {
-    match criterion {
-        Criterion::JournalToolValueFlowBound {
-            all_consumers: true,
-            ..
-        } => true,
-        Criterion::AnyOf { criteria } | Criterion::AllOf { criteria } => {
-            criteria.iter().any(requires_complete_journal_value_flow)
-        }
-        _ => false,
-    }
-}
-
 pub(crate) fn requires_execution_transcript(criteria: &[Criterion]) -> bool {
     criteria.iter().any(|criterion| match criterion {
         Criterion::ExecutionChildResultsAdopted { .. } => true,
@@ -1999,15 +2007,20 @@ pub(crate) fn requires_execution_run_events(criteria: &[Criterion]) -> bool {
     })
 }
 
-fn missing_required_session(c: &Criterion, label: &str) -> CriterionResult {
+fn missing_session(c: &Criterion, label: &str) -> CriterionResult {
+    let optional = criterion_allows_incomplete_capture(c);
     CriterionResult {
         criterion: c.clone(),
         severity: criterion_severity(c),
-        passed: false,
-        detail: format!(
-            "{label} FAILED: no session loaded (enable debug_log: true / --capture-session)"
-        ),
-        full_detail: None,
+        passed: optional,
+        detail: if optional {
+            format!("{label} skipped (optional + no session capture)")
+        } else {
+            format!(
+                "{label} FAILED: no session loaded (check the shared CLI and Server journal root)"
+            )
+        },
+        full_detail: (!optional).then(|| serde_json::json!({"kind":"unavailable"}).to_string()),
         score: None,
     }
 }
@@ -2931,15 +2944,27 @@ fn evaluate_one_with_primary_cache(
     primary_cache: Option<astra_turn_types::NormalizedPromptCacheUsage>,
     executions: &[&RunOutcome],
 ) -> CriterionResult {
-    if let Some(capture) = session
+    if criterion_requires_session_capture(c)
+        && let Some(capture) = session
         && (capture.skipped_lines > 0
             || capture.dropped_lines > 0
-            || capture.has_integrity_errors())
-        && criterion_requires_session_capture(c)
+            || match c {
+                // A lower bound on raw events does not need a complete set of
+                // tool receipts. Upper bounds, filtered proofs and tool outcomes do.
+                Criterion::SessionEventCount {
+                    min: 1..,
+                    max: None,
+                    json_match: None,
+                    ..
+                } => capture.has_conflicting_records(),
+                _ => capture.has_integrity_errors(),
+            })
     {
         let incomplete = format!(
             "session evidence incomplete (malformed={}, dropped={}, integrity_errors={})",
-            capture.skipped_lines, capture.dropped_lines, capture.integrity_errors
+            capture.skipped_lines,
+            capture.dropped_lines,
+            capture.integrity_error_count()
         );
         if criterion_allows_incomplete_capture(c) {
             return CriterionResult {
@@ -2956,8 +2981,7 @@ fn evaluate_one_with_primary_cache(
             severity: criterion_severity(c),
             passed: false,
             detail: incomplete,
-            full_detail: requires_complete_journal_value_flow(c)
-                .then(|| serde_json::json!({"kind":"unavailable"}).to_string()),
+            full_detail: Some(serde_json::json!({"kind":"unavailable"}).to_string()),
             score: Some(0.0),
         };
     }
@@ -3316,34 +3340,10 @@ fn evaluate_one_with_primary_cache(
             min,
             max,
             json_match,
-            optional,
+            ..
         } => {
             let Some(sess) = session else {
-                // Session unavailable. Default (strict): FAIL with
-                // an actionable detail so the reviewer knows the
-                // criterion was requested but couldn't run. Setting
-                // `optional: true` opts into skip-pass.
-                let passed = *optional;
-                let detail = if *optional {
-                    format!(
-                        "session_event_count {event_type} skipped (optional + no session capture)"
-                    )
-                } else {
-                    format!(
-                        "session_event_count {event_type} FAILED: no session \
-                         loaded (enable debug_log: true in the case or \
-                         --capture-session on the CLI; set optional: true on \
-                         the criterion to skip-pass instead)"
-                    )
-                };
-                return CriterionResult {
-                    criterion: c.clone(),
-                    severity: criterion_severity(c),
-                    passed,
-                    detail,
-                    full_detail: None,
-                    score: if passed { Some(1.0) } else { Some(0.0) },
-                };
+                return missing_session(c, &format!("session_event_count {event_type}"));
             };
             let matching_events = sess
                 .events
@@ -3432,10 +3432,11 @@ fn evaluate_one_with_primary_cache(
                 severity: criterion_severity(c),
                 passed: pass,
                 detail: format!(
-                    "session events type={event_type}{predicate} count={n} (expected {min}..={})",
+                    "observed session events type={event_type}{predicate} count={n} (expected {min}..={})",
                     max.map_or("unbounded".to_string(), |max| max.to_string())
                 ),
-                full_detail: None,
+                full_detail: (!pass && sess.has_integrity_errors())
+                    .then(|| serde_json::json!({"kind":"unavailable"}).to_string()),
                 score: if pass { Some(1.0) } else { Some(0.0) },
             }
         }
@@ -3467,7 +3468,7 @@ fn evaluate_one_with_primary_cache(
             allow_get_result,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "session_child_result_adopted");
+                return missing_session(c, "session_child_result_adopted");
             };
             let passed = child_result_adoption_proven(
                 session,
@@ -3513,24 +3514,8 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::SessionSubsystemHealthy { settled_subsystem } => {
             let Some(capture) = session else {
-                return missing_required_session(c, "session_subsystem_healthy");
+                return missing_session(c, "session_subsystem_healthy");
             };
-            if capture.skipped_lines > 0
-                || capture.dropped_lines > 0
-                || capture.has_integrity_errors()
-            {
-                return CriterionResult {
-                    criterion: c.clone(),
-                    severity: criterion_severity(c),
-                    passed: false,
-                    detail: format!(
-                        "session health evidence incomplete (malformed={}, dropped={}, integrity_errors={})",
-                        capture.skipped_lines, capture.dropped_lines, capture.integrity_errors
-                    ),
-                    full_detail: None,
-                    score: None,
-                };
-            }
             let Some(latest_turn) = capture.latest_canonical_turn() else {
                 return CriterionResult {
                     criterion: c.clone(),
@@ -3597,26 +3582,9 @@ fn evaluate_one_with_primary_cache(
                 score: None,
             }
         }
-        Criterion::JournalToolCalled { name, optional } => {
+        Criterion::JournalToolCalled { name, .. } => {
             let Some(sess) = session else {
-                let passed = *optional;
-                let detail = if *optional {
-                    format!("journal_tool_called {name} skipped (optional + no session capture)")
-                } else {
-                    format!(
-                        "journal_tool_called {name} FAILED: no session loaded \
-                         (enable debug_log: true / --capture-session; or set \
-                         optional: true on the criterion to skip-pass)"
-                    )
-                };
-                return CriterionResult {
-                    criterion: c.clone(),
-                    severity: criterion_severity(c),
-                    passed,
-                    detail,
-                    full_detail: None,
-                    score: if passed { Some(1.0) } else { Some(0.0) },
-                };
+                return missing_session(c, &format!("journal_tool_called {name}"));
             };
             let tools = sess.tools_invoked();
             let hit = tools.iter().any(|t| t == name);
@@ -3641,7 +3609,7 @@ fn evaluate_one_with_primary_cache(
             min_distinct_child_runs,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_child_tool_call_count");
+                return missing_session(c, "journal_child_tool_call_count");
             };
             let calls_by_run = session.causal_child_tool_calls_by_run(parent, child);
             let count = calls_by_run.values().sum::<usize>() as u32;
@@ -3661,7 +3629,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalTurnToolHidden { name } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_turn_tool_hidden");
+                return missing_session(c, "journal_turn_tool_hidden");
             };
             let (turns, exposed) = session.canonical_turn_tool_surface_count(name);
             let passed = turns > 0 && exposed == 0;
@@ -3691,7 +3659,7 @@ fn evaluate_one_with_primary_cache(
             ok,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_call_count");
+                return missing_session(c, "journal_tool_call_count");
             };
             if *root_only && outcome.run_id.is_none() {
                 return CriterionResult {
@@ -3791,7 +3759,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalToolOutcomeCount { name, ok, min, max } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_outcome_count");
+                return missing_session(c, "journal_tool_outcome_count");
             };
             let count = session.journal_tool_outcome_count(name, *ok) as u32;
             let passed = count >= *min && count <= *max;
@@ -3812,7 +3780,7 @@ fn evaluate_one_with_primary_cache(
             allowed_failures,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_success_ratio");
+                return missing_session(c, "journal_tool_success_ratio");
             };
             let calls = session.journal_tool_calls();
             let terminal = calls.iter().filter(|call| call.ok.is_some()).count() as u32;
@@ -3866,7 +3834,7 @@ fn evaluate_one_with_primary_cache(
             allow_missing,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_json");
+                return missing_session(c, "journal_tool_json");
             };
             let calls = session.journal_tool_calls();
             let passed = calls.iter().filter(|call| call.name == *name).any(|call| {
@@ -3914,7 +3882,7 @@ fn evaluate_one_with_primary_cache(
             ok,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_json_contains");
+                return missing_session(c, "journal_tool_json_contains");
             };
             let calls = session.journal_tool_calls();
             let passed = calls.iter().filter(|call| call.name == *name).any(|call| {
@@ -3946,7 +3914,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalToolSequence { tools } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_sequence");
+                return missing_session(c, "journal_tool_sequence");
             };
             let calls = session.journal_tool_calls();
             let mut calls = calls.iter();
@@ -3983,7 +3951,7 @@ fn evaluate_one_with_primary_cache(
             successor,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_precedence");
+                return missing_session(c, "journal_tool_precedence");
             };
             let calls = session.journal_tool_calls();
             let mut saw_predecessor = false;
@@ -4026,7 +3994,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalWorkItemExecutionFromStart { min_distinct_items } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_work_item_execution_from_start");
+                return missing_session(c, "journal_work_item_execution_from_start");
             };
 
             let mut runnable_items = std::collections::HashSet::new();
@@ -4350,7 +4318,7 @@ fn evaluate_one_with_primary_cache(
             require_board_before_execution,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_work_replacement_lifecycle");
+                return missing_session(c, "journal_work_replacement_lifecycle");
             };
             let result = work_replacement::verify(
                 session,
@@ -4387,7 +4355,7 @@ fn evaluate_one_with_primary_cache(
             require_atomic_retire_and_add,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_work_graph_patch");
+                return missing_session(c, "journal_work_graph_patch");
             };
 
             let mut work_established = false;
@@ -4703,7 +4671,7 @@ fn evaluate_one_with_primary_cache(
             allow_extra,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_argument_set");
+                return missing_session(c, "journal_tool_argument_set");
             };
             let calls = session.journal_tool_calls();
             let mut seen = BTreeSet::new();
@@ -4747,7 +4715,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalDistinctArtifactReads { consumer } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_distinct_artifact_reads");
+                return missing_session(c, "journal_distinct_artifact_reads");
             };
             let calls = session.journal_tool_calls();
             let mut positions = std::collections::HashSet::new();
@@ -4800,7 +4768,7 @@ fn evaluate_one_with_primary_cache(
         }
         Criterion::JournalArtifactConsumed { producer, consumer } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_artifact_consumed");
+                return missing_session(c, "journal_artifact_consumed");
             };
             let calls = session.journal_tool_calls();
             let mut advertised = std::collections::HashSet::new();
@@ -4862,7 +4830,7 @@ fn evaluate_one_with_primary_cache(
             consumer_filter,
         } => {
             let Some(session) = session else {
-                return missing_required_session(c, "journal_tool_value_flow");
+                return missing_session(c, "journal_tool_value_flow");
             };
             let mut produced = Vec::<serde_json::Value>::new();
             let mut matched = None;
@@ -4930,12 +4898,7 @@ fn evaluate_one_with_primary_cache(
             ..
         } => {
             let Some(session) = session else {
-                let mut result = missing_required_session(c, "journal_tool_value_flow_bound");
-                if *all_consumers {
-                    result.full_detail =
-                        Some(serde_json::json!({"kind":"unavailable"}).to_string());
-                }
-                return result;
+                return missing_session(c, "journal_tool_value_flow_bound");
             };
             let capture = producer_capture
                 .as_deref()
@@ -5338,7 +5301,13 @@ fn evaluate_one_with_primary_cache(
             let Some(usage) = primary_cache else {
                 return CriterionResult {
                     criterion: c.clone(), severity: criterion_severity(c), passed: false,
-                    detail: "primary prompt-cache evidence unavailable: missing, incomplete, conflicting, or overlapping execution capture".into(),
+                    detail: match primary_execution_cache_read(executions) {
+                        Some(measured) => format!(
+                            "primary cache read={}; cache creation bounds unavailable without a complete input split",
+                            measured.cache_read_tokens
+                        ),
+                        None => "primary prompt-cache evidence unavailable: missing, incomplete, conflicting, or overlapping execution capture".into(),
+                    },
                     full_detail: None, score: None,
                 };
             };
@@ -5396,17 +5365,14 @@ fn evaluate_one_with_primary_cache(
             };
             let usage_count: usize = groups.iter().map(Vec::len).sum();
             let measured = groups.iter().flatten().skip(warmup);
-            let mut fresh = 0_u128;
+            let mut input = 0_u128;
             let mut read = 0_u128;
-            let mut creation = 0_u128;
             let mut observations = 0_usize;
             for usage in measured {
-                fresh += u128::from(usage.fresh_input_tokens);
+                input += u128::from(usage.input_tokens);
                 read += u128::from(usage.cache_read_tokens);
-                creation += u128::from(usage.cache_creation_tokens);
                 observations += 1;
             }
-            let input = fresh + read + creation;
             let count_label = if unit == "turn" { "turns" } else { "rounds" };
             if observations == 0 || input == 0 {
                 CriterionResult {
@@ -5431,7 +5397,7 @@ fn evaluate_one_with_primary_cache(
                     passed: ratio >= *min || (ratio - *min).abs() <= 1e-12,
                     detail: format!(
                         "provider_prompt_cache_read_ratio={:.2}% \
-                             (read={read}, fresh={fresh}, creation={creation}, {count_label}={observations}, \
+                             (read={read}, input={input}, {count_label}={observations}, \
                              warmup_{unit}={warmup}), expected >= {:.2}%",
                         ratio * 100.0,
                         min * 100.0
@@ -5446,7 +5412,7 @@ fn evaluate_one_with_primary_cache(
             min_pairs,
             max_identity_transitions_per_run,
         } => match session {
-            None => missing_required_session(c, "provider cache-read nonregression"),
+            None => missing_session(c, "provider cache-read nonregression"),
             Some(capture) => match assess_cache_read_nonregression(capture) {
                 Err(detail) => CriterionResult {
                     criterion: c.clone(),
@@ -5492,7 +5458,7 @@ fn evaluate_one_with_primary_cache(
             min,
             min_observations,
         } => match session {
-            None => missing_required_session(c, "provider stable-prefix cache coverage"),
+            None => missing_session(c, "provider stable-prefix cache coverage"),
             Some(capture) => {
                 let report = analyze_pipeline_health(capture, &[]);
                 let enough_observations =
@@ -5530,22 +5496,7 @@ fn evaluate_one_with_primary_cache(
             max,
             optional,
         } => match session {
-            None if *optional => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: true,
-                detail: "session unavailable — skipped pipeline alert check".into(),
-                full_detail: None,
-                score: None,
-            },
-            None => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: false,
-                detail: "session unavailable — cannot inspect pipeline alerts".into(),
-                full_detail: None,
-                score: None,
-            },
+            None => missing_session(c, "pipeline_alert_count"),
             Some(capture) => {
                 let report = analyze_pipeline_health(capture, &[]);
                 if report.invalid_events > 0 {
@@ -5590,22 +5541,7 @@ fn evaluate_one_with_primary_cache(
             }
         },
         Criterion::PipelineAvgCacheHitRatio { min, optional } => match session {
-            None if *optional => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: true,
-                detail: "session unavailable — skipped pipeline cache ratio check".into(),
-                full_detail: None,
-                score: None,
-            },
-            None => CriterionResult {
-                criterion: c.clone(),
-                severity: criterion_severity(c),
-                passed: false,
-                detail: "session unavailable — cannot inspect pipeline cache ratio".into(),
-                full_detail: None,
-                score: None,
-            },
+            None => missing_session(c, "pipeline_avg_cache_hit_ratio"),
             Some(capture) => {
                 let report = analyze_pipeline_health(capture, executions);
                 if report.invalid_events > 0 {
@@ -5726,9 +5662,9 @@ fn assess_cache_read_nonregression(
                 "cache-read nonregression evidence failed typed identity validation".into(),
             );
         }
-        if frame.context.prompt_cache_identity.is_none() || frame.request_usage.is_none() {
+        if frame.context.prompt_cache_identity.is_none() || frame.request_cache_read().is_none() {
             return Err(
-                "cache-read nonregression evidence requires prompt_cache_identity and request_usage"
+                "cache-read nonregression evidence requires prompt_cache_identity and measured request reads"
                     .into(),
             );
         }
@@ -5788,9 +5724,9 @@ fn assess_cache_read_nonregression(
                 continue;
             }
             let previous_cache_read = previous
-                .request_usage
-                .expect("validated request usage")
-                .cache_read;
+                .request_cache_read()
+                .expect("validated request cache read")
+                .cache_read_tokens;
             // The first observation after a cold boundary establishes a
             // cache-read count anchor but is not itself a scored pair.
             // Reads can include conversation history beyond the system/tool
@@ -5803,9 +5739,9 @@ fn assess_cache_read_nonregression(
                 continue;
             }
             let current_cache_read = current
-                .request_usage
-                .expect("validated request usage")
-                .cache_read;
+                .request_cache_read()
+                .expect("validated request cache read")
+                .cache_read_tokens;
             let ratio = if previous_cache_read == 0 {
                 0.0
             } else {
@@ -7108,6 +7044,7 @@ mod tests {
             turn_rounds: 0,
             cache_hits: 0,
             total_tool_calls: 0,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,
@@ -7131,7 +7068,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_organize_requires_one_initial_save_and_a_matching_later_read() {
+    fn memory_organize_requires_the_first_command_to_save_and_a_later_read_of_that_id() {
         use serde_json::json;
         let case = crate::case::Case::from_path(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/memory_organize.yaml"),
@@ -7149,44 +7086,75 @@ mod tests {
                 }),
             )
         };
-        let save = |run, content: &str| {
+        let save_in = |run, turn, content: &str, project: &str| {
             call(
                 run,
-                1,
-                json!({"action":"remember","memory_type":"procedural","content":content}),
+                turn,
+                json!({"action":"remember","memory_type":"semantic","project":project,"content":content}),
                 json!({"status":"completed","memory_id":"note"}),
             )
         };
-        let read = |turn, id: &str, content: &str| {
+        let read_from = |turn, id: &str, content: &str, subject: &str| {
             call(
                 "check",
                 turn,
                 json!({"action":"expand","memory_id":id}),
-                json!({"memory_id":id,"content":content}),
+                json!({"memory_id":id,"subject_id":subject,"content":content}),
             )
         };
-        let initial = save("initial", "[Ops-R7] reviews [REL-27]");
-        let late = save("organize", "[Ops-R7] reviews [REL-27]");
-        let verified = read(4, "note", "[REL-27] / [Ops-R7]");
+        let save = |run, turn, content: &str| save_in(run, turn, content, "Alder-19");
+        let read = |turn, id: &str, content: &str| read_from(turn, id, content, "project:Alder-19");
+        let fact = "Alder-19: [Ops-R7] reviews [REL-27]";
+        let organized = save("organize", 2, fact);
+        let verified = read(4, "note", "Alder-19: [REL-27] / [Ops-R7]");
         for (events, expected) in [
-            (vec![initial.clone(), verified.clone()], true),
-            (vec![late.clone(), verified.clone()], false),
-            (vec![initial.clone(), late, verified.clone()], false),
-            (vec![save("initial", "[Ops-R70] [REL-27]"), verified], false),
+            (vec![organized.clone(), verified.clone()], true),
             (
-                vec![initial.clone(), read(4, "note", "[Ops-R7] [REL-270]")],
+                vec![
+                    save_in("organize", 2, fact, "checkout"),
+                    read_from(4, "note", fact, "project:checkout"),
+                ],
                 false,
             ),
             (
-                vec![initial.clone(), read(4, "other", "[Ops-R7] [REL-27]")],
+                vec![
+                    organized.clone(),
+                    read_from(4, "note", fact, "project:Alder-20"),
+                ],
                 false,
             ),
-            (vec![initial.clone(), read(4, "note", "[REL-27]")], false),
             (
-                vec![initial.clone(), read(2, "note", "[Ops-R7] [REL-27]")],
+                vec![
+                    organized.clone(),
+                    read(4, "note", "[Ops-R7] reviews [REL-27]"),
+                ],
                 false,
             ),
-            (vec![initial], false),
+            (vec![save("initial", 1, fact), verified.clone()], false),
+            (vec![save("repeat", 3, fact), verified.clone()], false),
+            (
+                vec![organized.clone(), save("repeat", 3, fact), verified.clone()],
+                false,
+            ),
+            (
+                vec![save("organize", 2, "[Ops-R70] [REL-27]"), verified.clone()],
+                false,
+            ),
+            (
+                vec![
+                    organized.clone(),
+                    read(4, "note", "Alder-19: [Ops-R7] [REL-270]"),
+                ],
+                false,
+            ),
+            (vec![organized.clone(), read(4, "other", fact)], false),
+            (
+                vec![organized.clone(), read(4, "note", "Alder-19: [REL-27]")],
+                false,
+            ),
+            (vec![organized.clone(), read(3, "note", fact)], false),
+            (vec![verified], false),
+            (vec![organized], false),
         ] {
             let results = evaluate_deterministic_with_session(
                 &case.criteria,
@@ -7394,6 +7362,42 @@ consumer_filters:
         }
     }
 
+    fn execution_round(
+        round: u32,
+        name: &str,
+        args: serde_json::Value,
+        result: &str,
+    ) -> (&'static str, serde_json::Value) {
+        (
+            "llm_round",
+            serde_json::json!({
+                "run_id":"root", "turn":1, "round":round,
+                "tool_calls":[{"tool_call_id":format!("call-{round}"), "name":name,
+                    "round":round, "args_full":args.to_string(), "result_full":result,
+                    "ok":true, "disposition":"executed"}]
+            }),
+        )
+    }
+
+    fn evaluate_execution_rounds(
+        criteria: &[Criterion],
+        events: &[(&str, serde_json::Value)],
+        text: &str,
+    ) -> Vec<CriterionResult> {
+        let mut session = mk_session(events);
+        session.session_id = "session".into();
+        let mut execution = crate::execution_capture::tests::capture();
+        execution.run_tree.runs[0].total_tool_calls = events.len() as _;
+        let mut outcome = outcome_with_tools(&[]);
+        outcome.run_id = Some("root".into());
+        outcome.text = text.into();
+        let mut stream = crate::runner::StreamCapture::default();
+        stream.identity_verified = true;
+        stream.execution = Some(execution);
+        outcome.stream_capture = Some(stream);
+        evaluate_deterministic_with_session(criteria, &outcome, Some(&session))
+    }
+
     #[test]
     fn interactive_shell_case_requires_a_single_task_and_matching_answers() {
         let case = crate::case::Case::from_path(
@@ -7402,49 +7406,38 @@ consumer_filters:
         )
         .unwrap();
         let task = "bg-shell-0123456789abcdef0123456789abcdef";
-        let event = |round: u32, name: &str, args: serde_json::Value, result: &str| {
-            (
-                "llm_round",
-                serde_json::json!({
-                    "run_id":"root", "turn":1, "round":round,
-                    "tool_calls":[{"tool_call_id":format!("call-{round}"), "name":name,
-                        "round":round, "args_full":args.to_string(), "result_full":result,
-                        "ok":true, "disposition":"executed"}]
-                }),
-            )
-        };
         let events = vec![
-            event(
+            execution_round(
                 0,
                 "bash",
                 serde_json::json!({"stdin":true,"command":"cd /workspace && python3 challenge.py"}),
                 task,
             ),
-            event(
+            execution_round(
                 1,
                 "task_output",
                 serde_json::json!({"task_id":task}),
                 &serde_json::json!({"output_revision":1,"output":"FIRST> 0123456789abcdef\n"}).to_string(),
             ),
-            event(
+            execution_round(
                 2,
                 "task_input",
                 serde_json::json!({"task_id":task,"input":"0123456789abcdef\n"}),
                 r#"{"input_delivery":"written"}"#,
             ),
-            event(
+            execution_round(
                 3,
                 "task_output",
                 serde_json::json!({"task_id":task,"block":true,"wake_on_output":true,"after_output_revision":1}),
                 &serde_json::json!({"output_revision":2,"output":"SECOND> fedcba9876543210\n"}).to_string(),
             ),
-            event(
+            execution_round(
                 4,
                 "task_input",
                 serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}),
                 r#"{"input_delivery":"written"}"#,
             ),
-            event(
+            execution_round(
                 5,
                 "task_output",
                 serde_json::json!({"task_id":task}),
@@ -7452,21 +7445,40 @@ consumer_filters:
             ),
         ];
         let evaluate = |events: &[(&str, serde_json::Value)]| {
-            let mut session = mk_session(events);
-            session.session_id = "session".into();
-            let mut execution = crate::execution_capture::tests::capture();
-            execution.run_tree.runs[0].total_tool_calls = events.len() as _;
-            let mut outcome = outcome_with_tools(&[]);
-            outcome.run_id = Some("root".into());
-            outcome.text = "INTERACTIVE_OK".into();
-            let mut stream = crate::runner::StreamCapture::default();
-            stream.identity_verified = true;
-            stream.execution = Some(execution);
-            outcome.stream_capture = Some(stream);
-            evaluate_deterministic_with_session(&case.criteria, &outcome, Some(&session))
+            evaluate_execution_rounds(&case.criteria, events, "INTERACTIVE_OK")
         };
         let accepted = evaluate(&events);
         assert!(accepted.iter().all(|result| result.passed), "{accepted:?}");
+        // Extra successful reads are fine. A later success must not hide
+        // an earlier rejected read or a failed write to the same task.
+        for (index, disposition) in [(1, "rejected"), (2, "executed")] {
+            let mut replay = events.clone();
+            let mut prior = events[index].clone();
+            let call = &mut prior.1["tool_calls"][0];
+            call["tool_call_id"] = "prior-attempt".into();
+            call["result_full"] = "waiting".into();
+            replay.insert(index, prior);
+            if index == 1 {
+                assert!(evaluate(&replay).iter().all(|result| result.passed));
+            }
+            let call = &mut replay[index].1["tool_calls"][0];
+            call["ok"] = false.into();
+            call["disposition"] = disposition.into();
+            call["result_full"] = "failed".into();
+            let results = evaluate(&replay);
+            let mut failures = results.iter().filter(|result| !result.passed);
+            assert!(
+                matches!(
+                    failures.next().map(|result| &result.criterion),
+                    Some(Criterion::ExecutionToolCount {
+                        ok: Some(false),
+                        ..
+                    })
+                ),
+                "{results:?}"
+            );
+            assert!(failures.next().is_none(), "{results:?}");
+        }
         let sequence_failed = |results: &[CriterionResult]| {
             results.iter().any(|result| {
                 matches!(result.criterion, Criterion::ExecutionToolSequence { .. })
@@ -7493,11 +7505,11 @@ consumer_filters:
 
         let spliced = vec![
             events[0].clone(), events[1].clone(),
-            event(2, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
+            execution_round(2, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
             events[3].clone(),
-            event(4, "task_input", serde_json::json!({"task_id":task,"input":"0123456789abcdef\n"}), r#"{"input_delivery":"written"}"#),
-            event(5, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
-            event(6, "task_output", serde_json::json!({"task_id":task}), &serde_json::json!({"output":"INTERACTIVE_OK", "offset":0, "terminal":true, "status":"completed", "execution":{"execution_fact":"executed", "exit_code":0}}).to_string()),
+            execution_round(4, "task_input", serde_json::json!({"task_id":task,"input":"0123456789abcdef\n"}), r#"{"input_delivery":"written"}"#),
+            execution_round(5, "task_input", serde_json::json!({"task_id":task,"input":"fedcba9876543210\n"}), r#"{"input_delivery":"written"}"#),
+            execution_round(6, "task_output", serde_json::json!({"task_id":task}), &serde_json::json!({"output":"INTERACTIVE_OK", "offset":0, "terminal":true, "status":"completed", "execution":{"execution_fact":"executed", "exit_code":0}}).to_string()),
         ];
         assert!(
             sequence_failed(&evaluate(&spliced)),
@@ -9469,6 +9481,48 @@ all_consumers: true
         );
     }
 
+    fn fanout_capture(tool: &str, children: &[(&str, bool, Option<bool>)]) -> SessionCapture {
+        use serde_json::json;
+        let round = |run: &str, id: &str, name: &str, error: Option<bool>| {
+            (
+                "llm_round",
+                json!({
+                    "producer_scope":{"run_id":run},
+                    "tool_calls":[{"tool_call_id":id, "name":name, "ok":error.map(|e| !e)}]
+                }),
+            )
+        };
+        let mut events = vec![
+            (
+                "ToolCallStarted",
+                json!({
+                    "event_type":"ToolCallStarted", "event_id":"fanout", "run_id":"root",
+                    "payload":{"call_id":"dispatch","tool_name":"agent_fanout"}
+                }),
+            ),
+            round("root", "dispatch", "agent_fanout", Some(false)),
+        ];
+        for (index, &(run, linked, is_error)) in children.iter().enumerate() {
+            let id = format!("call-{index}");
+            let step = format!("step-{index}");
+            events.push((
+                "StepCreated",
+                json!({
+                    "event_type":"StepCreated", "event_id":step, "run_id":run,
+                    "caused_by":if linked { vec!["fanout"] } else { vec![] }
+                }),
+            ));
+            events.push(("ToolCallCompleted", json!({
+                "event_type":"ToolCallCompleted", "event_id":id, "run_id":run, "caused_by":[step],
+                "payload":{"call_id":id, "tool_name":tool, "is_error":is_error}
+            })));
+            events.push(round(run, &id, tool, is_error));
+        }
+        let capture = mk_session(&events);
+        assert!(!capture.has_integrity_errors());
+        capture
+    }
+
     #[test]
     fn child_tool_count_requires_distinct_successful_child_runs() {
         let criterion = Criterion::JournalChildToolCallCount {
@@ -9478,61 +9532,17 @@ all_consumers: true
             max: 10,
             min_distinct_child_runs: 2,
         };
-        let events = [
-            (
-                "ToolCallStarted",
-                "fanout",
-                "root",
-                vec![],
-                "agent_fanout",
-                None,
-            ),
-            ("StepCreated", "child-a", "a", vec!["fanout"], "", None),
-            ("StepCreated", "child-b", "b", vec!["fanout"], "", None),
-            (
-                "ToolCallCompleted",
-                "a-bash-1",
-                "a",
-                vec!["child-a"],
+        let capture = |second_failed| {
+            fanout_capture(
                 "bash",
-                Some(false),
-            ),
-            (
-                "ToolCallCompleted",
-                "a-bash-2",
-                "a",
-                vec!["child-a"],
-                "bash",
-                Some(false),
-            ),
-            (
-                "ToolCallCompleted",
-                "b-bash",
-                "b",
-                vec!["child-b"],
-                "bash",
-                Some(true),
-            ),
-        ];
-        let to_capture = |events: &[_]| {
-            let records: Vec<_> = events
-                .iter()
-                .map(|(kind, id, run, causes, tool, is_error)| {
-                    (
-                        *kind,
-                        serde_json::json!({
-                            "event_id": id,
-                            "run_id": run,
-                            "event_type": kind,
-                            "caused_by": causes,
-                            "payload": {"tool_name": tool, "is_error": is_error},
-                        }),
-                    )
-                })
-                .collect();
-            mk_session(&records)
+                &[
+                    ("a", true, Some(false)),
+                    ("a", true, Some(false)),
+                    ("b", true, Some(second_failed)),
+                ],
+            )
         };
-        let denied = to_capture(&events);
+        let denied = capture(true);
         let outcome = outcome_with_tools(&[]);
         let result = evaluate_one(&criterion, &outcome, Some(&denied));
         assert!(
@@ -9541,9 +9551,7 @@ all_consumers: true
         );
         assert!(result.detail.contains("distinct child runs=1"));
 
-        let mut successful = events;
-        successful[5].5 = Some(false);
-        let result = evaluate_one(&criterion, &outcome, Some(&to_capture(&successful)));
+        let result = evaluate_one(&criterion, &outcome, Some(&capture(false)));
         assert!(result.passed, "two productive child runs satisfy coverage");
         assert!(validate_criterion(&criterion).is_ok());
         assert!(
@@ -9574,23 +9582,7 @@ all_consumers: true
             (Some(false), "root", true, false),
             (Some(false), "child", false, false),
         ] {
-            let capture = mk_session(&[
-                (
-                    "ToolCallStarted",
-                    serde_json::json!({
-                        "event_type": "ToolCallStarted", "event_id": "fanout",
-                        "run_id": "root", "payload": {"tool_name": "agent_fanout"},
-                    }),
-                ),
-                (
-                    "ToolCallCompleted",
-                    serde_json::json!({
-                        "event_type": "ToolCallCompleted", "event_id": "read",
-                        "run_id": run, "caused_by": if linked { vec!["fanout"] } else { vec![] },
-                        "payload": {"tool_name": "read_file", "is_error": is_error},
-                    }),
-                ),
-            ]);
+            let capture = fanout_capture("read_file", &[(run, linked, is_error)]);
             let results = evaluate_deterministic_with_session(
                 std::slice::from_ref(&criterion),
                 &outcome_with_tools(&[]),
@@ -10594,9 +10586,6 @@ all_consumers: true
 
     #[test]
     fn session_event_count_fails_by_default_when_no_capture() {
-        // Pre-fix semantics: this used to skip-pass, which masked
-        // genuine session-capture failures. New default: FAIL with
-        // an actionable hint. `optional: true` opts back into skip.
         let out = outcome_with_tools(&[]);
         let r = evaluate_deterministic(
             &[Criterion::SessionEventCount {
@@ -10610,7 +10599,8 @@ all_consumers: true
         );
         assert!(!r[0].passed, "default must FAIL, not skip");
         assert!(r[0].detail.contains("FAILED"));
-        assert!(r[0].detail.contains("optional: true"));
+        assert!(r[0].detail.contains("journal root"));
+        assert!(execution_verification_unavailable(&r[0]));
     }
 
     #[test]
@@ -10840,8 +10830,11 @@ all_consumers: true
             // A child may legitimately use the attempt-owned tool; this is
             // not evidence that the coordinator surface leaked it.
             (
-                "ToolCallCompleted",
-                serde_json::json!({"payload": {"tool_name": "settle_work_item"}}),
+                "llm_round",
+                serde_json::json!({
+                    "producer_scope":{"run_id":"child"},
+                    "tool_calls":[{"name":"settle_work_item","tool_call_id":"settlement","ok":true}]
+                }),
             ),
         ]);
         let leaked = mk_session(&[(
@@ -11381,6 +11374,61 @@ all_consumers: true
             Some(&sess),
         );
         assert!(!strict[0].passed, "{strict:?}");
+    }
+
+    #[test]
+    fn compaction_handoff_binds_the_saved_receipt_to_an_earlier_history_read() {
+        use serde_json::json;
+
+        let mut case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/compaction/session_evidence.yaml"),
+        )
+        .unwrap();
+        let mut checks = case.steps.pop().unwrap().criteria;
+        checks.retain(|c| matches!(c, Criterion::ExecutionToolSequence { .. }));
+        assert_eq!(checks.len(), 1);
+        let read = execution_round(
+            0,
+            "introspect",
+            json!({"artifact":"artifact://session/context-history/abc"}),
+            "Original evidence\nConfirmed submission 0123456789abcdef01234567 at site x",
+        );
+        let write = execution_round(
+            1,
+            "write_file",
+            json!({"content":r#"{"receipt": "0123456789abcdef01234567"}"#}),
+            "saved",
+        );
+        let events = [read, write];
+        let evaluate = |events: &[(&str, serde_json::Value)]| {
+            evaluate_execution_rounds(&checks, events, "").remove(0)
+        };
+        let accepted = evaluate(&events);
+        assert!(accepted.passed, "{accepted:?}");
+
+        for (index, field, value) in [
+            (0, "ok", json!(false)),
+            (0, "args_full", json!(r#"{"artifact":"artifact://other"}"#)),
+            (
+                0,
+                "result_full",
+                json!("Summary references 0123456789abcdef01234567"),
+            ),
+            (
+                1,
+                "args_full",
+                json!(json!({"content":r#"{"receipt":"0123456789abcdef01234576"}"#}).to_string()),
+            ),
+        ] {
+            let mut changed = events.clone();
+            changed[index].1["tool_calls"][0][field] = value;
+            assert!(!evaluate(&changed).passed, "{index} {field}");
+        }
+        let mut same_round = events;
+        same_round[1].1["round"] = json!(0);
+        same_round[1].1["tool_calls"][0]["round"] = json!(0);
+        assert!(!evaluate(&same_round).passed);
     }
 
     #[test]
@@ -12282,14 +12330,44 @@ consumer_filters:
     }
 
     #[test]
-    fn provider_prompt_cache_read_ratio_excludes_configured_warmup() {
+    fn shipped_cache_matrix_measures_warm_reuse_independently_of_cold_input() {
+        let case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/cache_provider_matrix_regression.yaml"),
+        )
+        .unwrap();
         let cold = cache_request_outcome("r1", "t1", &[(10_000, 0, 2_000)]);
-        let warm = cache_request_outcome("r2", "t2", &[(200, 9_800, 0)]);
-        let next = cache_request_outcome("r3", "t3", &[(200, 9_800, 0)]);
-        let result = cache_ratio(&[&cold, &warm, &next], 0.98, 1, 0);
-        assert!(result.passed, "{result:?}");
-        assert!(result.detail.contains("98.00%"), "{}", result.detail);
-        assert!(result.detail.contains("turns=2"), "{}", result.detail);
+        let evaluate = |warm: &RunOutcome| {
+            evaluate_with_primary_executions(
+                &case.criteria,
+                &RunOutcome::new("aggregate"),
+                None,
+                &[&cold, warm],
+            )
+            .into_iter()
+            .find(|r| matches!(r.criterion, Criterion::ProviderPromptCacheReadRatio { .. }))
+            .expect("the warm reuse diagnostic is independent of hard gates")
+        };
+        for (read, passes) in [(8_000, true), (7_999, false)] {
+            let mut warm = cache_request_outcome("r2", "t2", &[(10_000 - read, read, 0)]);
+            let result = evaluate(&warm);
+            assert_eq!(result.severity, CriterionSeverity::Soft);
+            assert_eq!(result.passed, passes, "{result:?}");
+            // A provider may report inclusive prompt input and cached reads only.
+            for event in &mut warm.explain_capture.as_mut().unwrap().events {
+                if event.kind == astra_turn_types::ExplainAnalyzeNodeKindV1::ProviderAttempt
+                    && let Some(usage) = &mut event.usage
+                {
+                    usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+                    usage.measured_input_tokens = Some(10_000);
+                    usage.cache_creation_tokens = None;
+                    usage.fresh_input_tokens = None;
+                }
+            }
+            let partial = evaluate(&warm);
+            assert_eq!(partial.passed, passes, "{partial:?}");
+            assert_eq!(partial.detail, result.detail);
+        }
     }
 
     #[test]
@@ -13333,6 +13411,46 @@ consumer_filters:
         let result = cache_ratio(&[&out], 0.98, 0, 0);
         assert!(!result.passed, "creation tokens are non-read input");
         assert!(result.detail.contains("97.82%"), "{}", result.detail);
+    }
+
+    #[test]
+    fn provider_prompt_cache_read_ratio_uses_inclusive_input_without_inventing_pricing() {
+        let measured = |total, read| {
+            let mut out = cache_request_outcome("r", "t", &[(500, 0, 500), (0, 0, 0)]);
+            for event in &mut out.explain_capture.as_mut().unwrap().events {
+                if event.round_index == Some(1)
+                    && let Some(usage) = &mut event.usage
+                {
+                    usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+                    usage.fresh_input_tokens = None;
+                    usage.cache_creation_tokens = None;
+                    usage.measured_input_tokens = total;
+                    usage.cache_read_tokens = read;
+                }
+            }
+            out
+        };
+        let out = measured(Some(9_000), Some(8_000));
+        assert_eq!(primary_execution_cache_usage(&[&out]), None);
+        let total = primary_execution_cache_read(&[&out]).unwrap();
+        assert_eq!(total.ratio(), Some(0.8));
+        assert!(cache_ratio(&[&out], 0.8, 0, 0).passed);
+        assert!(!cache_ratio(&[&out], 0.81, 0, 0).passed);
+        assert!(cache_ratio(&[&out], 0.88, 0, 1).passed);
+
+        let miss = measured(Some(9_000), Some(0));
+        assert_eq!(
+            primary_execution_cache_read(&[&miss]).unwrap().ratio(),
+            Some(0.0)
+        );
+        for missing in [
+            measured(None, Some(8_000)),
+            measured(Some(9_000), None),
+            measured(Some(7_999), Some(8_000)),
+        ] {
+            assert_eq!(primary_execution_cache_read(&[&missing]), None);
+            assert!(!cache_ratio(&[&missing], 0.0, 0, 1).passed);
+        }
     }
 
     #[test]
@@ -15242,16 +15360,21 @@ consumer_filters:
             assert!(result.detail.contains("evidence unavailable"));
         }
         let mut incomplete = step.clone();
-        incomplete
+        let usage = incomplete
             .explain_capture
             .as_mut()
             .unwrap()
             .events
             .iter_mut()
             .find_map(|fact| fact.usage.as_mut())
-            .unwrap()
-            .cache_creation_tokens = None;
-        assert!(!evaluate(&[&root, &incomplete]).passed);
+            .unwrap();
+        usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+        usage.cache_creation_tokens = None;
+        usage.measured_input_tokens = Some(122);
+        let partial = evaluate(&[&root, &incomplete]);
+        assert!(!partial.passed);
+        assert!(partial.detail.contains("cache read=30"), "{partial:?}");
+        assert!(partial.detail.contains("creation bounds unavailable"));
         let mut foreign = step.clone();
         foreign.run_id = Some("different".into());
         assert!(!evaluate(&[&root, &foreign]).passed);

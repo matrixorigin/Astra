@@ -48,6 +48,7 @@ help:
 	@echo "Testing:"
 	@echo "  make test               - test-offline + test-online (Rust DB online; optional SDK remote E2E if ASTRA_SDK_ONLINE_E2E=1)"
 	@echo "  make test-offline       - Rust workspace + e2e-hooks + @astra/sdk (30s per case; default 2 nextest threads, override: NEXTEST_OFFLINE_THREADS=<n> / NEXTEST_OFFLINE_PROFILE=<profile>)"
+	@echo "  make test-agent-continuity - Offline memory, compaction/history and background tool journeys"
 	@echo "  make validate-capability-matrix - Verify capability system-test references resolve"
 	@echo "  make test-online        - Rust #[ignore] + Matrix E2E (60s per case via profile=strict-online; see .config/nextest.toml)"
 	@echo "  make test-memoria-databases - Verify Memoria database bootstrap contract"
@@ -1150,7 +1151,9 @@ test-server-only:
 .PHONY: test-server-edge
 test-server-edge:
 	@echo "Running focused server+edge provider tests..."
-	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-edge
+	# Edge tests override the credentials directory process-wide. Isolate cases as in CI.
+	@CARGO_INCREMENTAL=0 $(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-edge $(NEXTEST_OFFLINE_FLAGS)
+	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-edge --doc
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib server::run::binding_resolution::tests::request_bindings_without_server_workspace_require_typed_binding
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib server::run::lifecycle::tests::edge_profile_does_not_infer_execution_bindings
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib server::server_loop_host::tests::turn_start_lifecycle_summary_reports_edge_provider_binding
@@ -1215,6 +1218,50 @@ test-workspace: sweep test-mcp-fixture
 	@RUST_MIN_STACK=$${RUST_MIN_STACK:-16777216} CARGO_INCREMENTAL=0 cargo nextest run $(CARGO_MANIFEST_FLAG) --workspace $(NEXTEST_OFFLINE_FLAGS)
 	@echo "Running workspace doctests (cargo test --doc; not covered by nextest)..."
 	@CARGO_INCREMENTAL=0 $(CARGO) test $(CARGO_MANIFEST_FLAG) --workspace --doc
+
+# Each lane fails independently on an empty selection. Keep provider hooks
+# local to the runtime suite; all fixtures run offline.
+.PHONY: test-agent-continuity
+test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(capability_guidance_has_a_fixed_byte_budget) | test(compact_requires_the_same_root_receipt_) | test(manual_compaction_captures_) | test(edge_profile_advisory_delivery_) | test(core_prompt_enforces_user_acceptance_) | \
+    test(introspection_links_only_a_retained_) | test(provider_cache_prefix_survives_) | test(partial_openai_cache_usage_) | test(runtime_feedback_uses_final_measured_) | \
+    test(child_mailbox_examples_) | test(only_work_item_children_receive_) | test(finalize_run_events_debugger_pause_) | test(append_only_feedback_changes_) | \
+    test(concurrent_batch_bounds_) | test(short_turn_admission_) | test(oversized_replay_) | \
+    test(hundreds_of_descendants_) | test(durable_cancellation_scheduler_gives_) | \
+    test(fresh_spawners_) | test(concurrent_named_spawns_) | test(dependent_rounds_) | test(parallel_batching_force_fires_) | \
+    test(recovered_slots_) | test(fanout_slot_read_claims_delivery) | test(agent_fanout_get_results_returns_bounded_slot_windows) | \
+    test(explicit_fanout_slot_pages_progress) | test(memory_index_requires_) | test(memory_context::tests::) | \
+    test(memoria_health_probes_require_) | test(optional_memory) | test(append_only_memory_) | \
+    test(working_notes_never_) | test(final_wire_large_active_result) | test(cross_turn_result_rejects_reused_group_id) | \
+    test(next_turn_reads_session_fanout) | test(pipeline_session_receives_feedback_on_successful_turn) | test(explicit_model_change_) | \
+    test(compaction_notice_survives_a_tighter_prompt_budget) | test(auto_entrypoint_reuses_builtin_judge) | test(volatile_output_cap_retry_) | \
+    test(context_overflow_archives_completed_history) | test(task_output_) | test(short_observation_) | test(saturated_projection_) | \
+    test(pre_turn_summary_continuity_) | test(inline_summary_bedrock_wire_) | test(edge_long_session_default_timeout_) | \
+    test(context_pressure_reaches_provider_) | test(policy_feedback_is_observation_) | test(converged_policy_reaches_provider) | \
+    test(edge_profile_full_deferred_contract_reaches_) | test(client_cannot_self_assert_pipeline_) | \
+    test(exact_run_reports_ledger_) | test(exact_run_budget_keeps_) | test(history_search_preserves_) | test(failed_shell_keeps_) | \
+    test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
+    test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
+test-agent-continuity: CONTINUITY_CLI_FILTER := test(startup_registration_recovers_once_) | test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
+    test(turn_usage_without_explain_) | test(large_preview_keeps_) | test(primary_input_coverage_is_) | test(complete_input_cache_rate_) | \
+    test(task_output_) | test(output_search_) | test(read_file_missing_in_existing_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
+    test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
+    test(detached_shell_finishes) | test(task_observation_) | test(independent_task_waits_) | test(expired_server_deadline_) | test(shell_wait_retires) | \
+    test(shell_admission_reclaims_delivered_output)
+test-agent-continuity: export RUST_MIN_STACK ?= 16777216
+test-agent-continuity:
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(read_file_outline_) | test(read_file_missing_in_existing_) | test(transport_stop_interrupts_candidate_discovery_) | test(missing_search_path_) | test(memoria::) | package(astra-memoria) | test(memory_schema_) | test(task_output_selection_) | test(always_load_high_frequency_descriptions_stay_compact)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-turn-core -p astra-pipeline --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(llm_round_events_preserve_) | test(turn_trace_collector::tests::) | test(cloud::summary::tests::) | test(cloud::compact_prompt::tests::) | test(session_index_caps_) | test(guidance_replies_) | test(runtime_feedback_detects_large_partial_) | test(concurrency_limits_) | test(artifact_search_keeps_) | test(context_meta_keeps_first_selection_) | test(source_continuations_)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
+		-E 'test(mock_llm_receives_one_current_memory_index) | test(server_loop_host::memory_organization::tests::) | test(cloud_gateway_projects_actual_server_purge_receipts) | test(default_resident_tool_budget_covers_both_provider_formats)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --features e2e-hooks --test memory_organization_e2e $(NEXTEST_OFFLINE_FLAGS)
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-runtime --lib --features e2e-hooks $(NEXTEST_OFFLINE_FLAGS) \
+		-E '$(CONTINUITY_RUNTIME_FILTER)'
+	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \
+		-E '$(CONTINUITY_CLI_FILTER)'
+	@ASTRA_HISTORY_WORK_TRACE=1 $(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-cli --lib $(NEXTEST_OFFLINE_FLAGS) \
+		--run-ignored only -E 'test(journal_fanout_incremental_work)'
 
 .PHONY: test-history-work
 # Copy accounting is process-scoped and deliberately disabled in ordinary tests.

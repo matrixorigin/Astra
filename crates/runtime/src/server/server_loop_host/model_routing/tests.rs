@@ -12,6 +12,33 @@ use axum::{Json, http::StatusCode};
 #[tokio::test]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct OpeningGrants(AtomicUsize);
+    #[async_trait::async_trait]
+    impl astra_memoria::MemoriaPort for OpeningGrants {
+        async fn resolve_tool_transport(
+            &self,
+            write: bool,
+        ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
+            assert!(!write);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+
+        async fn retrieve_ext(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+            _: bool,
+        ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError>
+        {
+            panic!("a short chat needs no working memory")
+        }
+    }
+
     for (auxiliary_policy, malformed) in [
         (None, false),
         (Some("boundary_only"), false),
@@ -67,12 +94,15 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
         }
         let baseline = catalog.models.read().unwrap()["strong"].clone();
         let ledger = crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let grants = Arc::new(OpeningGrants::default());
         let mut host = ServerAgenticLoopHostBuilder::new(
             mock_matrixone(),
             mock_encryptor(),
             "router-user".into(),
             "router-session".into(),
         )
+        .with_static_tool_catalog_admissible(true)
+        .with_memoria_client(Some(grants.clone()))
         .with_admitted_model_execution(Some(baseline))
         .with_model_service(Some(catalog.clone()))
         .with_provider_observations(ledger.clone())
@@ -82,6 +112,19 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
             Box::new(planner_client),
         ])
         .build();
+        let root = tempfile::tempdir().unwrap();
+        let executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+            root.path().to_owned(),
+            "router-user".into(),
+            "router-session".into(),
+            None,
+            None,
+        );
+        state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
+        // Every new user input checks the current grant, independently of
+        // the route's baseline, selected offering or wire alias.
+        state.policy_model_name = Some("strong".into());
+        host.opening_memory = Some(Arc::default());
         host.configure_model_routing(policy(), catalog, engine.clone(), true);
         crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
             .await
@@ -133,10 +176,13 @@ async fn auto_entrypoint_reuses_builtin_judge_and_dispatches_the_selected_model(
         crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 1)
             .await
             .unwrap();
+        assert_eq!(grants.0.load(Ordering::Relaxed), 0);
         host.execute_turn(&mut state).await.unwrap();
         let recorded = requests.lock().await.clone();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].body["model"], expected_model);
+        host.memory_read.clone().expect("memory preflight").await;
+        assert_eq!(grants.0.load(Ordering::Relaxed), 1);
         assert_eq!(
             judgment_requests.lock().unwrap().len(),
             expected_judgments,
@@ -622,6 +668,95 @@ async fn auto_choice_is_durable_idempotent_and_restored_after_policy_change() {
         - super::super::RESOLVED_TURN_LLM_CONFIG_CACHE_TTL
         - std::time::Duration::from_secs(1);
     assert!(restored.revalidate_catalog_execution().await.is_err());
+}
+
+#[tokio::test]
+async fn explicit_model_change_rebudgets_completed_tool_batches_in_both_directions() {
+    use astra_turn_types::{ModelSelection, ReasoningRequirement, RunModelRequest};
+    let (catalog, engine, mut host, mut state) = fixture().await;
+    state.run_control = Some(Arc::new(engine.clone()));
+    crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 0)
+        .await
+        .unwrap();
+    let run = state.current_run_id.clone().unwrap();
+    for (round, offering, window, spill) in [(1, "strong", 8192, 3), (2, "economy", 131072, 0)] {
+        {
+            let mut models = catalog.models.write().unwrap();
+            let model = models.get_mut(offering).unwrap();
+            model.context_window = Some(window);
+            model.max_completion_tokens = Some(1024);
+        }
+        engine
+            .request_run_model(
+                "router-user",
+                &run,
+                &RunModelRequest {
+                    expected_session_id: "router-session".into(),
+                    request_id: format!("switch-{round}"),
+                    model: ModelSelection {
+                        offering_id: offering.into(),
+                    },
+                    reasoning: ReasoningRequirement::ModelDefault,
+                },
+            )
+            .await
+            .unwrap();
+        crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, round)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .hooks
+                .admitted_model_execution
+                .as_ref()
+                .unwrap()
+                .offering_id,
+            offering
+        );
+        assert_eq!(
+            state.max_turn_input_tokens,
+            astra_core::RuntimeLimits::global()
+                .effective_max_turn_input_tokens_with_context_window(Some(offering), Some(window))
+        );
+        // Same observed batch on both sides of the switch. The smaller model
+        // needs the whole pair archived, the larger one can keep it intact.
+        state.messages.extend([
+            json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call-1","content":"data".repeat(10000)}),
+            json!({"role":"assistant","content":"reviewed"}),
+        ]);
+        assert_eq!(super::super::pre_turn_summary_spill_count(&state), spill);
+        state.messages.truncate(1);
+    }
+    // A catalog refresh can change the window without a new user selection.
+    catalog
+        .models
+        .write()
+        .unwrap()
+        .get_mut("economy")
+        .unwrap()
+        .context_window = Some(16_384);
+    host.admitted_model_execution.as_mut().unwrap().admitted_at = Instant::now()
+        - super::super::RESOLVED_TURN_LLM_CONFIG_CACHE_TTL
+        - std::time::Duration::from_secs(1);
+    host.resolve_llm_config_for_state(&state).await.unwrap();
+    crate::turn::agentic_loop::lifecycle::prepare_turn_iteration(&mut host, &mut state, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .hooks
+            .admitted_model_execution
+            .as_ref()
+            .unwrap()
+            .context_window,
+        Some(16_384)
+    );
+    assert_eq!(
+        state.max_turn_input_tokens,
+        astra_core::RuntimeLimits::global()
+            .effective_max_turn_input_tokens_with_context_window(Some("economy"), Some(16_384))
+    );
 }
 
 #[tokio::test]
@@ -1189,7 +1324,7 @@ async fn active_model_change_applies_after_the_current_tool_round() {
         json!({"choices":[{"delta":{"reasoning_content":"private to the first model"}}]}),
         json!({"choices":[{"delta":{"content":concat!(
             "<｜DSML｜ calls><｜DSML｜ invoke name=\"tool_search\">",
-            "<｜DSML｜ parameter name=\"query\" string=\"true\">select:glob</｜DSML｜ parameter>",
+            "<｜DSML｜ parameter name=\"names\" string=\"false\">[\"glob\"]</｜DSML｜ parameter>",
             "</｜DSML｜ invoke></｜DSML｜ calls>"
         )},"finish_reason":"stop"}]}),
     ]
@@ -1330,7 +1465,7 @@ async fn active_model_change_applies_after_the_current_tool_round() {
         .expect("the original tool call remains available");
     let arguments: Value =
         serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
-    assert_eq!(arguments["query"], "select:glob");
+    assert_eq!(arguments["names"], serde_json::json!(["glob"]));
     let result = messages
         .iter()
         .find(|message| message["role"] == "tool" && message["tool_call_id"] == call["id"])

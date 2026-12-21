@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use astra_sandbox::CommandRisk;
-#[cfg(any(test, not(unix)))]
+#[cfg(test)]
 use astra_sandbox::analyze_command_risks_in_workspace_from;
 
 use crate::exit_semantics::{
@@ -24,23 +24,16 @@ use crate::{ToolResult, per_tool_output_limit, truncate_output};
 
 const GREP_TIMEOUT: Duration = Duration::from_secs(20);
 const GREP_MAX_RENDERED_LINE_CHARS: usize = 1_200;
-
-fn is_background_task_tool_shell_invocation(command: &str, tool: &str) -> bool {
-    let lower = command.trim().to_ascii_lowercase();
-    lower.match_indices(tool).any(|(idx, _)| {
-        let before = lower[..idx].chars().rev().find(|c| !c.is_whitespace());
-        let after = lower[idx + tool.len()..].chars().next();
-        let command_position = before.is_none_or(|c| matches!(c, ';' | '|' | '&' | '('));
-        let command_end = after
-            .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | ';' | '|' | '&' | '<' | '>'));
-        command_position && command_end
-    })
-}
+pub(crate) const MAX_GREP_CONTEXT_LINES: u64 = 10;
 
 pub fn background_task_tool_pseudo_call_error(command: &str) -> Option<String> {
-    let tool = ["task_output", "task_list", "task_input", "task_stop"]
-        .into_iter()
-        .find(|tool| is_background_task_tool_shell_invocation(command, tool))?;
+    if !command.to_ascii_lowercase().contains("task_") {
+        return None;
+    }
+    let tool = astra_sandbox::first_bash_command_named(
+        command,
+        &["task_output", "task_list", "task_input", "task_stop"],
+    )?;
     Some(format!(
         "Error: `{tool}` is a background-task tool, not a bash command. \
          Call the `{tool}` tool directly through the tool interface. \
@@ -61,6 +54,87 @@ pub fn validate_bash_background_task_contract(command: &str) -> Result<(), Strin
 }
 
 use crate::detach::{sigkill_process_group_id, terminate_child_gracefully};
+
+/// Leave room for exit facts and recovery instructions without spending the
+/// entire preview on framing at the minimum configured output limit.
+pub fn shell_preview_budget(output_limit: usize) -> usize {
+    let inline = output_limit.min(astra_core::runtime_limits::SHELL_INLINE_BYTES);
+    inline - (inline / 2).min(1024)
+}
+
+const SHORT_OMISSION: &str = "...";
+const SHELL_OMISSION: &str = "\n... [output truncated] ...\n";
+
+/// Fit already-redacted text, including the omission notice, into a byte
+/// budget. Never split a UTF-8 character or a redaction marker.
+pub fn bounded_shell_output(text: &str, limit: usize) -> String {
+    fit_shell_text(text, limit, SHELL_OMISSION)
+}
+
+fn fit_shell_text(text: &str, limit: usize, omission: &str) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    // Fill the evidence first. Expand the marker only from spare bytes so
+    // a larger budget can never shorten the visible head or tail.
+    let (omission, remaining) = if limit / 2 >= omission.len() {
+        (omission, limit - omission.len())
+    } else {
+        let marker = &SHORT_OMISSION[..limit.min(SHORT_OMISSION.len())];
+        (marker, (limit - marker.len()).min(omission.len()))
+    };
+    let (head, tail) =
+        astra_text_utils::credential_redaction::bounded_redacted_ends(text, usize::MAX, remaining);
+    format!("{head}{omission}{tail}")
+}
+
+/// Decide whether the safe streams fit before reserving space for a truncation
+/// notice. Share the smaller preview budget only when bytes would be lost.
+pub fn shell_stream_previews(
+    stdout: &str,
+    stderr: &str,
+    inline_budget: usize,
+    preview_budget: usize,
+) -> (String, String, bool) {
+    fit_shell_streams(
+        stdout,
+        stderr,
+        inline_budget,
+        preview_budget,
+        SHELL_OMISSION,
+    )
+}
+
+fn fit_shell_streams(
+    stdout: &str,
+    stderr: &str,
+    inline_budget: usize,
+    preview_budget: usize,
+    omission: &str,
+) -> (String, String, bool) {
+    use astra_text_utils::credential_redaction::redact_credentials_for_display;
+    let stdout = redact_credentials_for_display(stdout).0;
+    let stderr = redact_credentials_for_display(stderr).0;
+    if stdout.len() + stderr.len() <= inline_budget {
+        return (stdout, stderr, false);
+    }
+    let budget = preview_budget.min(inline_budget);
+    // Preserve a compact stream before clipping a long one. When both
+    // compete on the same terms, split evenly and lend unused bytes.
+    let compact = |len| len < 2 * omission.len();
+    let share = match (compact(stdout.len()), compact(stderr.len())) {
+        (true, false) => budget.saturating_sub(SHORT_OMISSION.len()),
+        (false, true) => budget.min(SHORT_OMISSION.len()),
+        _ => budget / 2,
+    };
+    let stdout_budget = share.clamp(budget.saturating_sub(stderr.len()), stdout.len());
+    let stderr_budget = budget - stdout_budget;
+    (
+        fit_shell_text(&stdout, stdout_budget, omission),
+        fit_shell_text(&stderr, stderr_budget, omission),
+        true,
+    )
+}
 
 const GLOB_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace period for SIGTERM before escalating to SIGKILL. Gives child
@@ -457,175 +531,6 @@ struct SearchIgnoreRule {
     negated: bool,
 }
 
-/// Policy validation for `execute_bash` (and server-side `bash` when routed through the same path).
-/// Managed Edge execution additionally applies a mount-namespace filesystem
-/// boundary because command parsing cannot enumerate arbitrary writers.
-///
-/// Layering:
-/// 1. Local rules for shell syntax with no ordinary executable (`rm -rf`, fork bombs, etc.).
-/// 2. [`analyze_command_risks`] (tree-sitter command analysis): any reported risk **blocks** except
-///    [`CommandRisk::PathTraversal`] and [`CommandRisk::NetworkAccess`], which are allowed here
-///    so normal `cd ../..` and `curl`/`wget` workflows remain usable (network still subject to
-///    sandbox/permissions elsewhere). All other sandbox risks (e.g. [`CommandRisk::Eval`],
-///    [`CommandRisk::ProcessSubstitution`]) fail closed so we never return Ok when the sandbox
-///    flags a higher-severity pattern only in AST.
-///
-/// Returns true if any of `tokens` appears in `lower_cmd` as a standalone
-/// shell command token (not as a substring of another identifier).
-///
-/// A token match means the candidate is preceded by start-of-string or a
-/// shell separator (space, tab, `;`, `|`, `&`, `(`, newline) and followed
-/// by the same set OR end-of-string. This catches `socat\tTCP:…`,
-/// `;socat …`, `| telnet …`, and bare `socat`, while leaving
-/// `socatenated` / `mytelnetlog` untouched.
-/// Detect `rm` with both recursive and force flags in any order/spacing.
-/// Catches: rm -rf, rm -r -f, rm -rfv, rm -R -f, rm --recursive --force, rm -r --force, etc.
-///
-/// The input is split into individual commands by shell operators (`;`, `|`,
-/// `&&`, `||`, newlines). Each command is checked independently so that flags
-/// on a later command (e.g. `echo -r -f`) are never attributed to an earlier
-/// `rm`. Within a single command, all flag-bearing arguments are scanned
-/// regardless of interleaved path arguments, because `rm` accepts flags and
-/// paths in any order.
-fn is_rm_recursive_force(lower: &str) -> bool {
-    use std::path::Path;
-
-    // Split into individual commands by shell operators.
-    for segment in lower.split(&[';', '\n']) {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
-        }
-        // Further split by pipe and background operators
-        for script in segment.split(&['|', '&']) {
-            let script = script.trim();
-            if script.is_empty() {
-                continue;
-            }
-            let tokens: Vec<&str> = script.split_whitespace().collect();
-            if tokens.is_empty() {
-                continue;
-            }
-            // Recursively check `bash -c "<script>"`, `sh -c "<script>"`, etc.
-            // This closes the simplest bypass where a user wraps `rm -rf` in a
-            // quoted -c argument that the tokenizer can't see inside.
-            if let Some(inner_script) = extract_c_argument(&tokens) {
-                if is_rm_recursive_force(inner_script) {
-                    return true;
-                }
-                continue;
-            }
-            // Check the basename of token[0] — a path like /usr/bin/rm
-            // or busybox alias should still be recognized as rm.
-            let first = tokens[0];
-            let basename = Path::new(first)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(first);
-            // Multi-call binaries: busybox rm, toybox rm, etc.
-            let is_rm_cmd = if basename == "rm" {
-                true
-            } else if (basename == "busybox" || basename == "toybox") && tokens.len() >= 2 {
-                let second = Path::new(tokens[1])
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(tokens[1]);
-                second == "rm"
-            } else {
-                false
-            };
-            if !is_rm_cmd {
-                continue;
-            }
-
-            // tokens[0] is the rm command (verified via basename above).
-            // Check all subsequent tokens for recursive + force flags.
-            let mut has_recursive = false;
-            let mut has_force = false;
-            for &arg in &tokens[1..] {
-                if arg == "--recursive" {
-                    has_recursive = true;
-                } else if arg == "--force" {
-                    has_force = true;
-                } else if arg.starts_with("--") {
-                } else if arg.starts_with('-') {
-                    for c in arg.chars().skip(1) {
-                        match c {
-                            'r' | 'R' => has_recursive = true,
-                            'f' => has_force = true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            if has_recursive && has_force {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// When args looks like `["bash", "-c", "\"rm -rf /\""]` (or `sh`, `zsh`),
-/// extract the script argument with outer quotes stripped and return it
-/// for recursive scanning. Returns `None` if the command is not a
-/// `*-c <script>` invocation.
-fn extract_c_argument<'a>(args: &[&'a str]) -> Option<&'a str> {
-    // Match `bash -c <script>`, `sh -c <script>`, `zsh -c <script>`.
-    if args.len() < 3 {
-        return None;
-    }
-    if !matches!(
-        args[0],
-        "bash"
-            | "sh"
-            | "zsh"
-            | "/bin/bash"
-            | "/bin/sh"
-            | "/bin/zsh"
-            | "/usr/bin/bash"
-            | "/usr/bin/sh"
-            | "/usr/bin/zsh"
-    ) {
-        return None;
-    }
-    if args[1] != "-c" {
-        return None;
-    }
-    let script = args[2];
-    // Strip one layer of matching outer quotes (single or double).
-    let stripped = if (script.starts_with('"') && script.ends_with('"'))
-        || (script.starts_with('\'') && script.ends_with('\''))
-    {
-        &script[1..script.len().saturating_sub(1)]
-    } else {
-        script
-    };
-    Some(stripped)
-}
-
-fn has_blocked_command_token(lower_cmd: &str, tokens: &[&str]) -> bool {
-    fn is_sep(c: char) -> bool {
-        matches!(c, ' ' | '\t' | ';' | '|' | '&' | '(' | '\n' | '\r')
-    }
-    for tok in tokens {
-        let tlen = tok.len();
-        let mut start = 0;
-        while let Some(off) = lower_cmd[start..].find(tok) {
-            let idx = start + off;
-            let before_ok = idx == 0 || lower_cmd[..idx].chars().next_back().is_some_and(is_sep);
-            let after_idx = idx + tlen;
-            let after_ok = after_idx == lower_cmd.len()
-                || lower_cmd[after_idx..].chars().next().is_some_and(is_sep);
-            if before_ok && after_ok {
-                return true;
-            }
-            start = idx + tlen;
-        }
-    }
-    false
-}
-
 pub enum BashPreflightRequest<'a> {
     Command {
         command: &'a str,
@@ -689,6 +594,7 @@ pub fn validate_prepared_bash_command(
         workspace_root,
         sources.as_deref(),
         true,
+        false,
     )
 }
 
@@ -699,14 +605,19 @@ fn validate_bash_launch(
     workspace_root: &Path,
     source_artifacts: Option<&[String]>,
     workspace_write_admitted: bool,
+    danger_full_access: bool,
 ) -> Result<(), ToolResult> {
-    #[cfg(unix)]
-    let risks = astra_sandbox::analyze_command_risks_with_resolver(command, &|path| {
-        workdir.inspection().target_is_inside(path)
-    });
-    #[cfg(not(unix))]
-    let risks = analyze_command_risks_in_workspace_from(command, workdir.path(), workdir.path());
-    {
+    let risks = astra_sandbox::analyze_prepared_command(
+        command,
+        workspace_root,
+        workdir.path(),
+        #[cfg(unix)]
+        Some(&|path| workdir.inspection().target_is_inside(path)),
+        #[cfg(not(unix))]
+        None,
+    )
+    .map_err(|reason| bash_path_policy_rejection(reason).with_execution_not_started())?;
+    if !danger_full_access {
         let directory = workdir
             .verified_path()
             .map_err(|reason| ToolResult::error(reason).with_execution_not_started())?;
@@ -778,54 +689,20 @@ fn validate_execute_bash_command_with_risks(
         return Err(ToolResult::error("Error: empty bash command".into()));
     }
     validate_bash_background_task_contract(cmd).map_err(ToolResult::error)?;
-    let lower = cmd.to_ascii_lowercase();
-    // Fork bombs are shell syntax rather than an executable invocation, so
-    // they remain an explicit syntax check. Executable risks are owned by the
-    // AST analyzer below and must not scan heredoc/interpreter source text.
-    for pat in [" :(){", ":(){ :"] {
-        if lower.contains(pat) {
-            return Err(ToolResult::error(format!(
-                "Error: bash command matches a blocked destructive pattern ({pat:?})"
-            )));
-        }
-    }
-    // **rm -rf hard block**: detect recursive+force deletion semantically,
-    // not just string patterns. Block: rm -rf, rm -r -f, rm --recursive --force,
-    // and indirect invocation via find/xargs. From first principles: the
-    // semantic intent is "delete recursively without confirmation", which
-    // must be blocked regardless of flag ordering or invocation method.
-    if is_rm_recursive_force(&lower) {
-        return Err(ToolResult::error(
-            "Error: recursive force deletion (rm -rf) requires explicit confirmation (use rm -r without -f, or confirm via permission layer)".into(),
-        ));
-    }
-    if (lower.contains("curl ") || lower.contains("wget "))
-        && (lower.contains("| bash")
-            || lower.contains("| sh")
-            || lower.contains("| zsh")
-            || lower.contains("> bash")
-            || lower.contains("> sh"))
-    {
-        return Err(ToolResult::error(
-            "Error: piping download output into a shell is blocked in execute_bash".into(),
-        ));
-    }
-    if lower.contains("nc ") || lower.contains("netcat") || lower.contains("ncat ") {
-        return Err(ToolResult::error(
-            "Error: netcat-style networking in bash is blocked".into(),
-        ));
-    }
-    // Word-boundary match for socat/telnet so `socat\tTCP:…`, `;socat …`,
-    // `| telnet …`, and bare `socat` are all blocked, while substrings inside
-    // other identifiers (e.g. `socatenated`, `mytelnetlog`) are not.
-    if has_blocked_command_token(&lower, &["socat", "telnet"]) {
-        return Err(ToolResult::error(
-            "Error: socat/telnet networking in bash is blocked".into(),
-        ));
-    }
-
     for risk in risks {
         match &risk {
+            CommandRisk::DestructiveCommand(name) if name == "rm -rf" => {
+                return Err(ToolResult::error(
+                    "Error: recursive force deletion (rm -rf) requires explicit confirmation (use rm -r without -f, or confirm via permission layer)".into(),
+                ));
+            }
+            CommandRisk::RestrictedNetworkCommand(name) => {
+                let message = match name.as_str() {
+                    "socat" | "telnet" => "Error: socat/telnet networking in bash is blocked",
+                    _ => "Error: netcat-style networking in bash is blocked",
+                };
+                return Err(ToolResult::error(message.into()));
+            }
             // Allowed here only — still constrained by local rules + permission layer.
             CommandRisk::PathTraversal | CommandRisk::NetworkAccess => {}
             // Intentionally still allowed: benign redirects are common in build scripts;
@@ -1003,6 +880,17 @@ pub fn resolve_bash_workdir(
     args: &Value,
     local_policy: Option<&astra_sandbox::SandboxPolicy>,
 ) -> Result<PreparedBashWorkdir, BashWorkdirError> {
+    resolve_bash_workdir_with_access(workspace_root, args, local_policy, false)
+}
+
+/// Resolve a Bash working directory, optionally disabling path admission after
+/// the explicit danger-full-access mode has already been authorized.
+pub fn resolve_bash_workdir_with_access(
+    workspace_root: &Path,
+    args: &Value,
+    local_policy: Option<&astra_sandbox::SandboxPolicy>,
+    danger_full_access: bool,
+) -> Result<PreparedBashWorkdir, BashWorkdirError> {
     let requested = args
         .get("workdir")
         .map(|value| {
@@ -1039,12 +927,14 @@ pub fn resolve_bash_workdir(
         )
         .into());
     }
-    validate_bash_workdir_authority(
-        &canonical_root,
-        Path::new(requested),
-        &resolved,
-        local_policy,
-    )?;
+    if !danger_full_access {
+        validate_bash_workdir_authority(
+            &canonical_root,
+            Path::new(requested),
+            &resolved,
+            local_policy,
+        )?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1199,7 +1089,6 @@ pub fn attach_bash_workdir_evidence(
         );
 }
 
-/// Returns `true` if an `rm -rf` / `rm -fr` command targets a catastrophic path
 struct GrepRequest<'a> {
     projection: grep_capture::Projection,
     deadline: tokio::time::Instant,
@@ -1270,6 +1159,33 @@ pub(crate) async fn execute_bash_with_environment(
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
 ) -> ToolResult {
+    execute_bash_with_environment_with_access(
+        ctx,
+        args,
+        environment,
+        preflight,
+        approval,
+        approved_root,
+        BashOptions::default(),
+    )
+    .await
+}
+
+#[derive(Default)]
+pub(crate) struct BashOptions {
+    pub danger_full_access: bool,
+    pub local_rtk: bool,
+}
+
+pub(crate) async fn execute_bash_with_environment_with_access(
+    ctx: &crate::ToolContext,
+    args: &Value,
+    environment: &[(String, String)],
+    preflight: Option<BashPreflight>,
+    approval: Option<&astra_turn_types::ApprovedBashWrite>,
+    approved_root: Option<&std::fs::File>,
+    options: BashOptions,
+) -> ToolResult {
     if args.get("run_in_background").is_some()
         || args.get("ready_check").is_some()
         || args.get("background_ttl").is_some()
@@ -1279,7 +1195,12 @@ pub(crate) async fn execute_bash_with_environment(
                 .to_string(),
         );
     }
-    let workdir = match resolve_bash_workdir(&ctx.workspace_root, args, None) {
+    let workdir = match resolve_bash_workdir_with_access(
+        &ctx.workspace_root,
+        args,
+        None,
+        options.danger_full_access,
+    ) {
         Ok(workdir) => workdir,
         Err(error) => return ToolResult::error(error.to_string()),
     };
@@ -1291,10 +1212,12 @@ pub(crate) async fn execute_bash_with_environment(
         preflight,
         approval,
         approved_root,
+        options,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_bash_with_environment_at_workdir(
     ctx: &crate::ToolContext,
     args: &Value,
@@ -1303,6 +1226,7 @@ pub(crate) async fn execute_bash_with_environment_at_workdir(
     preflight: Option<BashPreflight>,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
+    options: BashOptions,
 ) -> ToolResult {
     let Some(preflight) = preflight else {
         return ToolResult::error(
@@ -1382,6 +1306,7 @@ pub(crate) async fn execute_bash_with_environment_at_workdir(
         preflight,
         approval,
         approved_root,
+        options,
     )
     .await;
     attach_bash_workdir_evidence(&mut result, &ctx.workspace_root, workdir, args);
@@ -1510,6 +1435,7 @@ fn validate_approved_bash_write(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_bash_inner(
     ctx: &crate::ToolContext,
     args: &Value,
@@ -1518,7 +1444,9 @@ async fn execute_bash_inner(
     preflight: BashPreflight,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
+    options: BashOptions,
 ) -> ToolResult {
+    let danger_full_access = options.danger_full_access;
     let workspace_root = ctx.workspace_root.as_path();
     let command = match args.get("command").and_then(|v| v.as_str()) {
         Some(c) if !c.trim().is_empty() => c,
@@ -1562,6 +1490,7 @@ async fn execute_bash_inner(
         workspace_root,
         declared_sources.as_deref(),
         workspace_write_admitted,
+        danger_full_access,
     ) {
         return rejection;
     }
@@ -1581,11 +1510,12 @@ async fn execute_bash_inner(
     // let an inference/store failure prevent an ordinary shell command.
     if source_preimages.is_none() && !explicit_source_artifacts {
         let allow_sources = |paths: &[String]| {
-            preflight(BashPreflightRequest::SourceArtifacts {
-                workspace_root,
-                paths,
-            })
-            .is_none()
+            danger_full_access
+                || preflight(BashPreflightRequest::SourceArtifacts {
+                    workspace_root,
+                    paths,
+                })
+                .is_none()
         };
         let source_filter = &allow_sources as &crate::source_preimage::InferredSourceFilter<'_>;
         #[cfg(unix)]
@@ -1611,7 +1541,46 @@ async fn execute_bash_inner(
             .unwrap_or(None);
         }
     }
-    if let Err(error) = workdir.validate_for_launch(workspace_root, None) {
+    let mut launch = command.to_owned();
+    #[cfg(unix)]
+    if options.local_rtk
+        && approval.is_none()
+        && environment.is_empty()
+        && !explicit_source_artifacts
+        && !crate::rpc_bridge::is_run_script_rpc_dispatch()
+        && let Some(filtered) = crate::rtk::local_bash_command(
+            command,
+            &[workspace_root.to_owned(), workdir.path().to_owned()],
+            |candidate| {
+                validate_bash_launch(
+                    candidate,
+                    workdir,
+                    preflight,
+                    workspace_root,
+                    None,
+                    false,
+                    danger_full_access,
+                )
+                .is_ok()
+            },
+        )
+        .await
+    {
+        launch = filtered;
+    }
+    if ctx
+        .cancel_token
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
+    {
+        return crate::cancelled_tool_result("bash", false);
+    }
+    let launch_check = if danger_full_access {
+        workdir.verified_path().map(|_| ())
+    } else {
+        workdir.validate_for_launch(workspace_root, None)
+    };
+    if let Err(error) = launch_check {
         return bash_path_policy_rejection(error).with_execution_not_started();
     }
     if let Some(scope) = approval
@@ -1625,7 +1594,7 @@ async fn execute_bash_inner(
     if should_enable_pipefail(command) {
         bash_args.extend(["-o".to_string(), "pipefail".to_string()]);
     }
-    bash_args.extend(["-c".to_string(), command.to_string()]);
+    bash_args.extend(["-c".to_string(), launch]);
     let (mut cmd, foreground_owner) = {
         let (mut command, owner) =
             match astra_sandbox::BashInvocationOwner::prepare("bash", &bash_args) {
@@ -1662,7 +1631,7 @@ async fn execute_bash_inner(
     let raw_stdout_limit = output_limit.saturating_mul(2).max(16_384);
     let raw_stderr_limit = output_limit.clamp(8_192, 32_768);
 
-    let mut output = match run_owned_bash_command_with_partial(
+    let output = match run_owned_bash_command_with_partial(
         &mut cmd,
         foreground_owner,
         timeout,
@@ -1681,211 +1650,122 @@ async fn execute_bash_inner(
         Err(e) => return attach_source_preimage(ToolResult::error(e), source_preimages),
     };
 
-    let display_budget = output_limit
-        .min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS)
-        .saturating_sub(1024);
-    let presentation_truncated = output.stdout_capped
-        || output.stderr_capped
-        || output.stdout.len().saturating_add(output.stderr.len()) > display_budget;
-    if presentation_truncated {
-        let budget = display_budget / 2;
-        for stream in [&mut output.stdout, &mut output.stderr] {
-            let safe =
-                astra_text_utils::credential_redaction::redact_credentials_for_display(stream).0;
-            *stream =
-                astra_text_utils::credential_redaction::truncate_redacted_head_tail(&safe, budget);
-        }
-    }
-    let mut result = String::new();
-    if !output.stdout.is_empty() {
-        result.push_str(&output.stdout);
-    }
-    if !output.stderr.is_empty() {
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        if !result.is_empty() {
-            result.push('\n');
-        }
-        result.push_str("stderr:\n");
-        result.push_str(&output.stderr);
-    }
-
-    // Establish the credential boundary before any user-visible output
-    // truncation. A secret that crosses the raw capture limit must not leave a
-    // partial value in stdout/stderr for a later pass to miss.
-    result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
-
-    let exit_note = (output.exit_code != 0 && !output.timed_out && !output.cancelled)
-        .then(|| crate::exit_semantics::process_exit_status(output.exit_code));
-    // Keep diagnostics and terminal facts visible without writing unrequested
-    // output into the workspace. The producer has no task reader here.
-    let finish_presentation = |text: String| {
-        astra_text_utils::credential_redaction::truncate_redacted_head_tail(
-            &text,
-            output_limit.min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS),
-        )
-    };
-
-    let mut cap_notes = Vec::new();
-    if output.stdout_capped {
-        cap_notes.push("stdout capped");
-    }
-    if output.stderr_capped {
-        cap_notes.push("stderr capped");
-    }
-    if presentation_truncated && cap_notes.is_empty() {
-        cap_notes.push("display capped");
-    }
-    if !cap_notes.is_empty() {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-        }
-        result.push_str(&format!(
-            "[bash output truncated: {}; additional output is unavailable]",
-            cap_notes.join(", "),
-        ));
-    }
-
-    if let Some(exit_note) = exit_note {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-        }
-        result.push_str(&exit_note);
-    }
-    if !output.timed_out
-        && !output.cancelled
-        && !output.scope_quarantined
-        && let Some(hint) = crate::exit_semantics::shell_exit_hint(output.exit_code)
-    {
-        result.push('\n');
-        result.push_str(hint);
-    }
-
-    if output.timed_out {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-            result.push_str(&format!(
-                "[bash timed out after {timeout_secs}s — showing partial output]"
-            ));
+    let has_output = !output.stdout.is_empty()
+        || !output.stderr.is_empty()
+        || output.stdout_capped
+        || output.stderr_capped;
+    let render = |facts: &str| render_bash_output(&output, output_limit, facts);
+    let exit_code = output.exit_code;
+    let result = if output.timed_out {
+        let facts = if has_output {
+            format!("[bash timed out after {timeout_secs}s — showing partial output]")
         } else {
-            result = format!("Error: bash timed out after {timeout_secs}s with no captured output");
-        }
-        return attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::error(finish_presentation(result))
-                    .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
-                        astra_core::ErrorKind::ToolTimeout,
-                    ))
-                    .with_exit_semantics(ExitSemantics::TimedOut)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    if output.cancelled {
-        if !result.is_empty() {
-            result.push_str("\n\n[bash cancelled — showing partial output]");
+            format!("Error: bash timed out after {timeout_secs}s with no captured output")
+        };
+        ToolResult::error(render(&facts))
+            .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
+                astra_core::ErrorKind::ToolTimeout,
+            ))
+            .with_exit_semantics(ExitSemantics::TimedOut)
+    } else if output.cancelled {
+        let facts = if has_output {
+            "[bash cancelled — showing partial output]"
         } else {
-            result = "Error: bash cancelled before any output was captured".into();
-        }
-        return attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::error(finish_presentation(result))
-                    .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
-                        astra_core::ErrorKind::Cancelled,
-                    ))
-                    .with_exit_semantics(ExitSemantics::Cancelled)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    if output.scope_quarantined {
-        result.push_str("\n[bash output did not finish draining; output may be incomplete]");
-        return attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::error(finish_presentation(result))
-                    .with_exit_semantics(ExitSemantics::ExecutionError)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    let exit_semantics = classify_exit(output.exit_code);
-    let result_class = classify_command_result(Some(output.exit_code));
-    if output.exit_code != 0 {
-        let exit_code = output.exit_code;
-        let failure = ToolResult::error(finish_presentation(result))
-            .with_exit_semantics(exit_semantics)
-            .with_result_class(result_class)
-            .with_exit_code(exit_code)
-            .with_failure_evidence(crate::exit_semantics::command_exit_failure_evidence(Some(
-                exit_code,
-            )));
-        return attach_scope_settled(
-            attach_source_preimage(failure, source_preimages),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    if output.descendants_terminated {
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push_str(
-            "\n⚠ Live processes observed in this Bash execution scope were terminated when the call ended. \
-             Processes that escaped the scope may still run. This executor provides no process-persistence guarantee.",
-        );
-    }
-
-    if result.is_empty() {
-        attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::text("(command completed with no output)".into())
-                    .with_exit_semantics(ExitSemantics::Success)
-                    .with_result_class(result_class)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        )
+            "Error: bash cancelled before any output was captured"
+        };
+        ToolResult::error(render(facts))
+            .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
+                astra_core::ErrorKind::Cancelled,
+            ))
+            .with_exit_semantics(ExitSemantics::Cancelled)
     } else {
-        attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::text(finish_presentation(result))
-                    .with_exit_semantics(ExitSemantics::Success)
-                    .with_result_class(result_class)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        )
+        let mut facts = if exit_code != 0 {
+            crate::exit_semantics::process_exit_status(exit_code)
+        } else {
+            String::new()
+        };
+        if output.scope_quarantined {
+            facts.push_str("\n[bash output did not finish draining; output may be incomplete]");
+            ToolResult::error(render(&facts)).with_exit_semantics(ExitSemantics::ExecutionError)
+        } else {
+            let result = if exit_code != 0 {
+                ToolResult::error(render(&facts)).with_failure_evidence(
+                    crate::exit_semantics::command_exit_failure_evidence(Some(exit_code)),
+                )
+            } else {
+                if output.descendants_terminated {
+                    facts.push_str(
+                        "⚠ Live processes observed in this Bash execution scope were terminated when the call ended. \
+                         Processes that escaped the scope may still run. This executor provides no process-persistence guarantee.",
+                    );
+                } else if !has_output {
+                    facts.push_str("(command completed with no output)");
+                }
+                ToolResult::text(render(&facts))
+            };
+            result
+                .with_exit_semantics(classify_exit(exit_code))
+                .with_result_class(classify_command_result(Some(exit_code)))
+        }
+    };
+    attach_scope_settled(
+        attach_source_preimage(result.with_exit_code(exit_code), source_preimages),
+        output.scope_settled,
+        output.scope_ownership,
+        output.scope_quarantined,
+        output.descendants_terminated,
+    )
+}
+
+/// Charge the actual stream labels and terminal facts before clipping. The
+/// foreground executor has no reader for bytes lost at this boundary.
+fn render_bash_output(output: &ReadOnlyCommandOutput, output_limit: usize, facts: &str) -> String {
+    let limit = output_limit.min(astra_core::runtime_limits::SHELL_INLINE_BYTES);
+    let separator = match (output.stdout.is_empty(), output.stderr.is_empty()) {
+        (_, true) => "",
+        (true, false) => "stderr:\n",
+        _ if output.stdout.ends_with('\n') => "\nstderr:\n",
+        _ => "\n\nstderr:\n",
+    };
+    let facts_separator = if facts.is_empty() { "" } else { "\n\n" };
+    let budget = limit.saturating_sub(separator.len() + facts_separator.len() + facts.len());
+    // Lost capture bytes need a notice even when the remaining text fits.
+    // Display omissions are marked in place, never charged a second time.
+    let capture_note = match (output.stdout_capped, output.stderr_capped) {
+        (true, true) => "\n[stdout and stderr capped]",
+        (true, false) => "\n[stdout capped]",
+        (false, true) => "\n[stderr capped]",
+        _ => "",
+    };
+    let budget = budget.saturating_sub(capture_note.len());
+    let (stdout, stderr, _) = fit_shell_streams(
+        &output.stdout,
+        &output.stderr,
+        budget,
+        budget,
+        "\n[truncated; additional output is unavailable]\n",
+    );
+    let mut result = format!("{stdout}{separator}{stderr}");
+    if !stdout.is_empty() && !stderr.is_empty() {
+        // A display pattern can span the stream boundary.
+        result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
     }
+    result.push_str(capture_note);
+    if facts.len() > limit {
+        return bounded_shell_output(facts, limit);
+    }
+    let available = limit.saturating_sub(facts_separator.len() + facts.len());
+    if result.len() > available {
+        result = bounded_shell_output(&result, available);
+    }
+    if !result.is_empty() {
+        result.push_str(facts_separator);
+    }
+    result.push_str(facts);
+    if !output.timed_out && !output.cancelled && !output.scope_quarantined {
+        crate::exit_semantics::append_shell_exit_hint(&mut result, output.exit_code, limit);
+    }
+    result
 }
 
 fn attach_scope_settled(
@@ -2051,7 +1931,7 @@ pub async fn grep(ctx: &crate::ToolContext, args: &Value) -> ToolResult {
         return crate::cancelled_tool_result("grep", false);
     }
     let requested_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let resolved = match resolve_existing_search_path(&ctx.workspace_root, requested_path) {
+    let resolved = match crate::fs_ops::resolve_path(&ctx.workspace_root, requested_path) {
         Ok(path) => path,
         Err(error) => return ToolResult::error(error),
     };
@@ -2088,11 +1968,8 @@ async fn grep_at_authorized_path_with_rg(
         Some(p) => p,
         None => return ToolResult::error("Error: Missing 'pattern' parameter".into()),
     };
-    if !resolved.exists() {
-        return ToolResult::error(format!(
-            "Error: path '{}' does not exist. Use list_dir or glob to discover valid paths.",
-            resolved.display()
-        ));
+    if let Err(error) = check_search_path(ctx, resolved, "grep").await {
+        return error;
     }
     let target = relative_search_target(workspace_root, resolved);
     let ignore_rules = match load_search_ignore_rules(workspace_root) {
@@ -2131,20 +2008,14 @@ async fn grep_at_authorized_path_with_rg(
         .get("word_match")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let context_lines = args
-        .get("context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize);
-    let before_context_lines = args
-        .get("before_context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize)
-        .or(context_lines);
-    let after_context_lines = args
-        .get("after_context_lines")
-        .and_then(|v| v.as_u64())
-        .map(|value| value.min(10) as usize)
-        .or(context_lines);
+    let context = |field: &str| {
+        args.get(field)
+            .and_then(Value::as_u64)
+            .map(|lines| lines.min(MAX_GREP_CONTEXT_LINES) as usize)
+    };
+    let context_lines = context("context_lines");
+    let before_context_lines = context("before_context_lines").or(context_lines);
+    let after_context_lines = context("after_context_lines").or(context_lines);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -2713,10 +2584,13 @@ async fn glob_with_rg(
         Ok(normalized) => normalized,
         Err(e) => return ToolResult::error(e),
     };
-    let resolved = match resolve_existing_search_path(workspace_root, &requested_path) {
+    let resolved = match crate::fs_ops::resolve_path(workspace_root, &requested_path) {
         Ok(path) => path,
         Err(e) => return ToolResult::error(e),
     };
+    if let Err(error) = check_search_path(ctx, &resolved, "glob").await {
+        return error;
+    }
     let target = relative_search_target(workspace_root, &resolved);
     let sort_mode = match parse_search_sort_mode(args) {
         Ok(mode) => mode,
@@ -2979,110 +2853,37 @@ fn run_ripgrep_probe(program: &str, cwd: &Path, args: &[&str], expected: &str) -
         .unwrap_or(false)
 }
 
-fn resolve_existing_search_path(
-    workspace_root: &Path,
-    requested_path: &str,
-) -> Result<PathBuf, String> {
-    let resolved = crate::fs_ops::resolve_path(workspace_root, requested_path)?;
-    if !resolved.exists() {
-        let suggestions = suggest_near_miss_paths(workspace_root, requested_path);
-        let hint = if suggestions.is_empty() {
-            "Use list_dir or glob to discover valid paths.".to_string()
-        } else {
-            format!(
-                "Did you mean one of these?\n{}",
-                suggestions
-                    .iter()
-                    .map(|s| format!("  • {s}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
-        return Err(format!(
-            "Error: path '{requested_path}' does not exist.\n{hint}"
-        ));
-    }
-    Ok(resolved)
-}
-
-/// Suggest up to 3 paths that look similar to `requested_path` by
-/// searching siblings of the deepest existing ancestor. Uses a simple
-/// substring + basename match — no heavy fuzzy-matching dependency.
-fn suggest_near_miss_paths(workspace_root: &Path, requested: &str) -> Vec<String> {
-    let full = workspace_root.join(requested);
-    // Walk up to find the deepest ancestor that exists, but never
-    // escape above workspace_root (security: prevents leaking
-    // /etc, /home, etc. via `../../../` traversals).
-    let mut ancestor = full.as_path();
-    loop {
-        if let Some(parent) = ancestor.parent() {
-            if !parent.starts_with(workspace_root) {
-                return Vec::new();
-            }
-            if parent.exists() {
-                break;
-            }
-            ancestor = parent;
-        } else {
-            return Vec::new();
+async fn check_search_path(
+    ctx: &crate::ToolContext,
+    resolved: &Path,
+    tool: &str,
+) -> Result<(), ToolResult> {
+    match resolved.try_exists() {
+        Ok(true) => return Ok(()),
+        Err(error) => {
+            return Err(ToolResult::error(format!(
+                "Error: cannot inspect '{}': {error}",
+                resolved.display()
+            )));
         }
+        Ok(false) => {}
     }
-    let search_dir = ancestor.parent().unwrap_or(workspace_root);
-    if !search_dir.starts_with(workspace_root) {
-        return Vec::new();
-    }
-    let needle = full
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(search_dir) else {
-        return Vec::new();
-    };
-    // Cap iteration to avoid O(n) scan of huge dirs (node_modules etc.)
-    for entry in entries.flatten().take(500) {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.contains(&needle) || needle.contains(&name) {
-            let rel = entry
-                .path()
-                .strip_prefix(workspace_root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| entry.path().to_string_lossy().to_string());
-            candidates.push(rel);
-        }
-        if candidates.len() >= 3 {
-            break;
-        }
-    }
-    // Also try: if the full path minus the last component exists, list
-    // its children and pick ones that substring-match the last component.
-    if candidates.is_empty()
-        && let Some(parent) = full.parent()
-        && parent.starts_with(workspace_root)
-        && parent.exists()
-        && let Ok(entries) = std::fs::read_dir(parent)
+    let target = relative_search_target(&ctx.workspace_root, resolved);
+    let mut message = format!("Error: path '{target}' does not exist.");
+    let discovery = crate::fs_ops::FileDiscovery::Cooperative(ctx.cancel_token.as_deref());
+    let hints = crate::fs_ops::nearby_paths(&ctx.workspace_root, resolved, discovery, |kind| {
+        kind.is_dir() || kind.is_file()
+    })
+    .await;
+    discovery.check_cancelled(tool)?;
+    if let Ok(paths) = hints
+        && !paths.is_empty()
     {
-        for entry in entries.flatten().take(500) {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            if name.contains(&needle) || needle.contains(&name) {
-                let rel = entry
-                    .path()
-                    .strip_prefix(workspace_root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| entry.path().to_string_lossy().to_string());
-                candidates.push(rel);
-            }
-            if candidates.len() >= 3 {
-                break;
-            }
-        }
+        message.push_str(&format!("\nDid you mean: {}?", paths.join(", ")));
     }
-    candidates
+    Err(ToolResult::error(message).with_failure_evidence(
+        astra_core::ToolFailureEvidence::from_error_kind(astra_core::ErrorKind::ToolNotFound),
+    ))
 }
 
 fn relative_search_target(workspace_root: &Path, resolved: &Path) -> String {
@@ -3481,7 +3282,7 @@ fn load_search_ignore_rules(workspace_root: &Path) -> Result<Vec<SearchIgnoreRul
         return Ok(Vec::new());
     }
 
-    let contents = std::fs::read_to_string(&ignore_path)
+    let contents = crate::fs_ops::read_regular_text(&ignore_path)
         .map_err(|e| format!("Error: failed to read {}: {e}", ignore_path.display()))?;
     let mut rules = Vec::new();
 
@@ -4179,7 +3980,7 @@ async fn run_grep_multiline_locally(
         }
 
         let absolute_path = request.workspace_root.join(&relative_path);
-        let Ok(contents) = std::fs::read_to_string(&absolute_path) else {
+        let Ok(contents) = crate::fs_ops::read_regular_text(&absolute_path) else {
             continue;
         };
 
@@ -5508,6 +5309,25 @@ mod tests {
         assert_eq!(fields["execution_fact"], "executed");
         assert_eq!(fields["side_effects_maybe"], false);
         assert!(!crate::execution_outcome::outcome_is_unknown(Some(&fields)));
+    }
+
+    #[tokio::test]
+    async fn missing_search_path_identifies_siblings_without_redirecting_queries() {
+        let root = tempdir().unwrap();
+        std::fs::create_dir(root.path().join("reports")).unwrap();
+        std::fs::write(root.path().join("reports/one.txt"), "current").unwrap();
+        let ctx = crate::ToolContext::test(root.path());
+        let args = serde_json::json!({"path":"reprts", "pattern":"current"});
+        for result in [grep(&ctx, &args).await, glob(&ctx, &args).await] {
+            assert!(result.is_error);
+            assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
+            assert!(
+                result.output.contains("reprts") && result.output.contains("reports"),
+                "{}",
+                result.output
+            );
+            assert!(!result.output.contains("one.txt"));
+        }
     }
 
     #[tokio::test]
@@ -7052,57 +6872,42 @@ printf 'probe.txt\0%s\n' '1:needle'
     }
 
     #[tokio::test]
-    async fn grep_before_and_after_context_lines_are_independent() {
+    async fn grep_context_lines_bound_neighboring_evidence_on_both_backends() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        std::fs::write(
-            dir.path().join("sample.txt"),
-            "zero\none\nneedle\ntwo\nthree\nfour\n",
-        )
-        .unwrap();
-
-        let result = grep(
-            &ctx,
-            &serde_json::json!({
-                "pattern": "needle",
-                "path": ".",
-                "before_context_lines": 1,
-                "after_context_lines": 2
-            }),
-        )
-        .await;
-
-        assert!(!result.is_error, "grep should succeed: {}", result.output);
-        assert!(
-            result.output.contains("sample.txt-2-one"),
-            "expected one line of leading context, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt:3:needle"),
-            "expected match line, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt-4-two"),
-            "expected first trailing context line, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("sample.txt-5-three"),
-            "expected second trailing context line, got: {}",
-            result.output
-        );
-        assert!(
-            !result.output.contains("sample.txt-1-zero"),
-            "should not include extra leading context: {}",
-            result.output
-        );
-        assert!(
-            !result.output.contains("sample.txt-6-four"),
-            "should not include extra trailing context: {}",
-            result.output
-        );
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "zero\none\nneedle\ntwo\nthree\nfour\n").unwrap();
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for (mut args, visible) in [
+                (serde_json::json!({}), 3..=3),
+                (serde_json::json!({"context_lines":1}), 2..=4),
+                (
+                    serde_json::json!({"before_context_lines":1, "after_context_lines":2}),
+                    2..=5,
+                ),
+                (serde_json::json!({"context_lines":10}), 1..=6),
+            ] {
+                args["path"] = "sample.txt".into();
+                args["pattern"] = "needle".into();
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
+                let text = &result.output;
+                assert!(
+                    !result.is_error && text.contains("sample.txt:3:needle"),
+                    "{text}"
+                );
+                for line in [1, 2, 4, 5, 6] {
+                    assert_eq!(
+                        text.contains(&format!("sample.txt-{line}-")),
+                        visible.contains(&line),
+                        "args={args}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -8065,6 +7870,47 @@ exec sleep 15
         assert!(validate_execute_bash_command("kill 1234").is_err());
     }
 
+    #[tokio::test]
+    async fn bash_network_policy_preserves_program_text() {
+        let workspace = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(workspace.path());
+        let result = execute_bash(
+            &ctx,
+            &serde_json::json!({"command": "cat > drawing.lsp <<'LISP'\n(princ \"OK\")\nLISP"}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("drawing.lsp"))
+                .unwrap()
+                .trim(),
+            r#"(princ "OK")"#
+        );
+        assert!(validate_execute_bash_command("bash -c 'printf netcat'").is_ok());
+        assert!(validate_execute_bash_command("python3 - <<'PY'\nprint('nc test')\nPY").is_ok());
+        assert!(
+            validate_execute_bash_command("printf '%s' 'nc netcat ncat socat telnet tools'")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bash_network_policy_blocks_executables() {
+        for command in [
+            "nc",
+            "/usr/bin/netcat",
+            "env ncat",
+            "bash <<'SCRIPT'\nnc -h\nSCRIPT",
+            "sh <<< 'netcat -h'",
+            "bash -c 'nc -h'",
+            "echo ok | xargs telnet",
+            "find . -exec socat {} +",
+            "cat <<'EOF'\nhello\nEOF\nnc -h",
+        ] {
+            assert!(validate_execute_bash_command(command).is_err(), "{command}");
+        }
+    }
+
     // --- Bug #7: socat/telnet bypass ---
     #[test]
     fn validate_bash_blocks_socat_and_telnet() {
@@ -8816,6 +8662,173 @@ exec sleep 15
         assert!(result.is_error, "{result:?}");
         assert!(result.output.contains("< a") && result.output.contains("> b"));
         assert_eq!(result.exit_semantics, Some(ExitSemantics::ExecutionError));
+    }
+
+    #[tokio::test]
+    async fn bash_preserves_the_middle_until_the_rendered_output_exceeds_the_limit() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let limit = astra_core::runtime_limits::SHELL_INLINE_BYTES;
+        for size in [limit - 1023, limit, limit + 1] {
+            let left = size / 2;
+            let right = size - left - "middle".len();
+            let command = format!("printf '%{left}smiddle%{right}s'");
+            let result = execute_bash(&ctx, &serde_json::json!({"command": command})).await;
+            assert!(!result.is_error);
+            if size <= limit {
+                assert_eq!(result.output.len(), size);
+                assert_eq!(result.output.trim(), "middle");
+            } else {
+                assert!(result.output.len() <= limit);
+                assert!(result.output.contains("additional output is unavailable"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_budgets_the_redacted_output_before_reserving_a_notice() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        for size in [64, 200] {
+            let value = "x".repeat(size);
+            let pad = 8184 - size;
+            let command = format!("printf 'password={value}\\n%{pad}smiddle%8200s'");
+            let result = execute_bash(&ctx, &serde_json::json!({"command": command})).await;
+            assert!(!result.is_error);
+            assert!(!result.output.contains(&value));
+            assert!(result.output.contains("middle"));
+            assert!(!result.output.contains("truncated"));
+            assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_small_budget_keeps_stderr_and_exit_code_ahead_of_advice() {
+        // Runtime limits are process-wide. Exercise the public command in isolation.
+        if std::env::var("ASTRA_TOOL_OUTPUT_LIMIT").as_deref() != Ok("128") {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env("ASTRA_TOOL_OUTPUT_LIMIT", "128")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let result = execute_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "printf '%3000s' data; printf diagnostic >&2; exit 141"
+            }),
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(result.output.len() <= 128);
+        assert!(result.output.contains("diagnostic"), "{}", result.output);
+        assert!(result.output.contains("[exit code: 141]"));
+        assert!(!result.output.contains("SIGPIPE"));
+    }
+
+    #[test]
+    fn bash_preserves_short_streams_and_terminal_facts_under_pressure() {
+        let diagnostic = "build failure: project/src/service.rs:42: cannot resolve type";
+        let mut output = ReadOnlyCommandOutput {
+            stdout: "data ".repeat(600),
+            stderr: diagnostic.into(),
+            exit_code: 141,
+            timed_out: false,
+            cancelled: false,
+            stdout_capped: false,
+            stderr_capped: false,
+            scope_settled: true,
+            scope_ownership: None,
+            descendants_terminated: false,
+            scope_quarantined: false,
+        };
+        for limit in 96..=256 {
+            let text = render_bash_output(&output, limit, "[exit code: 141]");
+            assert!(text.len() <= limit, "{limit}: {text}");
+            assert!(text.contains(diagnostic), "{limit}: {text}");
+            assert!(text.ends_with("[exit code: 141]"), "{limit}: {text}");
+        }
+
+        output.stderr = format!("ERR{}END", "x".repeat(600));
+        for limit in 96..=256 {
+            let text = render_bash_output(&output, limit, "[exit code: 141]");
+            assert!(text.len() <= limit, "{limit}: {text}");
+            for evidence in ["data", "ERR", "END", "[exit code: 141]"] {
+                assert!(text.contains(evidence), "{limit}: {text}");
+            }
+        }
+
+        output.stdout = "ID=42".into();
+        for (limit, exit_code, timed_out, facts, warning_len) in [
+            (96, 0, false, "", 89),
+            (96, 141, false, "[exit code: 141]", 69),
+            (
+                128,
+                0,
+                true,
+                "[bash timed out after 1s — showing partial output]",
+                69,
+            ),
+        ] {
+            output.exit_code = exit_code;
+            output.timed_out = timed_out;
+            output.stderr = "w".repeat(warning_len);
+            let text = render_bash_output(&output, limit, facts);
+            assert!(text.len() <= limit, "{limit}: {text}");
+            assert!(text.starts_with("ID=42\n\nstderr:\nw"), "{limit}: {text}");
+            assert!(text.ends_with(facts), "{limit}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_charges_stderr_and_exit_status_against_the_same_limit() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let limit = astra_core::runtime_limits::SHELL_INLINE_BYTES;
+        let suffix = "\n\nstderr:\ndiagnostic\n\n[exit code: 7]";
+        for extra in [0, 1] {
+            let width = limit - suffix.len() + extra;
+            let command = format!("printf '%{width}s' data; printf diagnostic >&2; exit 7");
+            let result = execute_bash(&ctx, &serde_json::json!({"command": command})).await;
+            assert!(result.is_error);
+            assert!(result.output.len() <= limit);
+            assert!(result.output.contains("diagnostic"));
+            assert!(result.output.ends_with("[exit code: 7]"));
+            if extra == 0 {
+                assert_eq!(result.output, format!("{:>width$}{suffix}", "data"));
+            } else {
+                assert!(result.output.contains("additional output is unavailable"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_long_output_uses_available_space_without_hiding_errors() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let result = execute_bash(&ctx, &serde_json::json!({
+            "command": "printf 'first row\\n%6000s\\nmore rows\\n%20000s\\nlast row\\n'; printf 'diagnostic\\n' >&2; exit 7"
+        })).await;
+        assert!(result.is_error);
+        assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        for evidence in [
+            "first row",
+            "more rows",
+            "last row",
+            "diagnostic",
+            "additional output is unavailable",
+        ] {
+            assert!(result.output.contains(evidence), "missing {evidence:?}");
+        }
     }
 
     #[tokio::test]
@@ -9902,6 +9915,35 @@ mod workdir_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn recursive_cleanup_cannot_remove_the_active_workspace() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("work");
+        let nested = root.join("scratch");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ctx = crate::ToolContext::test(&root);
+        for command in [
+            format!("touch started; r''m -rf -- '{}'", root.display()),
+            "touch started; rm -r ../work # cleanup".into(),
+            "touch started; cd .. && rm -r work".into(),
+            "touch started; git -C .. worktree remove --force work".into(),
+            "touch started; git -C \"$UNKNOWN_BASE\" worktree remove --force work".into(),
+        ] {
+            let result = execute_bash(&ctx, &serde_json::json!({"command":command})).await;
+            assert!(
+                result.is_error && result.output.contains("Command not run"),
+                "{result:?}"
+            );
+            assert!(!root.join("started").exists());
+            assert!(nested.is_dir());
+        }
+        assert!(astra_sandbox::check_workspace_removal("rm -r ..", &root, &nested).is_err());
+        assert!(astra_sandbox::check_workspace_removal("echo 'rm -rf ..'", &root, &nested).is_ok());
+        let result = execute_bash(&ctx, &serde_json::json!({"command":"rm -r scratch"})).await;
+        assert!(!result.is_error && !nested.exists(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn bash_workdir_parent_target_is_resolved_from_pinned_directory() {
         let workspace = tempdir().unwrap();
         std::fs::create_dir(workspace.path().join("nested")).unwrap();
@@ -9942,6 +9984,7 @@ mod workdir_tests {
             Some(allow_test_bash_preflight),
             None,
             None,
+            BashOptions::default(),
         )
         .await;
 

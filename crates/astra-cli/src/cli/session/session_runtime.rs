@@ -1,6 +1,6 @@
 use crate::cli::auth_flow::{parse_auth_tokens, save_refreshed_profile_tokens};
 use crate::cli::cli_config::cli_utils::{load_credentials, normalize_model_override, profile_name};
-use crate::cli::permission_manager::{PermissionManager, PermissionMode};
+use crate::cli::permission_manager::PermissionManager;
 use crate::cli::session::session_state::SessionState;
 use crate::cli::theme;
 use crate::{manifest_loader, mcp_client};
@@ -1870,7 +1870,7 @@ impl AdmittedAuth {
 
     /// The native owner records intent before sending and fences concurrent
     /// rotations. A completed or still-owned rotation is safe to check again;
-    /// an unconfirmed one is not.
+    /// a marked ambiguous outcome still requires a live UC policy check.
     pub(crate) async fn can_retry_after_timeout(&self) -> bool {
         let Self::Owner(owner) = self else {
             return false;
@@ -1882,6 +1882,7 @@ impl AdmittedAuth {
             && matches!(
                 binding.sign_in_status().await,
                 Ok(astra_credentials::native::SignInStatus::SignedIn
+                    | astra_credentials::native::SignInStatus::RefreshOutcomeUnknown
                     | astra_credentials::native::SignInStatus::RefreshInProgress)
             )
             && owner.is_current()
@@ -2314,14 +2315,13 @@ pub(crate) fn initialize_session_state(
     state.ingestion_user_id = account_id.clone();
     state.cli_context = cli_context.clone();
     let project_root = std::env::current_dir().unwrap_or_default();
-    state.perm_manager = match cli_context.permission_mode.as_deref() {
-        Some(mode) => PermissionManager::with_workspace_trust_mode(
-            mode.parse::<PermissionMode>()
-                .unwrap_or_else(|err| panic!("invalid permission mode in CliContext: {err}")),
-            &project_root,
-        ),
+    state.perm_manager = match cli_context.permission_mode {
+        Some(mode) => PermissionManager::with_workspace_trust_mode(mode, &project_root),
         None => PermissionManager::with_workspace_trust(cli_context.auto_approve, &project_root),
     };
+    state
+        .perm_manager
+        .set_danger_full_access_opt_in(cli_context.danger_full_access());
     if let Some(session_id) = &cli_context.session_id {
         state.set_session_id(session_id.clone());
     }
@@ -2623,7 +2623,7 @@ pub(crate) fn restored_journal_state_from_append_order_events(
     let mut last_turn_event = None;
     // Start/end markers belong to the same session ID. Failed terminal turns
     // consume their numbers even before the first canonical commit.
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
         if !matches!(
             event.event_type,
             session_journal::JournalEventType::Turn | session_journal::JournalEventType::TurnError
@@ -2633,7 +2633,26 @@ pub(crate) fn restored_journal_state_from_append_order_events(
         last_turn_event = Some(event);
         if include_display_history {
             if event.event_type == session_journal::JournalEventType::Turn {
-                restored.history.extend(restored_turn_history_pairs(event));
+                // A root transcript immediately follows its primary event in
+                // the same journal append. Never search a different turn.
+                let run_id = event
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta["run_id"].as_str());
+                let transcript = events[index + 1..]
+                    .iter()
+                    .map_while(|row| row.transcript_item.as_ref())
+                    .take_while(|item| {
+                        item.agent_id == "root" && Some(item.run_id.as_str()) == run_id
+                    })
+                    .map(|item| &item.message);
+                let intents = event.applied_user_intents();
+                restored.history.extend(successful_turn_history_pairs(
+                    session_journal::ordered_user_inputs(event.user_input.as_deref(), &intents),
+                    event.assistant_output.clone().unwrap_or_default(),
+                    &intents,
+                    transcript,
+                ));
             } else {
                 restored.history.extend(turn_error_history_pairs(event));
             }
@@ -2672,25 +2691,51 @@ pub(crate) fn turn_error_history_pairs(
         .collect()
 }
 
-fn restored_turn_history_pairs(event: &session_journal::JournalEvent) -> Vec<(String, String)> {
-    successful_turn_history_pairs(
-        event.user_inputs(),
-        event.assistant_output.clone().unwrap_or_default(),
-    )
-}
-
-pub(crate) fn successful_turn_history_pairs(
-    mut inputs: Vec<String>,
+pub(crate) fn successful_turn_history_pairs<'a>(
+    inputs: Vec<String>,
     assistant: String,
+    intents: &[session_journal::AppliedStreamUserIntent],
+    transcript: impl Iterator<Item = &'a serde_json::Value>,
 ) -> Vec<(String, String)> {
-    let Some(last) = inputs.pop() else {
-        return Vec::new();
-    };
-    inputs
+    let mut rows: Vec<_> = inputs
         .into_iter()
         .map(|input| (input, String::new()))
-        .chain(std::iter::once((last, assistant)))
-        .collect()
+        .collect();
+    let append = |response: &mut String, text: &str| {
+        if !response.is_empty() && !text.is_empty() {
+            response.push_str("\n\n");
+        }
+        response.push_str(text);
+    };
+    if !intents.is_empty() {
+        let ordered = session_journal::ordered_applied_user_intents(intents);
+        let start = rows.len().saturating_sub(ordered.len());
+        let positions = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, intent)| (intent.intent_id.as_str(), start + index))
+            .collect::<std::collections::HashMap<_, _>>();
+        for message in transcript {
+            if astra_turn_types::model_item_id(message).is_none() {
+                continue;
+            }
+            let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let Ok(Some(source)) = astra_turn_types::turn_message_provenance(message) else {
+                continue;
+            };
+            if let Some(&index) = positions.get(source.turn_chain_id.as_str())
+                && let Some((_, response)) = rows.get_mut(index)
+            {
+                append(response, text);
+            }
+        }
+    }
+    if let Some((_, response)) = rows.last_mut() {
+        append(response, &assistant);
+    }
+    rows
 }
 
 // Banner text is clipped before styling, in terminal cells rather than bytes.
@@ -2728,6 +2773,10 @@ fn banner_permission_status(
             "BYPASS",
             "Approval prompts off · safety & policy limits enforced",
         )),
+        PermissionMode::DangerFullAccess => Some((
+            "DANGER",
+            "Approval prompts & executor sandbox off · output redaction remains",
+        )),
         PermissionMode::Plan
         | PermissionMode::AcceptEdits
         | PermissionMode::Prompt
@@ -2762,6 +2811,7 @@ pub(crate) fn print_session_banner(
             Some("sign-in refreshing…")
         }
         Some(Err(AccessMiss::ReauthenticationRequired)) => Some("sign-in needs renewal · /login"),
+        Some(Err(AccessMiss::RefreshDeferred)) => Some("sign-in refresh delayed"),
         Some(Err(AccessMiss::RefreshOutcomeUnknown)) => Some("sign-in refresh unconfirmed"),
         Some(Err(AccessMiss::NetworkUnavailable | AccessMiss::Unavailable)) => {
             Some("sign-in temporarily unavailable")

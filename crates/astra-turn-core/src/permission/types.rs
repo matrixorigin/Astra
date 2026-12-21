@@ -648,7 +648,11 @@ impl InheritedPermissions {
     /// Check if a tool is in the allowed_tools set (if set).
     pub fn is_tool_allowed_by_allowlist(&self, tool_name: &str) -> bool {
         match &self.allowed_tools {
-            Some(set) => set.contains("*") || set.contains(&tool_name.to_ascii_lowercase()),
+            Some(set) => {
+                set.contains("*")
+                    || crate::tool_allowlist::normalize_tool_name(tool_name)
+                        .is_some_and(|name| set.contains(&name))
+            }
             None => true, // No allowlist = all tools allowed
         }
     }

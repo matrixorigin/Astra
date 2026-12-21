@@ -3244,6 +3244,125 @@ async fn responses_transport_recovery_and_credential_fencing() {
 }
 
 #[test]
+fn responses_mixed_tool_results_plan_and_prepare_the_same_next_round() {
+    use crate::turn::wire_assembly::runtime_system_context_message;
+    use astra_core::model_wire::responses::CONTINUATION_KEY;
+    use astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+
+    let continuation = ResponseOutput {
+        items: vec![
+            json!({"type":"reasoning","summary":[],"encrypted_content":"private-canary"}),
+            json!({"type":"function_call","name":"introspect","call_id":"cloud"}),
+            json!({"type":"function_call","name":"bash","call_id":"edge"}),
+        ],
+        ..Default::default()
+    }
+    .continuation("scope", "model");
+    let assistant = json!({"role":"assistant", CONTINUATION_KEY:continuation,"tool_calls":[
+        {"id":"local-a", PROVIDER_TOOL_CALL_ID_FIELD:"cloud", "type":"function","function":{"name":"introspect","arguments":"{}"}},
+        {"id":"local-b", PROVIDER_TOOL_CALL_ID_FIELD:"edge", "type":"function","function":{"name":"bash","arguments":"{\"command\":\"rg\"}"}}
+    ]});
+    let mut history = vec![
+        json!({"role":"user","content":"inspect"}),
+        assistant,
+        json!({"role":"tool","tool_call_id":"local-a","content":"ok"}),
+        json!({"role":"tool","tool_call_id":"local-b","content":"exit 127: rg not found"}),
+        runtime_system_context_message("not a human turn", true).unwrap(),
+    ];
+    let plan = |messages: &[Value], model: &str| {
+        project_responses_input(messages, "openai", None, model, "scope", false)
+    };
+    let prepare_next = |messages: &[Value], model: &str| {
+        let call = LlmCall {
+            purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+            messages,
+            tools: &[],
+            cache_capability: None,
+            route: LlmExecutionRoute {
+                wire_model_name: Some(model),
+                ..test_responses_route()
+            },
+            max_output_tokens: Some(1024),
+            temperature: None,
+            thinking: &ThinkingConfig::ModelDefault,
+        };
+        prepare_streaming_call(call, RuntimeToolChoice::Auto).map(|prepared| {
+            let body: Value = serde_json::from_slice(&prepared.request.body).unwrap();
+            body["input"].clone()
+        })
+    };
+    for _ in 0..2 {
+        let input = prepare_next(&history, "model").unwrap();
+        assert_eq!(input, Value::Array(plan(&history, "model").unwrap()));
+        let outputs: Vec<_> = input
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        for (item, result) in outputs.into_iter().zip(&history[2..4]) {
+            let id = if result["tool_call_id"] == "local-a" {
+                "cloud"
+            } else {
+                "edge"
+            };
+            assert_eq!(item["call_id"], id);
+            assert_eq!(item["output"], result["content"]);
+        }
+        history.swap(2, 3);
+    }
+
+    let check = |messages: &[Value], model: &str, reason: &str| {
+        for failure in [
+            plan(messages, model).unwrap_err(),
+            prepare_next(messages, model).unwrap_err(),
+        ] {
+            assert_eq!(failure.kind, astra_core::ErrorKind::InvalidRequest);
+            let details: Value =
+                serde_json::from_str(failure.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["stage"], "active_continuation");
+            assert_eq!(details["reason"], reason);
+            assert!(
+                failure
+                    .to_string()
+                    .contains(&format!("[responses:active_continuation:{reason}]"))
+            );
+            for private in ["private-canary", "local-a", "exit 127", "command"] {
+                assert!(!failure.to_string().contains(private));
+                assert!(!details.to_string().contains(private));
+            }
+        }
+    };
+    let mut bad = history.clone();
+    bad.remove(3);
+    check(&bad, "model", "missing_result");
+    let mut bad = history.clone();
+    bad[3]["tool_call_id"] = json!("local-a");
+    check(&bad, "model", "duplicate_result");
+    bad[3]["tool_call_id"] = json!("edge");
+    check(&bad, "model", "unmatched_result");
+    let mut bad = history.clone();
+    bad[1]["tool_calls"][1]["id"] = json!("local-a");
+    check(&bad, "model", "duplicate_call_id");
+    let mut bad = history.clone();
+    bad[1]["tool_calls"][1][PROVIDER_TOOL_CALL_ID_FIELD] = json!("cloud");
+    check(&bad, "model", "duplicate_call_id");
+    check(&history, "changed-model", "scope_changed");
+
+    // Only a real human boundary makes this a previous turn. The old
+    // encrypted state stays off the new route; public tool pairs survive.
+    history.push(json!({"role":"user", "content":"continue"}));
+    let switched = prepare_next(&history, "changed-model").unwrap();
+    assert_eq!(
+        switched,
+        Value::Array(plan(&history, "changed-model").unwrap())
+    );
+    assert!(!switched.to_string().contains("private-canary"));
+    assert!(switched.to_string().contains("exit 127"));
+}
+
+#[test]
 fn responses_and_openai_share_runtime_role_projection() {
     use crate::turn::wire_assembly::{
         RuntimeAuthorityKind, required_runtime_preamble_message, runtime_system_context_message,
@@ -3324,6 +3443,144 @@ fn responses_and_openai_share_runtime_role_projection() {
         assert_eq!(input[7]["role"], "user");
         assert!(input[7].to_string().contains("boundary_instruction"));
         assert!(!body.to_string().contains(CONTINUATION_KEY));
+    }
+}
+
+#[test]
+fn provider_cache_prefix_survives_tool_failure_and_user_correction_on_both_wires() {
+    use astra_core::model_wire::{responses::CONTINUATION_KEY, thinking::ThinkingProtocol};
+    use astra_turn_core::cache_placement::{
+        CacheProtocol, CacheReuseScope, VolatileDeliveryPolicy,
+    };
+    let thinking: ThinkingConfig =
+        serde_json::from_value(json!({"mode":"adaptive","effort":"max"})).unwrap();
+    let tools = [json!({"type":"function","function":{
+        "name":"read_file","description":"Read a file",
+        "parameters":{"type":"object","properties":{"path":{"type":"string"}}}
+    }})];
+    for (protocol, control, key) in [
+        (
+            LlmProviderProtocol::OpenAiResponses,
+            ThinkingProtocol::ResponsesReasoning,
+            "input",
+        ),
+        (
+            LlmProviderProtocol::OpenAiCompatible,
+            ThinkingProtocol::ReasoningEffort,
+            "messages",
+        ),
+    ] {
+        let responses = protocol == LlmProviderProtocol::OpenAiResponses;
+        let capability = responses.then_some(CacheCapability {
+            protocol: CacheProtocol::StrictHistoryMatch,
+            volatile_placement: VolatilePlacement::AppendOnlyUserTail,
+            volatile_delivery: VolatileDeliveryPolicy::All,
+            reuse_scope: Some(CacheReuseScope::ConversationTurns),
+        });
+        let prepare = |messages: &[Value]| {
+            let prepared = prepare_streaming_call(
+                LlmCall {
+                    purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                    route: LlmExecutionRoute {
+                        inference_protocol: Some(protocol),
+                        thinking_protocol: Some(control),
+                        response_scope: responses.then_some("scope"),
+                        ..test_responses_route()
+                    },
+                    cache_capability: capability,
+                    messages,
+                    tools: &tools,
+                    thinking: &thinking,
+                    max_output_tokens: Some(1024),
+                    temperature: None,
+                },
+                RuntimeToolChoice::Auto,
+            )
+            .unwrap();
+            let body: Value = serde_json::from_slice(&prepared.request.body).unwrap();
+            assert_eq!(
+                body.pointer(if responses {
+                    "/reasoning/effort"
+                } else {
+                    "/reasoning_effort"
+                })
+                .unwrap(),
+                "max"
+            );
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            body
+        };
+        let mut messages = vec![
+            json!({"role":"system","content":"Stable instructions"}),
+            json!({"role":"user","content":"Check the first file"}),
+        ];
+        let start = prepare(&messages);
+        let mut call = json!({"role":"assistant","tool_calls":[{
+            "id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}
+        }]});
+        if responses {
+            call[CONTINUATION_KEY] = ResponseOutput {
+                items: vec![
+                    json!({"type":"reasoning","summary":[],"encrypted_content":"opaque"}),
+                    json!({"type":"function_call","name":"read_file","call_id":"call-1","arguments":"{}"}),
+                ],
+                ..Default::default()
+            }.continuation("scope", "model");
+        }
+        messages.extend([
+            call,
+            json!({"role":"tool","tool_call_id":"call-1","content":"file unavailable"}),
+        ]);
+        let after_tool = prepare(&messages);
+        let tool_prefix_len = messages.len();
+        messages.extend([
+            json!({"role":"assistant","content":"The file is unavailable."}),
+            json!({"role":"user","content":"Use the second file instead"}),
+        ]);
+        let corrected = prepare(&messages);
+        for (before, after) in [(&start, &after_tool), (&after_tool, &corrected)] {
+            assert_eq!(before["tools"], after["tools"]);
+            let prefix = serde_json::to_vec(&before[key]).unwrap();
+            let extended = serde_json::to_vec(&after[key]).unwrap();
+            assert!(
+                extended.len() > prefix.len() && extended.starts_with(&prefix[..prefix.len() - 1]),
+                "the provider-visible {key} prefix changed"
+            );
+        }
+        if !responses {
+            use crate::turn::wire_assembly::{
+                insert_runtime_system_context, runtime_system_context_message,
+            };
+            // A tool round ends with optional context. At the next human
+            // turn that context moves past the answer and before the user.
+            // The whole call/result pair must still be a byte-stable prefix.
+            let with_suffix = |history: &[Value], hint: &str| {
+                let mut request = history.to_vec();
+                insert_runtime_system_context(
+                    &mut request,
+                    vec![runtime_system_context_message(hint, false).unwrap()],
+                    VolatilePlacement::TailSuffix,
+                );
+                prepare(&request)
+            };
+            let first = with_suffix(&messages[..tool_prefix_len], "first snapshot");
+            let next = with_suffix(&messages, "updated snapshot");
+            let prefix = |body: &Value| {
+                let ms = body[key].as_array().unwrap();
+                assert_eq!(ms[tool_prefix_len - 1]["role"], "tool");
+                serde_json::to_vec(&ms[..tool_prefix_len]).unwrap()
+            };
+            assert_eq!(prefix(&first), prefix(&next));
+            assert!(first[key].to_string().contains("first snapshot"));
+            assert!(next[key].to_string().contains("updated snapshot"));
+            assert!(!next[key].to_string().contains("first snapshot"));
+        }
+        assert!(corrected[key].to_string().contains("file unavailable"));
+        assert!(
+            corrected[key]
+                .to_string()
+                .contains("Use the second file instead")
+        );
     }
 }
 

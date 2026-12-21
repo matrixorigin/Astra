@@ -1,7 +1,8 @@
 /**
  * @vitest-environment jsdom
  */
-import { renderHook, act, waitFor } from "@testing-library/react";
+import { render, renderHook, act, waitFor } from "@testing-library/react";
+import { Activity, createElement } from "react";
 import { useAstraChat, useAstraRun } from "../hooks";
 import { AstraClient } from "../client";
 import type { SSEClient } from "../sse-client";
@@ -280,6 +281,122 @@ describe("useAstraChat", () => {
     expect(assistantMsg?.content).toBe("Hello World");
   });
 
+  test("streams a thinking block separately from the assistant answer", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "reasoning_delta", content: "Working" },
+      { type: "text_delta", content: "Answer" },
+      { type: "reasoning_delta", content: "…" },
+    ], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.messages[1]).toMatchObject({
+      content: "Answer", thinking: { content: "Working…", done: false },
+    });
+
+    const stream = streamChatMock.mock.calls[0][1];
+    act(() => stream.onEvent({ type: "reasoning_done" }));
+    expect(result.current.messages[1]).toMatchObject({
+      content: "Answer", thinking: { content: "Working…", done: true },
+    });
+  });
+
+  test("accepts thinking aliases and ignores late progress on a finished message", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "thinking_delta", content: "In " },
+      { type: "reasoning_message_content", content: "progress" },
+      { type: "thinking_done" },
+      { type: "run_finished", run_id: "root", owner_generation: 1, status: "completed", index: 1 },
+      { type: "turn_complete", continuation_owner: "server", assistant_text: "Done" },
+      { type: "thinking_delta", content: "late" },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.messages[1]).toMatchObject({
+      content: "Done", streaming: false, thinking: { content: "In progress", done: true },
+    });
+  });
+
+  test("keeps batched progress on its original assistant when the next turn starts", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [{ type: "reasoning_delta", content: "First" }], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    const first = streamChatMock.mock.calls[0][1];
+    mockStreamEvents(streamChatMock, [{ type: "thinking_delta", content: "Second" }], true);
+    act(() => {
+      first.onEvent({ type: "reasoning_delta", content: " step" });
+      result.current.sendMessage("two");
+      first.onEvent({ type: "reasoning_delta", content: " stale" });
+      first.onEvent({ type: "reasoning_done" });
+    });
+    expect(result.current.messages[1].thinking).toEqual({ content: "First step", done: false });
+    expect(result.current.messages[3].thinking).toEqual({ content: "Second", done: false });
+  });
+
+  test("empty progress and replayed completion markers leave thinking absent", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "reasoning_delta", content: "" },
+      { type: "reasoning_done" },
+      { type: "thinking_done" },
+      { type: "text_done", full_text: "Answer" },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.messages[1].thinking).toBeUndefined();
+    expect(result.current.messages[1].content).toBe("Answer");
+  });
+
+  test("keeps batched text on the superseded assistant and streams only the replacement", () => {
+    const { client, streamChatMock } = createMockClient();
+    const closeFirst = mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "old" },
+      { type: "text_delta", content: "first" },
+    ], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+
+    const first = streamChatMock.mock.calls[0][1];
+    mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "new" },
+      { type: "text_delta", content: "second" },
+    ], true);
+    act(() => {
+      first.onEvent({ type: "text_delta", content: " partial" });
+      result.current.sendMessage("two");
+      first.onEvent({ type: "text_delta", content: " stale" });
+    });
+
+    expect(closeFirst).toHaveBeenCalledTimes(1);
+    expect(result.current.runId).toBe("new");
+    expect(result.current.messages.filter(message => message.role === "assistant")).toMatchObject([
+      { content: "first partial", streaming: false },
+      { content: "second", streaming: true },
+    ]);
+    act(() => result.current.stop());
+    expect(result.current.messages.some(message => message.streaming)).toBe(false);
+  });
+
+  test("a rejected follow-up cannot report failure against the previous run", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      { type: "session_info", session_id: "session", run_id: "old" },
+      { type: "run_finished", run_id: "old", owner_generation: 1, status: "completed", index: 1 },
+    ]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("one"));
+    expect(result.current.runId).toBe("old");
+    expect(result.current.runStatus).toBe("completed");
+
+    mockStreamEvents(streamChatMock, [{ type: "error", message: "rejected" }]);
+    act(() => result.current.sendMessage("two"));
+    expect(streamChatMock.mock.calls[1][0].sessionId).toBe("session");
+    expect(result.current.runStatus).toBe("failed");
+    expect(result.current.runId).toBeNull();
+  });
+
   test("ignores late events from superseded streams", () => {
     const { client, streamChatMock } = createMockClient();
     const closeSpy = vi.fn();
@@ -347,6 +464,80 @@ describe("useAstraChat", () => {
     expect(assistant?.content).toBe("Ok");
     expect(assistant?.streaming).toBe(false);
     expect(result.current.usage.totalTokens).toBe(3);
+  });
+
+  test("accounts for runtime usage frames across requests and turns", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    const enqueue = (id: string, frames: object[]) => {
+      const events = [
+        { type: "run_started", run_id: id },
+        ...frames,
+        { type: "run_finished", run_id: id, owner_generation: 1, status: "completed" },
+      ];
+      fetch.mockResolvedValueOnce(new Response(
+        events.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+      ));
+    };
+    const request = {
+      type: "usage", usage_scope: "logical_request_total",
+      input_tokens: 2, cached_input_tokens: 3, cache_creation_tokens: 1, output_tokens: 4, total_tokens: 10,
+    };
+    try {
+      const client = new AstraClient({ baseUrl: "https://example.test" });
+      const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+      const send = async (id: string, frames: object[]) => {
+        enqueue(id, frames);
+        act(() => result.current.sendMessage(id));
+        await waitFor(() => expect(result.current.runStatus).toBe("completed"));
+        return result.current.usage;
+      };
+
+      const first = await send("one", [request, request]);
+      expect(first).toEqual({
+        promptTokens: 4, cacheReadTokens: 6, cacheCreationTokens: 2, completionTokens: 8, totalTokens: 20,
+      });
+      const totals = { input_tokens: 7, cached_input_tokens: 11, cache_creation_tokens: 2, output_tokens: 3, total_tokens: 23 };
+      const second = await send("two", [
+        request,
+        { type: "usage", usage_scope: "run_total", ...totals, qualified_usage: totals },
+        { type: "context_usage", ...totals },
+      ]);
+      expect(second).toEqual({
+        promptTokens: 11, cacheReadTokens: 17, cacheCreationTokens: 4, completionTokens: 11, totalTokens: 43,
+      });
+      expect(await send("three", [{ type: "usage", usage_scope: "run_total", qualified_usage: null }])).toEqual(second);
+      expect(await send("four", [
+        { type: "usage", usage_scope: "run_total", input_tokens: 13, output_tokens: 5 },
+      ])).toEqual({ ...second, promptTokens: 24, completionTokens: 16, totalTokens: 61 });
+      const fifth = await send("five", [
+        request, { type: "usage", usage_scope: "run_total", cache_creation_tokens: 2 },
+      ]);
+      expect(fifth).toEqual({
+        promptTokens: 24, cacheReadTokens: 17, cacheCreationTokens: 6, completionTokens: 16, totalTokens: 63,
+      });
+      expect(await send("six", [
+        request,
+        { type: "usage", usage_scope: "run_total", input_tokens: 0, cached_input_tokens: 0,
+          cache_creation_tokens: 0, output_tokens: 0, total_tokens: 0 },
+        { type: "usage", input_tokens: -1, output_tokens: 1 },
+        { type: "usage", input_tokens: Number.MAX_SAFE_INTEGER },
+      ])).toEqual(fifth);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  test("preserves prompt totals and alternate cache fields on older usage frames", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [{
+      type: "usage", prompt_tokens: 10, completion_tokens: 2,
+      cache_read_input_tokens: 3, cache_creation_input_tokens: 1,
+    }]);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+    act(() => result.current.sendMessage("usage"));
+    expect(result.current.usage).toEqual({
+      promptTokens: 10, completionTokens: 2, totalTokens: 12, cacheReadTokens: 3, cacheCreationTokens: 1,
+    });
   });
 
   test("terminal run_total usage replaces live request deltas", () => {
@@ -532,6 +723,39 @@ describe("useAstraChat", () => {
     expect(result.current.toolCalls).toHaveLength(1);
     expect(result.current.toolCalls[0].status).toBe("skipped");
     expect(result.current.toolCalls[0].result).toBe("Duplicate call skipped.");
+  });
+
+  test("distinguishes cancelled transports from tool failures in the chat stream", async () => {
+    const frames = [
+      { type: "run_started", run_id: "root" },
+      { type: "tool_transport_started", call_id: "cancel", tool: "search" },
+      {
+        type: "tool_transport_failed", call_id: "cancel", success: false,
+        error_kind: "cancelled", error: "Cancelled before completion", duration_ms: 15,
+      },
+      { type: "tool_transport_failed", call_id: "offline", error_kind: "executor_offline" },
+      { type: "tool_transport_completed", call_id: "failed", success: false },
+      { type: "run_finished", run_id: "root", owner_generation: 1, status: "completed" },
+    ];
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
+      frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+    ));
+    try {
+      const client = new AstraClient({ baseUrl: "https://example.test" });
+      const { result } = renderHook(() => useAstraChat({ client, offeringId: "fixture" }));
+      act(() => result.current.sendMessage("search"));
+      await waitFor(() => expect(result.current.runStatus).toBe("completed"));
+      expect(result.current.toolCalls).toMatchObject([
+        {
+          callId: "cancel", tool: "search", status: "cancelled", errorKind: "cancelled",
+          result: "Cancelled before completion", durationMs: 15,
+        },
+        { callId: "offline", status: "error" },
+        { callId: "failed", status: "error" },
+      ]);
+    } finally {
+      fetch.mockRestore();
+    }
   });
 
   test("projects raw tool_call and transport lifecycle into one bound tool card", () => {
@@ -1017,6 +1241,80 @@ describe("useAstraChat", () => {
     expect(result.current.runStatus).toBe("cancelled");
   });
 
+  test("unmount releases the current chat reader after a session switch", async () => {
+    const firstCancel = vi.fn();
+    const secondCancel = vi.fn();
+    const first = new ReadableStream<Uint8Array>({ cancel: firstCancel });
+    const second = new ReadableStream<Uint8Array>({ cancel: secondCancel });
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(first))
+      .mockResolvedValueOnce(new Response(second));
+    const client = new AstraClient({ baseUrl: "https://example.test" });
+    const { result, rerender, unmount } = renderHook(
+      (sessionId) => useAstraChat({ client, offeringId: "fixture", sessionId }),
+      { initialProps: "first", reactStrictMode: true },
+    );
+    try {
+      act(() => result.current.sendMessage("one"));
+      await waitFor(() => expect(first.locked).toBe(true));
+      rerender("second");
+      await waitFor(() => expect(first.locked).toBe(false));
+      act(() => result.current.sendMessage("two"));
+      await waitFor(() => expect(second.locked).toBe(true));
+      const signal = fetch.mock.calls[1][1]?.signal;
+      rerender("second");
+      expect(signal?.aborted).toBe(false);
+      unmount();
+      expect(signal?.aborted).toBe(true);
+      await waitFor(() => expect(second.locked).toBe(false));
+      expect(firstCancel).toHaveBeenCalledTimes(1);
+      expect(secondCancel).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  test.each(["active", "completed", "paused"] as const)("restoring an Activity with a %s chat", phase => {
+    const { client, streamChatMock } = createMockClient();
+    const events: StreamEvent[] = [
+      { type: "session_info", session_id: "s1", run_id: "r1" },
+      { type: "text_delta", content: "partial" },
+    ];
+    if (phase === "completed") {
+      events.push(
+        { type: "run_finished", run_id: "r1", owner_generation: 1, status: "completed" },
+        { type: "turn_complete", continuation_owner: "server", assistant_text: "final" },
+      );
+    }
+    if (phase === "paused") events.push({ type: "run_paused", run_id: "r1" });
+    const close = mockStreamEvents(streamChatMock, events, true);
+    let chat!: ReturnType<typeof useAstraChat>;
+    function Consumer() {
+      chat = useAstraChat({ client, offeringId: "fixture", sessionId: "s1" });
+      return null;
+    }
+    const tree = (mode: "hidden" | "visible") =>
+      createElement(Activity, { mode }, createElement(Consumer));
+    const { rerender, unmount } = render(tree("visible"), { reactStrictMode: true });
+    act(() => chat.sendMessage("one"));
+    expect(chat.isStreaming).toBe(phase === "active");
+    expect(chat.connectionState).toBe(phase === "active" ? "connected" : "idle");
+    rerender(tree("hidden"));
+    rerender(tree("visible"));
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(chat.connectionState).toBe(phase === "active" ? "disconnected" : "idle");
+    expect(chat.isStreaming).toBe(false);
+    expect(chat.runId).toBe("r1");
+    expect(chat.runStatus).toBe(phase === "active" ? null : phase);
+    expect(chat.messages.at(-1)).toMatchObject({
+      content: phase === "completed" ? "final" : "partial", streaming: false,
+    });
+    if (phase === "active") expect(chat.error).toContain("before its owner outcome was confirmed");
+    else expect(chat.error).toBeNull();
+    unmount();
+  });
+
   test("stop() aborts stream and finalizes", () => {
     const { client, streamChatMock } = createMockClient();
     // Don't fire run_finished so we stay in streaming state
@@ -1290,6 +1588,32 @@ describe("useAstraRun", () => {
     expect(getRunStatusMock).toHaveBeenCalledWith("run-1", expect.any(AbortSignal));
     expect(getRunEventReplayMock).not.toHaveBeenCalled();
     expect(result.current.status).toBe("running");
+  });
+
+  test("a null terminal watermark cannot stop polling before the final replay", async () => {
+    const run = { run_id: "run-1", session_id: "s1", status: "completed" };
+    const event = { type: "text_delta", index: 0, content: "final answer" };
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("Unexpected extra poll"))
+      .mockResolvedValueOnce(Response.json({ ...run, events_count: null }))
+      .mockResolvedValueOnce(Response.json({ ...run, events_count: 1 }))
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify(event)}\n\nid: 1\ndata: [DONE]\n\n`));
+    const client = new AstraClient({ baseUrl: "https://example.test" });
+    const { result, unmount } = renderHook(() => useAstraRun({ client, runId: "run-1" }));
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(result.current.status).toBeNull();
+      expect(result.current.error).toMatchObject({ message: "Invalid Run event watermark" });
+      await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(String(fetch.mock.calls[2][0])).toContain("last_index=0");
+      expect(result.current.events).toEqual([event]);
+      expect(result.current.status).toBe("completed");
+      expect(result.current.error).toBeNull();
+    } finally {
+      unmount();
+      fetch.mockRestore();
+    }
   });
 
   test("uses durable indexes and stops automatically after the final replay", async () => {

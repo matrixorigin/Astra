@@ -7,7 +7,7 @@ fn directory_sync_failure_reports_visible_publication_and_previous_session() {
     let (old, _) = store.publish(tests::session("A")).unwrap();
     let control = PublicationControl::new(Duration::from_secs(10));
     let published = store
-        .publish_with_sync(tests::session("B"), &control, |_| {
+        .publish_with_sync(tests::session("B"), &control, None, |_| {
             // This callback runs after the real rename, under the auth lock.
             assert!(!control.cancel(), "cancellation cannot win after commit");
             Err(std::io::Error::other("injected directory fsync failure"))

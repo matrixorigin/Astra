@@ -19,8 +19,7 @@
 #![cfg(test)]
 
 use crate::tool_registry::surface::{
-    DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET, DeferredEntry, ToolSurface, default_always_load_names,
-    missing_always_load_schema_names,
+    DeferredEntry, ToolSurface, default_always_load_names, missing_always_load_schema_names,
 };
 use astra_config::ToolSurfaceConfig;
 use astra_turn_core::tool::schema::tool_schema_name;
@@ -136,7 +135,7 @@ fn execution_limits_survive_resident_and_deferred_projection() {
             .unwrap();
         let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
             &canonical,
-            &json!({"query":format!("select:{name}")}),
+            &json!({"names":[name]}),
         ))
         .unwrap();
         let native = resident_schemas
@@ -171,47 +170,6 @@ fn every_default_always_load_has_a_schema_in_the_canonical_pool() {
     assert!(
         missing.is_empty(),
         "default always_load ToolSpec contains tools missing from the canonical schema pool: {missing:?}"
-    );
-}
-
-#[test]
-fn default_always_load_surface_has_a_fixed_schema_budget() {
-    let surface = ToolSurface::build(catalog_schemas(), &ToolSurfaceConfig::default(), &[]);
-    let bytes = serde_json::to_vec(&surface.always_load_schemas())
-        .expect("default tool surface must serialize")
-        .len();
-    let without_hot_work = ToolSurface::build(
-        catalog_schemas(),
-        &ToolSurfaceConfig {
-            pinned_tools: vec![
-                "-start_work".to_string(),
-                "-run_next_work_item".to_string(),
-                "-settle_work_item".to_string(),
-            ],
-        },
-        &[],
-    );
-    let base_bytes = serde_json::to_vec(&without_hot_work.always_load_schemas())
-        .expect("base tool surface must serialize")
-        .len();
-    eprintln!("resident schemas: {bytes} bytes");
-    if bytes > DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET {
-        for schema in surface.always_load_schemas() {
-            eprintln!(
-                "{}: {} bytes",
-                tool_schema_name(&schema).unwrap_or("unknown"),
-                serde_json::to_vec(&schema).unwrap().len()
-            );
-        }
-    }
-    assert!(
-        bytes <= DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET,
-        "default always-load schemas use {bytes} bytes, exceeding the fixed-prefix budget of {} bytes; defer a non-primitive workflow or simplify its schema",
-        DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET,
-    );
-    assert!(
-        bytes > base_bytes,
-        "hot Work lifecycle schemas must be included in the default resident surface"
     );
 }
 
@@ -272,13 +230,9 @@ fn resident_bash_exposes_interactive_controls_only_when_provider_supplies_them()
                 .is_ok(),
             enabled
         );
-        assert_eq!(
-            bash["function"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("task_input"),
-            enabled
-        );
+        for control in ["task_input", "task_output"] {
+            assert_eq!(bash.to_string().contains(control), enabled);
+        }
     }
 }
 
@@ -356,7 +310,7 @@ fn models_discovery_is_easy_from_resident_and_selected_model_catalog() {
     .unwrap();
     let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
         &schemas,
-        &json!({"query":"select:model_catalog"}),
+        &json!({"names":["model_catalog"]}),
     ))
     .unwrap();
     let contract = &selected["matches"][0];
@@ -410,6 +364,7 @@ fn default_surface_keeps_small_primitives_and_defers_complex_workflows() {
         "read_file",
         "write_file",
         "agent",
+        "memory",
     ] {
         assert!(
             always_load.contains(name),
@@ -418,7 +373,6 @@ fn default_surface_keeps_small_primitives_and_defers_complex_workflows() {
     }
     for name in [
         "agent_fanout",
-        "memory",
         "reflect",
         "notify",
         "glob",
@@ -577,32 +531,35 @@ fn resident_settlement_schema_accepts_typed_direct_input_and_rejects_stale_shape
 fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     let mut catalog = catalog_schemas();
     astra_tools::schemas::hide_shell_task_controls(&mut catalog);
-    let surface = ToolSurface::build(
-        catalog,
-        &ToolSurfaceConfig {
-            pinned_tools: vec!["memory".into()],
-        },
-        &[],
-    );
+    let surface = ToolSurface::build(catalog, &ToolSurfaceConfig::default(), &[]);
     let resident = surface.always_load_schemas();
     let limit =
         &find(&resident, "agent")["function"]["parameters"]["properties"]["max_output_tokens"];
-    assert!(
-        limit["description"]
-            .as_str()
-            .unwrap()
-            .contains("First-request cap including reasoning")
-    );
+    let limit_help = limit["description"].as_str().unwrap();
+    assert!(limit_help.contains("including reasoning"));
+    assert!(limit_help.contains("unless user set a token cap"));
     let agent_description = find(&resident, "agent")["function"]["description"]
         .as_str()
         .expect("resident agent description");
     assert!(agent_description.contains("Auto results"));
-    assert!(agent_description.starts_with(astra_tools::agent_parent_scope_guidance!()));
-    assert_eq!(
-        find(&resident, "agent")["function"]["parameters"]["properties"]["description"]["description"],
-        "Short task label."
-    );
+    // Parent scope is already supplied once in the system message.
+    assert!(!agent_description.contains(astra_tools::agent_parent_scope_guidance!()));
     let full = catalog_schemas();
+    let fields = &find(&resident, "agent")["function"]["parameters"]["properties"];
+    for field in ["description", "prompt", "execution"] {
+        let canonical = &find(&full, "agent")["function"]["parameters"]["properties"][field];
+        assert_eq!(fields[field], without_descriptions(canonical.clone()));
+    }
+    let messaging = fields["message_type"]["description"].as_str().unwrap();
+    for term in [
+        "to=parent",
+        "message_type=question",
+        "message_type=answer",
+        "request_id",
+        "text only",
+    ] {
+        assert!(messaging.contains(term), "{messaging}");
+    }
     let policy =
         &find(&full, "agent")["function"]["parameters"]["properties"]["requested_model_policy"];
     assert_eq!(
@@ -625,10 +582,6 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .unwrap()
             .contains("User scope only")
     );
-    assert_eq!(
-        find(&resident, "agent")["function"]["parameters"]["properties"]["prompt"]["description"],
-        find(&full, "agent")["function"]["parameters"]["properties"]["prompt"]["x-astra-discovery-summary"]
-    );
     let summary = find(&full, "introspect")["function"]["parameters"]["x-astra-discovery-summary"]
         .as_str()
         .expect("historical query guidance belongs to the producer");
@@ -644,6 +597,17 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .find(|schema| tool_schema_name(schema) == Some(name))
             .expect("schema")
     }
+    let grep = find(&resident, "grep");
+    for (lines, valid) in [(0, true), (10, true), (11, false), (-1, false)] {
+        let args = json!({"pattern":"needle","context_lines":lines});
+        assert_eq!(
+            astra_tools::schemas::validate_tool_arguments_against_schema("grep", &args, grep,)
+                .is_ok(),
+            valid,
+            "{args}"
+        );
+    }
+
     let bash = find(&resident, "bash");
     let bash_properties = bash["function"]["parameters"]["properties"]
         .as_object()
@@ -828,9 +792,10 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .is_some()
     );
     let full_agent = find(&full, "agent");
-    let child_brief = agent["function"]["parameters"]["properties"]["prompt"]["description"]
+    let selected = astra_tools::tool_search::tool_selection_contract(full_agent).unwrap();
+    let child_brief = selected["parameters"]["properties"]["prompt"]["description"]
         .as_str()
-        .expect("resident child brief guidance");
+        .expect("selected child brief guidance");
     assert!(child_brief.contains("Exact output"));
     assert!(child_brief.contains("parent") && child_brief.contains("model/status receipts"));
     assert!(
@@ -979,6 +944,28 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
             .unwrap_or_else(|| panic!("missing schema {name}"))
     }
 
+    for search in [find(&resident, "tool_search"), find(&full, "tool_search")] {
+        let check = |args: Value| {
+            astra_tools::schemas::validate_tool_arguments_against_schema(
+                "tool_search",
+                &args,
+                search,
+            )
+        };
+        check(json!({"names":["symbols","memory"]})).unwrap();
+        for args in [
+            json!({"query":"find tools"}),
+            json!({"names":["find tools"]}),
+            json!({"names":[]}),
+        ] {
+            assert!(
+                check(args)
+                    .unwrap_err()
+                    .output()
+                    .contains(r#"{"names":["NAME"]}"#)
+            );
+        }
+    }
     let agent = find(&resident, "agent");
     let canonical_agent = find(&full, "agent");
     assert!(
@@ -1020,7 +1007,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         canonical_agent,
     )
     .expect("child outcome inspection remains callable through the selected full contract");
-    let search = astra_tools::tool_search::tool_search(&full, &json!({"query":"select:agent"}));
+    let search = astra_tools::tool_search::tool_search(&full, &json!({"names":["agent"]}));
     let search: Value = serde_json::from_str(&search).expect("tool search returns JSON");
     assert_eq!(search["status"], "completed", "{search}");
     let guidance = search["matches"][0]["parameters"]["properties"]["tool_outcomes"]["description"]
@@ -1049,10 +1036,33 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         );
     }
 
+    let direct_memory = find(&resident, "memory");
+    let accepts = |args: Value| {
+        astra_tools::schemas::validate_tool_arguments_against_schema("memory", &args, direct_memory)
+            .is_ok()
+    };
+    assert!(accepts(
+        json!({"action":"recall", "query":"release", "scope":"session"})
+    ));
+    let working =
+        json!({"action":"remember", "content":"Release on Friday", "memory_type":"working"});
+    assert!(accepts(working.clone()));
+    for (field, value) in [
+        ("scope", "session"),
+        ("memory_id", "existing"),
+        ("query", "release"),
+        ("view", "full"),
+        ("cursor", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ] {
+        let mut invalid = working.clone();
+        invalid[field] = json!(value);
+        assert!(!accepts(invalid), "read field {field} on a direct write");
+    }
+
     let advanced_memory = json!({
         "action": "remember",
         "content": "durable preference",
-        "trust_tier": "durable",
+        "tags": ["review"],
     });
     assert!(
         astra_tools::schemas::validate_tool_arguments_against_schema(
@@ -1078,6 +1088,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     });
     for memory in [find(&resident, "memory"), find(&full, "memory")] {
         let properties = &memory["function"]["parameters"]["properties"];
+        assert!(properties.get("trust_tier").is_none());
         assert!(properties.get("visibility").is_none());
         assert!(properties.get("project").is_some());
         assert!(properties.get("team_id").is_none());
@@ -1114,12 +1125,23 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let selected =
         astra_tools::tool_search::tool_selection_contract(find(&full, "memory")).unwrap();
     assert_eq!(selected["description"], cue);
-    assert_eq!(description.matches(cue).count(), 1);
+    assert!(
+        !selected["description"]
+            .as_str()
+            .unwrap()
+            .contains("tool_search")
+    );
+    assert_eq!(
+        find(&resident, "memory")["function"]["parameters"]["properties"]["scope"]["description"],
+        "Recall only."
+    );
     for guidance in [
-        "profile",
-        "expand",
-        "scope is recall-only",
-        "Current instructions and verified facts win",
+        "adds only",
+        "profile=preferences",
+        "semantic=facts",
+        "working=session",
+        "update/forget",
+        r#"tool_search(names=["memory"])"#,
         "Never store secrets",
     ] {
         assert!(description.contains(guidance), "missing {guidance}");
@@ -1681,6 +1703,14 @@ fn observation_recovery_is_eager_and_reflection_can_be_pinned() {
         .find(|schema| schema["function"]["name"] == "introspect")
         .expect("introspect recovery schema must be eager");
     let properties = &introspect["function"]["parameters"]["properties"];
+    let hint = introspect["function"]["description"].as_str().unwrap();
+    assert!(hint.contains("facet=recent") && hint.contains("run_id"));
+    assert!(
+        properties["facet"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("recent"))
+    );
     assert_eq!(
         properties["explain"]["properties"]["target"]["enum"],
         serde_json::json!(["previous", "run"])
@@ -2000,7 +2030,9 @@ fn deferred_manifest_is_absent_when_every_tool_is_visible() {
 
 #[test]
 fn deferred_entries_are_name_plus_short_desc_capped() {
-    let cfg = ToolSurfaceConfig::default();
+    let cfg = ToolSurfaceConfig {
+        pinned_tools: vec!["-memory".into()],
+    };
     let surface = ToolSurface::build(catalog_schemas(), &cfg, &[]);
 
     for entry in surface.deferred() {

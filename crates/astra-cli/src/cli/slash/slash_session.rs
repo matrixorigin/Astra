@@ -867,18 +867,28 @@ fn persist_resumed_workspace_metadata(
 
 fn parse_restored_permission_mode(
     restored: &RestoredSession,
+    launch_mode: Option<PermissionMode>,
 ) -> Result<Option<PermissionMode>, String> {
-    restored
+    let saved = restored
         .permission_mode
         .as_deref()
-        .map(str::parse::<PermissionMode>)
+        .map(|mode| {
+            PermissionMode::from_persisted_str(
+                mode,
+                launch_mode == Some(PermissionMode::DangerFullAccess),
+            )
+        })
         .transpose()
         .map_err(|error| {
             format!(
                 "Session {} has invalid persisted permission mode: {error}",
                 restored.session_id
             )
-        })
+        })?;
+    // A local continuation can omit saved controls. Reapply the launch
+    // choice even then, so a temporary mode from the previous session
+    // does not displace the configured default.
+    Ok(launch_mode.or(saved))
 }
 
 fn build_step_resume_guidance(
@@ -1213,7 +1223,8 @@ async fn apply_restored_session(
         restored.model = None;
         restored.permission_mode = None;
     }
-    let restored_permission_mode = parse_restored_permission_mode(&restored)?;
+    let restored_permission_mode =
+        parse_restored_permission_mode(&restored, state.cli_context.permission_mode)?;
     let restored_resume_messages = if use_typed_continuation {
         typed_continuation
             .as_ref()
@@ -1398,8 +1409,11 @@ async fn apply_restored_session(
                 &restored_owner.owner_scope,
                 &restored.session_id,
             )
-            .map_err(|error| {
-                format!("cannot project Server restore into the local workspace: {error}")
+            .map_err(|error| match error {
+                session_journal::SessionExecutionLeaseError::Conflict { session_id } => format!(
+                    "A local Astra process still holds session {session_id}. Wait for it to finish or close the previous CLI, then retry /resume {session_id}."
+                ),
+                other => format!("Cannot restore the local workspace: {other}"),
             })
         })
         .transpose()?;
@@ -2126,6 +2140,41 @@ mod resume_tests {
         assert!(guidance.contains("insufficient"), "{guidance}");
     }
 
+    #[test]
+    fn restored_danger_requires_renewed_process_opt_in() {
+        let restored = RestoredSession {
+            session_id: "persisted-danger".into(),
+            permission_mode: Some("danger_full_access".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, None).unwrap(),
+            Some(PermissionMode::Auto)
+        );
+        assert_eq!(
+            super::parse_restored_permission_mode(
+                &restored,
+                Some(PermissionMode::DangerFullAccess)
+            )
+            .unwrap(),
+            Some(PermissionMode::DangerFullAccess)
+        );
+
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, Some(PermissionMode::Deny)).unwrap(),
+            Some(PermissionMode::Deny)
+        );
+
+        let restored = RestoredSession {
+            permission_mode: Some("plan".into()),
+            ..restored
+        };
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, None).unwrap(),
+            Some(PermissionMode::Plan)
+        );
+    }
+
     #[serial_test::serial]
     #[tokio::test]
     async fn privacy_tui_restore_rejects_before_admission_and_preserves_current_state() {
@@ -2301,6 +2350,31 @@ mod resume_tests {
             }))
         );
         assert_eq!(state.runtime_consecutive_context_window_errors, 2);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn resume_without_saved_permission_mode_reapplies_launch_choice() {
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let session_id = format!("resume-mode-{}", uuid::Uuid::new_v4());
+        write_local_resumable_session(&session_id, 2);
+        let restored = RestoredSession {
+            session_id: session_id.clone(),
+            turn_count: 2,
+            last_status: "active".into(),
+            ..Default::default()
+        };
+        let mut state = SessionState::default();
+        state.cli_context.permission_mode = Some(PermissionMode::Deny);
+        state.set_session_id("previous-session");
+        state.perm_manager.set_mode(PermissionMode::Bypass);
+
+        apply_restored_session(None, &mut state, restored)
+            .await
+            .unwrap();
+
+        assert_eq!(state.session_id.as_deref(), Some(session_id.as_str()));
+        assert_eq!(state.perm_manager.mode(), PermissionMode::Deny);
     }
 
     #[serial_test::serial]
@@ -4291,12 +4365,13 @@ mod resume_tests {
             workspace.last_context_trace.unwrap().turn_id,
             "local-trace-4"
         );
-        let _busy = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
+        let busy = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
         let mut contender = SessionState::default();
-        let error = apply_restored_session(None, &mut contender, restored)
+        let error = apply_restored_session(None, &mut contender, restored.clone())
             .await
             .unwrap_err();
-        assert!(error.contains("active execution"), "{error}");
+        assert!(error.contains("local Astra process"), "{error}");
+        assert!(error.contains(&format!("/resume {sid}")), "{error}");
         assert!(
             contender.session_id.is_none(),
             "busy restore must fail before live attachment replacement"
@@ -4305,6 +4380,11 @@ mod resume_tests {
             session_workspace::read_workspace(&sid).unwrap().turn_count,
             4
         );
+        drop(busy);
+        apply_restored_session(None, &mut contender, restored)
+            .await
+            .unwrap();
+        assert_eq!(contender.session_id.as_deref(), Some(sid.as_str()));
     }
 
     #[serial_test::serial]

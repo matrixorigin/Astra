@@ -20,7 +20,7 @@ pub(crate) fn friendly_tool_display_name(name: &str) -> String {
         "grep" | "glob" => "Search".into(),
         "list_dir" => "List directory".into(),
         "memory" => "Memory".into(),
-        "tool_search" => "Tool search".into(),
+        "tool_search" => "Load tools".into(),
         _ => humanize_tool_name(name),
     }
 }

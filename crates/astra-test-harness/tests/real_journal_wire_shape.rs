@@ -327,6 +327,61 @@ fn session_event_count_llm_round_still_fails_on_step_events_only() {
     );
 }
 
+#[test]
+fn step_preview_proves_an_observation_but_not_a_complete_execution_history() {
+    let mut cap = load_session_from_path(
+        "fixture-sess-step",
+        &fixture_path("fixture_realistic_step_events.jsonl"),
+    )
+    .unwrap();
+    let outcome = RunOutcome::new("fixture-model").with_session_id("fixture-sess-step");
+    let observation = |max| Criterion::SessionEventCount {
+        event_type: "ToolCallCompleted".into(),
+        min: 1,
+        max,
+        json_match: None,
+        optional: false,
+    };
+    let checks = [
+        observation(None),
+        observation(Some(1)),
+        Criterion::JournalToolOutcomeCount {
+            name: "list_dir".into(),
+            ok: true,
+            min: 1,
+            max: 1,
+        },
+        Criterion::JournalToolOutcomeCount {
+            name: "other".into(),
+            ok: true,
+            min: 0,
+            max: 0,
+        },
+    ];
+    let results = evaluate_deterministic_with_session(&checks, &outcome, Some(&cap));
+    assert!(results[0].passed);
+    assert!(
+        results[1..]
+            .iter()
+            .all(|r| !r.passed && r.detail.contains("incomplete"))
+    );
+    assert_eq!(cap.tools_invoked(), ["list_dir"]);
+    assert!(cap.journal_tool_calls().is_empty());
+
+    // A second tool name under the same identity invalidates even the observation.
+    let mut conflict = cap
+        .events
+        .iter()
+        .find(|event| event.event_type == "ToolCallCompleted")
+        .unwrap()
+        .clone();
+    conflict.raw["event_id"] = "other-event".into();
+    conflict.raw["payload"]["tool_name"] = "different".into();
+    cap.events.push(conflict);
+    assert!(cap.tools_invoked().is_empty());
+    assert!(!evaluate_deterministic_with_session(&checks[..1], &outcome, Some(&cap))[0].passed);
+}
+
 // ── Shipped-case contract: the two formerly-broken cases must now
 // reference `StepCompleted`, not `llm_round`. A grep-based check is
 // cheap, deterministic, and catches a regression where someone

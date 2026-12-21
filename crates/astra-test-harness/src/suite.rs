@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use crate::case::Case;
-use crate::classify::{FailureClass, classify};
+use crate::classify::{FailureClass, classify, outcome_is_rate_limited};
 use crate::criteria::{
     Criterion, CriterionSeverity, accepts_negative_terminal, evaluate_deterministic_with_session,
     has_exit_code_expectation, requires_durable_run_binding, requires_session_capture,
@@ -727,7 +727,9 @@ impl<'a> SuiteRunner<'a> {
             && !case.steps.is_empty()
             && root_session_is_valid
             && root_terminal_allows_follow_up
-            && let Some(ref session_id) = outcome.session_id
+            && let Some(session_id) = attempts
+                .first()
+                .and_then(|root| root.outcome.session_id.as_ref())
         {
             for (idx, step) in case.steps.iter().enumerate() {
                 let step_case = Case {
@@ -916,11 +918,9 @@ impl<'a> SuiteRunner<'a> {
                 outcome.cached_input_tokens += step_outcome.cached_input_tokens;
                 outcome.cache_creation_tokens += step_outcome.cache_creation_tokens;
                 outcome.duration_ms += step_outcome.duration_ms;
-                outcome.tool_calls_count += step_outcome.tool_calls_count;
+                outcome.merge_tool_counts(&step_outcome);
                 outcome.tools_used.extend(step_outcome.tools_used);
                 outcome.turn_rounds += step_outcome.turn_rounds;
-                outcome.total_tool_calls += step_outcome.total_tool_calls;
-                outcome.cache_hits += step_outcome.cache_hits;
                 // Accumulate text across turns so global criteria
                 // (text_contains, judger) see ALL steps, not just the
                 // last one. Previous behavior silently dropped earlier
@@ -955,12 +955,12 @@ impl<'a> SuiteRunner<'a> {
         // health/cleanup obligations; fail closed and retain that attempt.
         if self.suite_cfg.retry_on_429
             && case.steps.is_empty()
-            && is_rate_limited(&outcome)
+            && outcome_is_rate_limited(&outcome)
             && !has_exit_code_expectation(&case.criteria, outcome.exit_code)
         {
             let has_first_attempt_evidence = outcome.session_id.is_some()
                 || outcome.run_id.is_some()
-                || outcome.tool_calls_count > 0
+                || outcome.observed_tool_calls() > 0
                 || outcome.turn_rounds > 0;
             if has_first_attempt_evidence {
                 lifecycle_errors.push(
@@ -1093,7 +1093,7 @@ impl<'a> SuiteRunner<'a> {
             && (self.session_mode.should_load(case)
                 || case.cleanup_memory_records
                 || requires_session_capture(&criteria)
-                || (outcome.tool_calls_count > 0
+                || (outcome.observed_tool_calls() > 0
                     && crate::criteria::requires_judger_evidence(&criteria)))
         {
             session = if let Some(session_id) = outcome.session_id.as_deref() {
@@ -1315,8 +1315,14 @@ impl<'a> SuiteRunner<'a> {
         let product_failure_class = if setup_failed {
             Some(crate::classify::FailureClass::PlatformSetupFailed)
         } else if !product_passed {
-            let terminal =
-                local_failure.unwrap_or(if attempts.len() > 1 { root } else { &outcome });
+            // The aggregate keeps the root's terminal fields even when a
+            // follow-up fails. Use the failing execution for attribution.
+            let failed_step = step_results
+                .iter()
+                .find(|step| !step.passed && step.outcome.exit_code != 0);
+            let terminal = local_failure
+                .or_else(|| failed_step.map(|step| &step.outcome))
+                .unwrap_or(if attempts.len() > 1 { root } else { &outcome });
             Some(classify(terminal, &classification_criteria))
         } else {
             None
@@ -1786,10 +1792,6 @@ fn hook_output_detail(stderr: &str, stdout: &str) -> String {
         clipped.push_str("… [truncated]");
     }
     clipped
-}
-
-fn is_rate_limited(outcome: &crate::runner::RunOutcome) -> bool {
-    crate::classify::outcome_is_rate_limited(outcome)
 }
 
 #[cfg(test)]
@@ -2372,19 +2374,56 @@ mod tests {
         let successful_text = RunOutcome::new("m")
             .with_text("the provider mentioned a rate limit")
             .with_stderr("rate limit");
-        assert!(!is_rate_limited(&successful_text));
+        assert!(!outcome_is_rate_limited(&successful_text));
 
         let untyped_failure = RunOutcome::new("m")
             .with_exit_code(1)
             .with_stderr("rate limit");
-        assert!(!is_rate_limited(&untyped_failure));
+        assert!(!outcome_is_rate_limited(&untyped_failure));
 
-        let typed_failure = RunOutcome::new("m")
-            .with_exit_code(1)
+        let failed = RunOutcome::new("m")
+            .with_exit_code(3)
+            .with_final_state("failed")
+            .with_error_kind("rate_limit");
+        assert!(outcome_is_rate_limited(&failed));
+        assert!(!outcome_is_rate_limited(&failed.with_exit_code(124)));
+
+        let unrelated = RunOutcome::new("m")
+            .with_exit_code(5)
             .with_final_state("interrupted")
-            .with_interruption_kind("rate_limit")
+            .with_interruption_kind("provider_quota_exhausted")
             .with_stderr("HTTP 429: Too many requests");
-        assert!(is_rate_limited(&typed_failure));
+        assert!(!outcome_is_rate_limited(&unrelated));
+        let cancelled = unrelated
+            .with_error_kind("rate_limit")
+            .with_interruption_kind("user_cancelled");
+        assert!(!outcome_is_rate_limited(&cancelled));
+    }
+
+    #[tokio::test]
+    async fn follow_up_rate_limit_is_classified_from_the_failed_step_without_replay() {
+        let mut case = case_with("follow-up", vec![Criterion::ExitCode { code: 0 }]);
+        case.steps.push(crate::case::CaseStep {
+            prompt: "follow up".into(),
+            criteria: vec![],
+            timeout_seconds: None,
+        });
+        let executor = FakeExecutor::new();
+        executor.seed(&case.name, "m", outcome_ok("m", "done", &[]));
+        let mut failed = outcome_ok("m", "", &[])
+            .with_exit_code(3)
+            .with_final_state("failed")
+            .with_error_kind("rate_limit");
+        failed.run_id = Some("run-step".into());
+        executor.seed(&format!("{}__step0", case.name), "m", failed);
+        let mut runner = semantic_runner(&executor, &NoExternalWork, &NoopSessionLoader);
+        runner.suite_cfg.retry_on_429 = true;
+        let report = runner.run_one(&case, "m", 0).await;
+        assert!(!report.is_passed());
+        assert_eq!(report.failure_class, Some(FailureClass::InfraRateLimit));
+        assert_eq!(report.attempts[0].outcome.exit_code, 0);
+        assert_eq!(report.steps[0].outcome.exit_code, 3);
+        assert_eq!(executor.calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -2393,7 +2432,7 @@ mod tests {
             .with_exit_code(1)
             .with_session_id("550e8400-e29b-41d4-a716-446655440000")
             .with_final_state("interrupted")
-            .with_interruption_kind("rate_limit")
+            .with_interruption_kind("rate_limited")
             .with_stderr("HTTP 429: Too many requests");
         first.run_id = Some("run-first".into());
         let mut second = RunOutcome::new("m")
@@ -2457,6 +2496,7 @@ mod tests {
             turn_rounds: 1,
             cache_hits: 0,
             total_tool_calls: tools.len() as u32,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,
@@ -3993,8 +4033,12 @@ mod tests {
     #[tokio::test]
     async fn multi_turn_steps_tracked_in_report() {
         let exec = FakeExecutor::new();
-        exec.seed("mt", "m", outcome_ok("m", "step0-text", &["Read"]));
-        exec.seed("mt__step0", "m", outcome_ok("m", "step1-text", &["Write"]));
+        let mut root = outcome_ok("m", "step0-text", &["Read"]);
+        (root.tool_calls_count, root.total_tool_calls) = (3, 5);
+        let mut follow_up = outcome_ok("m", "step1-text", &["Write"]);
+        (follow_up.tool_calls_count, follow_up.total_tool_calls) = (5, 3);
+        exec.seed("mt", "m", root);
+        exec.seed("mt__step0", "m", follow_up);
 
         let judger = FixedJudger { score: 1.0 };
         let loader = NoopSessionLoader;
@@ -4012,7 +4056,10 @@ mod tests {
             run_id: String::new(),
             cancel_flag: None,
         };
-        let mut case = case_with("mt", vec![]);
+        let mut case = case_with(
+            "mt",
+            vec![Criterion::ToolsCountBetween { min: 10, max: 10 }],
+        );
         case.steps = vec![crate::case::CaseStep {
             prompt: "follow up".into(),
             criteria: vec![],
@@ -4024,6 +4071,23 @@ mod tests {
         assert_eq!(report.runs[0].steps.len(), 1);
         assert_eq!(report.runs[0].steps[0].step_index, 0);
         assert_eq!(report.runs[0].steps[0].prompt, "follow up");
+        let run = &report.runs[0];
+        assert_eq!(run.attempts[0].outcome.tool_calls_count, 3);
+        assert_eq!(run.steps[0].outcome.tool_calls_count, 5);
+        assert_eq!(run.outcome.tool_calls_count, 8, "terminal reports");
+        assert_eq!(run.outcome.total_tool_calls, 8, "cache denominator");
+        assert_eq!(run.outcome.observed_tool_calls(), 10);
+        let restored: RunOutcome =
+            serde_json::from_value(serde_json::to_value(&run.outcome).unwrap()).unwrap();
+        assert_eq!(restored.observed_tool_calls(), 10);
+        assert!(run.criteria[0].passed);
+        assert!(run.criteria[0].detail.contains("terminal=8, step_events=8"));
+        let text = crate::report::render(&report, crate::report::Format::Text, true);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("case=mt ") && line.contains("tools=10 ")),
+            "{text}"
+        );
         // Text accumulates across turns (not last-step-wins).
         let merged = &report.runs[0].outcome.text;
         assert!(
@@ -4409,7 +4473,7 @@ mod tests {
     async fn expected_negative_rate_limit_is_not_automatically_retried() {
         let exec = SequenceExecutor {
             outcomes: std::sync::Mutex::new(vec![
-                negative_outcome("limited").with_interruption_kind("rate_limit"),
+                negative_outcome("limited").with_interruption_kind("rate_limited"),
             ]),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -4664,7 +4728,7 @@ mod tests {
                     root = RunOutcome::new("m")
                         .with_exit_code(1)
                         .with_final_state("interrupted")
-                        .with_interruption_kind("rate_limit")
+                        .with_interruption_kind("rate_limited")
                         .with_stderr("HTTP 429: Too many requests");
                     step.explain_capture =
                         crate::exec::test_support::cache_outcome("step", 30, 3).explain_capture;
@@ -5631,7 +5695,7 @@ mod tests {
                 let mut first = RunOutcome::new("m")
                     .with_exit_code(1)
                     .with_final_state("interrupted")
-                    .with_interruption_kind("rate_limit")
+                    .with_interruption_kind("rate_limited")
                     .with_stderr("HTTP 429; earlier diagnostic: 401 Unauthorized");
                 first.prompt_tokens = 7;
                 first.completion_tokens = 3;

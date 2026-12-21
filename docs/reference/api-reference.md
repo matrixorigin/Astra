@@ -577,11 +577,22 @@ boolean is exposed through `--build-info-json`, so existing clean-artifact probe
 reject ordinary unverified builds. This endpoint is for observation;
 use `/live` and `/ready` for orchestrator probes.
 
+The `memoria` field reports the last completed storage probe. When configured,
+Astra checks Memoria once at startup. After that, only a request to `/health`
+or `/platform/snapshot` can request another probe. If the last result is at
+least 60 seconds old, the request returns the cached result immediately and
+signals one shared background probe per server process. Concurrent requests
+share that work, including during an outage. `memoria_probe_age_secs` gives
+the age of the returned observation, and is absent when disabled or before
+the first result. `astra doctor` displays this age alongside the Memoria
+status. Neither `/live` nor `/ready` triggers this probe.
+
 ```json
 {
   "status": "healthy",
   "database": "connected",
-  "memoria": "available",
+  "memoria": "connected",
+  "memoria_probe_age_secs": 12,
   "interaction_api_major": "3",
   "build_git_sha": "0123456789abcdef0123456789abcdef01234567",
   "build_git_dirty": false

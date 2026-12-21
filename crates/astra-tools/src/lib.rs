@@ -44,6 +44,8 @@ pub mod rpc_bridge;
 #[path = "rpc_bridge_non_unix.rs"]
 pub mod rpc_bridge;
 #[cfg(unix)]
+pub mod rtk;
+#[cfg(unix)]
 pub mod run_script;
 pub mod shell_ops;
 pub mod shell_output_capture;

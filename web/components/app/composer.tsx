@@ -237,6 +237,7 @@ export function Composer({
     useState<RuntimeCapabilitiesResponse | null>(null);
   const [thinking, setThinking] = useState(true);
   const [model, setModel] = useState(initialModel ?? '');
+  const hadChatModel = useRef(Boolean(initialModel));
   const [modelAvailable, setModelAvailable] = useState(false);
   const [activeSkills, setActiveSkills] = useState<string[]>([]);
   const [activeTools, setActiveTools] = useState<string[]>([]);
@@ -255,7 +256,7 @@ export function Composer({
   const slashRangeRef = useRef<Range | null>(null);
   const wasDisabledRef = useRef(Boolean(disabled));
   const canSubmit =
-    text.trim().length > 0 && !submitting && !disabled && modelAvailable;
+    text.trim().length > 0 && !submitting && !disabled && Boolean(model) && modelAvailable;
   const visualPlaceholder = compactComposerPlaceholder(placeholder);
   const slashCommands = useMemo(() => {
     if (slashQuery === null) {
@@ -308,11 +309,17 @@ export function Composer({
     }
     window.localStorage.removeItem('astra.composer.activeSkills');
     if (initialModel) {
+      hadChatModel.current = true;
       setModel(initialModel);
       return;
     }
     if (storedModel) {
       setModel(storedModel);
+    } else if (!persistModelPreference && hadChatModel.current) {
+      // The saved chat selection was cleared. Drop the failed local choice so
+      // the switcher can select the catalog default, or require a selection.
+      setModel('');
+      setModelAvailable(false);
     }
   }, [initialModel, persistModelPreference]);
 
@@ -331,6 +338,16 @@ export function Composer({
     setModelAvailable(true);
     setModel(nextModel);
     onModelChange?.(nextModel);
+  }
+
+  function handleDefaultModelChange(defaultModel: string) {
+    if (!persistModelPreference && hadChatModel.current && !initialModel) {
+      // Restoring an implicit default must not retry the failed settings save.
+      setModel(defaultModel);
+      setModelAvailable(true);
+    } else {
+      handleModelChange(defaultModel);
+    }
   }
 
   useEffect(() => {
@@ -498,7 +515,7 @@ export function Composer({
 
   async function submit() {
     const trimmed = text.trim();
-    if (!trimmed || submitting || disabled || !modelAvailable) {
+    if (!trimmed || submitting || disabled || !model || !modelAvailable) {
       return;
     }
     const editor = editorRef.current;
@@ -649,6 +666,7 @@ export function Composer({
           <ModelSwitcher
             value={model}
             onChange={handleModelChange}
+            onDefaultChange={handleDefaultModelChange}
             onModelAvailabilityChange={setModelAvailable}
             thinking={thinking}
             onThinkingChange={setThinking}

@@ -104,7 +104,7 @@ pinned_tools = ["web_fetch"]
             );
             // Default always-load tools still there.
             assert!(always_load.iter().any(|n| n == "bash"));
-            for name in ["memory", "reflect", "notify"] {
+            for name in ["reflect", "notify"] {
                 assert!(!always_load.iter().any(|n| n == name));
                 assert!(
                     surface.deferred().iter().any(|entry| entry.name == name),
@@ -130,7 +130,7 @@ fn missing_toml_defaults_are_in_wire() {
                 "missing default {must}"
             );
         }
-        for name in ["memory", "reflect", "notify"] {
+        for name in ["reflect", "notify"] {
             assert!(!always_load.iter().any(|n| n == name));
             assert!(surface.deferred().iter().any(|entry| entry.name == name));
         }
@@ -145,12 +145,19 @@ fn user_pinned_tools_can_restore_deferred_workflows_to_wire() {
     with_user_runtime_toml(
         r#"
 [tool_surface]
-pinned_tools = ["memory", "reflect", "notify"]
+pinned_tools = ["-memory", "reflect", "notify"]
 "#,
         |config| {
             let surface = ToolSurface::build(catalog_schemas(), &config.tool_surface, &[]);
             let always_load = names(&surface.always_load_schemas());
-            for name in ["memory", "reflect", "notify"] {
+            assert!(!always_load.iter().any(|name| name == "memory"));
+            assert!(
+                surface
+                    .deferred()
+                    .iter()
+                    .any(|entry| entry.name == "memory")
+            );
+            for name in ["reflect", "notify"] {
                 assert_eq!(always_load.iter().filter(|n| *n == name).count(), 1);
                 assert!(!surface.deferred().iter().any(|entry| entry.name == name));
             }

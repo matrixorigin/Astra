@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { WorkSurfacePanel } from "@/components/app/work-surface-panel";
@@ -200,6 +200,36 @@ describe("WorkSurfacePanel", () => {
     expect(
       screen.getByText("Checked the durable CAS path."),
     ).toBeInTheDocument();
+  });
+
+  it.each([
+    { status: "completed", durationMs: 0, expected: "0ms" },
+    { status: "completed", durationMs: undefined, expected: "unknown" },
+    { status: "running", durationMs: undefined, expected: "Live" },
+  ])("shows $expected for $status child run duration", async ({ status, durationMs, expected }) => {
+    const user = userEvent.setup();
+    render(
+      <WorkSurfacePanel
+        state={{
+          ...createEmptyWorkSurface("session-1", "root-run"),
+          hydrated: true,
+          agents: [{ agentId: "agent-1", runId: "child-run", status, durationMs, updatedAt: 1_000 }],
+        }}
+        tab="agents"
+        onTabChange={vi.fn()}
+        onRefresh={vi.fn()}
+        onLoadAgentRun={vi.fn().mockResolvedValue({
+          runId: "child-run", status, events: [], transcript: [],
+        })}
+      />,
+    );
+
+    if (durationMs !== undefined) {
+      expect(screen.getByText(expected)).toBeInTheDocument();
+    }
+    await user.click(await screen.findByRole("button", { name: /Open transcript/i }));
+    const summary = within(screen.getByRole("dialog"));
+    expect(summary.getByText("Duration").nextElementSibling).toHaveTextContent(expected);
   });
 
   it("switches between durable parent and child agent transcripts without closing the workspace", async () => {

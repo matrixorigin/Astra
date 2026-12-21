@@ -447,7 +447,7 @@ pub(super) async fn root_handler(State(state): State<AppState>) -> Json<RootResp
 
 pub(super) async fn current_health(state: &AppState) -> HealthResponse {
     let database_health = state.health_checker.database_health().await;
-    let memoria_health = state.cached_memoria_health();
+    let (memoria_health, memoria_probe_age_secs) = state.memoria_health_for_diagnostics();
 
     let status = if !database_health.is_healthy() {
         "unhealthy"
@@ -461,6 +461,7 @@ pub(super) async fn current_health(state: &AppState) -> HealthResponse {
         status: status.to_string(),
         database: database_health.database_label().to_string(),
         memoria: memoria_health.label().to_string(),
+        memoria_probe_age_secs,
         interaction_api_major: astra_server_types::AGENT_INTERACTION_API_MAJOR.to_string(),
         build_git_sha: astra_build_info::BUILD_GIT_SHA.to_string(),
         build_git_dirty: astra_build_info::BUILD_GIT_DIRTY == "true",
@@ -594,17 +595,67 @@ mod tests {
         }
 
         async fn health(&self) -> MemoriaHealth {
-            self.probes.fetch_add(1, Ordering::SeqCst);
+            let attempt = self.probes.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            MemoriaHealth::Unavailable("optional dependency down".to_string())
+            if attempt == 0 {
+                MemoriaHealth::Unavailable("optional dependency down".to_string())
+            } else {
+                MemoriaHealth::Connected
+            }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn memoria_health_probes_require_diagnostic_demand_and_coalesce_bursts() {
+        use std::time::Duration;
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let state = AppState::new(ServiceInfo::default(), Arc::new(AlwaysHealthy))
+            .with_memoria_forwarder(Arc::new(CountingMemoria {
+                probes: probes.clone(),
+            }));
+        super::super::log_memoria_startup_health(&state).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let worker = super::super::spawn_memoria_health_refresh(state.clone(), cancel.clone());
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(current_health(&state).await.memoria, "unavailable");
+        let day = Duration::from_secs(24 * 60 * 60);
+        tokio::time::sleep(day).await;
+        let ready = ready_handler(State(state.clone())).await.into_response();
+        assert_eq!(ready.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "only the startup probe");
+
+        // Serve the last observation immediately, even while the dependency is slow.
+        for _ in 0..10_000 {
+            let health = health_handler(State(state.clone())).await.0;
+            assert_eq!(health.memoria, "unavailable");
+            assert!(health.memoria_probe_age_secs.unwrap() >= day.as_secs());
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let recovered = current_health(&state).await;
+        assert_eq!(recovered.memoria, "connected");
+        assert!(recovered.memoria_probe_age_secs.unwrap() <= 1);
+        tokio::time::sleep(day).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 2, "one probe for the burst");
+
+        // Stopping the service cancels even an in-flight slow diagnostic.
+        current_health(&state).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(5), worker)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
     async fn configured_dependency_failure_is_reported_as_degraded() {
         let state = AppState::new(ServiceInfo::default(), Arc::new(AlwaysHealthy))
             .with_memoria_forwarder(Arc::new(UnavailableMemoria));
-
+        super::super::log_memoria_startup_health(&state).await;
         let health = current_health(&state).await;
 
         assert_eq!(health.status, "degraded");
@@ -616,7 +667,7 @@ mod tests {
     async fn primary_database_failure_remains_unhealthy_when_dependency_also_fails() {
         let state = AppState::new(ServiceInfo::default(), Arc::new(DatabaseUnavailable))
             .with_memoria_forwarder(Arc::new(UnavailableMemoria));
-
+        super::super::log_memoria_startup_health(&state).await;
         let health = current_health(&state).await;
 
         assert_eq!(health.status, "unhealthy");

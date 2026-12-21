@@ -34,6 +34,10 @@ criteria:
     predicates:
       - {document: arguments, path: /stdin, equals: true}
       - {document: arguments, path: /command, contains: challenge.py}
+  # More successful progress reads are valid. A later successful read or
+  # write must not hide a rejected or failed interaction with this task.
+  - {type: execution_tool_count, name: task_output, root_only: true, ok: false, min: 0, max: 0}
+  - {type: execution_tool_count, name: task_input, root_only: true, ok: false, min: 0, max: 0}
   - type: execution_tool_sequence
     tools: [bash, task_output, task_input, task_output, task_input, task_output]
     last_ok: true

@@ -23,10 +23,21 @@ async fn schema_rejects_missing_capture_columns_in_existing_table() {
     .execute(&mut admin)
     .await
     .unwrap();
+    // 保留 Trace 归属和索引形状，让启动检查命中缺失的采集列。
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TABLE `{}`.agent_events (user_id VARCHAR(128) NOT NULL, event_id VARCHAR(128) NOT NULL, PRIMARY KEY(user_id, event_id))",
+        "CREATE TABLE `{}`.agent_events (
+            user_id VARCHAR(128) NOT NULL,
+            event_id VARCHAR(128) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            tenant_id VARCHAR(36) NULL,
+            created_at DATETIME(6) NOT NULL,
+            UNIQUE KEY uq_agent_events_owner_event (user_id, event_id)
+        ) CLUSTER BY (tenant_id, created_at)",
         settings.database,
-    ))).execute(&mut admin).await.unwrap();
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
     let bootstrap = astra_services::storage::ensure_core_schema(&settings, &catalog).await;
     // The only destructive target is the unique database this test created.
     sqlx::query(sqlx::AssertSqlSafe(format!(

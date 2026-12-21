@@ -172,10 +172,10 @@ pub fn render_preview(tool: &str, args: &Value, style: PreviewStyle, desc_budget
         "task_output" => background_task_output_preview(args, path_budget, verbose),
         "task_stop" => background_task_stop_preview(args, path_budget, verbose),
         "task_list" => "List background tasks".to_string(),
-        "tool_search" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            format!("Activating tools: \"{}\"", trunc(query, path_budget(18)))
-        }
+        "tool_search" => match astra_tools::tool_search::selected_tool_names(args) {
+            Some(names) => format!("Loading: {}", trunc(&names.join(", "), path_budget(9))),
+            None => "Check tool names".into(),
+        },
 
         // ── Web ─────────────────────────────────────────────────────
         "web_fetch" => {
@@ -779,10 +779,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_search_with_query() {
+    fn tool_search_with_names() {
         assert_eq!(
-            p("tool_search", json!({"query": "select:github"})),
-            r#"Activating tools: "select:github""#
+            p("tool_search", json!({"names":["github"]})),
+            "Loading: github"
         );
     }
 

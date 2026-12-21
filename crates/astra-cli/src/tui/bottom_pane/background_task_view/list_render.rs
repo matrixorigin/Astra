@@ -202,13 +202,16 @@ pub(crate) fn render_list(
                     row.title.clone()
                 };
                 let label = format!("{visible_row_number}. {title}");
-                let status = if row.live_control == LiveControlState::StaleHandle {
+                let mut status = if row.live_control == LiveControlState::StaleHandle {
                     format!("stale · {}", row.status.label())
                 } else if let Some(code) = row.exit_code {
                     format!("{} · exit {code}", row.status.label())
                 } else {
                     row.status.label().to_string()
                 };
+                if row.dismissed {
+                    status.push_str(" · dismissed");
+                }
                 let elapsed = format_elapsed(row.elapsed_ms);
                 let truncate = crate::tui::history_cell::truncate_by_width;
                 let mut spans = vec![Span::styled(marker, Style::default().fg(theme.accent))];

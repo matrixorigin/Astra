@@ -36,6 +36,15 @@ list of user deliverables. The primary conversation retains those requirements.
 Missing topology remains invalid and may receive only the existing bounded
 repair. Required Work still supplies its initial graph and lifecycle mutations.
 
+The auxiliary judge shares a 4,000-character preview across the previous
+exchange. The reply uses at most 2,000 characters so a short reply leaves
+room for more of the request. When the previous request is clipped
+(`user_truncated`), the same judgment can identify whether the latest
+message itself specifies a change or a read-only review. That explicit
+instruction survives a continuation. An ordinary continuation that relies
+on partial history leaves the mutation obligation and scope unknown.
+The primary conversation and tool output budgets are independent of this preview.
+
 | Layer | Purpose |
 | --- | --- |
 | System contract | Stable rules, tool protocol, provider contract, safety boundaries. |
@@ -64,6 +73,13 @@ execution hint. Unconditional shell syntax limits come first, followed by a
 script route for loops and the existing external-write scope contract. This
 guidance changes neither tool admission nor sandbox permission enforcement.
 
+Runtime feedback uses the last physical request for input pressure, including
+a reported total with incomplete pricing lanes. An estimate is the fallback
+when measured input is unavailable. When that request also reports cache reads,
+`partial_cache_read` preserves both measurements without creating a complete
+usage record. A retry subtotal is valid for run accounting only. Cache break
+attribution that depends on write counts still requires the write evidence.
+
 ## Dynamic blocks
 
 OpenAI-compatible and Responses requests share at most one leading system
@@ -84,6 +100,11 @@ facts before rendering. User text and wrapper-like strings never grant authority
 Platform integrations must put invariant rules in `stable_runtime_system_prompt`
 and per-turn data in `runtime_system_prompt`. Switching a runtime policy can
 change the system prefix; changing round facts must not.
+
+Long request previews retain both ends within the same character limit. The
+omission marker signals a gap. The full request remains the authority. Handoff
+summaries should preserve active exclusions, including paths, and distinguish
+completed effects from remaining checks.
 
 Current semantic mailbox input and terminal child outcomes are placed after older
 conversation/tool observations, including stale running-status receipts. Ordinary
@@ -186,17 +207,33 @@ does not widen the prefix or preserve arbitrary single-task intermediate facts.
 
 ## Memory injection
 
-Memory is injected as evidence with provenance and confidence. It should not override current session facts without an explicit conflict signal.
+The [memory index](memory.md#session-index) supplies bounded historical
+evidence. Current user instructions and direct observations take precedence.
+The binder deduplicates saved IDs, budgets IDs and labels with their text,
+and records the actual excerpts selected under budget. Short topic hints
+and detailed notes share one 768-token ceiling. Both can be expanded by ID.
+The pipeline measures optional notes in its input metrics but
+excludes them when choosing the compression tier and planning history
+reduction. Final assembly checks their typed section again after any wire
+budget reduction. If the complete request exceeds the hard limit, the final
+check first tries omitting this section. This also applies to a physical
+retry after a partial answer. The retry rechecks the current projection
+and reports its own retained excerpts and tool evidence. A saved hint alone
+should not cost the caller a history rewrite or a shorter answer.
 
-Memory loading belongs to this domain. Memory storage and lifecycle belong to [memory.md](memory.md).
+Memory uses a separate optional request projection. It never enters the
+stable instructions, tool schema, canonical conversation or append-only
+runtime snapshots. Providers that suppress optional context receive none.
+Other providers keep their configured dynamic placement. For append-only
+histories the projection sits beside the first retained human message, outside
+assistant/tool groups. Unchanged hints preserve the existing prefix across
+continuations. A late read, correction, removal, scope change or compaction
+can change the prefix from that point. The provider determines cache hits.
+No timestamp, grant, cache key or reuse flag enters the prompt.
 
-The unused source-public grouped memory renderer and collection helpers are
-retired. Runtime prefetch supplies validated, identified compact entries to the
-context binder, which owns scored and budgeted prompt rendering. Tagged memory
-parsing, layered views, and CLI summaries remain supported. The unused JSON
-payload builders, provenance convenience type, and their source/tier constants
-are also retired; owner-scoped storage/retrieval and HTTP/SDK contracts retain
-their existing entrypoints and provenance enforcement.
+Restore and model changes assemble the projection from currently authorized
+data under the destination model's budget. Previously delivered explicit tool
+results remain historical evidence and are counted separately.
 
 ## ForkPrefix
 

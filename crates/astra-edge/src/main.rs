@@ -1022,6 +1022,7 @@ impl DefaultInvocationExecutor {
         let mut executor = astra_tools::executor::DefaultToolExecutor::for_workspace(
             workspace, edge_id, session_id,
         )
+        .with_local_rtk()
         .with_local_network(astra_tools::web_fetch::configured_fake_ip_policy())
         .with_bash_preflight(astra_turn_core::permission::path_sensitivity::bash_path_preflight);
         if let Ok(root) = std::fs::File::open(workspace) {

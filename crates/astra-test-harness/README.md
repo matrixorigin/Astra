@@ -98,14 +98,15 @@ mix primary usage with only some auxiliary operations. They do not certify full
 model cost. Do not add all auxiliary usage to those counters: already included
 operations would be counted twice. Cost comparisons require separate canonical
 primary and auxiliary evidence; missing token lanes remain unknown, not zero.
-The primary prompt-cache percentage uses the canonical Explain graph and only
-certifies complete, exact input buckets across closed execution scopes. Output
-coverage is independent. Missing input evidence, conflicts or transport gaps
-produce an unknown percentage while terminal-reported cache counts remain
-visible under their separate, non-authoritative accounting label. When every
-physical execution has a known provider cache-read lane, the summary also
-shows its observed read-token total without inventing an input percentage. No
-provider or model name is used to infer an unreported cache-write lane as zero.
+The primary prompt-cache percentage uses the canonical Explain graph. Every
+physical attempt in a closed scope must report cache reads and an inclusive
+input total, either directly or through a complete three-lane partition.
+An inclusive total never implies zero cache writes. A criterion with an
+explicit creation bound still needs the full input split. A null `cache.hit`
+with zero observed reads is a valid unknown, including after a recovered
+provider error. This does not satisfy a positive cache assertion. Output
+coverage is independent. Unknown input, conflicts or transport gaps prevent a percentage.
+The report can still show an observed read count when every attempt supplies it.
 In particular, terminal `cache-write=0` does not prove an explicitly reported
 provider zero: those scalar counters no longer retain field presence. Retry
 and multi-step cases use individual attempt/step captures, never the mixed
@@ -116,8 +117,7 @@ migrated to this coverage check.
 `prompt_cache_tokens` uses canonical primary physical-attempt evidence, not
 mixed terminal counters. A read-only floor (`min_creation: 0`, no
 `max_creation`) accepts a provider-observed cache-read lane even when creation
-is unknown. Creation bounds and input-share ratios still require complete,
-exact buckets. Missing read evidence or overlapping captures cannot certify a
+is unknown. Creation bounds still require complete, exact buckets. Missing read evidence or overlapping captures cannot certify a
 read floor, including when an earlier retry has no usage evidence. Auxiliary
 judgments do not contribute.
 `provider_prompt_cache_read_ratio` uses exact primary-only input qualification
@@ -326,7 +326,7 @@ requiring an obsolete hard-coded provider version.
 | `parallel_readonly_batching` | Simple tools: three repository reads, same-batch judgement |
 | `task_agent_profile_callable` | Delegation: one completed child and actual result adoption |
 | `recovered_validation_user_facing_completion` | Medium: failing baseline, edit, successful validation, user-facing delivery |
-| `cache_provider_matrix_regression` | Four turns: stable-prefix/cache diagnostics (the optional cache-ratio check is not a hard cache-hit guarantee) |
+| `cache_provider_matrix_regression` | Four turns check observed reuse and pipeline alerts. A separate advisory reports token-weighted cache reads below 80% after the first turn or incomplete usage evidence. |
 | `flash_missing_child_model_fail_closed` | Unhappy: rejected unavailable model, zero children, no silent substitution |
 | `same_model_fanout_handoff` | Medium: two children using the parent model, exact slot identities, real child results and parent adoption |
 | `file_edit_prepared_bytes` | File creation, localized edit, read-back and exact on-disk bytes |
@@ -339,11 +339,16 @@ requiring an obsolete hard-coded provider version.
 | `flash_child_question_parent_answer` | One correlated child question, one parent answer and actual result adoption |
 | `agent_workspace_evidence_chain` | Child reaches the inherited workspace, parent uses its evidence |
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
-| `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
+| `memory_preference_lookup` | Successful account-wide lookup by project name, no session-only lookup or memory writes |
 | `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
-| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A final read of the saved ID must return the original review group and checklist code without intervening writes. Only harness cleanup deletes the verified ID. |
+| `memory_organize` | The first `/memory organize` saves a decision for a newly named project. The second leaves it alone. An exact read verifies the ID, the project's stored subject, and both identifiers. Advisory grading checks the temporary exception and the no-change explanation. Only harness cleanup deletes the verified ID. |
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
+
+The full suite also runs `memory_project_correction`. It follows the saved ID
+through a later `/memory organize`, finds the corrected ID in a project lookup,
+then reads the full record to verify its type, the correction and an unrelated fact.
+Use `--fresh-owner` for this case.
 
 All parents and the judge use `kimi-k3.1-pro`. Configure its endpoint,
 credentials and supported capabilities in `HARNESS_ADDITIONAL_MODELS_JSON`.
@@ -438,7 +443,7 @@ loss or file-write failure cancels via the existing runner and fails closed.
 Selected custom source revisions must support this option and the repository
 helper; unsupported sources fail explicitly, without an old-log fallback.
 
-Progress uses `astra.harness_progress.v8`. Unavailable judges report the canonical
+Progress uses `astra.harness_progress.v9`. Unavailable judges report the canonical
 error kind and a fixed failure stage; unknown causes remain `unknown`. Required
 quorum failures retain the first typed cause and still fail closed. Raw errors
 and individual vote diagnostics remain private. Argument failures include bounded
@@ -611,11 +616,17 @@ focus without duplicating the whole scripted journey.
 
 ### Criteria types
 
+Tool budgets, text summaries and the dashboard’s **Tool requests** count
+include requests held before execution. In a multi-turn JSON report, `merged_tool_calls` sums
+the larger count from each turn. `tool_calls_count` keeps the terminal total
+and `total_tool_calls` keeps the step-event total used for cache rates.
+Use the execution details to distinguish dispatched calls from suppressed ones.
+
 | Type                                                | What passes                                                  | Data source |
 | --------------------------------------------------- | ------------------------------------------------------------ | ----------- |
 | `exit_code { code }`                                | subprocess exit equals `code`                                | envelope    |
 | `tool_called { name }`                              | `tools_used` envelope contains `name`                        | envelope    |
-| `tools_count_between { min, max }`                  | `tool_calls_count` inclusive                                 | envelope    |
+| `tools_count_between { min, max }`                  | Sum of per-turn observed requests in range, inclusive. Each turn uses the larger of the two overlapping counts. | envelope and step events |
 | `tool_sequence { tools }`                           | `tools_used` contains tools as ordered subsequence           | envelope    |
 | `tokens_between { min, max }`                       | terminal-reported input (fresh + cache) and output in range; not full model cost | envelope    |
 | `duration_between { min_ms, max_ms }`               | wall-clock duration in range                                 | envelope    |
@@ -949,6 +960,10 @@ run. The private sidecar also retains the typed Server run tree and Reflect
 response. Its `children` list specifies the complete direct-child set. Every
 child requires an exact model and offering on its completed canonical Run,
 and its result bytes adopted before the same parent finalization.
+The semantic judge receives each verified child's terminal status and content
+alongside the original invocation records. An earlier running or launch receipt
+describes that moment only. The judge still checks the assignment, actual
+answers and parent report independently.
 Bounded notifications and explicit result reads record byte ranges and hashes
 through the same dependency boundary. Explicit reads count only when present in
 the final request of a successful provider turn. The harness verifies each range
@@ -1125,6 +1140,10 @@ The harness runs cases × models with configurable concurrency
   (timeout, spawn error, rate limit) abort the remaining queue.
   Prevents burning provider credits on a broken server; every abandoned
   planned item is emitted as an explicit `cancelled` terminal row.
+- **Rate limits** are classified from the failed execution's typed error or
+  interruption, including a failed follow-up. Provider errors seen before a
+  timeout appear separately in the text report and progress diagnostics.
+  Earlier attempts do not establish a cause for the deadline or permit a replay.
 - **Cancellation**: serial and semaphore-queued parallel work re-check the
   cancellation flag immediately before execution, so a permit becoming free
   cannot start work after cancellation.
@@ -1152,8 +1171,11 @@ harness scheduling pressure, a heartbeat without new typed evidence is an
 efficiency/non-convergence signal, and a terminal report with incomplete
 evidence is never promoted to success merely because the process stayed alive.
 
-The CI safe progress stream (`astra.harness_progress.v8`) includes an
-`execution_diagnostic` on each terminal row and step. Failed rows print it in
+The CI safe progress stream (`astra.harness_progress.v9`) includes an
+`execution_diagnostic` on each terminal row and step. Its `observed_provider_errors`
+contains sorted, distinct error kinds from verified attempts. An empty list
+means no such error was observed. It cannot certify complete capture.
+Failed rows print the diagnostic in
 the job log and summary, and retain it in `summary.json` and
 `progress.safe.jsonl`. It preserves recognized terminal state, interruption,
 error kind/code, admission status, and available journal/live-stream event
@@ -1322,8 +1344,9 @@ summary replacements fails the pressure requirement even with a correct answer.
 Each diagnostic step must read its own four files successfully within that run.
 Revisiting another group’s files is allowed. The session-wide check rejects
 paths outside the twelve logs. The handoff run must
-recover session history and write the answer without reading files. Submission
-and writing must each occur once across the session.
+retrieve the original submission receipt from session history before writing
+that same receipt in a later tool round, without reading files. Submission and
+writing must each occur once across the session.
 The ledger and JSON fixture check the original receipt, site, quota and latest
 requirements. A step-level LLM judge scores the explanation of the correction
 and the expired exception. It cannot override incorrect recorded facts. The text report shows each step’s

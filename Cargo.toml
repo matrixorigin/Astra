@@ -33,7 +33,7 @@ exclude = ["vendor/crossterm"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.18"
+version = "0.2.20"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -71,6 +71,7 @@ base64 = "0.22.1"
 data-encoding = "2.11.0"
 bcrypt = "0.17.1"
 chrono = { version = "0.4.42", features = ["clock"] }
+jiff = { version = "0.2.31", features = ["tzdb-bundle-always"] }
 dotenvy = "0.15.7"
 dirs = "6"
 fernet = "0.2.2"

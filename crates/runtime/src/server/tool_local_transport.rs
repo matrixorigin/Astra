@@ -25,10 +25,11 @@ pub trait ServerLocalToolTransport<R = astra_tools::ToolResult>: Send + Sync {
 }
 
 /// Private live execution return. Public results, cache hits and remote
-/// callbacks can only enter through `From`, which carries no send authority.
+/// callbacks can only enter through `From`, which carries no agent authority.
 pub(crate) struct RuntimeToolExecutionResult {
     pub(crate) result: astra_tools::ToolResult,
     pub(crate) accepted_send: Option<crate::orchestration::agent_tool::AcceptedAgentSend>,
+    pub(crate) agent_delivery: Option<crate::orchestration::agent_tool::AgentDelivery>,
 }
 
 impl From<astra_tools::ToolResult> for RuntimeToolExecutionResult {
@@ -36,6 +37,7 @@ impl From<astra_tools::ToolResult> for RuntimeToolExecutionResult {
         Self {
             result,
             accepted_send: None,
+            agent_delivery: None,
         }
     }
 }

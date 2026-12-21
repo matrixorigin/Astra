@@ -87,6 +87,24 @@ The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
 
+### Authorize Danger Full Access for a stdio turn
+
+Only enable this for clients trusted to run unrestricted commands as the
+local OS account. Both steps are required.
+
+1. Start the worker with `astra --dangerously-bypass-approvals-and-sandbox serve stdio`
+   or set the [user-level opt-in](#approval-and-sandbox-flags) before starting
+   `astra serve stdio`. Restart existing workers after changing the setting.
+2. Include `"permissionMode": "danger_full_access"` in the parameters of
+   each `turn/start` that needs this access.
+
+Without local authorization, or when the worker uses `--yes`, a Danger request
+fails before turn admission. If a turn omits `permissionMode`, the worker uses
+the ordinary user default, falling back to `auto` when there is no setting or
+the local selection is Danger. Each turn is independent. An explicit ordinary
+turn mode overrides the configured default. Workers started with `--yes` retain
+their existing `auto` behavior.
+
 ### Send guidance while a turn is running
 
 When `initialize` reports `capabilities.activeRunGuidance: true`, send
@@ -161,6 +179,20 @@ separate in parentheses.
 
 ## Memory commands
 
+A healthy API or a successful sign-in does not establish account-level
+memory access. `astra doctor` warns when the Server explicitly reports
+Memoria as disabled or unavailable. It does not submit a model request or
+test your account's memory permissions. To check read access without
+writing a memory, run `astra memory list --limit 1`. A successful empty
+list is different from a permission error. Do not share the returned records.
+
+If a hosted request returns HTTP 403 with `memory_access_disabled`, confirm
+that you are signed in to the intended account and ask the operator to check
+the account connection and the deployment's [built-in memory configuration](../guides/moi-native-login.md#built-in-memory).
+The CLI cannot grant memory access. For `memory_consent_denied`, review the
+account's memory-sharing permissions instead. A self-hosted fallback is not
+a remedy for a hosted account; see the [memory access rules](../design/authentication.md#one-composition-boundary).
+
 `astra memory list` shows up to 20 recent records, newest first, with their
 full IDs. Use `--type` to select a memory type and `--limit` to request
 1–500 records. When a next cursor is shown, pass it with `--cursor` and the same
@@ -172,9 +204,10 @@ smaller `--limit`; if `--limit 1` still fails, one record exceeds the limit.
 Listing uses the authenticated Astra Server's `/memory/list` endpoint. Upgrade
 the Server when installing the CLI version with this endpoint.
 
-`astra memory search [--type <type>] <query>` finds relevant memories and prints full IDs. A successful
-search may have zero matches. A failed search exits with a nonzero status. Use
-`astra memory show <id>` to inspect a record and
+`astra memory search [--type <type>] <query>` finds relevant memories. A successful
+search may have zero matches. A failed search exits with a nonzero status.
+List and search results keep full IDs and mark shortened previews with `…`.
+Use `astra memory show <id>` to read the full record and
 `astra memory forget <id> --reason <text>` to permanently delete that exact
 record. An absent record or an unconfirmed deletion returns a nonzero exit
 status.
@@ -445,6 +478,7 @@ astra health
 # Chat
 astra chat -m "hello"
 astra chat -m "继续" --session-id <session_id> --model gpt-4o
+astra --dangerously-bypass-approvals-and-sandbox chat -m "hello"
 
 # Sessions
 astra session list [--agent-id AGENT] [--status open] [--limit 20] [--offset 0]
@@ -466,6 +500,68 @@ astra skill list [--limit 50] [--offset 0]
 astra skill show <skill_id> [--version 1.0.0]
 astra skill status [--per-group 50]
 ```
+
+### Approval and sandbox flags
+
+`--dangerously-bypass-approvals-and-sandbox` is an explicit opt-in for the
+local CLI session. It selects `DangerFullAccess`, skipping tool approval prompts
+and disabling executor sandbox restrictions, including sensitive-path guards.
+Use it only when unrestricted local file and command access is intended.
+In this mode, local `web_fetch` and `web_search` automatically trust the
+local network to route eligible HTTPS requests with synthetic IPv4 DNS
+answers. The VPN can route to private services. To retain blocking, explicitly
+set `web_fetch.fake_ip = "block"`. Existing DNS-over-HTTPS checks still apply.
+See [fake-IP DNS](configuration.md#local-web_fetch-behind-fake-ip-dns).
+
+This is broader than `-y`/`--yes` (or `chat --auto-approve`), which skips ordinary
+approval prompts but retains executor sandbox restrictions and hard safety
+denials. The danger flag cannot be combined with an explicit
+`chat --permission-mode`; Astra reports a usage error before creating or
+resuming a session. Remove one option so the requested permission mode is
+unambiguous.
+
+Set a default in `~/.astra/settings.json` or in `settings.json` under an
+absolute `ASTRA_LOCAL_STATE_ROOT`. The `permission_mode` key accepts `auto`,
+`bypass`, `plan`, `accept_edits`, `prompt`, `deny` and `danger_full_access`.
+Use `astra permissions` to inspect the effective interactive default.
+A relative state root cannot supply or store `permission_mode`. If Astra
+reports a relative path, set `ASTRA_LOCAL_STATE_ROOT` to an absolute path or
+unset it to use the default user directory.
+
+```bash
+astra config set permission_mode deny
+astra permissions
+```
+
+Explicit CLI permission options take precedence over the user setting. The
+user setting takes precedence over the saved session mode. When switching
+sessions with `/resume`, Astra reapplies the launch choice even if the target
+session has no saved mode. With no selection, the existing defaults for each
+command apply. Invalid permission settings fail before chat startup. Use
+`astra config set permission_mode prompt` to repair an invalid value, or remove
+the key to restore the original defaults.
+
+**Review existing settings before upgrading.** A value saved by an older CLI
+takes effect at the next launch. This example grants local chat and interactive
+sessions unrestricted execution under the current OS account.
+
+```json
+{"permission_mode": "danger_full_access"}
+```
+
+Use a dedicated state root for a gateway that needs separate permissions.
+The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) also
+requires an explicit Danger request on every turn. Restart existing workers
+after changing the setting.
+
+Print mode (`--print`) is text-only. It disables tools, requires no approval
+channel and sends no Danger authorization, regardless of launch options,
+user defaults or saved session permissions.
+
+Project files, runtime `--settings` overlays and saved sessions cannot grant
+Danger. A saved Danger session resumes as `Auto` when no launch mode is
+selected. Child agents retain their own permission ceilings for both approval
+and sandbox checks.
 
 Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
 In the workbench, press `Alt+S` with the cursor in the composer or enter

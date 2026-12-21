@@ -210,7 +210,7 @@ pub(crate) struct TurnStats {
     pub cache_creation_tokens: Option<u64>,
     pub model_name: Option<String>,
     pub auxiliary_summary: Option<String>,
-    pub input_usage_complete: bool,
+    pub measured_input_tokens: Option<u64>,
     pub usage_partial: bool,
     pub tools: u32,
     pub cumulative_tokens: Option<u64>,
@@ -4673,7 +4673,7 @@ impl ChatWidget {
             cache_creation_tokens: stats.cache_creation_tokens,
             model_name: stats.model_name,
             auxiliary_summary: stats.auxiliary_summary,
-            input_usage_complete: stats.input_usage_complete,
+            measured_input_tokens: stats.measured_input_tokens,
             usage_partial: stats.usage_partial,
             tools: stats.tools,
             cumulative_tokens: stats.cumulative_tokens,
@@ -6477,6 +6477,44 @@ mod tests {
     }
 
     #[test]
+    fn parallel_failures_flush_once_per_call_even_when_replayed() {
+        let mut w = fresh();
+        for id in ["first", "second"] {
+            w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+                name: "tool_search".into(),
+                description: "Load tools".into(),
+                tool_use_id: id.into(),
+                parent_tool_use_id: None,
+            }));
+        }
+        for id in ["first", "second"] {
+            let failure = WireEvent::ToolCompleted {
+                name: "tool_search".into(),
+                description: "Load tools".into(),
+                status: "failed".into(),
+                duration_ms: 71,
+                output_summary: Some("invalid names".into()),
+                output: None,
+                tool_use_id: id.into(),
+                parent_tool_use_id: None,
+            };
+            w.handle_event(AppEvent::wire(failure.clone()));
+            let rows = w.drain_new_committed();
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(
+                rows[0].to_persist(),
+                Some(TurnEvent::Tool {
+                    status: crate::tui::turn_event::ToolStatus::Failed,
+                    ..
+                })
+            ));
+            w.handle_event(AppEvent::wire(failure));
+            assert!(w.drain_new_committed().is_empty());
+        }
+        assert_eq!(w.history.len(), 2);
+    }
+
+    #[test]
     fn late_non_agent_terminal_reconciles_without_duplicating_the_row() {
         let mut w = fresh();
         w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
@@ -7605,7 +7643,7 @@ mod tests {
                 cache_creation_tokens: None,
                 model_name: None,
                 auxiliary_summary: None,
-                input_usage_complete: false,
+                measured_input_tokens: None,
                 usage_partial: false,
                 tools: 0,
                 cumulative_tokens: Some(15),
@@ -8163,7 +8201,7 @@ mod tests {
                 cache_creation_tokens: None,
                 model_name: None,
                 auxiliary_summary: None,
-                input_usage_complete: false,
+                measured_input_tokens: None,
                 usage_partial: false,
                 tools: 0,
                 cumulative_tokens: None,

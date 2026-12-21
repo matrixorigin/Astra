@@ -104,12 +104,13 @@ pub fn strip_user_only_settings(value: &mut toml::Value) -> Vec<&'static str> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WebFetchConfig {
-    /// `block` (default) treats fake-IP answers like any reserved address.
+    /// Omission follows the execution boundary. Explicit `block` applies
+    /// even in a local CLI DangerFullAccess invocation.
     /// `allow_doh_screened` relaxes the private-network boundary for them:
     /// the fetch goes to the fake address, and the VPN chooses the real
     /// destination. `doh_resolvers` only screen out hosts whose public DNS
     /// answer is private; they cannot confirm where the VPN connects.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "FakeIpMode::is_inherited")]
     pub fake_ip: FakeIpMode,
     /// IPv4 CIDRs the local DNS uses for fake answers. Empty means
     /// `198.18.0.0/15`; entries must lie inside that range.
@@ -124,9 +125,19 @@ pub struct WebFetchConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FakeIpMode {
+    /// Absence must survive config overlays and save/reload. This is not
+    /// a user-selectable value, so lower-layer restrictions cannot be reset.
     #[default]
+    #[serde(skip)]
+    Inherit,
     Block,
     AllowDohScreened,
+}
+
+impl FakeIpMode {
+    fn is_inherited(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
 }
 
 /// Human-readable Explain Analyze report formats.
@@ -458,7 +469,7 @@ impl Default for RuntimeConfig {
 ///   Small set, byte-stable across a session so the Anthropic prompt cache
 ///   hits. Default = 12 coding-core tools (see runtime `DEFAULT_PINNED`).
 /// - **Deferred** — every other tool appears as `name + short_desc` in a
-///   system-reminder block. The model calls `tool_search(query="select:X")`
+///   system-reminder block. The model calls `tool_search(names=["X"])`
 ///   to pull a schema into context when it needs X.
 ///
 /// This is a local prompt-cost policy: a CLI/Edge process and a Server process
@@ -958,11 +969,7 @@ fn resolve_threshold_with_cap(value: u32, default: u32, floor: u32, cap: u32) ->
     resolve_threshold(value, default, floor).min(cap)
 }
 
-/// Minimum admitted value for `parallel_batching_force_streak` (global and
-/// per-model). Mirrors `PARALLEL_BATCHING_NUDGE_THRESHOLD` (=6) in the
-/// runtime: the hard corrective MUST fire strictly later than the prompt
-/// nudge, so the floor is `nudge + 1 = 7`. Both `effective_*` and
-/// `apply_profile` use this constant — they MUST stay in lockstep.
+/// Minimum single-call streak before the optional batching advisory.
 pub const MIN_PARALLEL_BATCHING_FORCE_STREAK: u32 = 7;
 /// Default value for `parallel_batching_force_streak`.
 ///
@@ -1016,10 +1023,7 @@ fn model_profile_matches(pattern: &str, model_lower: &str) -> bool {
 /// - `max_tools_per_turn` floor 5 — prevents pathological starvation.
 /// - `max_consecutive_empty_name` floor 1 — 0 would abort on the very first
 ///   empty-name call.
-/// - `parallel_batching_force_streak` floor 5
-///   ([`MIN_PARALLEL_BATCHING_FORCE_STREAK`]) — must stay strictly above the
-///   prompt-layer nudge threshold so the soft→hard cascade is preserved even
-///   when a user configures a too-small per-model override.
+/// - `parallel_batching_force_streak` uses the same floor as the global policy.
 fn apply_profile(base: EffectiveToolPolicy, profile: &ModelPolicyProfile) -> EffectiveToolPolicy {
     EffectiveToolPolicy {
         max_identical_tool_calls: if profile.max_identical_tool_calls > 0 {
@@ -1335,33 +1339,40 @@ impl RuntimeConfig {
         CACHED.get_or_init(Self::load)
     }
 
+    fn load_user_config(path: &std::path::Path) -> Self {
+        let mut config = Self::default();
+        match std::fs::read_to_string(path) {
+            Ok(content) => {
+                match RuntimeConfigLayer::from_toml(&content)
+                    .and_then(|layer| layer.apply_to(&config))
+                {
+                    Ok(user) => return user,
+                    Err(_) => {
+                        tracing::warn!(path = %path.display(), "invalid user runtime.toml; skipping this configuration layer")
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return config,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot read user runtime.toml")
+            }
+        }
+        // A damaged user file may have explicitly disabled fake-IP routing.
+        // Do not turn a load failure into permission to trust the local VPN.
+        config.web_fetch.fake_ip = FakeIpMode::Block;
+        config
+    }
+
     /// 1. Built-in defaults
     /// 2. ~/.astra/config/runtime.toml
     /// 3. .astra/config/runtime.toml
     /// 4. Environment variables
     /// 5. CLI `--settings` overlay (see [`set_cli_overlay`])
     pub fn load() -> Self {
-        let mut config = Self::default();
-
-        // User-level config. External process orchestrators can redirect the
-        // complete Astra-local namespace without rewriting HOME.
-        if let Some(user_config) = user_runtime_config_path()
-            && let Ok(content) = std::fs::read_to_string(&user_config)
-        {
-            match RuntimeConfigLayer::from_toml(&content).and_then(|layer| layer.apply_to(&config))
-            {
-                Ok(user) => config = user,
-                Err(err) => {
-                    // Malformed TOML silently falling back to defaults
-                    // was the #1 footgun in the P1 review — now logged.
-                    tracing::warn!(
-                        path = %user_config.display(),
-                        error = %err,
-                        "invalid user runtime.toml; skipping this configuration layer"
-                    );
-                }
-            }
-        }
+        let mut config = user_runtime_config_path()
+            .as_deref()
+            .map(Self::load_user_config)
+            .unwrap_or_default();
 
         // Project-level config
         let project_config = PathBuf::from(".astra/config/runtime.toml");
@@ -1798,8 +1809,6 @@ mod tests {
 
     #[test]
     fn parallel_batching_force_streak_default_and_floor() {
-        // 0 → relaxed default. The floor remains lower than the default, but
-        // still above the runtime prompt-side nudge threshold.
         let cfg = ToolPolicyConfig::default();
         assert_eq!(
             cfg.effective_parallel_batching_force_streak(),
@@ -1820,8 +1829,6 @@ mod tests {
             MAX_PARALLEL_BATCHING_FORCE_STREAK
         );
         // pathological override 1 floors to MIN_PARALLEL_BATCHING_FORCE_STREAK
-        // (strictly above PARALLEL_BATCHING_NUDGE_THRESHOLD=6 to preserve
-        // the soft→hard cascade).
         let cfg = ToolPolicyConfig {
             parallel_batching_force_streak: 1,
             ..Default::default()
@@ -1830,7 +1837,6 @@ mod tests {
             cfg.effective_parallel_batching_force_streak(),
             MIN_PARALLEL_BATCHING_FORCE_STREAK
         );
-        // any value at or below the runtime nudge threshold (6) is clamped up
         for low in 2..=6 {
             let cfg = ToolPolicyConfig {
                 parallel_batching_force_streak: low,
@@ -1839,7 +1845,7 @@ mod tests {
             assert_eq!(
                 cfg.effective_parallel_batching_force_streak(),
                 MIN_PARALLEL_BATCHING_FORCE_STREAK,
-                "force-streak override {low} must clamp above the nudge threshold"
+                "force-streak override {low} must respect the configured floor"
             );
         }
     }
@@ -1858,9 +1864,6 @@ mod tests {
             MIN_PARALLEL_BATCHING_FORCE_STREAK
         );
 
-        // Mid-range pathological overrides must also clamp — a profile that
-        // sets force at/below the nudge threshold would let the hard corrective
-        // fire on the same round the prompt-layer first nudges.
         for low in 2..=6 {
             let mut cfg = ToolPolicyConfig::default();
             cfg.model_profiles.push(ModelPolicyProfile {
@@ -1871,7 +1874,7 @@ mod tests {
             let policy = cfg.resolve_for_model(Some("deepseek-v4-flash"));
             assert_eq!(
                 policy.parallel_batching_force_streak, MIN_PARALLEL_BATCHING_FORCE_STREAK,
-                "per-profile force-streak override {low} must clamp above the nudge threshold"
+                "per-profile force-streak override {low} must respect the configured floor"
             );
         }
 
@@ -1888,9 +1891,6 @@ mod tests {
         );
     }
 
-    /// Cross-crate invariant: the per-profile floor MUST equal the global
-    /// floor, otherwise a user can configure one path below the nudge
-    /// threshold and silently invert the soft→hard cascade.
     #[test]
     fn global_and_profile_floors_for_parallel_batching_force_agree() {
         let global = ToolPolicyConfig {
@@ -2298,11 +2298,46 @@ mod tests {
     }
 
     #[test]
-    fn web_fetch_policy_defaults_off_and_rejects_unknown_fields() {
+    fn fake_ip_omission_and_explicit_block_survive_layers_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.toml");
         assert_eq!(
-            RuntimeConfig::default().web_fetch.fake_ip,
+            RuntimeConfig::load_user_config(&path).web_fetch.fake_ip,
+            FakeIpMode::Inherit
+        );
+        for (text, expected) in [
+            ("", FakeIpMode::Inherit),
+            ("web_fetch.fake_ip = 'block'", FakeIpMode::Block),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let user = RuntimeConfig::load_user_config(&path);
+            let merged = project_layer_from_toml("web_fetch.fake_ip = 'allow_doh_screened'")
+                .unwrap()
+                .apply_to(&user)
+                .unwrap();
+            let snapshot = toml::to_string(&merged).unwrap();
+            std::fs::write(&path, snapshot).unwrap();
+            assert_eq!(
+                RuntimeConfig::load_user_config(&path).web_fetch.fake_ip,
+                expected
+            );
+        }
+        std::fs::write(&path, "[web_fetch").unwrap();
+        assert_eq!(
+            RuntimeConfig::load_user_config(&path).web_fetch.fake_ip,
             FakeIpMode::Block
         );
+        assert_eq!(
+            RuntimeConfig::load_user_config(dir.path())
+                .web_fetch
+                .fake_ip,
+            FakeIpMode::Block
+        );
+    }
+
+    #[test]
+    fn web_fetch_policy_rejects_unknown_fields_and_internal_modes() {
+        assert!(RuntimeConfigLayer::from_json(r#"{"web_fetch":{"fake_ip":"inherit"}}"#).is_err());
         assert!(
             RuntimeConfigLayer::from_toml("[web_fetch]\nfake_ip_validation = \"doh\"\n").is_err()
         );

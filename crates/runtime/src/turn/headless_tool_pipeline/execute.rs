@@ -562,6 +562,7 @@ mod tests {
                 outcome_unknown: false,
             },
             &mut HeadlessOutputEnrichCtx {
+                can_suggest: &|_| true,
                 turn_guard: &mut turn_guard,
                 advisories: &mut advisories,
             },
@@ -714,6 +715,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let term = &mut self.ctx.term;
         let mut advisories = Vec::new();
         let mut enrich_ctx = HeadlessOutputEnrichCtx {
+            can_suggest: &|name| {
+                self.ctx.valid_tool_names.contains(name)
+                    && !self.ctx.restricted_tools.contains(name)
+            },
             turn_guard: self.ctx.turn_guard,
             advisories: &mut advisories,
         };
@@ -743,40 +748,42 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 }
             },
         );
+        let failed_shell_exit = is_err
+            && execution_disposition == ToolCallDisposition::Executed
+            && astra_turn_core::tool::categories::registry().is_shell(&execution.name)
+            && astra_tools::exit_semantics::observed_failure_code(
+                execution.tool_result_fields.as_ref(),
+            )
+            .is_some();
+        // Command recovery already covers partial effects, including a
+        // timeout or cancellation. Keep the fallback for other failures.
         if is_err
             && !outcome_unknown
             && source_error_kind != Some(astra_core::ErrorKind::ToolOutcomeUnknown)
             && !source_recovery_evidence.as_ref().is_some_and(|evidence| {
                 evidence.cause == astra_core::ToolFailureCause::OutcomeUnknown
+                    || (evidence.cause == astra_core::ToolFailureCause::CommandFailed
+                        && !advisories.is_empty())
             })
             && execution
                 .tool_result_fields
                 .as_ref()
                 .and_then(|fields| fields.get("side_effects_maybe"))
                 .and_then(Value::as_bool)
-                == Some(true)
+                .unwrap_or(failed_shell_exit)
         {
             advisories.push("This failed call may have produced partial effects. Check the provider state before repeating a state-changing action.".to_string());
         }
         // A known nonzero command exit stays an error in the tool response and
         // journal, but supplies no evidence that the shell surface is unhealthy.
-        let observed_shell_exit = is_err
-            && execution_disposition == ToolCallDisposition::Executed
-            && !outcome_unknown
-            && astra_turn_core::tool::categories::registry().is_shell(&execution.name)
+        let observed_shell_exit = failed_shell_exit
             && matches!(
                 source_error_kind,
                 None | Some(astra_core::ErrorKind::Unknown)
             )
             && source_recovery_evidence
                 .as_ref()
-                .is_some_and(astra_core::ToolFailureEvidence::is_observed_command_exit)
-            && execution
-                .tool_result_fields
-                .as_ref()
-                .and_then(|fields| fields.get("exit_code"))
-                .and_then(Value::as_i64)
-                .is_some_and(|code| code > 0);
+                .is_some_and(astra_core::ToolFailureEvidence::is_observed_command_exit);
 
         let dispatch = execution
             .pending_runtime_completion
@@ -796,6 +803,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             let result_quality = append_headless_result_quality_feedback(
                 HeadlessResultQualityRequest {
                     name: &execution.name,
+                    result_fields: execution.tool_result_fields.as_ref(),
                     result_str: &execution.result_str,
                     source_error_kind,
                     execution_failed: is_err,

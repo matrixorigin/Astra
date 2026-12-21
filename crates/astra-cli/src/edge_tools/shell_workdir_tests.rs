@@ -95,7 +95,7 @@ async fn cli_bash_workdir_read_provenance_tracks_the_nested_file() {
     let result = executor
         .execute_with_metadata(
             "bash",
-            &serde_json::json!({"command":"cat note.txt", "workdir":"nested"}),
+            &serde_json::json!({"command":"cat ./note.txt", "workdir":"nested"}),
         )
         .await;
     assert!(!result.is_error, "{result:?}");
@@ -390,6 +390,20 @@ async fn cli_bash_authorized_external_worktree_preserves_checkout_and_session_ro
         assert!(result.output.contains(&revision), "{result:?}");
         assert!(result.output.contains("checkout.txt"), "{result:?}");
         assert!(result.output.contains("review checkout"), "{result:?}");
+        // Git output and file contents share stdout. They cannot certify
+        // an exact preimage, even though the working directory is known.
+        assert!(
+            executor
+                .check_staleness(&review.join("checkout.txt"))
+                .is_err()
+        );
+        let read = executor
+            .execute_with_metadata(
+                "bash",
+                &serde_json::json!({"command":"cat checkout.txt", "workdir":review}),
+            )
+            .await;
+        assert!(!read.is_error);
         assert!(
             executor
                 .check_staleness(&review.join("checkout.txt"))

@@ -1886,9 +1886,11 @@ export type MemoryEntry = {
 };
 
 export type MemorySearchResult = {
+  /** Confirmed memory identifier (Memoria memory_id on the wire). */
   id: string;
   content: string;
-  score: number;
+  /** Retrieval score, or null if the service did not score this result. */
+  score: number | null;
   memory_type?: string;
   created_at?: string;
 };

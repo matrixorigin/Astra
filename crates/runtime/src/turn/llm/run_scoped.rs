@@ -129,17 +129,12 @@ impl RunScopedProviderObserver {
                         .flatten();
                     fact.qualified_usage =
                         Some(terminal_usage.or(*live).map_or(unknown, |usage| {
-                            astra_turn_types::CanonicalTokenUsage::new(
-                                (presence.fresh_input_tokens && !presence.input_invalid)
-                                    .then_some(usage.input_tokens),
-                                (presence.cache_read_tokens && !presence.input_invalid)
-                                    .then_some(usage.cached_input_tokens),
-                                (presence.cache_creation_tokens && !presence.input_invalid)
-                                    .then_some(usage.cache_creation_tokens),
-                                (presence.output_tokens && !presence.output_invalid)
-                                    .then_some(usage.output_tokens),
-                            )
-                            .unwrap_or(unknown)
+                            presence
+                                .qualified_usage(
+                                    usage.normalized_prompt_cache_usage(),
+                                    usage.output_tokens,
+                                )
+                                .unwrap_or(unknown)
                         }));
                 }
                 fact

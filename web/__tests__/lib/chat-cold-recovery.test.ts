@@ -14,6 +14,7 @@ import { beginStreamingMessage, createProject, ensureChatBackendSession, updateC
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
 import { DELETE as DELETEArchived, GET as GETList } from "@/app/api/chats/route";
+import { POST as POSTInput } from "@/app/api/chats/[chatId]/input/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
 import { AstraApiError, AstraClient, type RuntimeConversationResponse } from "@astra/sdk";
@@ -65,6 +66,39 @@ function setup() {
   vi.mocked(requireRuntimeClient).mockResolvedValue(runtime as never);
   return runtime;
 }
+
+it.each([false, true])("reports terminal deferred input as a conflict without clearing a successor (replacement=%s)", async replacement => {
+  const runtime = setup();
+  const sdk = new AstraClient({ baseUrl: "http://localhost" });
+  runtime.sdk.submitRunInput.mockImplementation(sdk.submitRunInput.bind(sdk));
+  const request = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => {
+    const chat = getStore("owner").chats[0];
+    if (replacement) chat.activeRun = { ...chat.activeRun!, runId: "successor" };
+    return Response.json({ error_code: "run_intent_run_terminal", error: "Already finished" }, { status: 409 });
+  });
+  try {
+    const response = await POSTInput({ json: async () => ({ content: "follow up", pendingMessageId: "pending" }) } as never,
+      { params: Promise.resolve({ chatId: "session" }) });
+    expect(request).toHaveBeenCalledExactlyOnceWith("http://localhost/chat/runs/run/intents", expect.objectContaining({ method: "POST" }));
+    expect(response.status).toBe(409);
+    expect(getChat("owner", "session")?.activeRun?.runId).toBe(replacement ? "successor" : undefined);
+    expect(getChat("owner", "session")?.messages).toMatchObject([
+      { role: "user", content: "original request" },
+      { role: "assistant", content: "" },
+    ]);
+  } finally {
+    request.mockRestore();
+  }
+});
+
+it("keeps the live run when deferred input conflicts with an existing intent", async () => {
+  const runtime = setup();
+  await getChatHydrated("owner", "session");
+  const error = new AstraApiError(409, "Intent conflict", "/chat/runs/run/intents", "run_intent_identity_conflict");
+  runtime.sdk.submitRunInput.mockRejectedValueOnce(error);
+  await expect(queueDeferredRunInput("owner", "session", { content: "other input" })).rejects.toBe(error);
+  expect(getChat("owner", "session")?.activeRun?.runId).toBe("run");
+});
 
 it("archives a sidebar chat on a cold Web process with one exact identity lookup", async () => {
   const runtime = setup();

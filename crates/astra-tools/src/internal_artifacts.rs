@@ -29,7 +29,7 @@ pub(crate) fn internal_tool_result_artifact_access_error(surface: &str) -> Strin
          agent_fanout(action='get_results', group_id=...) for fanout groups, \
          agent(action='get_result', agent_id=...) for child agents, or \
          task_output(task_id=...) for background tasks. Session tool-result handles \
-         use introspect(artifact='artifact://session/tool-result/<opaque_token>', offset=0, max_bytes=8192). \
+         use introspect(artifact='artifact://session/tool-result/<opaque_token>', offset=0). \
          This restriction concerns tool-result storage, not every session artifact. \
          For a previous server Explain report, call introspect(explain={{target:'previous'}}) instead. \
          If no recovery action applies, report that the result is unavailable; \

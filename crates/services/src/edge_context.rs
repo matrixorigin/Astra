@@ -126,9 +126,12 @@ impl EdgeProfile {
     }
 }
 
-/// Reference to a skill available on the edge.
+/// A directory entry advertised by the client. A Server entry is only a
+/// lookup reference. Its body and execution policy always come from the Server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeSkillRef {
+    #[serde(default)]
+    pub owner: astra_turn_types::SkillExecutionOwner,
     /// Skill name/identifier.
     pub name: String,
     /// Skill version.

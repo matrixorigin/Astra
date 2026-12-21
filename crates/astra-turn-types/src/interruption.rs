@@ -206,6 +206,7 @@ pub enum InterruptionReason {
     ExecutionSliceEnded,
     VerificationIncomplete,
     RequiredActionIncomplete,
+    ToolNotSelected,
     EvidenceUnavailable,
 }
 
@@ -216,6 +217,7 @@ impl InterruptionReason {
             Self::ExecutionSliceEnded => "execution_slice_ended",
             Self::VerificationIncomplete => "verification_incomplete",
             Self::RequiredActionIncomplete => "required_action_incomplete",
+            Self::ToolNotSelected => "tool_not_selected",
             Self::EvidenceUnavailable => "evidence_unavailable",
         }
     }
@@ -226,6 +228,9 @@ impl InterruptionReason {
             Self::ExecutionSliceEnded => "The execution slice ended before the work completed.",
             Self::VerificationIncomplete => "A required verification did not complete.",
             Self::RequiredActionIncomplete => "A required action or result remains incomplete.",
+            Self::ToolNotSelected => {
+                "The model repeatedly requested an unselected tool. The tool did not run."
+            }
             Self::EvidenceUnavailable => "The execution evidence could not be confirmed.",
         }
     }
@@ -879,6 +884,37 @@ pub struct CompactionResumeContext {
     pub last_was_insufficient: bool,
 }
 
+/// The recovery block explains why replay stopped, separately from the
+/// provider's decision. Only use validated fields in public instructions.
+#[must_use]
+pub fn provider_policy_guidance(details: &serde_json::Value) -> Option<String> {
+    let message = astra_core::error_kind::ProviderStreamDiagnostic::from_value(
+        &details["provider_diagnostic"],
+    )?
+    .policy_message()?;
+    Some(format!(
+        "{message} Review the request or ask the provider to investigate before retrying."
+    ))
+}
+
+#[must_use]
+pub fn interruption_from_error(
+    error: &astra_core::ClassifiedError,
+) -> Option<(InterruptionKind, ResumeAction)> {
+    let (kind, action) = interruption_from_error_kind(error.kind)?;
+    if kind == InterruptionKind::ProviderFailure
+        && let Some(description) = error
+            .details_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .as_ref()
+            .and_then(provider_policy_guidance)
+    {
+        return Some((kind, ResumeAction::RequiresIntervention { description }));
+    }
+    Some((kind, action))
+}
+
 /// Map an [`ErrorKind`] to an [`InterruptionKind`] and [`ResumeAction`].
 #[must_use]
 pub fn interruption_from_error_kind(
@@ -1390,6 +1426,11 @@ mod tests {
                 InterruptionReason::RequiredActionIncomplete,
                 "required_action_incomplete",
                 "required action",
+            ),
+            (
+                InterruptionReason::ToolNotSelected,
+                "tool_not_selected",
+                "unselected tool",
             ),
             (
                 InterruptionReason::EvidenceUnavailable,

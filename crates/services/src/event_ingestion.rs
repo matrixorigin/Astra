@@ -1690,6 +1690,7 @@ pub fn canonical_token_usage_from_journal_event(
 #[derive(Debug)]
 struct IngestionEventInsertValues<'a> {
     event: &'a IngestionEvent,
+    tenant_id: Option<&'a str>,
     payload_hash: String,
     token_usage_json: Option<String>,
     metadata_json: Option<String>,
@@ -1747,6 +1748,7 @@ impl<'a> IngestionEventInsertValues<'a> {
         let meta_duration_ms = metadata_duration_ms(metadata);
         Ok(Self {
             event,
+            tenant_id: None,
             payload_hash,
             token_usage_json: token_fields.token_usage_json,
             metadata_json: metadata.map(Value::to_string),
@@ -1761,7 +1763,7 @@ impl<'a> IngestionEventInsertValues<'a> {
         })
     }
 
-    fn nullable_shape(&self) -> [bool; 16] {
+    fn nullable_shape(&self) -> [bool; 17] {
         [
             self.event.content.is_some(),
             self.token_usage_json.is_some(),
@@ -1779,6 +1781,7 @@ impl<'a> IngestionEventInsertValues<'a> {
             self.event.run_id.is_some(),
             self.event.parent_run_id.is_some(),
             self.event.turn_seq.is_some(),
+            self.tenant_id.is_some(),
         ]
     }
 }
@@ -1894,7 +1897,7 @@ const INGESTION_EVENT_INSERT_PREFIX: &str = "INSERT IGNORE INTO agent_events \
       created_at, parent_event_id, causal_chain_id, \
       tool_call_id, meta_tool_name, meta_duration_ms, \
       token_input, token_output, token_total, payload_hash, \
-      ingestion_write_id, run_id, parent_run_id, turn_seq) ";
+      ingestion_write_id, run_id, parent_run_id, turn_seq, tenant_id) ";
 
 async fn insert_ingestion_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
@@ -1931,7 +1934,8 @@ async fn insert_ingestion_rows(
             .push_bind(ingestion_write_id)
             .push_bind(&event.run_id)
             .push_bind(&event.parent_run_id)
-            .push_bind(event.turn_seq.map(i64::from));
+            .push_bind(event.turn_seq.map(i64::from))
+            .push_bind(values.tenant_id);
     });
     builder.push(matrixone_null_shape_comment(
         values
@@ -2692,16 +2696,12 @@ impl EventIngestionWorker {
             .await
             .map_err(|e| format!("begin ingestion tx: {e}"))?;
         let session_event_count = events.len();
-        let mut admitted = events
+        let mut admitted = BTreeMap::new();
+        for key in events
             .iter()
-            .map(|event| {
-                (
-                    IngestionSessionKey::from_event(event),
-                    (String::new(), String::new()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        for (key, stored_identity) in &mut admitted {
+            .map(IngestionSessionKey::from_event)
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             match crate::storage::admit_session_event_write_with_facts(
                 &mut tx,
                 &key.session_id,
@@ -2710,7 +2710,9 @@ impl EventIngestionWorker {
             )
             .await
             {
-                Ok(facts) => *stored_identity = (facts.user_id, facts.session_id),
+                Ok(facts) => {
+                    admitted.insert(key, facts);
+                }
                 Err(sqlx::Error::RowNotFound) => {
                     tx.rollback().await.map_err(|error| {
                         format!("rollback durable admission rejection: {error}")
@@ -2739,10 +2741,29 @@ impl EventIngestionWorker {
         }
 
         let ingestion_write_id = uuid::Uuid::new_v4().to_string();
-        let event_rows = events
-            .iter()
-            .map(IngestionEventInsertValues::from_event)
-            .collect::<Result<Vec<_>, _>>()?;
+        let runs = crate::storage::EventRunTenants::load(
+            &mut tx,
+            events.iter().filter_map(|event| event.run_id.as_deref()),
+        )
+        .await
+        .map_err(|error| format!("read event Run tenants: {error}"))?;
+        let mut terminals =
+            vec![
+                IngestionDeliveryTerminal::Rejected(IngestionRejectionReason::SessionAdmission);
+                events.len()
+            ];
+        let mut accepted = Vec::with_capacity(events.len());
+        let mut event_rows = Vec::with_capacity(events.len());
+        for (index, event) in events.iter().enumerate() {
+            let session = &admitted[&IngestionSessionKey::from_event(event)];
+            if !runs.matches(session, event.run_id.as_deref()) {
+                continue;
+            }
+            let mut row = IngestionEventInsertValues::from_event(event)?;
+            row.tenant_id = session.tenant_id();
+            accepted.push(index);
+            event_rows.push(row);
+        }
         let rows = event_rows.iter().collect::<Vec<_>>();
         let reported_rows_inserted = crate::storage::rows_affected_to_i64(
             insert_ingestion_rows(
@@ -2776,10 +2797,10 @@ impl EventIngestionWorker {
             vec![DurableCaptureOutcome::Inserted; capture_attempts.len()]
         } else {
             let mut owners = BTreeMap::<&str, Vec<usize>>::new();
-            for (index, event) in events.iter().enumerate() {
-                owners.entry(&event.user_id).or_default().push(index);
+            for (index, row) in event_rows.iter().enumerate() {
+                owners.entry(&row.event.user_id).or_default().push(index);
             }
-            let mut outcomes = vec![DurableCaptureOutcome::Replayed; events.len()];
+            let mut outcomes = vec![DurableCaptureOutcome::Replayed; event_rows.len()];
             for (user_id, indices) in owners {
                 let attempts = indices
                     .iter()
@@ -2801,27 +2822,26 @@ impl EventIngestionWorker {
         // SQL admission returns stored row identities, including alias spelling.
         // Effects are applied once across the entire transaction, not per group.
         let mut inserted_ids = HashSet::new();
-        for (event, outcome) in events.iter().zip(&mut capture_outcomes) {
+        for (row, outcome) in event_rows.iter().zip(&mut capture_outcomes) {
+            let event = row.event;
             let stored = &admitted[&IngestionSessionKey::from_event(event)];
             if *outcome == DurableCaptureOutcome::Inserted
-                && !inserted_ids.insert((&stored.0, &event.event_id))
+                && !inserted_ids.insert((&stored.user_id, &event.event_id))
             {
                 *outcome = DurableCaptureOutcome::Replayed;
             }
         }
 
-        let delivery_outcomes = Some({
-            capture_outcomes
-                .iter()
-                .map(|outcome| match outcome {
-                    DurableCaptureOutcome::Inserted => IngestionDeliveryTerminal::CommittedInserted,
-                    DurableCaptureOutcome::Replayed => IngestionDeliveryTerminal::CommittedReplayed,
-                    DurableCaptureOutcome::Collision { .. } => IngestionDeliveryTerminal::Rejected(
-                        IngestionRejectionReason::IdentityCollision,
-                    ),
-                })
-                .collect()
-        });
+        for (index, outcome) in accepted.iter().zip(&capture_outcomes) {
+            terminals[*index] = match outcome {
+                DurableCaptureOutcome::Inserted => IngestionDeliveryTerminal::CommittedInserted,
+                DurableCaptureOutcome::Replayed => IngestionDeliveryTerminal::CommittedReplayed,
+                DurableCaptureOutcome::Collision { .. } => {
+                    IngestionDeliveryTerminal::Rejected(IngestionRejectionReason::IdentityCollision)
+                }
+            };
+        }
+        let delivery_outcomes = Some(terminals);
         let mut inserted_events = Vec::new();
         let mut replayed_events = 0_usize;
         let mut collision_events = 0_usize;
@@ -2877,7 +2897,9 @@ impl EventIngestionWorker {
         let mut edges = Vec::new();
         for event in &inserted_events {
             let stored = &admitted[&IngestionSessionKey::from_event(event)];
-            let delta = deltas.entry(stored.clone()).or_default();
+            let delta = deltas
+                .entry((stored.user_id.clone(), stored.session_id.clone()))
+                .or_default();
             delta.0 += 1;
             delta.1 |= event.event_type == SESSION_END_EVENT_TYPE;
             if ingestion_event_has_parent_edges(event) {
@@ -2912,7 +2934,7 @@ impl EventIngestionWorker {
 
         Ok(IngestionBatchOutcome {
             events_resolved: session_event_count,
-            events_dropped_permanent: collision_events,
+            events_dropped_permanent: collision_events + events.len() - accepted.len(),
             delivery_outcomes,
             rejected_session: None,
         })
@@ -2983,6 +3005,91 @@ mod tests {
             causal_chain_id: None,
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "需要独立 MatrixOne 服务及 ASTRA_TEST_DB_IT=1"]
+    async fn trace_tenant_batch_isolates_unverified_runs_and_replays() {
+        assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+        let settings = astra_core::MatrixOneSettings::from_env();
+        crate::storage::ensure_core_schema(&settings, "mysql")
+            .await
+            .unwrap();
+        let pool = astra_core::connect_matrixone(&settings).await.unwrap();
+        let user = uuid::Uuid::new_v4().to_string();
+        let a = uuid::Uuid::new_v4().to_string();
+        let b = uuid::Uuid::new_v4().to_string();
+        let run = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO agent_sessions (user_id,session_id,tenant_id)
+                     VALUES (?, 'a', ?), (?, 'b', ?), (?, 'native', NULL)",
+        )
+        .bind(&user)
+        .bind(&a)
+        .bind(&user)
+        .bind(&b)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO agent_runs (user_id, session_id, tenant_id, run_id, root_run_id, ancestor_path, status)
+                     VALUES (?, 'a', ?, ?, ?, ?, 'completed')")
+            .bind(&user).bind(&a).bind(&run).bind(&run).bind(&run).execute(&pool).await.unwrap();
+        let event = |id, session, run_id: Option<&str>| {
+            let mut e = test_event(id, session, "trace_span");
+            e.user_id = user.clone();
+            e.run_id = run_id.map(str::to_owned);
+            e
+        };
+        let batch = [
+            event("linked", "a", Some(&run)),
+            event("wrong", "b", Some(&run)),
+            event("point", "b", None),
+            event("missing", "a", Some("unknown")),
+            event("local", "native", Some("local-run")),
+        ];
+        for accepted in [
+            IngestionDeliveryTerminal::CommittedInserted,
+            IngestionDeliveryTerminal::CommittedReplayed,
+        ] {
+            let outcome = EventIngestionWorker::insert_batch_on_pool(&pool, &batch, 10)
+                .await
+                .unwrap();
+            let rejected =
+                IngestionDeliveryTerminal::Rejected(IngestionRejectionReason::SessionAdmission);
+            assert_eq!(outcome.events_dropped_permanent, 2);
+            assert_eq!(
+                outcome.delivery_outcomes.unwrap(),
+                [accepted, rejected, accepted, rejected, accepted]
+            );
+        }
+        let stale = event("linked", "b", None);
+        let outcome = EventIngestionWorker::insert_batch_on_pool(&pool, &[stale], 10)
+            .await
+            .unwrap();
+        assert_eq!(outcome.events_dropped_permanent, 1);
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT event_id, tenant_id FROM agent_events WHERE user_id=? ORDER BY event_id",
+        )
+        .bind(&user)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("linked".into(), Some(a)),
+                ("local".into(), None),
+                ("point".into(), Some(b))
+            ]
+        );
+        for sql in [
+            "DELETE FROM agent_events WHERE user_id=?",
+            "DELETE FROM agent_runs WHERE user_id=?",
+            "DELETE FROM agent_sessions WHERE user_id=?",
+        ] {
+            sqlx::query(sql).bind(&user).execute(&pool).await.unwrap();
         }
     }
 

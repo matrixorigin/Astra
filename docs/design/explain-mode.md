@@ -122,16 +122,19 @@ requests supplied usage, retain known lanes, and leave unreported lanes unknown.
 Context assembly and request budget estimates remain separate from provider
 usage and identify their estimation scope.
 
-Primary prompt-cache read share is an input-only measurement. Its eligibility
-does not depend on output-token coverage or untimed stages. The canonical graph
-projects exact, complete input buckets from physical provider attempts only;
-stage totals and auxiliary snapshots never enter that denominator. Consumers
-also require verified identity and complete transport capture. Missing input
-lanes, conflicting facts, unfinished execution scopes, and arithmetic overflow
-cannot establish a full-run percentage. Zero input makes the ratio inapplicable.
-The current projection requires all three disjoint input buckets; it does not
-infer an absent cache-write bucket from the model name. Supporting an inclusive
-provider input total requires explicit validated evidence, not a renderer guess.
+Primary prompt-cache read share divides measured cache reads by inclusive input.
+Each physical primary attempt must supply the read count and either an explicit
+inclusive input total or all three disjoint input lanes. For a partial pricing
+split the attempt can carry `measured_input_tokens`. Known lanes must fit that
+total. It replaces the missing denominator only and never supplies a fresh or
+write count. A measured zero read is a miss. Zero total input has no percentage.
+
+The graph rejects incomplete or conflicting execution evidence, arithmetic
+overflow and estimated usage. Consumers also require verified identity and
+complete transport capture. Stage summaries and auxiliary calls never enter
+the share. The CLI and TUI can display a measured percentage even when the
+output count is unknown. The displayed token total remains a lower bound until
+all primary attempts also report output.
 
 The quality fixture includes at least: a long provider wait followed by a fast
 answer, a retried request with per-attempt token usage, parallel tools whose
@@ -210,7 +213,9 @@ For tools, the admission interval ends at the actual dispatch boundary. An
 Edge approval wait is a nested `wait` interval; the `tool_call` interval starts
 when the server begins local transport or delivers a committed Edge request,
 and ends when the result is observed. Admission and wait intervals remain visible but
-do not count as parallel work. Tool-call duration is end-to-end wall time and
+do not count as parallel work. A sibling held back during skill activation
+finishes at admission with its terminal disposition, without an execution
+interval. Tool-call duration is end-to-end wall time and
 may include external I/O. Explain Analyze never labels that whole duration as
 I/O wait: a separate I/O breakdown appears only when the execution source
 reports a distinct measured interval. Detailed cross-system I/O spans remain

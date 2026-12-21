@@ -126,6 +126,11 @@ fn cli_bool_flags_default_and_set() {
         }),
         ("yes-short", &["-y"], |c| c.yes),
         ("yes-long", &["--yes"], |c| c.yes),
+        (
+            "dangerously-bypass-approvals-and-sandbox",
+            &["--dangerously-bypass-approvals-and-sandbox"],
+            |c| c.dangerously_bypass_approvals_and_sandbox,
+        ),
         ("verbose", &["--verbose"], |c| c.verbose),
         ("no-instructions", &["--no-instructions"], |c| {
             c.no_instructions

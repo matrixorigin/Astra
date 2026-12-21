@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use super::{SANDBOX_DENIED_PREFIX, ToolExecutor, code_intel, tool_output_limit, truncate_output};
 use astra_runtime::tool_sandbox::validate_path;
 use astra_tools::fs_ops::{
-    PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
-    normalize_read_file_line_range, read_to_string_lossy, unified_diff_raw,
-    validate_read_file_args,
+    LARGE_FILE_GUIDANCE, PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
+    normalize_read_file_line_range, open_regular_file, read_regular_file, read_regular_text,
+    read_to_string_lossy, unified_diff_raw, validate_read_file_args,
 };
 use astra_turn_core::file_edit_journal::EditType;
 use serde_json::{Value, json};
@@ -221,6 +221,14 @@ impl ToolExecutor {
         session.record_fuzzy_match_event(path.display().to_string(), strategy, outcome);
     }
 
+    fn check_batch_staleness(&self, path: &Path, spelling: &str) -> Result<(), String> {
+        // Sandbox validation may resolve symlinks. Keep the original spelling
+        // solely as a lookup key, never as the path used for filesystem I/O.
+        let requested = expand_home_path_arg(spelling)
+            .unwrap_or_else(|| self.effective_project_root().join(spelling));
+        self.check_staleness_for(path, &requested)
+    }
+
     pub(super) fn resolve_checked_result(&self, path: &str) -> Result<PathBuf, FsLeafError> {
         if is_unc_path(path) {
             return Err("Error: UNC/network paths are not supported (security risk)"
@@ -344,10 +352,16 @@ impl ToolExecutor {
             edit_type,
         );
         drop(journal);
+        // A localized edit does not expose the rest of its preimage.
+        let complete = edit_type != EditType::Patch
+            || self
+                .complete_content_digest(prepared.path())
+                .is_some_and(|digest| prepared.matches_original_digest(digest));
         self.record_write_with_content(
             prepared.path(),
             std::str::from_utf8(prepared.content_bytes())
                 .expect("prepared text publication is UTF-8"),
+            complete,
         );
     }
 
@@ -428,7 +442,7 @@ impl ToolExecutor {
                     )
                     .into());
                 }
-                match fs::read(&path) {
+                match read_regular_file(&path) {
                     Ok(bytes) => {
                         use base64::Engine;
                         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -440,7 +454,7 @@ impl ToolExecutor {
                             "webp" => "image/webp",
                             _ => "application/octet-stream",
                         };
-                        self.record_read(&path, false);
+                        self.record_read_bytes(&path, &bytes);
                         return Ok(format!("data:{mime};base64,{b64}"));
                     }
                     Err(e) => return Err(FsLeafError::io(&e, format!("Error reading image: {e}"))),
@@ -470,12 +484,8 @@ impl ToolExecutor {
             .get("outline")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // Pre-read size gate: large files without a line range auto-degrade
-        // to outline mode + guidance. Old behavior was a hard refusal ("Error:
-        // file is too large") which gave the LLM no useful content — it then
-        // had to guess start_line/end_line blind. New behavior: read the file
-        // anyway (for outline only), return the outline + explicit instructions
-        // on how to drill into specific ranges.
+        // A bounded symbol index lets a reader choose ranges without loading
+        // the whole source. Only an explicit outline requests full signatures.
         if !has_range
             && !has_outline
             && let Ok(meta) = fs::metadata(&path)
@@ -490,7 +500,7 @@ impl ToolExecutor {
                     .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
                 let lines_in_cap = content.lines().count();
                 let safe_outline_text =
-                    astra_tools::fs_ops::render_outline(&path, &content, lines_in_cap)
+                    astra_tools::fs_ops::outline_preview(&path, &content, lines_in_cap)
                         .unwrap_or_else(|| {
                             format!("(no definitions found in {lines_in_cap}-line sample)")
                         });
@@ -503,8 +513,7 @@ impl ToolExecutor {
                 return Ok(bound_read_auxiliary(
                     format!(
                         "File is large ({size} bytes, {coverage}). \
-                     Use start_line/end_line to read specific sections.\n\n\
-                     Outline of the captured content below.\n\n{safe_outline_text}"
+                     {LARGE_FILE_GUIDANCE}\n\n{safe_outline_text}"
                     ),
                     safe_chars,
                     safe_bytes,
@@ -522,20 +531,16 @@ impl ToolExecutor {
                 Err(e) => {
                     let msg = format!("Error: {e}");
                     if e.kind() == std::io::ErrorKind::NotFound {
-                        let suggestions = self.find_similar_files(path_str);
-                        let hint = if !suggestions.is_empty() {
-                            format!("\nDid you mean: {}?", suggestions.join(", "))
-                        } else {
-                            String::new()
-                        };
-                        let root = self.effective_project_root();
-                        let cwd = root.display();
-                        return Err(FsLeafError::io(
-                            &e,
-                            format!(
-                                "{msg}. Note: current working directory is {cwd}. Use list_dir or glob to find the correct path first.{hint}"
-                            ),
-                        ));
+                        let suggestions = astra_tools::fs_ops::missing_read_candidates(
+                            &self.effective_project_root(),
+                            &path,
+                        );
+                        let mut detail = format!("{msg}: {}", path.display());
+                        if !suggestions.is_empty() {
+                            detail
+                                .push_str(&format!("\nDid you mean: {}?", suggestions.join(", ")));
+                        }
+                        return Err(FsLeafError::io(&e, detail));
                     }
                     if e.kind() == std::io::ErrorKind::IsADirectory {
                         return Err(FsLeafError::io(
@@ -555,44 +560,26 @@ impl ToolExecutor {
                 }
             }
         };
-        // Outline isolation: return only definition signatures with line numbers
+        let total_lines = raw_content.lines().count();
+        let normalized_range = normalize_read_file_line_range(
+            start_raw.map(|n| n as usize),
+            end_raw.map(|n| n as usize),
+            total_lines,
+        )?;
         if has_outline {
-            let total_lines = raw_content.lines().count();
-            // An outline does not authorize a full overwrite, even when cached.
-            self.record_read_cached(&path, true, raw_content.clone());
-            return Ok(bound_read_auxiliary(
-                astra_tools::fs_ops::render_outline(&path, &raw_content, total_lines)
-                    .unwrap_or_else(|| {
-                        format!("(no definitions found in {total_lines}-line file)")
-                    }),
-                safe_chars.min(
-                    astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
-                        .saturating_sub(astra_core::runtime_limits::READ_FILE_SAFETY_RESERVE),
-                ),
+            let rendered = astra_tools::fs_ops::read_file_outline(
+                &path,
+                &raw_content,
+                total_lines,
+                normalized_range.as_ref(),
+                safe_chars,
                 safe_bytes,
-            ));
+            );
+            // An outline does not authorize a full overwrite, even when cached.
+            self.record_read_cached(&path, true, raw_content);
+            return Ok(rendered);
         }
 
-        let total_lines = raw_content.lines().count();
-        let normalized_range = if has_range {
-            let range = normalize_read_file_line_range(
-                start_raw.map(|n| n as usize),
-                end_raw.map(|n| n as usize),
-                total_lines,
-            );
-            // A full-file optimization must not turn a past-EOF request
-            // (including a ranged read of an empty file) into success.
-            if range.start_line > total_lines {
-                return Err(format!(
-                    "Error: start_line {} exceeds file length {}",
-                    range.start_line, total_lines
-                )
-                .into());
-            }
-            Some(range)
-        } else {
-            None
-        };
         // Auto-expand: promote ranged reads to full-file reads when the file
         // is small enough. This eliminates fragmented multi-range reads that
         // waste tool calls (e.g., 6 read_file calls for different hunks of
@@ -605,11 +592,12 @@ impl ToolExecutor {
         const AUTO_EXPAND_MAX_BYTES: usize = 16_384;
         let mut expanded_view = None;
         if has_range && raw_content.len() <= AUTO_EXPAND_MAX_BYTES {
-            let expanded_content = astra_text_utils::credential_redaction::redact_line_window(
-                &raw_content,
-                1,
-                total_lines,
-            );
+            let (expanded_content, redacted) =
+                astra_text_utils::credential_redaction::redact_line_window_with_status(
+                    &raw_content,
+                    1,
+                    total_lines,
+                );
             let delivery = bounded_numbered_source(
                 &expanded_content,
                 1,
@@ -640,33 +628,36 @@ impl ToolExecutor {
                     });
                 let _ = self.record_read_with_delivery_range_cached(
                     &path,
-                    false,
-                    raw_content.clone(),
+                    redacted,
+                    raw_content,
                     delivered_range,
                 );
                 return Ok(expanded);
             }
-            expanded_view = Some(expanded_content);
+            expanded_view = Some((expanded_content, redacted));
         }
 
-        let (start, end) = normalized_range.map_or((1, total_lines), |range| {
-            (range.start_line, range.end_line.min(total_lines))
-        });
+        let (start, end) =
+            normalized_range.map_or((1, total_lines), |range| (range.start_line, range.end_line));
         if has_range && start > end {
             return Ok(format!(
                 "(empty range: start_line {start} >= end_line {end} or file has only {total_lines} lines)"
             ));
         }
-        let content = match expanded_view {
-            Some(view) => view
-                .split('\n')
-                .skip(start - 1)
-                .take(end + 1 - start)
-                .collect::<Vec<_>>()
-                .join("\n"),
-            None => {
-                astra_text_utils::credential_redaction::redact_line_window(&raw_content, start, end)
-            }
+        let (content, redacted) = match expanded_view {
+            Some((view, redacted)) => (
+                view.split('\n')
+                    .skip(start - 1)
+                    .take(end + 1 - start)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                redacted,
+            ),
+            None => astra_text_utils::credential_redaction::redact_line_window_with_status(
+                &raw_content,
+                start,
+                end,
+            ),
         };
         let delivery = bounded_numbered_source(
             &content,
@@ -683,8 +674,8 @@ impl ToolExecutor {
             });
         let overlap = self.record_read_with_delivery_range_cached(
             &path,
-            has_range || delivery.complete_lines < total_lines,
-            raw_content.clone(),
+            redacted || has_range || delivery.complete_lines < total_lines,
+            raw_content,
             delivered_range,
         );
         let mut output = delivery.output;
@@ -751,7 +742,7 @@ impl ToolExecutor {
                 return json!({"success": false, "error": error.into_string_output()}).to_string();
             }
         };
-        let prior_bytes = match fs::read(&target) {
+        let prior_bytes = match read_regular_file(&target) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -808,11 +799,14 @@ impl ToolExecutor {
                 return json!({ "success": false, "error": e }).to_string();
             }
             // Require full read (not outline/partial) before overwriting
-            if !self.was_fully_read(&path) {
+            if !self
+                .complete_content_digest(&path)
+                .is_some_and(|digest| prepared.matches_original_digest(digest))
+            {
                 return json!({
                     "success": false,
                     "error": format!(
-                        "File was only partially read.\n{}",
+                        "File was only partially read. Redacted or omitted content cannot be overwritten.\n{}",
                         self.read_before_edit_hint(&self.project_relative_display(&path), original.len() as u64)
                     )
                 }).to_string();
@@ -878,7 +872,7 @@ impl ToolExecutor {
             .unwrap_or(false);
 
         let target = self.bind_file_mutation_target(&path)?;
-        let original_bytes = fs::read(&target)
+        let original_bytes = read_regular_file(&target)
             .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
         let content = std::str::from_utf8(&original_bytes)
             .map_err(|_| {
@@ -1041,7 +1035,7 @@ impl ToolExecutor {
             Ok(parent) => parent,
             Err(error) => return format!("Error: Cannot bind file directory: {error}"),
         };
-        let before_content = match fs::read(&path) {
+        let before_content = match read_regular_file(&path) {
             Ok(content) => content,
             Err(error) => return format!("Error reading file before delete: {error}"),
         };
@@ -1125,7 +1119,7 @@ impl ToolExecutor {
     fn refresh_rolled_back_file_state(&self, path: &Path) {
         if path.exists() {
             match read_to_string_lossy(path) {
-                Ok(content) => self.record_write_with_content(path, &content),
+                Ok(content) => self.record_write_with_content(path, &content, false),
                 Err(_) => self.record_write(path),
             }
         } else {
@@ -1458,11 +1452,11 @@ impl ToolExecutor {
                 Ok(target) => target,
                 Err(error) => return error.into_tool_result(),
             };
-            bound_groups.push((spelling, path, target, edits));
+            bound_groups.push((spelling, target, edits));
         }
         let mut candidates = Vec::with_capacity(bound_groups.len());
-        for (spelling, _, target, edits) in &bound_groups {
-            let content = match fs::read_to_string(target) {
+        for (spelling, target, edits) in bound_groups {
+            let content = match read_regular_text(&target) {
                 Ok(content) => content,
                 Err(error) => {
                     return astra_tools::ToolResult::error(format!(
@@ -1477,34 +1471,37 @@ impl ToolExecutor {
                 "allow_structural_change": args.get("allow_structural_change").and_then(Value::as_bool).unwrap_or(false),
             });
             let candidate = match astra_tools::fs_ops::PreparedMultiEdit::from_authorized_preimage(
-                target.clone(),
-                content,
-                &scoped,
+                target, content, &scoped,
             ) {
                 Ok(candidate) => candidate,
                 Err(error) => return error,
             };
-            candidates.push(candidate);
+            candidates.push((spelling, candidate));
+        }
+        #[cfg(all(test, unix))]
+        if let Some(swap) = tests::AFTER_BATCH_CAPTURE.take() {
+            swap();
         }
         // Candidate construction for the complete group precedes binding
         // revalidation; preparation of a later file cannot hide alias changes.
-        for ((spelling, _, _, _), candidate) in bound_groups.iter().zip(&candidates) {
+        for (spelling, candidate) in &candidates {
             let path = match self.resolve_checked_result(spelling) {
                 Ok(path) => path,
                 Err(error) => return error.into_tool_result(),
             };
-            if let Err(error) = self.check_staleness(&path) {
+            if let Err(error) = self.check_batch_staleness(&path, spelling) {
                 return astra_tools::ToolResult::error(error);
             }
             if let Err(error) = self.verify_file_mutation_binding(&path, candidate.path()) {
                 return error.into_tool_result();
             }
         }
-        let prepared =
-            match astra_tools::fs_ops::PreparedMultiPathEdit::from_authorized_edits(candidates) {
-                Ok(prepared) => prepared,
-                Err(error) => return error,
-            };
+        let prepared = match astra_tools::fs_ops::PreparedMultiPathEdit::from_authorized_edits(
+            candidates.into_iter().map(|(_, edit)| edit).collect(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return error,
+        };
         prepared.apply_with_committed(|edit| {
             self.record_committed_file_edit(
                 edit.publication(),
@@ -1546,7 +1543,7 @@ impl ToolExecutor {
             .unwrap_or(false);
 
         let target = self.bind_file_mutation_target(&path)?;
-        let original_bytes = fs::read(&target)
+        let original_bytes = read_regular_file(&target)
             .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
         let content = std::str::from_utf8(&original_bytes)
             .map_err(|_| {
@@ -1554,7 +1551,7 @@ impl ToolExecutor {
             })?
             .to_owned();
 
-        self.check_staleness(&path)
+        self.check_batch_staleness(&path, path_arg)
             .map_err(|e| format!("Error: {e}"))?;
 
         let candidate = astra_tools::fs_ops::PreparedMultiEdit::from_authorized_preimage(
@@ -1695,144 +1692,6 @@ impl ToolExecutor {
         }
     }
 
-    /// Find files with similar names to a missing file.
-    /// Returns up to 3 suggestions based on filename similarity.
-    fn find_similar_files(&self, path_str: &str) -> Vec<String> {
-        let path = Path::new(path_str);
-
-        // Get the filename we're looking for
-        let target_name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_lowercase(),
-            None => return Vec::new(),
-        };
-
-        // Get the parent directory to search in
-        let search_dir = if path.is_absolute() {
-            path.parent().map(|p| p.to_path_buf())
-        } else {
-            Some(
-                self.effective_project_root()
-                    .join(path.parent().unwrap_or(Path::new(""))),
-            )
-        };
-
-        // When the parent directory doesn't exist (e.g. crate renamed from
-        // mo-agent → astra-cli), fall back to a project-wide filename search
-        // so the error message can suggest the correct path immediately instead
-        // of forcing the LLM through a glob → read recovery loop.
-
-        let mut candidates: Vec<(String, usize)> = Vec::new();
-
-        if let Some(search_dir) = search_dir.filter(|d| d.exists()) {
-            Self::collect_similar_in_dir(
-                &search_dir,
-                &target_name,
-                &self.effective_project_root(),
-                &mut candidates,
-            );
-        }
-
-        // If no candidates found locally (or dir missing), do a project-wide
-        // search for exact filename matches using a bounded walk.
-        if candidates.is_empty() {
-            Self::collect_exact_name_in_tree(
-                &self.effective_project_root(),
-                &target_name,
-                &self.effective_project_root(),
-                &mut candidates,
-            );
-        }
-
-        // Sort by score descending and take top 3
-        candidates.sort_by_key(|x| std::cmp::Reverse(x.1));
-        candidates
-            .into_iter()
-            .take(3)
-            .map(|(path, _)| path)
-            .collect()
-    }
-
-    /// Collect similar filenames from a single directory.
-    fn collect_similar_in_dir(
-        dir: &Path,
-        target_name: &str,
-        project_root: &Path,
-        candidates: &mut Vec<(String, usize)>,
-    ) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let name_str = entry.file_name().to_string_lossy().to_lowercase();
-            let mut best = similarity_score(target_name, &name_str);
-            if let Some(without_dot) = name_str.strip_prefix('.') {
-                best = best.max(similarity_score(target_name, without_dot));
-            }
-            const MIN_SIMILARITY: usize = 5;
-            if best >= MIN_SIMILARITY {
-                let display = entry
-                    .path()
-                    .strip_prefix(project_root)
-                    .unwrap_or(&entry.path())
-                    .display()
-                    .to_string();
-                candidates.push((display, best));
-            }
-        }
-    }
-
-    /// Walk the project tree (bounded depth) looking for exact filename matches.
-    /// Used when the requested parent directory doesn't exist (e.g. crate rename).
-    fn collect_exact_name_in_tree(
-        root: &Path,
-        target_name: &str,
-        project_root: &Path,
-        candidates: &mut Vec<(String, usize)>,
-    ) {
-        const MAX_DEPTH: usize = 8;
-        const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".astra", "dist", "build"];
-
-        fn walk(
-            dir: &Path,
-            target: &str,
-            project_root: &Path,
-            candidates: &mut Vec<(String, usize)>,
-            depth: usize,
-        ) {
-            if depth > MAX_DEPTH || candidates.len() >= 5 {
-                return;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if is_dir {
-                    if SKIP_DIRS.contains(&name_str.as_ref()) {
-                        continue;
-                    }
-                    walk(&entry.path(), target, project_root, candidates, depth + 1);
-                } else if name_str.to_lowercase() == target {
-                    let display = entry
-                        .path()
-                        .strip_prefix(project_root)
-                        .unwrap_or(&entry.path())
-                        .display()
-                        .to_string();
-                    // Exact name match in different directory gets high score
-                    candidates.push((display, 90));
-                }
-            }
-        }
-
-        walk(root, target_name, project_root, candidates, 0);
-    }
-
     /// Query LSP diagnostics for a file after a write/edit and return a compact
     /// inline summary. Returns None if LSP is not available or has no diagnostics.
     fn inline_lsp_diagnostics(&self, path: &std::path::Path) -> Option<String> {
@@ -1907,45 +1766,6 @@ impl ToolExecutor {
     }
 }
 
-/// Calculate similarity score between two filenames.
-/// Higher score = more similar.
-fn similarity_score(target: &str, candidate: &str) -> usize {
-    let mut score = 0;
-
-    // Exact match (shouldn't happen but handle it)
-    if target == candidate {
-        return 100;
-    }
-
-    // Shared prefix
-    let common_prefix = target
-        .chars()
-        .zip(candidate.chars())
-        .take_while(|(a, b)| a == b)
-        .count();
-    score += common_prefix * 3;
-
-    // Same extension
-    let target_ext = target.rsplit('.').next();
-    let cand_ext = candidate.rsplit('.').next();
-    if target_ext == cand_ext && target_ext.is_some() {
-        score += 5;
-    }
-
-    // Contains target as substring
-    if candidate.contains(target) || target.contains(candidate) {
-        score += 10;
-    }
-
-    // Similar length
-    let len_diff = (target.len() as isize - candidate.len() as isize).unsigned_abs();
-    if len_diff < 5 {
-        score += 5 - len_diff;
-    }
-
-    score
-}
-
 // ─── unified diff generation ────────────────────────────────────────────────
 
 const CLI_UNIFIED_DIFF_MAX_LINES: usize = 400;
@@ -1983,7 +1803,7 @@ fn append_str_replace_cli_unified_diff(out: &mut String, before: &str, after: &s
 /// mid-line; callers doing line analysis should be aware of the tail.
 fn read_capped_to_string_lossy(path: &Path, max_bytes: usize) -> std::io::Result<String> {
     use std::io::Read;
-    let file = fs::File::open(path)?;
+    let file = open_regular_file(path)?;
     let mut reader = std::io::BufReader::new(file).take(max_bytes as u64);
     let mut bytes = Vec::with_capacity(max_bytes.min(1 << 20)); // cap alloc at 1MB initial
     reader.read_to_end(&mut bytes)?;
@@ -2009,9 +1829,7 @@ fn push_suffix_if_fits(output: &mut String, suffix: &str, max_chars: usize, max_
 #[cfg(test)]
 mod tests {
     use super::super::ToolExecutor;
-    use super::{
-        FsLeafError, SANDBOX_DENIED_PREFIX, bounded_numbered_source, is_unc_path, similarity_score,
-    };
+    use super::{FsLeafError, SANDBOX_DENIED_PREFIX, bounded_numbered_source, is_unc_path};
     use astra_core::runtime_limits::{DEFAULT_READ_FILE_RESULT_CHARS, MAX_READ_FILE_RESULT_CHARS};
     use astra_text_utils::str_preview::truncate_str;
     use serde_json::{Value, json};
@@ -2143,6 +1961,36 @@ mod tests {
             "should contain struct: {result}"
         );
         assert!(result.contains("1:"), "should have line numbers: {result}");
+    }
+
+    #[test]
+    fn read_file_outline_next_page_uses_the_original_line_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let source: String = (1..=500)
+            .map(|n| format!("fn declaration_{n}() {{}}\n"))
+            .collect();
+        std::fs::write(dir.path().join("large.rs"), source).unwrap();
+        let executor = test_executor_in(dir.path());
+        let first = executor.read_file(&serde_json::json!({"path": "large.rs", "outline": true}));
+        let next: usize = first
+            .split_once("start_line=")
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(first.contains(&format!("fn declaration_{}()", next - 1)));
+        assert!(!first.contains(&format!("fn declaration_{next}()")));
+        let rest = executor.read_file(&serde_json::json!({
+            "path": "large.rs", "outline": true, "start_line": next, "end_line": 500
+        }));
+        assert_eq!(
+            rest.lines().nth(1).unwrap(),
+            format!("L{next}: fn declaration_{next}()")
+        );
+        assert!(rest.contains("L500: fn declaration_500()"));
     }
 
     #[test]
@@ -2691,6 +2539,31 @@ mod tests {
     }
 
     // ── Bug fix: pre-read size gate allows ranged reads ──────────────────────
+
+    #[test]
+    fn large_preview_keeps_distant_symbols_without_spending_the_budget_on_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        let args = (0..50)
+            .map(|i| format!("parameter_{i}: u64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = (1..=150)
+            .map(|i| format!("pub fn entry_{i}({args}) {{}}\n"))
+            .collect::<String>();
+        assert!(source.len() > executor.scaled_output_limit());
+        std::fs::write(dir.path().join("api.rs"), source).unwrap();
+        let preview = executor.read_file(&serde_json::json!({"path":"api.rs"}));
+        assert!(preview.contains("L150: fn entry_150"), "{preview}");
+        assert!(!preview.contains("parameter_"));
+        let signature = executor.read_file(&serde_json::json!({
+            "path":"api.rs","outline":true,"start_line":150,"end_line":150
+        }));
+        assert!(
+            signature.contains("L150: pub fn entry_150(parameter_0: u64"),
+            "{signature}"
+        );
+    }
 
     #[test]
     fn read_file_size_gate_allows_ranged_read_of_large_file() {
@@ -3313,23 +3186,22 @@ mod tests {
     }
 
     #[test]
-    fn read_file_consecutive_identical_outline_replays_content() {
+    fn read_file_outline_replays_only_the_requested_declarations() {
         let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("o.rs");
-        std::fs::write(&file_path, "fn alpha() {}\nfn beta() {}\n").unwrap();
-
+        std::fs::write(dir.path().join("o.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
         let executor = test_executor_in(dir.path());
-        let args = serde_json::json!({ "path": "o.rs", "outline": true });
-        let first = executor.read_file(&args);
+        let page = |start| {
+            executor.read_file(&json!({
+                "path": "o.rs", "outline": true, "start_line": start,
+            }))
+        };
+        let second = page(2);
         assert!(
-            first.contains("Outline") || first.contains("fn "),
-            "first outline read: {first}"
+            second.contains("L2:") && second.contains("beta") && !second.contains("alpha"),
+            "{second}"
         );
-        let second = executor.read_file(&args);
-        assert!(
-            second.contains("Outline") || second.contains("fn "),
-            "second outline should replay content: {second}"
-        );
+        assert_eq!(second, page(2));
+        assert!(page(3).contains("exceeds file length"));
     }
 
     #[test]
@@ -3632,7 +3504,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redacted_read_reports_when_safety_withholds_following_content() {
+    async fn redacted_read_keeps_following_source_and_its_continuation() {
         let dir = tempfile::tempdir().unwrap();
         let mut source = String::from(
             "password=example-secret-value-1234567890\napi_key=another-fake-secret-value\npublic evidence 界",
@@ -3662,10 +3534,10 @@ mod tests {
         );
         assert!(!result.is_error);
         assert!(model.contains("[tool output safety]"));
-        assert!(model.contains("remaining output withheld"), "{model}");
+        assert!(!model.contains("remaining output withheld"), "{model}");
         assert!(!model.contains("example-secret-value-1234567890"));
         assert!(!model.contains("another-fake-secret-value"));
-        assert!(!model.contains("public evidence 界"));
+        assert!(model.contains("public evidence 界"));
         assert!(model.chars().count() <= MAX_READ_FILE_RESULT_CHARS);
         assert_eq!(
             astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
@@ -3735,16 +3607,20 @@ mod tests {
     // ── read_file not-found hints ────────────────────────────────────────────
 
     #[test]
-    fn read_file_not_found_suggests_alternatives() {
+    fn read_file_missing_in_existing_parent_keeps_hints_local() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("active")).unwrap();
+        std::fs::write(dir.path().join("report.log"), "old").unwrap();
         let executor = test_executor_in(dir.path());
-        let result = executor.read_file(&serde_json::json!({"path": "nonexistent.rs"}));
-
-        assert!(result.contains("Error"), "should be error: {result}");
+        let result = executor.read_file_with_metadata(&json!({"path":"active/report.log"}));
+        assert!(result.is_error);
+        assert_eq!(result.metadata.unwrap()["error_kind"], "tool_not_found");
         assert!(
-            result.contains("list_dir") || result.contains("glob"),
-            "should suggest list_dir/glob: {result}"
+            result.output.contains("active/report.log"),
+            "{}",
+            result.output
         );
+        assert!(!result.output.contains("Did you mean"), "{}", result.output);
     }
 
     // ── normalize_ws ─────────────────────────────────────────────────────────
@@ -3755,18 +3631,7 @@ mod tests {
         assert_eq!(truncate_str("short", 10), "short");
         // truncate_str over limit truncates with ellipsis
         assert_eq!(truncate_str("this is a long string", 7), "this is…");
-
-        // similarity_score: exact match = 100
-        assert_eq!(similarity_score("test.rs", "test.rs"), 100);
-        // same extension scores higher than different extension
-        let with_ext = similarity_score("config.rs", "setting.rs");
-        let without_ext = similarity_score("config.rs", "setting.py");
-        assert!(with_ext > without_ext, "same ext should score higher");
     }
-
-    // ── file_outline: strips trailing braces ─────────────────────────────────
-
-    // ── read_file: similar file suggestions ──────────────────────────────────
 
     #[test]
     fn read_file_not_found_suggests_similar() {
@@ -3786,7 +3651,7 @@ mod tests {
             "should report not found: {result}"
         );
         assert!(
-            result.contains("config.rs") || result.contains("Did you mean"),
+            result.contains("config.rs") && result.contains("Did you mean"),
             "should suggest similar: {result}"
         );
     }
@@ -3809,16 +3674,6 @@ mod tests {
             result.contains("list_dir"),
             "should suggest list_dir: {result}"
         );
-    }
-
-    #[test]
-    fn similarity_and_utility_functions() {
-        // similarity_score: exact match = 100
-        assert_eq!(similarity_score("test.rs", "test.rs"), 100);
-        // same extension scores higher than different extension
-        let with_ext = similarity_score("config.rs", "setting.rs");
-        let without_ext = similarity_score("config.rs", "setting.py");
-        assert!(with_ext > without_ext, "same ext should score higher");
     }
 
     #[test]
@@ -4016,15 +3871,99 @@ mod tests {
         assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 2);
     }
 
+    // A Tokio timeout on the executor thread cannot detect a blocking open.
+    #[cfg(unix)]
+    fn with_unconnected_pipe(
+        check: impl FnOnce(&std::path::Path, ToolExecutor, tokio::runtime::Runtime) + Send + 'static,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        nix::unistd::mkfifo(&dir.path().join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            check(dir.path(), test_executor_in(dir.path()), runtime);
+            tx.send(()).unwrap();
+        });
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+        {
+            panic!("file evidence must not wait for a FIFO writer");
+        }
+        worker.join().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
-    fn cli_multi_path_rechecks_alias_after_all_preimages_are_captured() {
-        use std::os::unix::{
-            ffi::OsStrExt,
-            fs::{OpenOptionsExt, symlink},
-        };
-        use std::sync::{Arc, mpsc};
-        use std::time::{Duration, Instant};
+    fn bash_metadata_does_not_reopen_a_fifo_or_grant_edit_authority() {
+        with_unconnected_pipe(|root, executor, runtime| {
+            std::fs::write(root.join("regular"), "original").unwrap();
+            let result = runtime.block_on(
+                executor.execute_with_metadata("bash", &json!({"command":"stat pipe regular"})),
+            );
+            assert!(!result.is_error, "{}", result.output);
+            assert!(
+                executor
+                    .complete_content_digest(&root.join("regular"))
+                    .is_none()
+            );
+            assert!(executor.recently_read_files(2).is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tools_reject_a_cached_file_replaced_by_a_pipe() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        with_unconnected_pipe(|root, executor, runtime| {
+            let path = root.join("target");
+            let pipe = root.join("pipe");
+            std::fs::write(&path, "before").unwrap();
+            assert!(
+                executor
+                    .read_file(&json!({"path":"target"}))
+                    .contains("before")
+            );
+            std::fs::remove_file(&path).unwrap();
+            symlink(&pipe, &path).unwrap();
+            assert!(executor.check_staleness(&path).is_err());
+            for (name, args) in [
+                ("read_file", json!({"path":"target"})),
+                ("write_file", json!({"path":"target","delete":true})),
+                ("write_file", json!({"path":"target","content":"after"})),
+                (
+                    "str_replace",
+                    json!({"path":"target","old_str":"before","new_str":"after"}),
+                ),
+                (
+                    "str_replace",
+                    json!({"edits":[{"path":"target","old_str":"before","new_str":"after"}]}),
+                ),
+            ] {
+                let result = runtime.block_on(executor.execute_with_metadata(name, &args));
+                assert!(result.is_error, "{name}: {}", result.output);
+                assert!(
+                    result.output.contains("special file"),
+                    "{name}: {}",
+                    result.output
+                );
+            }
+            assert!(pipe.symlink_metadata().unwrap().file_type().is_fifo());
+            assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 0);
+        });
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static AFTER_BATCH_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_multi_path_rechecks_alias_after_all_preimages_are_captured() {
+        use std::os::unix::fs::symlink;
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first.txt");
         let other = directory.path().join("other.txt");
@@ -4034,61 +3973,24 @@ mod tests {
             std::fs::write(path, "before\n").unwrap();
         }
         symlink(&first, &alias).unwrap();
-        let executor = Arc::new(test_executor_in(directory.path()));
+        let executor = test_executor_in(directory.path());
         for path in [&first, &other, &second] {
             assert!(executor.read_file(&json!({"path":path})).contains("before"));
         }
-        std::fs::remove_file(&second).unwrap();
-        let fifo_path = std::ffi::CString::new(second.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
-        let worker = executor.clone();
-        let (sender, receiver) = mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let outcome = runtime.block_on(worker.execute_with_metadata(
+        let replacement = other.clone();
+        AFTER_BATCH_CAPTURE.set(Some(Box::new(move || {
+            std::fs::remove_file(&alias).unwrap();
+            symlink(replacement, alias).unwrap();
+        })));
+        let outcome = executor
+            .execute_with_metadata(
                 "str_replace",
                 &json!({"edits":[
                     {"path":"alias.txt","old_str":"before","new_str":"after"},
                     {"path":"second.txt","old_str":"before","new_str":"after"}
                 ]}),
-            ));
-            sender.send(outcome).unwrap();
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut writer = loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&second)
-            {
-                Ok(writer) => break writer,
-                Err(error)
-                    if error.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("batch did not reach the second preimage: {error}"),
-            }
-        };
-        // The second reader is now open, proving the first candidate exists.
-        // Restore a regular file before later staleness/prehash reads, so the
-        // test cannot pass by blocking on an unrelated second FIFO open.
-        std::fs::remove_file(&alias).unwrap();
-        symlink(&other, &alias).unwrap();
-        std::fs::remove_file(&second).unwrap();
-        std::fs::write(&second, "before\n").unwrap();
-        assert!(
-            executor
-                .read_file(&json!({"path":second}))
-                .contains("before")
-        );
-        writer.write_all(b"before\n").unwrap();
-        drop(writer);
-        let outcome = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-        handle.join().unwrap();
+            )
+            .await;
         assert!(outcome.is_error, "{}", outcome.output);
         assert!(
             outcome.output.contains("binding changed"),
@@ -5654,56 +5556,119 @@ mod tests {
         }
     }
 
-    /// Scenario: register_external_read allows subsequent writes without
-    /// explicit read_file. This is the key improvement for skill execution.
-    #[test]
-    fn register_external_read_enables_subsequent_write() {
+    #[tokio::test]
+    async fn redacted_views_and_local_edits_never_authorize_hidden_content() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let skill_path = dir.path().join(".astra/skills/say-hello/SKILL.md");
-        std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &skill_path,
-            "---\nname: say-hello\n---\n# say-hello\nFollow these steps:\n",
-        )
-        .unwrap();
-
-        // Simulate: skill execution loaded and returned the file content.
-        // The skill runner calls register_external_read.
-        exe.register_external_read(std::path::Path::new(".astra/skills/say-hello/SKILL.md"));
-
-        // Now write_file should succeed without explicit read_file
-        let result = exe.write_file(&json!({
-            "path": ".astra/skills/say-hello/SKILL.md",
-            "content": "---\nname: say-hello\n---\n# say-hello\nUpdated steps:\n"
-        }));
-        assert!(
-            result.contains("\"success\":true") || result.contains("\"success\": true"),
-            "write should succeed after register_external_read, got: {result}"
-        );
+        let path = dir.path().join("settings.txt");
+        let original = "password=example-secret-value-1234567890\ncolor=green\n";
+        for read in [
+            json!({"path":"settings.txt"}),
+            json!({"path":"settings.txt","start_line":2}),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let executor = test_executor_in(dir.path());
+            let result = executor.execute_with_metadata("read_file", &read).await;
+            assert!(!result.is_error && result.output.contains("color=green"));
+            assert!(!result.output.contains("example-secret-value"));
+            for color in ["green", "blue"] {
+                let write = executor
+                    .execute_with_metadata(
+                        "write_file",
+                        &json!({"path":"settings.txt","content":"replacement"}),
+                    )
+                    .await;
+                assert!(write.is_error, "unseen data was overwritten");
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    original.replace("green", color)
+                );
+                if color == "green" {
+                    let edit = executor.execute_with_metadata("str_replace",&json!({"path":"settings.txt","old_str":"color=green","new_str":"color=blue"})).await;
+                    assert!(!edit.is_error, "{}", edit.output);
+                }
+            }
+        }
     }
 
-    /// Scenario: register_external_read also enables str_replace.
-    #[test]
-    fn register_external_read_enables_subsequent_str_replace() {
+    #[tokio::test]
+    async fn shell_output_does_not_certify_mixed_targets_or_later_disk_contents() {
         let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
+        let big = dir.path().join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(2_u64 << 30)
+            .unwrap();
+        let small = dir.path().join("small");
+        std::fs::write(&small, "shown").unwrap();
+        let executor = test_executor_in(dir.path());
+        let empty = executor
+            .execute_with_metadata("bash", &json!({"command":"head -c 0 small"}))
+            .await;
+        assert!(!empty.is_error);
+        assert!(executor.recently_read_files(2).is_empty());
+        let result = executor
+            .execute_with_metadata("bash", &json!({"command":"head -c 0 big && cat small"}))
+            .await;
+        assert!(!result.is_error && result.output.contains("shown"));
+        assert!(executor.file_state.lock().unwrap().is_empty());
+        let changed = executor
+            .execute_with_metadata(
+                "bash",
+                &json!({
+                    "command":"cat small && printf changed > small"
+                }),
+            )
+            .await;
+        assert!(!changed.is_error && changed.output.contains("shown"));
+        assert!(executor.check_staleness(&small).is_err());
+        // Evidence is bound to the visible output, not the post-command file.
+        std::fs::write(&small, "shown").unwrap();
+        assert!(executor.check_staleness(&small).is_ok());
+        assert!(executor.complete_content_digest(&small).is_none());
+    }
 
-        let path = dir.path().join("ext_read.txt");
-        std::fs::write(&path, "hello world").unwrap();
-
-        exe.register_external_read(std::path::Path::new("ext_read.txt"));
-
-        let result = exe.str_replace(&json!({
-            "path": "ext_read.txt",
-            "old_str": "hello",
-            "new_str": "goodbye"
-        }));
+    #[tokio::test]
+    async fn shell_targets_alone_cannot_authorize_whole_file_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        let file = dir.path().join("target.txt");
+        let original = "one\ntwo\n";
+        std::fs::write(&file, original).unwrap();
+        for command in [
+            "head -c 0 target.txt",
+            "head -n 1 target.txt",
+            "sed -n '2p' target.txt",
+            "cat target.txt | head -n 1",
+        ] {
+            let result = executor
+                .execute_with_metadata("bash", &json!({"command":command}))
+                .await;
+            assert!(!result.is_error, "{command}: {}", result.output);
+            let result = executor
+                .execute_with_metadata(
+                    "write_file",
+                    &json!({"path":"target.txt","content":"replacement"}),
+                )
+                .await;
+            assert!(
+                result.is_error,
+                "{command} authorized overwrite: {}",
+                result.output
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
         assert!(
-            result.contains("Replaced"),
-            "str_replace should work after external read, got: {result}"
+            executor
+                .read_file(&json!({"path":"target.txt"}))
+                .contains("two")
         );
+        let result = executor
+            .execute_with_metadata(
+                "write_file",
+                &json!({"path":"target.txt","content":"replacement"}),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.output);
     }
 
     /// Scenario: multi_edit blocked on unread file.
@@ -5842,46 +5807,6 @@ mod tests {
         assert!(on_disk.contains("1. Greet user warmly"));
     }
 
-    /// Scenario: the improved flow with register_external_read.
-    /// Skill execution registers the read, so the LLM can edit immediately.
-    #[test]
-    fn improved_session_flow_with_external_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let skill_dir = dir.path().join(".astra/skills/say-hello");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            "---\nname: say-hello\nversion: \"0.1.0\"\n---\n# say-hello\n\n1. Say hello\n",
-        )
-        .unwrap();
-
-        // Skill execution loads the file and registers it
-        exe.register_external_read(std::path::Path::new(".astra/skills/say-hello/SKILL.md"));
-
-        // LLM can now edit immediately — no read_file needed!
-        let r1 = exe.str_replace(&json!({
-            "path": ".astra/skills/say-hello/SKILL.md",
-            "old_str": "version: \"0.1.0\"",
-            "new_str": "version: \"0.2.0\""
-        }));
-        assert!(
-            r1.contains("Replaced"),
-            "should succeed after external read, got: {r1}"
-        );
-
-        // And write_file also works
-        let r2 = exe.write_file(&json!({
-            "path": ".astra/skills/say-hello/SKILL.md",
-            "content": "---\nname: say-hello\nversion: \"0.3.0\"\n---\n# say-hello\n\nNew content\n"
-        }));
-        assert!(
-            r2.contains("\"success\":true") || r2.contains("\"success\": true"),
-            "write_file should also work, got: {r2}"
-        );
-    }
-
     /// Verify that error messages contain actionable "→ Action required" text
     /// with the concrete file path, so the LLM can act without reasoning.
     #[test]
@@ -5971,14 +5896,6 @@ mod tests {
         );
     }
 
-    // ── find_similar_files: cross-directory fallback ────────────────────────
-    //
-    // When the requested parent directory doesn't exist (e.g. crate renamed
-    // from mo-agent → astra-cli), find_similar_files should search the
-    // project tree and suggest the correct path.
-
-    /// Core scenario: file exists under a different parent directory.
-    /// read_file("old_dir/foo.rs") should suggest "new_dir/foo.rs".
     #[test]
     fn read_file_suggests_file_in_different_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -6063,23 +5980,6 @@ mod tests {
         assert!(
             !result.contains("Did you mean"),
             "should not suggest files from .git or node_modules, got: {result}"
-        );
-    }
-
-    /// Same-directory suggestion still works after refactor (regression guard).
-    #[test]
-    fn read_file_same_dir_suggestion_still_works() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config.rs"), "// cfg").unwrap();
-
-        let exe = test_executor_in(dir.path());
-        let result = exe.read_file(&json!({
-            "path": "confg.rs"
-        }));
-
-        assert!(
-            result.contains("config.rs"),
-            "same-dir typo suggestion should still work, got: {result}"
         );
     }
 }

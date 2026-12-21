@@ -24,6 +24,9 @@ pub(crate) const DEFAULT_TOOL_OUTPUT_LIMIT: usize = 80_000;
 /// Shared default inline presentation budget at the model tool-result boundary.
 /// Tools may retain complete results outside the inline view.
 pub const DEFAULT_TOOL_RESULT_INLINE_CHARS: usize = 8_000;
+/// Model-visible shell output, including truncation and recovery notices.
+/// The executor may retain more evidence than it sends inline.
+pub const SHELL_INLINE_BYTES: usize = 16 * 1024;
 /// Default and explicit-range budgets for model-visible source reads.
 pub const DEFAULT_READ_FILE_RESULT_CHARS: usize = 8_000;
 pub const MAX_READ_FILE_RESULT_CHARS: usize = 24_000;

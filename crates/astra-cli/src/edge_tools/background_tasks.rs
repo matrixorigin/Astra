@@ -20,6 +20,7 @@ use astra_core::work_unit::{
     WorkUnitWakePolicy,
 };
 use astra_services::session_workspace::BackgroundShellTaskProjection;
+use astra_text_utils::credential_redaction::SafeOutputProjection;
 use astra_tools::shell_output_capture::{
     CaptureStream, TaskCapture, TaskLiveView, TaskOutputReader,
 };
@@ -44,6 +45,7 @@ const SAFE_OUTPUT_CACHE_MAX_ENTRIES: usize = 2048;
 // Bound cold reads before entering Tokio's blocking pool. Small outputs have
 // their own capacity, so large scans do not block unrelated interactive reads.
 const SMALL_OUTPUT_SCAN_BYTES: u64 = 512 * 1024;
+const OUTPUT_READ_CHUNK: usize = 64 * 1024;
 static SMALL_OUTPUT_READ_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static LARGE_OUTPUT_READ_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static OUTPUT_SEARCH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -57,6 +59,31 @@ fn output_read_slots(bytes: u64) -> &'static tokio::sync::Semaphore {
     } else {
         &LARGE_OUTPUT_READ_SLOTS
     }
+}
+
+/// Dropping a Tokio blocking task's join handle does not remove its queued
+/// closure. Keep the work (including permits and capture pins) with the
+/// observer until a worker claims it. Once claimed, the worker owns those
+/// resources until it exits. The same weak reference lets a claimed scan
+/// stop at a chunk boundary without cancelling the producer or another reader.
+async fn blocking_output_read<T: Send + 'static>(
+    read: impl FnOnce(&dyn Fn() -> Result<(), String>) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let pending = Arc::new(Mutex::new(Some(read)));
+    let queued = Arc::downgrade(&pending);
+    let result = tokio::task::spawn_blocking(move || {
+        let read = queued.upgrade()?.lock().unwrap().take()?;
+        Some(read(&|| {
+            if queued.strong_count() == 0 {
+                Err("Output observation cancelled.".into())
+            } else {
+                Ok(())
+            }
+        }))
+    })
+    .await?;
+    drop(pending);
+    Ok(result.expect("a waiting observer keeps its queued read alive"))
 }
 
 #[derive(Default)]
@@ -188,7 +215,6 @@ struct TaskCompletion {
     status: BgTaskStatus,
     exit_code: Option<i32>,
     summary: String,
-    error: Option<String>,
 }
 
 impl TaskCompletion {
@@ -203,7 +229,7 @@ impl TaskCompletion {
             BgTaskStatus::Failed => Some(BgTaskEvent::Failed {
                 id: self.id.clone(),
                 title,
-                error: self.error.clone().unwrap_or_default(),
+                error: self.summary.clone(),
             }),
             BgTaskStatus::Killed => Some(BgTaskEvent::Killed {
                 id: self.id.clone(),
@@ -267,7 +293,9 @@ pub(crate) struct BackgroundTaskHandle {
         Option<astra_services::session_workspace::BackgroundShellTerminalFacts>,
     input: Option<watch::Receiver<Option<astra_sandbox::ProcessInput>>>,
     capture: Option<Arc<astra_tools::shell_output_capture::TaskCapture>>,
+    reads: Arc<OutputReads>,
     background: bool,
+    dismissed: bool,
 }
 
 pub(crate) struct ShellTaskSubscription {
@@ -312,6 +340,20 @@ impl BackgroundTaskHandle {
 
     fn retain_terminal(&self) -> bool {
         self.background || self.has_retained_output()
+    }
+
+    pub(crate) fn dismissed(&self) -> bool {
+        self.dismissed
+    }
+
+    /// Whether dismissing this shell would hide a warning that is currently
+    /// present. A stale non-terminal projection must remain visible because
+    /// the registry cannot prove that the original process has terminated.
+    pub(crate) fn can_dismiss_warning(&self, pending_failure: bool) -> bool {
+        let status = self.status();
+        !self.dismissed
+            && status.is_terminal()
+            && (self.outcome_unsettled() || (pending_failure && status == BgTaskStatus::Failed))
     }
 
     // The registry's receiver is the delivery cursor. Subscription clones
@@ -480,16 +522,37 @@ impl BackgroundTaskHandle {
     }
 
     pub(crate) fn work_unit_status(&self) -> WorkUnitStatus {
-        if self.live_control == BgTaskLiveControl::StaleHandle && !self.status().is_terminal() {
+        self.work_status_for(self.status())
+    }
+
+    fn work_status_for(&self, status: BgTaskStatus) -> WorkUnitStatus {
+        if self.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {
             return WorkUnitStatus::Unavailable;
         }
-        match self.status() {
+        match status {
             BgTaskStatus::Running => WorkUnitStatus::Running,
             BgTaskStatus::Stopping => WorkUnitStatus::Stopping,
             BgTaskStatus::Completed => WorkUnitStatus::Completed,
             BgTaskStatus::Failed => WorkUnitStatus::Failed,
             BgTaskStatus::Killed => WorkUnitStatus::Cancelled,
         }
+    }
+
+    fn work_observation(&self, status: BgTaskStatus) -> Option<WorkUnitObservation> {
+        if !self.background {
+            return None;
+        }
+        // A waiter can see the producer's watch result before drain_join_set
+        // records the same completion. Use that transition's revision now.
+        let pending_join =
+            status.is_terminal() && self.completion.is_some() && self.ended_at_ms.is_none();
+        WorkUnitObservation::new(
+            &self.id,
+            "shell",
+            self.work_status_for(status),
+            self.work_revision.saturating_add(u64::from(pending_join)),
+            WorkUnitObservationMode::Current,
+        )
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -586,6 +649,24 @@ fn available_file_descriptors() -> Option<u64> {
     None
 }
 
+/// Shared by clones of one handle, never by pathname. Neither the lock nor
+/// the last safe live snapshot owns the capture or a background worker.
+#[derive(Default)]
+struct OutputReads {
+    live: tokio::sync::Mutex<Option<Arc<LiveProjection>>>,
+    cold: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    on_chunk: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
+}
+
+struct LiveProjection {
+    revision: u64,
+    stdout: SafeOutputProjection,
+    stderr: SafeOutputProjection,
+    total_bytes: u64,
+    total_lines: u64,
+}
+
 struct ShellOutputProbeRequest {
     id: String,
     stdout: OutputSource,
@@ -602,6 +683,7 @@ struct ShellOutputProbeRequest {
 struct OutputSource {
     path: PathBuf,
     capture: Option<Weak<TaskCapture>>,
+    reads: Arc<OutputReads>,
     stream: CaptureStream,
 }
 
@@ -614,6 +696,7 @@ impl OutputSource {
         Self {
             path,
             capture: handle.capture.as_ref().map(Arc::downgrade),
+            reads: handle.reads.clone(),
             stream,
         }
     }
@@ -623,8 +706,15 @@ impl OutputSource {
         Self {
             path: path.to_path_buf(),
             capture: None,
+            reads: Arc::default(),
             stream: CaptureStream::Stdout,
         }
+    }
+
+    // The observer can be dropped mid-scan. In particular, a combined
+    // projection reopens both streams after checking their metadata.
+    fn pin(&self) -> Option<Arc<TaskCapture>> {
+        self.capture.as_ref().and_then(Weak::upgrade)
     }
 
     fn open(&self) -> std::io::Result<TaskOutputReader> {
@@ -638,7 +728,7 @@ impl OutputSource {
                     )
                 })?
                 .open_output(self.stream)),
-            None => std::fs::File::open(&self.path).map(TaskOutputReader::new),
+            None => astra_tools::fs_ops::open_regular_file(&self.path).map(TaskOutputReader::new),
         }
     }
 
@@ -653,11 +743,66 @@ impl OutputSource {
         }
     }
 
+    // Only a miss queues behind this task's other scans. Recheck the exact
+    // generation before taking a process-wide slot or entering the pool.
+    async fn projection(
+        &self,
+        metadata: &std::fs::Metadata,
+        other: Option<(&Self, &std::fs::Metadata)>,
+        settled: bool,
+    ) -> Result<Arc<SafeOutputProjection>, String> {
+        let primary = file_generation(Some(metadata));
+        let secondary = other.map(|(_, metadata)| file_generation(Some(metadata)));
+        let key = match other {
+            Some((stderr, _)) => SafeOutputCacheKey::Combined {
+                stdout: self.path.clone(),
+                stderr: stderr.path.clone(),
+            },
+            None => SafeOutputCacheKey::File(self.path.clone()),
+        };
+        let cached = || cache_lookup(&key, primary, secondary, settled);
+        if let Some(projection) = cached() {
+            return Ok(projection);
+        }
+        let _scan = self.reads.cold.lock().await;
+        if let Some(projection) = cached() {
+            return Ok(projection);
+        }
+        let bytes = primary
+            .0
+            .max(secondary.map_or(0, |generation| generation.0));
+        let limit = if bytes <= SMALL_OUTPUT_SCAN_BYTES {
+            SMALL_OUTPUT_SCAN_BYTES
+        } else {
+            SAFE_OUTPUT_CACHE_MAX_BYTES as u64
+        };
+        let permit = output_read_slots(bytes)
+            .acquire()
+            .await
+            .expect("output slots remain open");
+        let (source, stderr) = (self.clone(), other.map(|(stream, _)| stream.clone()));
+        blocking_output_read(move |check| {
+            let _permit = permit;
+            let _pin = source.pin(); // Both streams share the capture owner.
+            match stderr {
+                Some(stderr) => {
+                    combined_safe_projection_source(&source, &stderr, settled, limit, check)
+                }
+                None => read_safe_projection_source(&source, settled, limit, check),
+            }
+        })
+        .await
+        .map_err(|error| format!("background output read task failed: {error}"))?
+    }
+
     async fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
         let source = self.clone();
-        tokio::task::spawn_blocking(move || source.open()?.metadata())
-            .await
-            .map_err(std::io::Error::other)?
+        blocking_output_read(move |_| {
+            let _pin = source.pin();
+            source.open()?.metadata()
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 
@@ -891,6 +1036,7 @@ impl BackgroundTaskRegistry {
                 output_probe_in_flight: false,
                 last_activity: Instant::now(), work_revision: 1,
                 completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
+                reads: Arc::default(), dismissed: false,
             });
             if background {
                 state.push_event(BgTaskEvent::Started { id: id.clone(), description: command.into() });
@@ -922,7 +1068,7 @@ impl BackgroundTaskRegistry {
                 let mut summary = astra_text_utils::credential_redaction::truncate_redacted_head_tail(&outcome.output, 2048);
                 if let Some(view) = live_output.as_ref().filter(|view| view.bytes() > 2048) {
                     let head = astra_text_utils::credential_redaction::truncate_redacted_output(outcome.output.clone(), 768);
-                    summary = match live_view_tails(view, 1536) {
+                    summary = match LiveProjection::snapshot(view).tails(1536) {
                         Ok((tail, _, _, _)) => format!("{head}\n[Output truncated; latest captured tail follows]\n{tail}"),
                         Err(_) => format!("{head}\n[Output truncated; captured tail unavailable]"),
                     };
@@ -933,7 +1079,6 @@ impl BackgroundTaskRegistry {
                 let completion = Arc::new(TaskCompletion {
                     finished_at_ms: unix_epoch_millis(),
                     id: task_id, status: task_status, exit_code,
-                    error: (!successful).then(|| summary.clone()),
                     summary,
                     outcome: Arc::new(outcome),
                 });
@@ -1035,6 +1180,16 @@ impl BackgroundTaskRegistry {
     /// Bounded model context projected from the same producer record used by
     /// the task view. Private invocation/artifact metadata is not replayed.
     pub fn model_context(&self, id: &str) -> Option<Value> {
+        self.control_context(id, true).map(|(context, _)| context)
+    }
+
+    /// Sample lifecycle and display facts together. A later status read could
+    /// pair a live output window with a completion it never reported.
+    pub(crate) fn control_context(
+        &self,
+        id: &str,
+        include_preview: bool,
+    ) -> Option<(Value, Option<WorkUnitObservation>)> {
         self.with_state(|state| {
         state.drain_join_set();
         let handle = state.tasks.get_mut(id)?;
@@ -1070,7 +1225,13 @@ impl BackgroundTaskRegistry {
                     }
                 }
             }
-            facts.insert("error".into(), json!(terminal.error));
+            // A normal exit's notification preview samples stdout/stderr. Replaying it
+            // on a successful output read would mix unrelated bytes into every window.
+            if terminal.status != BgTaskStatus::Completed
+                && (include_preview || terminal.exit_code.is_none() || facts.contains_key("stage") || terminal.outcome_unknown())
+            {
+                facts.insert("error".into(), json!(terminal.summary));
+            }
             if terminal.cleanup_unconfirmed() {
                 facts.insert("cleanup_unconfirmed".into(), json!(true));
             } else if terminal.outcome.tool_result_fields.as_ref().and_then(|fields| fields.get("cleanup_authoritative")).and_then(Value::as_bool) != Some(false) {
@@ -1097,11 +1258,25 @@ impl BackgroundTaskRegistry {
             .flatten()
             .map(|reason| astra_text_utils::credential_redaction::truncate_redacted_output(
                 astra_text_utils::credential_redaction::redact_credentials_for_display(reason).0, 1024));
-        Some(
-            json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
+        let context = json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
             "controls":{"observe":true,"wait":handle.completion.is_some(),"stdin":handle.stdin_available(),
-                "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason}),
-        )
+                "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason});
+        let terminal_observation = if status.is_terminal() {
+            handle.work_observation(status)
+        } else {
+            None
+        };
+        Some((context, terminal_observation))
+        })
+    }
+
+    /// Absence (including eviction) is not evidence of delivery.
+    pub(crate) fn terminal_acknowledged(&self, id: &str) -> bool {
+        self.with_state(|state| {
+            state
+                .tasks
+                .get(id)
+                .is_some_and(|task| task.status().is_terminal() && !task.terminal_unobserved())
         })
     }
 
@@ -1255,6 +1430,24 @@ impl BackgroundTaskRegistry {
             state.get(id).cloned()
         })
     }
+    /// Hide a terminal shell from status-line warnings without acknowledging
+    /// its model-facing terminal delivery or removing its inspectable history.
+    pub(crate) fn dismiss_terminal(&self, id: &str) -> bool {
+        self.with_state(|state| {
+            let pending_failure = state.pending_completions.iter().any(
+                |event| matches!(event, BgTaskEvent::Failed { id: event_id, .. } if event_id == id),
+            );
+            let Some(task) = state.tasks.get_mut(id) else {
+                return false;
+            };
+            if !task.can_dismiss_warning(pending_failure) {
+                return false;
+            }
+            task.dismissed = true;
+            true
+        })
+    }
+
     pub fn all_tasks(&self) -> std::vec::IntoIter<BackgroundTaskHandle> {
         self.with_state(|state| {
             state.drain_join_set();
@@ -1433,18 +1626,13 @@ impl BackgroundTaskRegistry {
                 "Private task output is no longer retained.",
             ));
         }
-        if let Some(capture) = handle.capture.clone() {
-            let permit = SMALL_OUTPUT_READ_SLOTS
-                .acquire()
+        if let Some(capture) = &handle.capture {
+            return handle
+                .reads
+                .live_projection(capture.live_view())
                 .await
-                .expect("output slots remain open");
-            return tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                live_capture_tails(&capture, max_bytes)
-            })
-            .await
-            .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
-            .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail));
+                .and_then(|projection| projection.tails(max_bytes))
+                .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail));
         }
         let settled = handle.output_tail_safe_for_display();
         let stdout_source = OutputSource::new(&handle, CaptureStream::Stdout);
@@ -1470,7 +1658,7 @@ impl BackgroundTaskRegistry {
             BackgroundTaskError::output_unavailable(id, "local capture unavailable")
         })?;
         let task_id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        blocking_output_read(move |_| {
             let (stdout, stderr) = capture_pin.local_output();
             let display = |bytes: &[u8]| {
                 String::from_utf8_lossy(bytes)
@@ -1522,30 +1710,30 @@ impl BackgroundTaskRegistry {
             .await
             .expect("output search slots remain open");
         if let Some(capture) = live_capture {
-            return tokio::task::spawn_blocking(move || {
+            let projection = handle
+                .reads
+                .live_projection(capture.live_view())
+                .await
+                .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
+            return blocking_output_read(move |check| {
                 let _permit = permit;
                 let note = "[Live search covers only the latest bounded output; earlier or incomplete content may be omitted.]\n".to_string();
                 let budget = max_bytes.checked_sub(note.len()).ok_or_else(|| {
                     BackgroundTaskError::output_unavailable(&task_id, "max_bytes is too small to report a live search; increase it and search again")
                 })?;
-                let (stdout, stderr) = capture.live_output();
-                let stdout = astra_text_utils::credential_redaction::SafeOutputProjection::new(stdout.text);
-                let stderr = astra_text_utils::credential_redaction::SafeOutputProjection::new(stderr.text);
-                let (output, matching, _) = search_projections(Some(&stdout), Some(&stderr), &pattern, context_lines, budget)
+                let (output, matching, _) = search_projections(Some(&projection.stdout), Some(&projection.stderr), &pattern, context_lines, budget, check)
                     .map_err(|detail| BackgroundTaskError::output_unavailable(&task_id, detail))?;
                 Ok((format!("{note}{output}"), matching, true))
             }).await.map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?;
         }
         let (stdout, stderr) = tokio::join!(
-            optional_safe_projection_async(&stdout_source, settled),
-            optional_safe_projection_async(&stderr_source, settled)
+            safe_projection_async(&stdout_source, settled),
+            safe_projection_async(&stderr_source, settled)
         );
         drop(capture_pin);
         let (stdout, stderr, warning) = separate_stream_results(stdout, stderr)
             .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
-        let stdout = stdout.flatten();
-        let stderr = stderr.flatten();
-        tokio::task::spawn_blocking(move || {
+        blocking_output_read(move |check| {
             let _permit = permit;
             let warning = warning.map_or_else(String::new, |warning| {
                 format!("[{warning}; search results are incomplete]\n")
@@ -1562,6 +1750,7 @@ impl BackgroundTaskRegistry {
                 &pattern,
                 context_lines,
                 budget,
+                check,
             )
             .map_err(|detail| BackgroundTaskError::output_unavailable(&task_id, detail))?;
             Ok((format!("{warning}{output}"), matching, truncated))
@@ -1665,20 +1854,10 @@ impl TaskRegistryState {
         else {
             return;
         };
-        if !handle.background {
-            return;
+        if let Some(observation) = handle.work_observation(handle.status()) {
+            registry
+                .observe(&observation.with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal));
         }
-        let status = handle.work_unit_status();
-        let observation = WorkUnitObservation::new(
-            &handle.id,
-            "shell",
-            status,
-            handle.work_revision.max(1),
-            WorkUnitObservationMode::Current,
-        )
-        .expect("background shell task identities and revisions are canonical")
-        .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
-        registry.observe(&observation);
     }
 
     /// Re-scope output created by tasks spawned after the initial server
@@ -1789,7 +1968,9 @@ impl TaskRegistryState {
             // A persisted path is a read-only reference, never authority to
             // delete a file after the original owner has gone away.
             capture: None,
+            reads: Arc::default(),
             background: true,
+            dismissed: false,
         };
         self.tasks.insert(id.to_string(), handle);
         self.publish_task(id);
@@ -1917,16 +2098,13 @@ impl TaskRegistryState {
             // Force one final asynchronous preview after process exit so fast
             // commands and trailing buffered output reach the detail view.
             handle.output_sampled_at = None;
-            handle.terminal_reason = completion
-                .error
-                .clone()
-                .or_else(|| match completion.status {
-                    BgTaskStatus::Completed => {
-                        completion.exit_code.map(|code| format!("exit code {code}"))
-                    }
-                    BgTaskStatus::Killed => Some("stopped by user".to_string()),
-                    _ => None,
-                });
+            handle.terminal_reason = match completion.status {
+                BgTaskStatus::Completed => {
+                    completion.exit_code.map(|code| format!("exit code {code}"))
+                }
+                BgTaskStatus::Failed | BgTaskStatus::Killed => Some(completion.summary.clone()),
+                _ => None,
+            };
             handle.work_revision = handle.work_revision.saturating_add(1);
         }
         if self
@@ -2357,37 +2535,24 @@ async fn collect_shell_output_observation(
         && let Some(view) = request.live_view
     {
         let total_bytes = view.bytes();
-        let permit = SMALL_OUTPUT_READ_SLOTS
-            .acquire()
+        let result = request
+            .stdout
+            .reads
+            .live_projection(view)
             .await
-            .expect("output slots remain open");
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            live_view_tails(&view, 8192)
-        })
-        .await;
-        return match result {
-            Ok(Ok((tail, _, _, _))) => ShellOutputObservation {
-                id: request.id,
-                total_bytes,
-                tail: Some(tail),
-                output_error: None,
-            },
-            Ok(Err(error)) => ShellOutputObservation {
-                output_error: Some(BackgroundTaskError::output_unavailable(&request.id, error)),
-                id: request.id,
-                total_bytes,
-                tail: None,
-            },
-            Err(error) => ShellOutputObservation {
-                output_error: Some(BackgroundTaskError::output_unavailable(
-                    &request.id,
-                    error.to_string(),
-                )),
-                id: request.id,
-                total_bytes,
-                tail: None,
-            },
+            .and_then(|projection| projection.tails(8192));
+        let (tail, output_error) = match result {
+            Ok((tail, _, _, _)) => (Some(tail), None),
+            Err(error) => (
+                None,
+                Some(BackgroundTaskError::output_unavailable(&request.id, error)),
+            ),
+        };
+        return ShellOutputObservation {
+            id: request.id,
+            total_bytes,
+            tail,
+            output_error,
         };
     }
     let (stdout_metadata, stderr_metadata) =
@@ -2441,19 +2606,6 @@ async fn collect_shell_output_observation(
     }
 }
 
-async fn optional_safe_projection_async(
-    source: &OutputSource,
-    settled: bool,
-) -> Result<Option<Arc<astra_text_utils::credential_redaction::SafeOutputProjection>>, String> {
-    match source.metadata().await {
-        Ok(metadata) if metadata.len() > 0 => {
-            safe_projection_async(source, settled).await.map(Some)
-        }
-        Ok(_) => Ok(None),
-        Err(error) => Err(format!("cannot stat {}: {error}", source.label())),
-    }
-}
-
 async fn safe_projection_async(
     source: &OutputSource,
     settled: bool,
@@ -2463,29 +2615,11 @@ async fn safe_projection_async(
             .metadata()
             .await
             .map_err(|error| format!("cannot stat {}: {error}", source.label()))?;
-        let key = SafeOutputCacheKey::File(source.path.clone());
-        if let Some(projection) =
-            cache_lookup(&key, file_generation(Some(&metadata)), None, settled)
-        {
-            return Ok(projection);
+        if metadata.len() == 0 {
+            return Ok(Arc::new(SafeOutputProjection::new(String::new())));
         }
         let small = metadata.len() <= SMALL_OUTPUT_SCAN_BYTES;
-        let limit = if small {
-            SMALL_OUTPUT_SCAN_BYTES
-        } else {
-            SAFE_OUTPUT_CACHE_MAX_BYTES as u64
-        };
-        let permit = output_read_slots(metadata.len())
-            .acquire()
-            .await
-            .expect("output slots remain open");
-        let source_owned = source.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            read_safe_projection_source(&source_owned, settled, limit)
-        })
-        .await
-        .map_err(|error| format!("background output read task failed: {error}"))?;
+        let result = source.projection(&metadata, None, settled).await;
         if result.is_err()
             && small
             && source
@@ -2520,41 +2654,10 @@ async fn combined_projection_async(
         };
         let stdout_meta = stdout_meta.map_err(|error| stat_error(stdout, error))?;
         let stderr_meta = stderr_meta.map_err(|error| stat_error(stderr, error))?;
-        let key = SafeOutputCacheKey::Combined {
-            stdout: stdout.path.clone(),
-            stderr: stderr.path.clone(),
-        };
-        if let Some(projection) = cache_lookup(
-            &key,
-            file_generation(Some(&stdout_meta)),
-            Some(file_generation(Some(&stderr_meta))),
-            settled,
-        ) {
-            return Ok(projection);
-        }
-        let max_stream = stdout_meta.len().max(stderr_meta.len());
-        let small = max_stream <= SMALL_OUTPUT_SCAN_BYTES;
-        let limit = if small {
-            SMALL_OUTPUT_SCAN_BYTES
-        } else {
-            SAFE_OUTPUT_CACHE_MAX_BYTES as u64
-        };
-        let permit = output_read_slots(max_stream)
-            .acquire()
-            .await
-            .expect("output slots remain open");
-        let (stdout_owned, stderr_owned) = (stdout.clone(), stderr.clone());
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            combined_safe_projection_source(&stdout_owned, &stderr_owned, settled, limit)
-        })
-        .await
-        .map_err(|error| {
-            BackgroundTaskError::output_unavailable(
-                task_id,
-                format!("background output read task failed: {error}"),
-            )
-        })?;
+        let small = stdout_meta.len().max(stderr_meta.len()) <= SMALL_OUTPUT_SCAN_BYTES;
+        let result = stdout
+            .projection(&stdout_meta, Some((stderr, &stderr_meta)), settled)
+            .await;
         if result.is_err() && small {
             let (a, b) = tokio::join!(stdout.metadata(), stderr.metadata());
             if a.is_ok_and(|m| m.len() > SMALL_OUTPUT_SCAN_BYTES)
@@ -2582,31 +2685,59 @@ async fn read_combined_tail_str_async(
 
 type SeparatedStreamResults<T> = Result<(Option<T>, Option<T>, Option<String>), String>;
 
-fn live_capture_tails(
-    capture: &TaskCapture,
-    max_bytes: usize,
-) -> Result<(String, u64, u64, u64), String> {
-    live_view_tails(&capture.live_view(), max_bytes)
+impl OutputReads {
+    async fn live_projection(&self, view: TaskLiveView) -> Result<Arc<LiveProjection>, String> {
+        let mut cached = self.live.lock().await;
+        if let Some(snapshot) = &*cached
+            && snapshot.revision == view.bytes()
+        {
+            return Ok(snapshot.clone());
+        }
+        let permit = SMALL_OUTPUT_READ_SLOTS
+            .acquire()
+            .await
+            .expect("output slots remain open");
+        let snapshot = blocking_output_read(move |_| {
+            let _permit = permit;
+            Arc::new(LiveProjection::snapshot(&view))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        *cached = Some(snapshot.clone());
+        Ok(snapshot)
+    }
 }
 
-fn live_view_tails(
-    view: &TaskLiveView,
-    max_bytes: usize,
-) -> Result<(String, u64, u64, u64), String> {
-    use astra_text_utils::credential_redaction::SafeOutputProjection;
-    let (stdout, stderr) = view.live_output();
-    let total_bytes = stdout.total_bytes.saturating_add(stderr.total_bytes);
-    let total_lines = stdout.total_lines.saturating_add(stderr.total_lines);
-    let tail_bytes = stdout.text.len().saturating_add(stderr.text.len()) as u64;
-    let stdout = SafeOutputProjection::new(stdout.text);
-    let stderr = SafeOutputProjection::new(stderr.text);
-    let (output, end, displayed_total, _) = bounded_stream_tails(&stdout, &stderr, max_bytes)?;
-    Ok((
-        output,
-        end,
-        total_bytes.saturating_add(displayed_total.saturating_sub(tail_bytes)),
-        total_lines,
-    ))
+impl LiveProjection {
+    fn snapshot(view: &TaskLiveView) -> Self {
+        // Sample before either stream: a racing write may cause another
+        // refresh but must never tag older text with a newer revision.
+        let revision = view.bytes();
+        let (stdout, stderr) = view.live_output();
+        Self {
+            revision,
+            total_bytes: stdout.total_bytes.saturating_add(stderr.total_bytes),
+            total_lines: stdout.total_lines.saturating_add(stderr.total_lines),
+            stdout: SafeOutputProjection::new(stdout.text),
+            stderr: SafeOutputProjection::new(stderr.text),
+        }
+    }
+
+    fn tails(&self, max_bytes: usize) -> Result<(String, u64, u64, u64), String> {
+        let tail_bytes = self
+            .stdout
+            .total_bytes()
+            .saturating_add(self.stderr.total_bytes()) as u64;
+        let (output, end, displayed_total, _) =
+            bounded_stream_tails(&self.stdout, &self.stderr, max_bytes)?;
+        Ok((
+            output,
+            end,
+            self.total_bytes
+                .saturating_add(displayed_total.saturating_sub(tail_bytes)),
+            self.total_lines,
+        ))
+    }
 }
 
 fn separate_stream_results<T>(
@@ -2813,13 +2944,14 @@ fn read_safe_projection_limited(
     settled: bool,
     scan_limit: u64,
 ) -> Result<Arc<astra_text_utils::credential_redaction::SafeOutputProjection>, String> {
-    read_safe_projection_source(&OutputSource::path(path), settled, scan_limit)
+    read_safe_projection_source(&OutputSource::path(path), settled, scan_limit, &|| Ok(()))
 }
 
 fn read_safe_projection_source(
     source: &OutputSource,
     settled: bool,
     scan_limit: u64,
+    check: &dyn Fn() -> Result<(), String>,
 ) -> Result<Arc<astra_text_utils::credential_redaction::SafeOutputProjection>, String> {
     let mut file = source
         .open()
@@ -2836,13 +2968,22 @@ fn read_safe_projection_source(
     }
     let (len, modified) = file_generation(Some(&metadata));
     use std::io::Read;
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(len)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read {}: {e}", source.label()))?;
-    if bytes.len() as u64 != len {
-        return Err("Task output changed while being read; observe it again.".into());
+    // Read in cancellable blocks, but redact only the complete snapshot:
+    // neither a block boundary nor an offset is a safe credential boundary.
+    check()?;
+    let mut bytes = vec![0; len as usize];
+    for chunk in bytes.chunks_mut(OUTPUT_READ_CHUNK) {
+        file.read_exact(chunk).map_err(|error| match error.kind() {
+            std::io::ErrorKind::UnexpectedEof => {
+                "Task output changed while being read; observe it again.".to_owned()
+            }
+            _ => format!("cannot read {}: {error}", source.label()),
+        })?;
+        #[cfg(test)]
+        if let Some(on_chunk) = source.reads.on_chunk.get() {
+            on_chunk(chunk.len());
+        }
+        check()?;
     }
     if settled {
         let after = file
@@ -2860,6 +3001,7 @@ fn read_safe_projection_source(
         complete_utf8_prefix(&bytes)
     };
     let raw = bounded_lossy_utf8(&bytes[..end], SAFE_OUTPUT_CACHE_MAX_BYTES)?;
+    check()?;
     let mut safe = if settled {
         astra_text_utils::credential_redaction::redact_credentials_for_display_bounded(
             &raw,
@@ -2875,6 +3017,7 @@ fn read_safe_projection_source(
         .map_err(str::to_owned)?
         .0
     };
+    check()?;
     if end < bytes.len() {
         if safe.len() + "\n[Partial output withheld until the token is complete.]".len()
             > SAFE_OUTPUT_CACHE_MAX_BYTES
@@ -2890,6 +3033,7 @@ fn read_safe_projection_source(
         )
         .map_err(str::to_owned)?,
     );
+    check()?;
     safe_output_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2965,6 +3109,7 @@ fn combined_safe_projection_limited(
         &OutputSource::path(stderr_path),
         settled,
         scan_limit,
+        &|| Ok(()),
     )
 }
 
@@ -2973,6 +3118,7 @@ fn combined_safe_projection_source(
     stderr: &OutputSource,
     settled: bool,
     scan_limit: u64,
+    check: &dyn Fn() -> Result<(), String>,
 ) -> Result<Arc<astra_text_utils::credential_redaction::SafeOutputProjection>, String> {
     let stdout_metadata = stdout
         .open()
@@ -2994,8 +3140,21 @@ fn combined_safe_projection_source(
     if let Some(projection) = cache_lookup(&key, primary, secondary, settled) {
         return Ok(projection);
     }
-    let stdout = read_safe_projection_source(stdout, settled, scan_limit)?;
-    let stderr = read_safe_projection_source(stderr, settled, scan_limit)?;
+    let out = read_safe_projection_source(stdout, settled, scan_limit, check)?;
+    check()?;
+    let err = read_safe_projection_source(stderr, settled, scan_limit, check)?;
+    check()?;
+    // Never publish a mixed pair under the generations sampled before the reads.
+    for (source, expected) in [(stdout, Some(primary)), (stderr, secondary)] {
+        let after = source
+            .open()
+            .and_then(|file| file.metadata())
+            .map_err(|error| format!("cannot stat {}: {error}", source.label()))?;
+        if Some(file_generation(Some(&after))) != expected {
+            return Err("Task output changed while being read; observe it again.".into());
+        }
+    }
+    let (stdout, stderr) = (out, err);
     let projection = if stderr.text().is_empty() {
         stdout
     } else {
@@ -3026,6 +3185,7 @@ fn combined_safe_projection_source(
             .map_err(str::to_owned)?,
         )
     };
+    check()?;
     safe_output_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3136,6 +3296,7 @@ fn search_combined_output(
         pattern,
         context_lines,
         max_bytes,
+        &|| Ok(()),
     )
 }
 
@@ -3145,129 +3306,95 @@ fn search_projections(
     pattern: &str,
     context_lines: usize,
     max_bytes: usize,
+    check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(String, u64, bool), String> {
     let mut output = String::new();
-    let mut matching_lines = 0_u64;
-    let mut truncated = false;
-
+    let mut matching_lines = 0;
+    let mut full = false;
+    let mut omitted_context = false;
     for (label, projection) in [("stdout", stdout), ("stderr", stderr)] {
         let Some(projection) = projection else {
             continue;
         };
-        search_output_source(
-            label,
-            projection.text(),
-            pattern,
-            context_lines,
-            max_bytes,
-            &mut output,
-            &mut matching_lines,
-            &mut truncated,
-        )?;
-    }
-
-    Ok((output, matching_lines, truncated))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_output_source(
-    label: &str,
-    safe_text: &str,
-    pattern: &str,
-    context_lines: usize,
-    max_bytes: usize,
-    output: &mut String,
-    matching_lines: &mut u64,
-    truncated: &mut bool,
-) -> Result<(), String> {
-    use std::io::BufRead;
-
-    // Search the owner-side redacted view, not raw output. In particular, a
-    // PEM block or assignment can span lines and would leak if each line were
-    // sanitized only after a raw window had already been selected.
-    let mut reader = std::io::BufReader::new(safe_text.as_bytes());
-    let mut bytes = Vec::new();
-    let mut prior_lines = VecDeque::<(u64, String)>::with_capacity(context_lines);
-    let mut following_context = 0_usize;
-    let mut line_number = 0_u64;
-
-    loop {
-        bytes.clear();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| format!("cannot read {label} output: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        line_number = line_number.saturating_add(1);
-        let line = String::from_utf8_lossy(&bytes);
-        let line = line.trim_end_matches(&['\r', '\n'][..]);
-        let is_match = line.contains(pattern);
-        if is_match {
-            *matching_lines = matching_lines.saturating_add(1);
-        }
-
-        // Once the bounded response is full, keep scanning only to return an
-        // accurate match count. In particular, do not retain per-line state:
-        // captured shell output can contain millions of very short lines.
-        if *truncated {
-            continue;
-        }
-
-        if is_match {
-            if following_context == 0 {
-                if !output.is_empty() && append_utf8_bounded(output, "\n", max_bytes) {
-                    *truncated = true;
-                    continue;
-                }
-                let header = format!("[{label} context near line {line_number}]\n");
-                if append_utf8_bounded(output, &header, max_bytes) {
-                    *truncated = true;
-                    continue;
-                }
-                for (number, prior) in prior_lines.drain(..) {
-                    if append_numbered_search_line(output, number, &prior, max_bytes) {
-                        *truncated = true;
-                        break;
+        // Borrow only from the owner's redacted projection. A secret may span lines.
+        let mut prior = VecDeque::with_capacity(context_lines);
+        let mut following = 0;
+        let stream_start = output.len();
+        for (index, line) in projection.text().lines().enumerate() {
+            check()?;
+            let hit = line.find(pattern);
+            if hit.is_some() {
+                matching_lines += 1;
+            }
+            // Count all remaining matches without allocating per line.
+            if full {
+                continue;
+            }
+            let number = index + 1;
+            let Some(position) = hit else {
+                if following > 0 {
+                    full = append_numbered_search_line(&mut output, number, line, max_bytes);
+                    following -= 1;
+                } else if context_lines > 0 {
+                    if prior.len() == context_lines {
+                        prior.pop_front();
                     }
+                    prior.push_back((number, line));
                 }
-                if *truncated {
+                continue;
+            };
+
+            let prefix_len = number.ilog10() as usize + 1 + ": ".len();
+            let mut budget = max_bytes.saturating_sub(output.len() + prefix_len);
+            if following == 0 && (context_lines > 0 || output.len() == stream_start) {
+                let separator = if output.is_empty() { "" } else { "\n" };
+                let header = if context_lines == 0 {
+                    format!("{separator}[{label} matches only]\n")
+                } else {
+                    format!("{separator}[{label} context near line {number}]\n")
+                };
+                if header.len() + pattern.len() > budget {
+                    full = true;
                     continue;
                 }
+                output.push_str(&header);
+                budget -= header.len();
+            }
+
+            // A match can share the header of an earlier match. Do not
+            // spend the remaining bytes on a line number without its literal.
+            if budget < pattern.len() {
+                full = true;
+                continue;
+            }
+            // Only admit whole preceding lines that leave room for this hit.
+            let prior_limit = max_bytes.saturating_sub(prefix_len + line.len() + 1);
+            for (number, previous) in prior.drain(..) {
+                let checkpoint = output.len();
+                if append_numbered_search_line(&mut output, number, previous, prior_limit) {
+                    output.truncate(checkpoint);
+                    omitted_context = true;
+                }
+            }
+            let start = if position + pattern.len() > budget {
+                let before = astra_turn_core::tool_result_storage::literal_search_lookbehind(
+                    pattern, budget,
+                );
+                line.ceil_char_boundary(position.saturating_sub(before))
             } else {
-                prior_lines.clear();
-            }
-            if append_numbered_search_line(output, line_number, line, max_bytes) {
-                *truncated = true;
-                continue;
-            }
-            following_context = context_lines;
-        } else if following_context > 0 {
-            if append_numbered_search_line(output, line_number, line, max_bytes) {
-                *truncated = true;
-                continue;
-            }
-            following_context -= 1;
-        } else if context_lines > 0 {
-            // A retained context line can never contribute more than the
-            // response byte budget, so cap it before storing it in the ring.
-            let mut end = line.len().min(max_bytes);
-            while end > 0 && !line.is_char_boundary(end) {
-                end -= 1;
-            }
-            prior_lines.push_back((line_number, line[..end].to_string()));
-            if prior_lines.len() > context_lines {
-                prior_lines.pop_front();
-            }
+                0
+            };
+            omitted_context |= start != 0;
+            full = append_numbered_search_line(&mut output, number, &line[start..], max_bytes);
+            following = context_lines;
         }
     }
-
-    Ok(())
+    Ok((output, matching_lines, full || omitted_context))
 }
 
 fn append_numbered_search_line(
     output: &mut String,
-    line_number: u64,
+    line_number: usize,
     line: &str,
     max_bytes: usize,
 ) -> bool {
@@ -3279,17 +3406,9 @@ fn append_numbered_search_line(
 
 /// Append as much UTF-8 text as fits and report whether any bytes were omitted.
 fn append_utf8_bounded(output: &mut String, text: &str, max_bytes: usize) -> bool {
-    let remaining = max_bytes.saturating_sub(output.len());
-    if text.len() <= remaining {
-        output.push_str(text);
-        return false;
-    }
-    let mut end = remaining.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(max_bytes.saturating_sub(output.len()));
     output.push_str(&text[..end]);
-    true
+    end < text.len()
 }
 
 // ── Notification XML rendering ──────────────────────────────────────
@@ -3385,9 +3504,39 @@ mod tests {
             restored_terminal_facts: None,
             input: None,
             capture: None,
+            reads: Arc::default(),
             background: true,
+            dismissed: false,
         };
         (handle, dir)
+    }
+
+    #[tokio::test]
+    async fn watch_completion_and_join_publish_the_same_lifecycle_revision() {
+        let dir = crate::tests::test_temp_dir();
+        let registry = BackgroundTaskRegistry::new(dir.path().to_path_buf());
+        let mut task = registry
+            .start_shell(
+                "failed work",
+                (dir.path().join("out"), dir.path().join("err"), None),
+                true,
+                false,
+                None,
+                |_, _| async { ToolExecutionOutcome::error("failed".into()) },
+            )
+            .unwrap();
+        task.wait().await.unwrap();
+        // Inspect the watch before any public registry read drains the join.
+        let early = registry.with_state(|state| {
+            let handle = &state.tasks[&task.id];
+            assert!(handle.ended_at_ms.is_none());
+            handle.work_observation(handle.status()).unwrap()
+        });
+        assert_eq!(early.status, WorkUnitStatus::Failed);
+        assert_eq!(early.revision, 2);
+        let joined = registry.get(&task.id).unwrap();
+        assert!(joined.ended_at_ms.is_some());
+        assert_eq!(joined.work_observation(joined.status()).unwrap(), early);
     }
 
     async fn wait_for_task_status(
@@ -3558,6 +3707,36 @@ mod tests {
             .err()
             .expect("capacity must reject with an explicit error");
         assert!(error.contains("task limit reached"), "{error}");
+    }
+
+    #[test]
+    fn dismiss_terminal_is_ui_only_and_rejects_running_tasks() {
+        let tmp = crate::tests::test_temp_dir();
+        let reg = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
+        let (mut running, _running_dir) = test_handle_with_status(BgTaskStatus::Running);
+        running.id = "running".into();
+        let (mut terminal, _terminal_dir) = test_handle_with_status(BgTaskStatus::Failed);
+        terminal.id = "terminal".into();
+        reg.with_state(|state| state.tasks.insert(running.id.clone(), running));
+        reg.with_state(|state| {
+            state.tasks.insert(terminal.id.clone(), terminal);
+            state.pending_completions.push(BgTaskEvent::Failed {
+                id: "terminal".into(),
+                title: "test".into(),
+                error: "failed".into(),
+            });
+        });
+
+        assert!(!reg.dismiss_terminal("running"));
+        assert!(reg.dismiss_terminal("terminal"));
+        assert!(!reg.get("running").expect("running task").dismissed());
+        let terminal = reg.get("terminal").expect("terminal task");
+        assert!(terminal.dismissed());
+        assert!(terminal.terminal_unobserved());
+        assert!(
+            reg.get("terminal").is_some(),
+            "dismissal must not remove task history"
+        );
     }
 
     #[tokio::test]
@@ -5458,6 +5637,15 @@ mod tests {
         assert!(output.contains("1: before one"), "{output}");
         assert!(output.contains("5: failing_test_name again"), "{output}");
         assert!(output.contains("[stderr context near line 1]"), "{output}");
+
+        let (matches, count, truncated) =
+            search_combined_output(&stdout, &stderr, "failing_test_name", 0, 4096, true).unwrap();
+        assert_eq!(count, 3);
+        assert!(!truncated);
+        assert_eq!(
+            matches,
+            "[stdout matches only]\n2: failing_test_name\n5: failing_test_name again\n\n[stderr matches only]\n1: panic detail for failing_test_name\n"
+        );
     }
 
     #[test]
@@ -5476,6 +5664,33 @@ mod tests {
         assert!(truncated, "{output}");
         assert!(output.len() <= 43, "{} bytes: {output}", output.len());
         assert!(std::str::from_utf8(output.as_bytes()).is_ok(), "{output:?}");
+    }
+
+    #[test]
+    fn output_search_prioritizes_the_literal_over_wide_lines_and_context() {
+        let tmp = crate::tests::test_temp_dir();
+        let stdout = tmp.path().join("stdout.log");
+        let stderr = tmp.path().join("stderr.log");
+        let wide = "数据".repeat(5000);
+        let hit = "owner=birch verdict=held code=84301";
+        std::fs::write(&stdout, format!("{wide}\n{wide} {hit} {wide}\n")).unwrap();
+        std::fs::write(&stderr, "another verdict=pending\n").unwrap();
+        for context in [0, 1] {
+            let (output, count, truncated) =
+                search_combined_output(&stdout, &stderr, "verdict=", context, 512, true).unwrap();
+            assert_eq!(count, 2);
+            assert!(truncated && output.len() <= 512);
+            assert!(output.contains(hit), "{output}");
+        }
+        // Omitting optional context must not hide later matches that still fit.
+        std::fs::write(&stdout, format!("{wide}\n{hit}\n")).unwrap();
+        let (output, count, truncated) =
+            search_combined_output(&stdout, &stderr, "verdict=", 1, 512, true).unwrap();
+        assert_eq!(count, 2);
+        assert!(
+            truncated && output.contains(hit) && output.contains("verdict=pending"),
+            "{output}"
+        );
     }
 
     #[test]
@@ -6223,6 +6438,26 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_admission_reclaims_delivered_output_under_fd_pressure() {
+        // RLIMIT_NOFILE and the open descriptor table are process-wide. Never
+        // starve unrelated shell launches in the parallel libtest process.
+        const CHILD: &str = "ASTRA_TEST_SHELL_FD_PRESSURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "edge_tools::background_tasks::tests::shell_admission_reclaims_delivered_output_under_fd_pressure",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(CHILD),
+                "isolated shell admission test failed: {output:?}"
+            );
+            return;
+        }
+        println!("{CHILD}");
         struct RestoreLimit(libc::rlimit);
         impl Drop for RestoreLimit {
             fn drop(&mut self) {
@@ -6664,6 +6899,133 @@ mod concurrency_tests {
         );
         release.send(()).unwrap();
         task.wait().await.unwrap();
+    }
+
+    #[test]
+    fn cancelled_output_read_drops_only_unclaimed_permits_and_pins() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let slots = Arc::new(tokio::sync::Semaphore::new(2));
+            let owner = Arc::new(());
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (resume, blocked) = std::sync::mpsc::channel();
+            let permit = slots.clone().try_acquire_owned().unwrap();
+            let pin = owner.clone();
+            let mut running = Box::pin(blocking_output_read(move |_| {
+                started.send(()).unwrap();
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+                drop((permit, pin));
+            }));
+            assert!(futures_util::poll!(&mut running).is_pending());
+            ready.await.unwrap();
+            drop(running);
+            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(Arc::strong_count(&owner), 2);
+
+            let permit = slots.clone().try_acquire_owned().unwrap();
+            let pin = owner.clone();
+            let (ran, observed) = tokio::sync::oneshot::channel();
+            let mut queued = Box::pin(blocking_output_read(move |_| {
+                ran.send(()).unwrap();
+                drop((permit, pin));
+            }));
+            assert!(futures_util::poll!(&mut queued).is_pending());
+            drop(queued);
+            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(Arc::strong_count(&owner), 2);
+            resume.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(slots.available_permits(), 2);
+            assert_eq!(Arc::strong_count(&owner), 1);
+            assert!(observed.await.is_err(), "abandoned queued read ran");
+        });
+    }
+
+    #[tokio::test]
+    async fn cancelled_cold_scan_stops_at_chunk_and_other_readers_share_redacted_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (mut handle, dir) = super::tests::test_handle_with_status(BgTaskStatus::Completed);
+        let (mut capture, mut writer, stderr) =
+            astra_tools::shell_output_capture::BashOutputCapture::start(dir.path()).unwrap();
+        let directory = capture.task_capture_directory().unwrap();
+        let (out, err, owner) = capture.task_output_files(directory).unwrap();
+        let pin = Arc::downgrade(&owner);
+        handle.stdout_path = out;
+        handle.stderr_path = err;
+        handle.capture = Some(owner);
+        // Split a credential across the first physical read boundary.
+        let secret = format!("ghp_{}", "z".repeat(36));
+        let mut text = "log\n".repeat(OUTPUT_READ_CHUNK / 4 - 2);
+        text.push_str(&secret);
+        text.push_str("\nvisible\n");
+        text.push_str(&"log\n".repeat(SMALL_OUTPUT_SCAN_BYTES as usize / 4));
+        writer.write(text.as_bytes()).await.unwrap();
+        writer.finish().await.unwrap();
+        stderr.finish().await.unwrap();
+        capture.retain_for_task();
+
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (resume, blocked) = std::sync::mpsc::channel();
+        handle.reads.on_chunk.get_or_init(|| {
+            Box::new({
+                let (bytes, started, blocked) =
+                    (bytes.clone(), started.clone(), Mutex::new(blocked));
+                move |count| {
+                    if bytes.fetch_add(count, Ordering::Relaxed) == 0 {
+                        started.notify_one();
+                        blocked
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                }
+            })
+        });
+        let registry = BackgroundTaskRegistry::new(dir.path().to_owned());
+        let id = handle.id.clone();
+        registry.with_state(|state| state.tasks.insert(id.clone(), handle));
+        let read = || {
+            let (mut registry, id) = (registry.clone(), id.clone());
+            async move {
+                registry
+                    .get_combined_output_since_async(&id, (OUTPUT_READ_CHUNK - 8) as u64, 128)
+                    .await
+            }
+        };
+        let leader = tokio::spawn(read());
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        assert_eq!(pin.strong_count(), 2, "registry plus claimed worker pin");
+        let readers = futures_util::future::join_all((0..128).map(|_| read()));
+        tokio::pin!(readers);
+        assert!(futures_util::poll!(readers.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        for result in tokio::time::timeout(Duration::from_secs(10), readers)
+            .await
+            .unwrap()
+        {
+            let (page, ..) = result.unwrap();
+            assert!(
+                page.contains("[REDACTED:") && page.contains("visible"),
+                "{page}"
+            );
+            assert!(!page.contains("zzzz"));
+        }
+        assert_eq!(
+            bytes.load(Ordering::Relaxed),
+            OUTPUT_READ_CHUNK + text.len()
+        );
+        assert_eq!(pin.strong_count(), 1);
+        assert!(!registry.get(&id).unwrap().cancel_token.is_cancelled());
     }
 
     #[tokio::test]

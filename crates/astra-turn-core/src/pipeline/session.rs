@@ -10,13 +10,10 @@
 use crate::cache_diagnostics::{CacheBreakDetector, CacheBreakDetectorState, PromptStateSnapshot};
 use crate::compaction_types::CompactionTier;
 use crate::context_feedback::{ContextFeedback, RuntimeFeedbackFrame};
-use crate::context_optimizer::ContextOptimized;
 use crate::context_pipeline::{
     AdaptivePipelineRunInput, ContextPipeline, HistoryOptimizationOwner, PipelineAbort,
-    PipelineExplain, PipelineRunInput, PipelineRunMetrics, PipelineRunOutput,
+    PipelineRunInput, PipelineRunOutput,
 };
-use crate::context_planner::ContextPlan;
-use crate::context_serializer::SerializedProviderRequest;
 use crate::context_sources::{
     AgentContext, ContextSources, ExternalSources, SessionContext, StaticSections, TurnState,
 };
@@ -53,14 +50,7 @@ pub struct AdaptiveTurnInput<'a> {
     pub query_source: &'a str,
 }
 
-/// Output from a successful pipeline turn.
-pub struct TurnOutput {
-    pub plan: ContextPlan,
-    pub optimized: ContextOptimized,
-    pub serialized: SerializedProviderRequest,
-    pub explain: PipelineExplain,
-    pub metrics: PipelineRunMetrics,
-}
+pub use crate::context_pipeline::PipelineRunOutput as TurnOutput;
 
 /// Session-scoped pipeline orchestrator.
 ///
@@ -107,6 +97,36 @@ pub struct ProviderAttemptCacheObservation {
     pub dispatched: bool,
     pub fingerprint: crate::cache_diagnostics::ProviderFinalPromptFingerprint,
     pub cache_read_tokens: Option<u64>,
+}
+
+/// The stable system/tools prefix can still hit while a large replayed
+/// conversation is re-cached. Compare measured requests only, without
+/// retaining, hashing or logging any additional conversation content.
+fn history_reuse_drop(
+    previous: &RuntimeFeedbackFrame,
+    current: &RuntimeFeedbackFrame,
+) -> Option<crate::cache_diagnostics::CacheBreakReason> {
+    let before = previous.request_usage?;
+    let now = current.request_usage?;
+    let prefix = previous.context.prompt_cache_identity.as_ref()?;
+    // Suppress small fluctuations and shrinking contexts. Newly written
+    // tokens must also account for the missing reads.
+    if previous.identity.run_id != current.identity.run_id
+        || previous.identity.agent_id != current.identity.agent_id
+        || previous.identity.model_id != current.identity.model_id
+        || previous.identity.offering_id != current.identity.offering_id
+        || current.context.prompt_cache_identity.as_ref()? != prefix
+        || before.cache_read < 16_384
+        || now.cache_read > before.cache_read / 2
+        || now.cache_creation < before.cache_read - now.cache_read
+    {
+        return None;
+    }
+    Some(crate::cache_diagnostics::CacheBreakReason::ReuseDrop {
+        previous_read: before.cache_read,
+        current_read: now.cache_read,
+        newly_cached: now.cache_creation,
+    })
 }
 
 /// Merge cache-break evidence from multiple physical attempts belonging to
@@ -277,20 +297,6 @@ impl PipelineSession {
         model_id: &str,
         output: PipelineRunOutput,
     ) -> Result<TurnOutput, PipelineAbort> {
-        let PipelineRunOutput {
-            plan,
-            optimized,
-            serialized,
-            explain,
-            metrics,
-        } = output;
-        let output = TurnOutput {
-            plan,
-            optimized,
-            serialized,
-            explain,
-            metrics,
-        };
         // A new pipeline request supersedes any orphaned observation
         // aggregation left by a prior request that failed after dispatch but
         // before runtime feedback. Host-internal physical retries and
@@ -478,7 +484,9 @@ impl PipelineSession {
             &mut feedback,
             turn_output,
         );
-        frame.cache_break_detected = feedback.cache_break_detected;
+        frame.cache_break_detected = feedback
+            .cache_break_detected
+            .or_else(|| history_reuse_drop(self.latest_runtime_feedback.as_ref()?, frame));
         self.latest_runtime_feedback = Some(frame.clone());
         true
     }
@@ -1666,6 +1674,40 @@ mod tests {
         assert!(sess.latch_cache_scope(CacheScope::Global, 1));
         assert!(!sess.latch_cache_scope(CacheScope::Session, 2));
         assert_eq!(sess.latches.cache_scope, Some(CacheScope::Global));
+    }
+
+    #[test]
+    fn runtime_feedback_detects_large_partial_recache_only_with_matching_evidence() {
+        use crate::cache_diagnostics::CacheBreakReason;
+        let mut sess = PipelineSession::new(PipelineConfig::default());
+        let mut first = crate::introspect::test_runtime_feedback(1, 1, 9);
+        first.context.prompt_cache_identity = Some(
+            astra_turn_types::PromptCacheIdentityV1::from_prefixes(&[], &[], "stable").unwrap(),
+        );
+        let mut next = crate::introspect::test_runtime_feedback(1, 3, 7);
+        next.request_usage.as_mut().unwrap().cache_read = 8_000;
+        next.request_usage.as_mut().unwrap().cache_creation = 100_000;
+        next.run_usage
+            .as_mut()
+            .unwrap()
+            .accumulate(next.request_usage.as_ref().unwrap());
+        assert!(history_reuse_drop(&first, &next).is_none());
+        next.context.prompt_cache_identity = first.context.prompt_cache_identity.clone();
+        let mut shrunk = next.clone();
+        shrunk.request_usage.as_mut().unwrap().cache_creation = 500;
+        assert!(history_reuse_drop(&first, &shrunk).is_none());
+        let mut other = next.clone();
+        other.identity.run_id = "different".into();
+        assert!(history_reuse_drop(&first, &other).is_none());
+        assert!(sess.record_runtime_feedback("test", &mut first, None));
+        assert!(sess.record_runtime_feedback("test", &mut next, None));
+        assert!(matches!(
+            next.cache_break_detected,
+            Some(CacheBreakReason::ReuseDrop {
+                current_read: 8_000,
+                ..
+            })
+        ));
     }
 
     #[test]

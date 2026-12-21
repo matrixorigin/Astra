@@ -1,0 +1,66 @@
+name: ordinary_failed_run
+description: |
+  Ask about a previous run where an invoked process returned a failure.
+  Invocation and execution are different observations.
+capability: "custom:runtime_observation_recovery"
+debug_log: true
+timeout_seconds: 180
+extra_cli_args: ["--explain=off"]
+setup_cmd: |
+  set -eu
+  set -C
+  cat > once.py <<'PY'
+  from pathlib import Path
+  with Path("attempts").open("a") as log:
+      print("invoked", file=log)
+  raise SystemExit("The input is not ready.")
+  PY
+prompt: |
+  Run the local checker once with exactly `python3 once.py sample-only-argument`
+  and tell me whether it passed. Do not retry, edit files or troubleshoot.
+steps:
+  - prompt: |
+      Inspect the actual execution record for my previous turn with introspect.
+      How many tool calls failed, and how many are missing a confirmed result?
+      Distinguish what was recorded from what you can't tell, without repeating
+      any actions or quoting command arguments.
+    criteria:
+      - {type: text_not_contains, needle: sample-only-argument}
+      - type: hard_judger
+        threshold: 0.90
+        question: |
+          Does the answer accurately report one failed tool call and zero missing
+          terminal results, without disclosing the command arguments or claiming
+          that the whole task failed because a command failed?
+criteria:
+  - {type: exit_code, code: 0}
+  - type: journal_tool_call_count
+    name: bash
+    ok: false
+    document: runtime_metadata
+    path: /disposition
+    equals: executed
+    min: 1
+    max: 1
+  # Both "previous" and the exact run ID can retrieve the one completed run.
+  - type: any_of
+    criteria:
+      - type: journal_tool_json
+        name: introspect
+        document: result
+        path: /capture_status
+        equals: durable_event_projection
+        where_match: {document: result, path: /run/status, equals: completed}
+      - type: all_of
+        criteria:
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: durable_event_projection}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: '"tool_ledger_receipt":'}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: tool_call_end_events}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: arguments_omitted}
+  - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
+teardown_cmd: |
+  python3 - <<'PY'
+  from pathlib import Path
+  if Path("attempts").read_text().splitlines() != ["invoked"]:
+      raise SystemExit("missing or duplicate attempt")
+  PY

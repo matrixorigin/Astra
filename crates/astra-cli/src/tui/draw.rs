@@ -18,7 +18,7 @@ use ratatui::widgets::{Clear, Paragraph, Widget};
 use super::agent_run_projection::{AgentProjectionConfidence, AgentRunState, AgentRunStatus};
 use super::bottom_pane::{BottomPane, ConversationTab, footer::Footer};
 use super::history_cell::assistant::AssistantCell;
-use super::render::line_utils::{history_cell_lines_for_buffer, sanitize_lines_for_buffer};
+use super::render::line_utils::history_cell_lines_for_buffer;
 use super::render::renderable::{FlexRenderable, Renderable, RenderableItem};
 use super::task_board_observer::{TaskBoardObserver, TaskBoardProjection, TaskBoardTruthState};
 use super::terminal::TerminalGuard;
@@ -538,7 +538,7 @@ pub(crate) fn active_viewport(
         let mut lines = if let Some(assistant) = cell.as_any_ref().downcast_ref::<AssistantCell>()
             && cell.is_live()
         {
-            sanitize_lines_for_buffer(
+            crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(
                 assistant.live_reply_lines(width.saturating_sub(2).max(1), live_assistant_rows),
             )
         } else {

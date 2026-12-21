@@ -3,7 +3,7 @@
 //! Shape:
 //!
 //! ```text
-//!   16s total · ttft 1.8s · 23.6k tokens · 2 tools (145.0k overall · $0.014 spent)
+//!   16s total · ttft 1.8s · 23.6k tokens · 2 tools (≥145.0k overall · $0.014 spent)
 //! ```
 //!
 //! The summary intentionally stays in product language rather than
@@ -20,7 +20,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use super::HistoryCell;
-use crate::cli::turn::turn_reporting::{format_cache_usage_summary, format_usage_count};
+use crate::cli::turn::turn_reporting::{
+    PrimaryUsageProjection, format_cache_usage_summary, format_usage_count,
+};
 use crate::tui::turn_event::TurnEvent;
 
 #[derive(Debug, Clone, Default)]
@@ -36,7 +38,7 @@ pub(crate) struct TurnSummaryCell {
     pub cache_creation_tokens: Option<u64>,
     pub model_name: Option<String>,
     pub auxiliary_summary: Option<String>,
-    pub input_usage_complete: bool,
+    pub measured_input_tokens: Option<u64>,
     pub usage_partial: bool,
     pub tools: u32,
     pub cumulative_tokens: Option<u64>,
@@ -57,7 +59,7 @@ impl TurnSummaryCell {
                 cache_creation_tokens,
                 model_name,
                 auxiliary_summary,
-                input_usage_complete,
+                measured_input_tokens,
                 usage_partial,
                 tools,
                 cumulative_tokens,
@@ -71,7 +73,7 @@ impl TurnSummaryCell {
                 cache_creation_tokens,
                 model_name,
                 auxiliary_summary,
-                input_usage_complete,
+                measured_input_tokens,
                 usage_partial,
                 tools,
                 cumulative_tokens,
@@ -114,7 +116,7 @@ impl HistoryCell for TurnSummaryCell {
             cache_creation_tokens: self.cache_creation_tokens,
             model_name: self.model_name.clone(),
             auxiliary_summary: self.auxiliary_summary.clone(),
-            input_usage_complete: self.input_usage_complete,
+            measured_input_tokens: self.measured_input_tokens,
             usage_partial: self.usage_partial,
             tools: self.tools,
             cumulative_tokens: self.cumulative_tokens,
@@ -144,17 +146,17 @@ impl TurnSummaryCell {
             ]));
         }
 
-        let usage_observed = self.tokens_in.is_some()
-            || self.tokens_out.is_some()
-            || self.cache_read_tokens.is_some()
-            || self.cache_creation_tokens.is_some();
-        let provider_tokens = self
-            .tokens_in
-            .unwrap_or(0)
-            .saturating_add(self.cache_read_tokens.unwrap_or(0))
-            .saturating_add(self.cache_creation_tokens.unwrap_or(0))
-            .saturating_add(self.tokens_out.unwrap_or(0));
-        if usage_observed {
+        let usage = PrimaryUsageProjection {
+            fresh_input_tokens: self.tokens_in,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_creation_tokens: self.cache_creation_tokens,
+            output_tokens: self.tokens_out,
+            measured_input_tokens: self.measured_input_tokens,
+            complete: !self.usage_partial,
+            observed: true,
+        };
+        let provider_tokens = usage.total_tokens();
+        if let Some(provider_tokens) = provider_tokens {
             sections.push(Section::primary(vec![
                 Span::styled(
                     format_usage_count(provider_tokens, !self.usage_partial),
@@ -164,12 +166,9 @@ impl TurnSummaryCell {
             ]));
         }
 
-        if let Some(cache) = format_cache_usage_summary(
-            self.tokens_in,
-            self.cache_read_tokens,
-            self.cache_creation_tokens,
-            self.input_usage_complete,
-        ) {
+        if let Some(cache) =
+            format_cache_usage_summary(self.cache_read_tokens, self.measured_input_tokens)
+        {
             sections.push(Section::primary(vec![Span::styled(cache, value)]));
         }
 
@@ -182,8 +181,10 @@ impl TurnSummaryCell {
 
         let cumulative_tokens = self
             .cumulative_tokens
-            .filter(|c| *c > provider_tokens)
-            .map(|c| Span::styled(format_usage_count(c, true), value));
+            .filter(|c| *c > provider_tokens.unwrap_or(0))
+            // An older or resumed turn can have missing lanes. The running
+            // counters prove only a lower bound across the whole session.
+            .map(|c| Span::styled(format_usage_count(c, false), value));
 
         if let Some(cost) = self.cumulative_cost_usd
             && cost > 0.0
@@ -340,12 +341,25 @@ mod tests {
         use crate::cli::turn::turn_reporting::project_primary_usage;
         use crate::tui::app_event::TuiAppEvent;
         use crate::tui::chat_widget::{ChatWidget, TurnContext, translate};
-        for (fresh, read, write, complete, expected) in [
-            (Some(100), Some(900), Some(0), true, Some("90% cached")),
-            (Some(100), Some(900), Some(0), false, None),
-            (Some(100), Some(900), Some(100), true, Some("81% cached")),
-            (Some(0), Some(0), Some(0), true, None),
-            (Some(100), None, Some(0), false, None),
+        for (fresh, read, write, total, expected) in [
+            (
+                Some(100),
+                Some(900),
+                Some(0),
+                Some(1000),
+                Some("90% cached"),
+            ),
+            (Some(100), Some(900), Some(0), None, None),
+            (
+                Some(100),
+                Some(900),
+                Some(100),
+                Some(1100),
+                Some("81% cached"),
+            ),
+            (None, Some(900), None, Some(1000), Some("90% cached")),
+            (Some(0), Some(0), Some(0), Some(0), None),
+            (Some(100), None, Some(0), None, None),
         ] {
             let usage = UsageAttribution {
                 primary: Some(AttributedTokenUsage {
@@ -354,7 +368,7 @@ mod tests {
                     cache_creation_tokens: write,
                     output_tokens: None,
                 }),
-                primary_input_complete: complete,
+                primary_input_tokens: total,
                 primary_complete: false,
                 auxiliary: Some(AttributedTokenUsage {
                     cache_read_tokens: Some(50_000),
@@ -368,7 +382,7 @@ mod tests {
                 tokens_out: projected.output_tokens,
                 cache_read_tokens: projected.cache_read_tokens,
                 cache_creation_tokens: projected.cache_creation_tokens,
-                input_usage_complete: projected.input_complete,
+                measured_input_tokens: projected.measured_input_tokens,
                 usage_partial: !projected.complete,
                 ..Default::default()
             };
@@ -418,7 +432,7 @@ mod tests {
             tokens_out: projected.output_tokens,
             cache_read_tokens: projected.cache_read_tokens,
             cache_creation_tokens: projected.cache_creation_tokens,
-            input_usage_complete: projected.input_complete,
+            measured_input_tokens: projected.measured_input_tokens,
             usage_partial: !projected.complete,
             cumulative_tokens: Some(145_000),
             ..Default::default()
@@ -433,7 +447,7 @@ mod tests {
         let out = render(cell, 120);
         assert!(out.contains("100.0k tokens"), "{out}");
         assert!(out.contains("90% cached"), "{out}");
-        assert!(out.contains("145.0k overall"), "{out}");
+        assert!(out.contains("≥145.0k overall"), "{out}");
     }
 
     #[test]
@@ -473,7 +487,7 @@ mod tests {
             tokens_out: projected.output_tokens,
             cache_read_tokens: projected.cache_read_tokens,
             cache_creation_tokens: projected.cache_creation_tokens,
-            input_usage_complete: projected.input_complete,
+            measured_input_tokens: projected.measured_input_tokens,
             usage_partial: !projected.complete,
             cumulative_tokens: Some(145_000),
             ..Default::default()
@@ -489,7 +503,7 @@ mod tests {
         assert!(out.contains("100.0k tokens"), "{out}");
         assert!(out.contains("90% cached"), "{out}");
         assert!(out.contains("3 tools"), "{out}");
-        assert!(out.contains("145.0k overall"), "{out}");
+        assert!(out.contains("≥145.0k overall"), "{out}");
     }
 
     #[test]
@@ -518,7 +532,7 @@ mod tests {
             tokens_out: projected.output_tokens,
             cache_read_tokens: projected.cache_read_tokens,
             cache_creation_tokens: projected.cache_creation_tokens,
-            input_usage_complete: projected.input_complete,
+            measured_input_tokens: projected.measured_input_tokens,
             usage_partial: projected.observed && !projected.complete,
             ..Default::default()
         };
@@ -545,7 +559,7 @@ mod tests {
             cache_creation_tokens: None,
             model_name: None,
             auxiliary_summary: None,
-            input_usage_complete: false,
+            measured_input_tokens: None,
             usage_partial: false,
             tools: 2,
             cumulative_tokens: Some(145_000),

@@ -1,8 +1,8 @@
 //! Session journal capture.
 //!
-//! After a case runs, the RunOutcome carries a `session_id` pointing
-//! at the local journal at `~/.astra/sessions/<session_id>.jsonl`.
-//! This module loads + lightly shapes that file so criteria
+//! Harness sessions span the local profile and server account. Merge the
+//! authorized journals before checking a turn against its tool records.
+//! This module loads and shapes those events so criteria
 //! evaluators can reason over it ("verify the delegation tree has
 //! exactly 2 children", "did a tool call named `spawn_agent` happen
 //! at turn 3?") without each evaluator hand-rolling its own parser.
@@ -116,9 +116,8 @@ pub struct SessionCapture {
     /// not drive destructive, session-scoped cleanup.
     #[serde(default)]
     pub dropped_lines: u32,
-    /// Count of integrity conflicts detected after parsing (for example a
-    /// reused nested tool-call identity with divergent payloads). Such a
-    /// capture is incomplete even when every JSON line parsed successfully.
+    /// Errors retained from decoding, joining owners or narrowing a capture.
+    /// Use `has_integrity_errors` to include gaps in the current event set.
     #[serde(default)]
     pub integrity_errors: u32,
 }
@@ -133,11 +132,20 @@ impl SessionCapture {
             .count()
     }
 
-    /// Whether this capture contains any evidence conflict. The dynamic
-    /// nested-call check also covers in-memory test seams and deserialized
-    /// reports created before the explicit counter was introduced.
+    /// Validate the assembled evidence, including in-memory and scoped captures.
     pub fn has_integrity_errors(&self) -> bool {
-        self.integrity_errors > 0 || nested_tool_identity_conflict(&self.events)
+        self.integrity_errors > 0 || invalid_tool_records(&self.events, true)
+    }
+
+    pub(crate) fn integrity_error_count(&self) -> u32 {
+        self.integrity_errors
+            .max(u32::from(self.has_integrity_errors()))
+    }
+
+    /// An observed event can establish a lower bound even without all receipts.
+    /// Conflicting identities invalidate the observation itself.
+    pub(crate) fn has_conflicting_records(&self) -> bool {
+        self.integrity_errors > 0 || invalid_tool_records(&self.events, false)
     }
 
     /// Latest canonical conversation turn represented in durable journal
@@ -205,7 +213,11 @@ impl SessionCapture {
         started_at: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         let invocation_run_ids = self.invocation_run_ids_with_descendants(run_ids, started_at);
-        let mut integrity_errors = self.integrity_errors;
+        // Corruption survives projection. Receipt coverage belongs to the
+        // selected invocation, so an unrelated run cannot poison this one.
+        let mut integrity_errors = self
+            .integrity_errors
+            .max(u32::from(self.has_conflicting_records()));
         let events = self
             .events
             .iter()
@@ -435,60 +447,35 @@ impl SessionCapture {
         })
     }
 
-    /// Distinct tool names seen in the journal. Journal is the
-    /// source of truth — `RunOutcome.tools_used` (from the CLI
-    /// envelope) can miss tools emitted inside sub-agent runs.
-    ///
-    /// Names are returned in first-seen order and de-duplicated. The
-    /// loader supports all four shapes we've seen in real
-    /// `~/.astra/sessions/` files:
-    ///
-    /// 1. **Legacy `llm_round`** events with a nested
-    ///    `tool_calls: [{name, ok, ms, ...}]` array. This is the
-    ///    dominant shape on `~/.astra/sessions/<id>.jsonl` — most
-    ///    sessions on disk use it.
-    /// 2. Step-events `ToolCallCompleted` with `payload.tool_name`
-    ///    (live under `<id>/step_events.jsonl`).
-    ///
-    /// Until we verified against real journals (R4 review), the
-    /// method silently missed shape #1 and returned empty lists on
-    /// every real session. That was the root cause of
-    /// `JournalToolCalled` never matching in practice.
+    /// Distinct names observed in first-seen order. A step preview identifies
+    /// a tool but cannot replace a receipt for outcome or absence checks.
     pub fn tools_invoked(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let push_unique = |name: &str, out: &mut Vec<String>| {
-            if !name.is_empty() && !out.iter().any(|x: &String| x == name) {
-                out.push(name.to_string());
-            }
-        };
-        // Nested turn records are the authoritative legacy tool surface. Use
-        // the same identity/conflict gate as the richer call projections so a
-        // reused call id with divergent arguments/results cannot still make a
-        // JournalToolCalled criterion pass through this simpler view.
-        for call in self.journal_tool_calls() {
-            push_unique(&call.name, &mut out);
+        let mut names = Vec::new();
+        if self.has_conflicting_records() {
+            return names;
         }
-        for e in &self.events {
-            // Shape 1: legacy llm_round with nested tool_calls array.
-            if e.event_type == "llm_round" || e.event_type == "turn" {
-                // Nested records were already projected above with identity
-                // conflict detection; do not re-read them as an unchecked
-                // alternate path.
-                continue;
-            }
-            // Shape 2: step-events ToolCallCompleted.
-            if e.event_type == "ToolCallCompleted" {
-                let name = e
-                    .raw
-                    .get("payload")
-                    .and_then(|p| p.get("tool_name"))
-                    .and_then(|n| n.as_str());
-                if let Some(name) = name {
-                    push_unique(name, &mut out);
+        let mut seen = std::collections::HashSet::new();
+        for event in &self.events {
+            let (calls, field) = match event.event_type.as_str() {
+                "turn" | "turn_error" | "llm_round" => {
+                    let Some(calls) = event.raw["tool_calls"].as_array() else {
+                        continue;
+                    };
+                    (calls.as_slice(), "name")
+                }
+                "ToolCallCompleted" => (
+                    std::slice::from_ref(&logical_event(&event.raw)["payload"]),
+                    "tool_name",
+                ),
+                _ => continue,
+            };
+            for name in calls.iter().filter_map(|call| call[field].as_str()) {
+                if !name.is_empty() && seen.insert(name) {
+                    names.push(name.to_owned());
                 }
             }
         }
-        out
+        names
     }
 
     /// Count successful typed child tool completions causally descended from
@@ -740,13 +727,14 @@ impl SessionCapture {
             return Vec::new();
         }
         let mut calls: Vec<JournalToolCall> = Vec::new();
-        let mut seen_ids = std::collections::HashMap::<String, usize>::new();
+        let mut seen_ids = std::collections::HashMap::<_, usize>::new();
         let mut occurrences =
             std::collections::HashMap::<_, std::collections::BTreeMap<_, _>>::new();
         let mut turns = std::collections::HashMap::<_, std::collections::BTreeSet<u32>>::new();
         for event in &self.events {
             if event.event_type != "llm_round"
-                && !(include_turn_summaries && event.event_type == "turn")
+                && !(include_turn_summaries
+                    && matches!(event.event_type.as_str(), "turn" | "turn_error"))
             {
                 continue;
             }
@@ -764,8 +752,7 @@ impl SessionCapture {
                 let call_id = record
                     .get("tool_call_id")
                     .or_else(|| record.get("call_id"))
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string);
+                    .and_then(|value| value.as_str());
                 let arguments =
                     embedded_json(record.get("args_full").or_else(|| record.get("args")));
                 let result =
@@ -774,19 +761,19 @@ impl SessionCapture {
                     .get("result_artifact")
                     .cloned()
                     .and_then(|value| serde_json::from_value(value).ok());
-                if let Some(call_id) = &call_id {
-                    let identity = nested_tool_identity(event, call_id);
+                if let Some(call_id) = call_id {
+                    let identity = (event_run_id(&event.raw), call_id);
                     if let Some(turn) = event
                         .raw
                         .get("turn")
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|turn| u32::try_from(turn).ok())
                     {
-                        turns.entry(identity.clone()).or_default().insert(turn);
+                        turns.entry(identity).or_default().insert(turn);
                     }
                     if let Some((turn, round, batch, parallel)) = tool_occurrence(event, record) {
                         let occurrence = occurrences
-                            .entry(identity.clone())
+                            .entry(identity)
                             .or_default()
                             .entry((turn, round))
                             .or_insert_with(|| (None, None, std::collections::BTreeSet::new()));
@@ -854,7 +841,7 @@ impl SessionCapture {
                         "skill_locked_out": record.get("skill_locked_out"),
                         "result_class": record.get("result_class"),
                     }),
-                    call_id,
+                    call_id: call_id.map(str::to_owned),
                     name: name.to_string(),
                     turn: event
                         .raw
@@ -960,7 +947,7 @@ impl SessionCapture {
         for event in self
             .events
             .iter()
-            .filter(|event| event.event_type == "turn")
+            .filter(|event| matches!(event.event_type.as_str(), "turn" | "turn_error"))
         {
             for record in event.raw["tool_calls"]
                 .as_array()
@@ -1307,13 +1294,30 @@ fn tool_occurrence(
     ))
 }
 
-fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
+fn invalid_tool_records(events: &[JournalEvent], require_receipts: bool) -> bool {
+    // A CLI turn can survive without the server journal. A terminal count
+    // is a lower bound, never a substitute for the individual call records.
+    let mut coverage = std::collections::HashMap::<&str, (u64, u64)>::new();
     let mut seen =
-        std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 8])>::new();
+        std::collections::HashMap::<_, (&str, String, [Option<&serde_json::Value>; 8])>::new();
     let mut occurrences = std::collections::HashMap::<_, (Option<String>, Option<bool>)>::new();
     for event in events {
-        if event.event_type != "turn" && event.event_type != "llm_round" {
-            continue;
+        match event.event_type.as_str() {
+            "turn" | "turn_error" => {
+                if let Some(run) = event_run_id(&event.raw) {
+                    let (expected, _) = coverage.entry(run).or_default();
+                    for count in [
+                        event.raw.get("tool_count"),
+                        event.raw.pointer("/tool_outcomes/requested"),
+                    ] {
+                        if let Some(n) = count.and_then(serde_json::Value::as_u64) {
+                            *expected = (*expected).max(n);
+                        }
+                    }
+                }
+            }
+            "llm_round" => {}
+            _ => continue,
         }
         let Some(records) = event
             .raw
@@ -1343,17 +1347,16 @@ fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
                 == Some(false)
                 && result.as_ref().is_some_and(|result| !result.is_null());
             let fingerprint = serde_json::to_string(&serde_json::json!({
-                "name": name,
                 "ok": record.get("ok"),
                 "arguments": embedded_json(record.get("args_full").or_else(|| record.get("args"))),
                 "result": result,
                 "error": (!complete_failure).then(|| record.get("error")).flatten(),
             }))
             .unwrap_or_default();
-            let identity = nested_tool_identity(event, call_id);
+            let identity = (event_run_id(&event.raw), call_id);
             if let Some((turn, round, batch, parallel)) = tool_occurrence(event, record) {
                 let previous = occurrences
-                    .entry((identity.clone(), turn, round))
+                    .entry((identity, turn, round))
                     .or_insert((None, None));
                 if matches!((&previous.0, &batch), (Some(a), Some(b)) if a != b)
                     || matches!((previous.1, parallel), (Some(a), Some(b)) if a != b)
@@ -1380,8 +1383,9 @@ fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
                 "result_class",
             ]
             .map(|field| record.get(field).filter(|value| !value.is_null()));
-            let retained = if let Some((existing, previous)) = seen.get(&identity) {
-                if existing != &fingerprint
+            let retained = if let Some((tool, existing, previous)) = seen.get(&identity) {
+                if *tool != name
+                    || existing != &fingerprint
                     || previous
                         .iter()
                         .zip(descriptors.iter())
@@ -1391,16 +1395,54 @@ fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
                 }
                 std::array::from_fn(|index| descriptors[index].or(previous[index]))
             } else {
+                if let Some(run) = identity.0 {
+                    coverage.entry(run).or_default().1 += 1;
+                }
                 descriptors
             };
-            seen.insert(identity, (fingerprint, retained));
+            seen.insert(identity, (name, fingerprint, retained));
         }
     }
-    false
-}
-
-fn nested_tool_identity(event: &JournalEvent, call_id: &str) -> String {
-    format!("{}:{call_id}", nested_tool_run_id(event))
+    if require_receipts
+        && coverage
+            .values()
+            .any(|(expected, observed)| expected > observed)
+    {
+        return true;
+    }
+    // Child and interrupted runs can have step events without a terminal
+    // turn. Check their identities after joining all owners, in either order.
+    let mut previews = std::collections::HashMap::new();
+    events.iter().any(|event| {
+        if !matches!(
+            event.event_type.as_str(),
+            "ToolCallStarted" | "ToolCallCompleted" | "ToolCallFailed" | "ToolCallSkipped"
+        ) {
+            return false;
+        }
+        let payload = &logical_event(&event.raw)["payload"];
+        let (Some(call_id), Some(name)) =
+            (payload["call_id"].as_str(), payload["tool_name"].as_str())
+        else {
+            return true;
+        };
+        let key = (event_run_id(&event.raw), call_id);
+        if call_id.trim().is_empty()
+            || name.trim().is_empty()
+            || (require_receipts && key.0.is_none_or(|run| run.trim().is_empty()))
+        {
+            return true;
+        }
+        match seen.get(&key) {
+            Some((recorded, _, _)) => name != *recorded,
+            None => {
+                require_receipts
+                    || previews
+                        .insert(key, name)
+                        .is_some_and(|previous| previous != name)
+            }
+        }
+    })
 }
 
 fn nested_tool_run_id(event: &JournalEvent) -> &str {
@@ -1746,6 +1788,8 @@ pub fn load_session(session_id: &str) -> Option<SessionCapture> {
 /// Local CLI journals are profile-scoped while server-produced step events are
 /// account-scoped. Callers that cross that process boundary must supply both
 /// identities rather than scanning every owner directory for a matching id.
+/// A terminal count and its receipts can come from different owners. Check
+/// coverage on the assembled capture, never on the input files separately.
 pub fn load_session_for_owners(
     session_id: &str,
     owner_scopes: &[astra_services::OwnerScope],
@@ -1802,9 +1846,6 @@ pub fn load_session_for_owners(
             .integrity_errors
             .saturating_add(additional.integrity_errors);
     }
-    capture.integrity_errors = capture
-        .integrity_errors
-        .saturating_add(u32::from(nested_tool_identity_conflict(&capture.events)));
     Some(capture)
 }
 
@@ -1954,8 +1995,6 @@ pub fn load_session_from_path_with_caps(
         &mut events,
         artifact_dir.as_deref(),
     ));
-    integrity_errors =
-        integrity_errors.saturating_add(u32::from(nested_tool_identity_conflict(&events)));
     Some(SessionCapture {
         session_id: session_id.to_string(),
         journal_path: path.to_path_buf(),
@@ -2385,7 +2424,11 @@ mod tests {
             dropped_lines: 0,
             integrity_errors: 0,
         };
+        // The old run has a preview without its receipt. It cannot prove
+        // execution, but it also cannot disqualify the current invocation.
+        assert!(capture.has_integrity_errors());
         let scoped = capture.scoped_to_invocation(&["current-run".into()], started_at);
+        assert!(!scoped.has_integrity_errors());
         assert_eq!(scoped.count_events("ToolCallCompleted"), 0);
         assert_eq!(scoped.count_events("StepCompleted"), 1);
         assert_eq!(scoped.count_events("pipeline_feedback"), 1);
@@ -2490,6 +2533,7 @@ mod tests {
         assert_eq!(scoped.count_events("ToolCallStarted"), 1);
         assert_eq!(scoped.count_events("StepCreated"), 1);
         assert_eq!(scoped.count_events("ToolCallCompleted"), 2);
+        assert!(scoped.has_integrity_errors());
         assert_eq!(scoped.tools_invoked(), vec!["read_file"]);
         assert_eq!(
             scoped.causal_child_tool_call_count("agent_fanout", "read_file"),
@@ -3128,11 +3172,17 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
-        std::fs::write(
-            &journal,
-            r#"{"type":"llm_round","ts":"2026-08-09T00:00:01Z","session_id":"merge-test","turn":1,"tool_calls":[{"name":"read_file","ok":true,"ms":5}]}"#,
-        )
-        .unwrap();
+        let round = serde_json::json!({
+            "type":"llm_round","ts":"2026-08-09T00:00:01Z","session_id":sid,"turn":1,
+            "producer_scope":{"run_id":"run-1"},
+            "tool_calls":[{"tool_call_id":"read","name":"read_file","ok":true,"ms":5}]
+        });
+        let interrupted = serde_json::json!({
+            "type":"turn_error","ts":"2026-08-09T00:00:02Z","session_id":sid,"turn":1,
+            "metadata":{"run_id":"run-1"},"tool_count":2,
+            "tool_calls":[{"tool_call_id":"call-merge","name":"list_dir","ok":true,"ms":3}]
+        });
+        std::fs::write(&journal, format!("{round}\n{interrupted}")).unwrap();
         let step_dir = journal.parent().unwrap().join(sid);
         std::fs::create_dir_all(&step_dir).unwrap();
         std::fs::write(
@@ -3142,16 +3192,13 @@ mod tests {
         .unwrap();
 
         let cap = load_session(sid).expect("both layouts must load");
-        let tools = cap.tools_invoked();
-
-        assert!(
-            tools.contains(&"read_file".to_string()),
-            "journal tool must survive merge: {tools:?}"
-        );
-        assert!(
-            tools.contains(&"list_dir".to_string()),
-            "step-events tool must survive merge: {tools:?}"
-        );
+        assert!(!cap.has_integrity_errors());
+        assert_eq!(cap.count_events("ToolCallCompleted"), 1);
+        // A terminal error can retain a receipt when its final round was lost.
+        // It belongs in journal totals, but cannot replace round provenance.
+        assert_eq!(cap.tools_invoked(), ["read_file", "list_dir"]);
+        assert_eq!(cap.journal_tool_calls().len(), 2);
+        assert_eq!(cap.collect_tool_calls(false).len(), 1);
     }
 
     // ── Caps (R3 #6) ──

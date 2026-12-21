@@ -13,8 +13,16 @@ import sys
 def evaluate(artifact: dict) -> dict:
     result = artifact["result"]
     failures: list[str] = []
-    if result["schema_version"] != 1:
+    version = result["schema_version"]
+    if type(version) is not int or version != 1:
         raise ValueError("unsupported evidence schema")
+
+    def flag(mapping: dict, key: str) -> bool:
+        value = mapping[key]
+        if type(value) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+        return value
+
     def count(mapping: dict, key: str) -> int:
         value = mapping[key]
         if type(value) is not int or value < 0:
@@ -31,13 +39,17 @@ def evaluate(artifact: dict) -> dict:
         failures.append("scheduled arrivals disagree with declared rate and duration")
     if result["submitted"] + result["generator_missed"] != result["scheduled"]:
         failures.append("submitted and missed arrivals do not account for scheduled work")
-    if not artifact.get("source_unchanged_during_run"):
+    if not flag(artifact, "source_unchanged_during_run"):
         failures.append("source changed during run")
     if result.get("scope") != "single_process_ingestion_shared_pool":
         failures.append("unsupported evidence scope")
-    if not result.get("measurement_complete"):
+    if not flag(result, "measurement_complete"):
         failures.append("incomplete measurements")
-    if not result.get("duration_eligible_for_sustained_claim") or result["warmup_seconds"] < 60 or result["measurement_seconds"] < 600:
+    if (
+        not flag(result, "duration_eligible_for_sustained_claim")
+        or result["warmup_seconds"] < 60
+        or result["measurement_seconds"] < 600
+    ):
         failures.append("requires at least 60s warmup and 600s measured arrivals")
     if result["generator_missed"] * 1_000 > result["scheduled"]:
         failures.append("generator missed more than 0.1% of scheduled arrivals")

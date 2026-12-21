@@ -77,6 +77,20 @@ Totals lost with the stream remain unknown locally; C0 remains the final account
 owner, and explicit Run queries remain available. Guidance disposition and exact
 cancellation/effect settlement keep their existing owners.
 
+A server stream ending in completion or a debugger pause can project visible
+assistant replies to applied mid-run guidance in its terminal event. The projection carries up to 16
+items and 16 KiB of text from the retained history. It requires a matching
+run, guidance chain and model item, and excludes the final answer, provider
+replay, reasoning and tool payloads. The CLI reconciles only its own guidance
+slice after validating the terminal receipt. Its journal restores those
+replies alongside the corresponding guidance without a second history read.
+
+A sequence of single-tool rounds can produce one batching observation.
+An active work-unit wait suppresses it. The prompt does not grow with a
+round-by-round counter or repeat the opening request. On append-only
+providers, advisory evidence and decision feedback share the feedback
+snapshot. Adding or clearing a hint leaves the Git context in place.
+
 ## Source API retirement
 
 The unused `LoopDispatcher` source API is retired; production hosts invoke the
@@ -625,6 +639,19 @@ truthful incomplete result. Useful output is not erased to narrate an internal
 completion obligation. Old execution snapshots containing the retired renewal
 protocol are unsupported; no history migration or compatibility decoder is
 provided.
+
+Deferred-tool admission has a separate bound for a missing selection. If
+three consecutive tool rounds consist entirely of the same `invoke_tool`
+request rejected before execution with `reason=target_not_selected`, the
+last round records `retryable=false` for each call and ends the turn as
+`execution_incomplete` with reason `tool_not_selected`. The first two rounds
+allow the model to select the tool or change approach. The runtime counts
+a batch once and compares the parsed target name and arguments. Provider
+retries and background notifications do not consume or reset attempts.
+A different request, another rejection cause, an admitted sibling or a new
+user instruction applied mid-run resets the streak. Same-execution
+handoff retains the count and argument digest. No tool restriction is
+inherited by a new turn.
 
 Repeated tool signatures establish a repeated request pattern, not unchanged
 results or lack of progress. Signature-only advice must preserve legitimate

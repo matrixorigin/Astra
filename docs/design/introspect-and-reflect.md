@@ -50,12 +50,16 @@ tool records, explicitly marked `admission_rejected`, separately from execution
 failures. It does not increment executor health or infer a dispatch. Records
 without captured wall-clock time show unknown age rather than a fabricated
 timestamp. The bounded projection retains the rejection's call and round
-identity and credential-safe reason, without another storage read.
+identity and credential-safe reason, without another storage read. The same
+classification applies when the server validates an activated tool against
+the current client's schema before dispatch. The journal attributes the
+rejection to provider schema validation. A corrected request requires new
+arguments and is subject to the same admission checks.
 
 ## On-demand authorized model discovery
 
 `model_catalog({"limit":16})` discovers authorized active Chat models as JSON.
-It is a deferred tool discoverable through `tool_search(select:model_catalog)`;
+It is a deferred tool discoverable through `tool_search(names=["model_catalog"])`;
 resident introspect points to it. Its only optional inputs are `limit`, `cursor`,
 and `catalog_revision`. Unknown inputs and invalid pagination are typed errors.
 Introspect retains its observation, Explain, and artifact-recovery selectors,
@@ -273,7 +277,7 @@ Facts should be concise and attributable. Raw logs should not be returned by def
 
 The resident `reflect` schema accepts a concrete `question` for its default
 summary view. For typed options such as `facet`, `depth`, or `horizon`, select
-`reflect` with `tool_search(query="select:reflect")`, then call `invoke_tool`
+`reflect` with `tool_search(names=["reflect"])`, then call `invoke_tool`
 with the selected contract. Selection preserves the resident schema and its
 prompt-cache identity. A diagnostic succeeds only when its tool outcome
 succeeds; requesting valid parameters alone does not prove observations were

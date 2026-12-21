@@ -8,11 +8,6 @@ description = "Core turn types for astra runtime"
 
 [dependencies]
 astra-core.workspace = true
-# Canonical source of the memory-protocol layer constants
-# (ABSTRACT_MIN/MAX_CHARS, LAYER_SEP_*). Re-exported through this
-# crate so callers can use either `astra_turn_types::memory_structure`
-# or `astra_prompts::memory_proto` without drift.
-astra-prompts.workspace = true
 regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

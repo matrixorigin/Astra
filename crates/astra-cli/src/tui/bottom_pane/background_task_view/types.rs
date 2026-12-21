@@ -130,6 +130,10 @@ pub(crate) struct BackgroundTaskRow {
     pub status: BackgroundTaskStatus,
     /// Projection of the task owner's terminal-delivery and cleanup facts.
     pub needs_attention: bool,
+    /// UI-only dismissal; it never acknowledges the model-facing delivery cursor.
+    pub dismissed: bool,
+    /// Authoritative capability projected by the shell task registry.
+    pub dismissible: bool,
     /// Existing task-owner delivery cursor; rendering never acknowledges it.
     pub terminal_unobserved: bool,
     pub outcome_unsettled: bool,
@@ -216,6 +220,8 @@ impl BackgroundTaskRow {
                     | BackgroundTaskStatus::CompletedWithIssues
                     | BackgroundTaskStatus::Unavailable
             ),
+            dismissed: false,
+            dismissible: false,
             terminal_unobserved: false,
             outcome_unsettled: false,
             live_control: LiveControlState::Available,
@@ -266,6 +272,21 @@ impl BackgroundTaskRow {
         self.needs_attention = needs_attention;
         self.outcome_unsettled = unsettled;
         self
+    }
+
+    pub(crate) fn with_dismissed(mut self, dismissed: bool) -> Self {
+        self.dismissed = dismissed;
+        self
+    }
+
+    pub(crate) fn with_dismissible(mut self, dismissible: bool) -> Self {
+        self.dismissible = dismissible;
+        self
+    }
+
+    /// The shell registry owns this decision; the view only renders it.
+    pub(crate) fn can_dismiss(&self) -> bool {
+        self.kind == BackgroundTaskKind::Shell && self.dismissible && !self.dismissed
     }
 
     pub(crate) fn with_local_capture_paths(

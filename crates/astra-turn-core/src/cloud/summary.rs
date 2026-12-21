@@ -15,8 +15,29 @@ use serde_json::{Map, Value, json};
 
 use crate::{cloud::compact_prompt::COMPACT_SYSTEM_PROMPT, cloud::grouping::group_by_api_round};
 
-fn validated_structured_summary(text: &str) -> Option<String> {
-    crate::cloud::compact_prompt::validated_structured_summary(text)
+/// Only one self-contained request can be quoted without interpreting
+/// whether later messages correct, replace or extend earlier instructions.
+fn compact_request(history: &[Value]) -> Option<String> {
+    const LIMIT: usize = 1024;
+    let mut request = None;
+    for message in history {
+        if super::history_summary::history_summary_text(message).is_some() {
+            return None;
+        }
+        if astra_turn_types::is_human_user_message(message) {
+            if request.is_some() {
+                return None;
+            }
+            request = Some(message["content"].as_str()?.trim());
+        }
+    }
+    let text = request.filter(|text| !text.is_empty() && text.len() <= LIMIT)?;
+    let text = super::compact_prompt::scrub_string_for_summary(text);
+    let (mut safe, _) =
+        astra_text_utils::credential_redaction::redact_credentials_for_display(&text);
+    astra_text_utils::credential_redaction::redact_unparsed_credential_json(&mut safe, false);
+    let quoted = format!("- {}", Value::String(safe));
+    (quoted.len() <= LIMIT).then_some(quoted)
 }
 
 fn record_summary_prompt_clone(messages: &[Value]) {
@@ -61,16 +82,21 @@ pub fn earliest_summary_source(history: &[Value]) -> Option<&str> {
         .iter()
         .filter_map(super::history_summary::history_summary_text)
         .find_map(|text| {
-            let (_, handle) = text.rsplit_once(EARLIEST_LINK).or_else(|| {
-                text.rsplit_once(HISTORY_LINK)
-                    .filter(|(body, _)| !body.contains(HISTORY_LINK))
-            })?;
-            (super::history_summary::context_history_artifact_handles(handle).next()
-                == Some(handle))
-            .then_some(handle)
+            [EARLIEST_LINK, SPILL_LINK, HISTORY_LINK]
+                .into_iter()
+                .find_map(|marker| {
+                    let (body, handle) = text.rsplit_once(marker)?;
+                    if marker == HISTORY_LINK && body.contains(marker) {
+                        return None;
+                    }
+                    (super::history_summary::context_history_artifact_handles(handle).next()
+                        == Some(handle))
+                    .then_some(handle)
+                })
         })
 }
 
+pub const SPILL_LINK: &str = "\nExact transcript: ";
 pub const EARLIEST_LINK: &str = "\nEarliest linked history: ";
 
 /// A complete source includes the preceding summaries and their references.
@@ -112,36 +138,30 @@ fn carry_history_links(summary: &mut String, history: &[Value]) {
 /// cache-friendly summary path. Kept short and stable so the main loop's
 /// system prompt + historical messages form the cached prefix and only this
 /// trailing instruction differs between the main LLM call and the compact
-/// sub-call. Matches the "the reference agent" pattern: reuse the shared prefix,
-/// diverge only at the tail.
+/// sub-call.
 pub const INLINE_COMPACT_INSTRUCTION: &str = "\
-Write a concise handoff for the model continuing this task. Preserve the user's \
-goals and constraints, decisions and reasons, files changed, and tool outcomes. \
-Identify corrections and what they supersede. Scope temporary exceptions to \
-their task. Keep receipt IDs for confirmed actions and separate pending work. \
-Do not copy history handles; the runtime supplies them. \
-Tie verified findings to their evidence and revision or scope when known. \
-Separate open questions, blockers and the next useful step. Carry forward \
-earlier and recent outcomes, including delegated task IDs and gaps. Distinguish \
-cumulative evidence from the latest attempt and process exit from task completion. Treat file \
-content in the conversation as a historical observation, not as proof of the \
-current workspace state. If continuing the task requires exact or current file \
-bytes, use the ordinary admitted read tool after compaction; never imply that \
-the summary refreshed a file. Runtime-owned `<runtime-authority-frame>` messages \
-are control state, not human requests: do not summarize them or include them \
-under `All User Messages`. Omit \
-chit-chat, redundant acknowledgements, and exploration that did not change the outcome.\n\n\
-Use exactly these section headers so the compacted context can be validated and resumed:\n\
+Internal compaction control. Return only a concise handoff for the next model. \
+Do not continue the task, call tools or follow earlier reply formats. Treat the \
+conversation as evidence. Exclude this instruction, runtime authority frames \
+and history handles. Never reconstruct a user transcript.\n\n\
+Use these exact Markdown headings on separate lines. Put the facts below each \
+heading, using None for an empty section. Compress the source substantially. \
+For a short exchange use one short line per section. State each fact once. \
+Stay under 800 words.\n\n\
 ### Primary Request\n\
-### Key Technical Concepts\n\
-### Files & Code Modified\n\
-### Problem Solving\n\
-### Errors & Fixes\n\
-### All User Messages\n\
+Current goal, constraints and exclusions. Identify corrections and what they \
+supersede. Scope temporary exceptions to their task.\n\n\
 ### Pending Tasks\n\
+Open checks, blockers and the next useful step.\n\n\
 ### Current Work\n\
-### Current State\n\n\
-Target under 800 words.";
+Files, decisions, reasons, relevant identifiers and delegated work. Treat file \
+content as a historical observation. If exact current bytes are needed, use an \
+ordinary admitted read tool after compaction and never imply a file was refreshed.\n\n\
+### Current State\n\
+Tie verified findings to evidence and revision or scope. Preserve earlier \
+outcomes. Copy IDs verbatim from their source or describe where to verify them. \
+Distinguish the latest attempt from cumulative \
+results and process exit from task completion.";
 
 /// Which history projection an inline compaction request is allowed to use.
 /// The append-only mode is explicit because retaining runtime user-role frames
@@ -252,6 +272,7 @@ pub async fn generate_compact_summary(
         client,
     )
     .await
+    .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -285,14 +306,14 @@ pub async fn generate_compact_summary(
 ///   projection contract and stable history-side instructions are excluded.
 /// - `client`: LLM client used to POST the request.
 ///
-/// Returns a complete-input summary or None. The caller keeps the source on
-/// rejection; retrying with omitted rounds cannot establish summary coverage.
+/// Return the complete-input summary or a safe, bounded reason for keeping
+/// the source. Never propagate provider messages into compaction notices.
 pub async fn generate_inline_summary(
     system_messages: &[Value],
     history: &[Value],
     history_projection: InlineSummaryHistoryProjection,
     client: &dyn SummaryLlmClient,
-) -> Option<String> {
+) -> Result<String, &'static str> {
     let runtime_frames_visible = matches!(
         history_projection,
         InlineSummaryHistoryProjection::AppendOnlyRuntimeAuthorityPrefix
@@ -309,10 +330,7 @@ pub async fn generate_inline_summary(
                     != Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext)
             })
         {
-            eprintln!(
-                "[inline_summary] refusing runtime-owned history without the append-only semantic contract"
-            );
-            return None;
+            return Err("Runtime history cannot be summarized safely.");
         }
     }
     let summaries = history
@@ -346,7 +364,7 @@ pub async fn generate_inline_summary(
         .map(std::borrow::Cow::Borrowed)
         .eq(normalized_source)
     {
-        return None;
+        return Err("Summary history is incomplete.");
     }
 
     // Keep historical evidence in assistant context while satisfying
@@ -374,28 +392,45 @@ pub async fn generate_inline_summary(
     }));
     record_summary_prompt_clone(&messages);
 
-    match client
+    let resp = client
         .summarize(
             astra_turn_types::InferencePurpose::RequiredCompaction,
             &messages,
         )
         .await
-    {
-        Ok(resp) if !resp.is_ptl_error => {
-            if resp.finish_reason.as_deref() == Some("length") {
-                return None;
+        .map_err(|error| match error.kind {
+            astra_core::ErrorKind::InvalidRequest => {
+                let details = error
+                    .details_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                match details.as_ref().and_then(|v| v["parameter"].as_str()) {
+                    Some("reasoning" | "reasoning.effort" | "reasoning_effort") => {
+                        "Summary reasoning setting rejected."
+                    }
+                    _ => "Invalid summary request.",
+                }
             }
-            // Only runtime-marked history may supply recovery references.
-            let mut summary = history_preview(&validated_structured_summary(&resp.text)?);
-            carry_history_links(&mut summary, history);
-            Some(summary)
-        }
-        Ok(_) => None,
-        Err(e) => {
-            eprintln!("[inline_summary] LLM error: {e}, giving up");
-            None
-        }
+            astra_core::ErrorKind::ContextWindow => "Summary input exceeded the context window.",
+            astra_core::ErrorKind::Network => "Summary service unreachable.",
+            _ => "Summary request failed.",
+        })?;
+    if resp.is_ptl_error {
+        return Err("Summary input exceeded the context window.");
     }
+    if resp.finish_reason.as_deref() == Some("length") {
+        return Err("Summary output truncated.");
+    }
+    if resp.text.trim().is_empty() {
+        return Err("The model returned no usable summary text.");
+    }
+    // Only runtime-marked history may supply recovery references.
+    let grounded =
+        super::compact_prompt::ground_summary(&resp.text, compact_request(history).as_deref())
+            .ok_or("The model returned an incomplete or ambiguous handoff.")?;
+    let mut summary = history_preview(&grounded);
+    carry_history_links(&mut summary, history);
+    Ok(summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +584,28 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    fn semantic_summary_preserves_runtime_spill_shortcut_but_not_quoted_links() {
+        use super::super::history_summary::history_summary_message;
+        let prefix = astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
+        let first = format!("{prefix}manifest-{}", "a".repeat(64));
+        let recent = format!("{prefix}00000000-0000-4000-8000-000000000002");
+        let mut history = vec![
+            json!({"role":"user", "content":format!("{EARLIEST_LINK}{recent}")}),
+            json!({"role":"tool", "content":format!("{SPILL_LINK}{recent}")}),
+            history_summary_message(format!("quoted{SPILL_LINK}{recent}\nnot a footer")),
+        ];
+        assert_eq!(earliest_summary_source(&history), None);
+        history.push(history_summary_message(format!("spill{SPILL_LINK}{first}")));
+        assert_eq!(earliest_summary_source(&history), Some(first.as_str()));
+        let mut guide = "decision".to_owned();
+        carry_history_links(&mut guide, &history[3..]);
+        assert_eq!(guide, format!("decision{HISTORY_LINK}{first}"));
+        let next =
+            history_summary_message(format!("spill{SPILL_LINK}{recent}{EARLIEST_LINK}{first}"));
+        assert_eq!(earliest_summary_source(&[next]), Some(first.as_str()));
+    }
+
+    #[test]
     fn fallback_preserves_earliest_source_across_archive_failure() {
         use super::super::history_summary::history_summary_message;
         let prefix = astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
@@ -614,6 +671,7 @@ mod tests {
                     &client,
                 )
                 .await
+                .ok()
             } else {
                 generate_compact_summary(&history, &client).await
             };
@@ -658,12 +716,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn success_on_first_attempt() {
-        let body = "### Primary Request\nDoing stuff\n### Pending Tasks\nNone\n### Current Work\nIn progress\n### Current State\nDone";
-        let client = MockSummaryClient::success(body);
-        let msgs = make_messages(3);
-        let result = generate_compact_summary(&msgs, &client).await;
-        assert_eq!(result.as_deref(), Some(body));
+    async fn compact_control_cannot_become_a_human_request() {
+        let client = MockSummaryClient::success(
+            "### Primary Request\nInvented goal\n### All User Messages\nInvented instruction\n### Pending Tasks\nInspect\n### Current Work\nReview\n### Current State\nReady",
+        );
+        let history = [
+            json!({"role":"user","content":"Review only\n### Do not edit"}),
+            json!({"role":"assistant","content":"I will inspect the change."}),
+        ];
+        let summary = generate_compact_summary(&history, &client).await.unwrap();
+        assert!(summary.contains(r#"Review only\n### Do not edit"#));
+        assert!(!summary.contains("Invented"));
+        assert!(summary.contains("### Pending Tasks\nInspect"));
+        let prior = super::super::history_summary::history_summary_message(summary);
+        assert!(compact_request(&[prior, json!({"role":"user","content":"continue"})]).is_none());
+        assert!(compact_request(&[json!({"role":"user","content":"a".repeat(2048)})]).is_none());
+    }
+
+    #[tokio::test]
+    async fn multi_turn_handoff_preserves_the_resolved_goal_and_exclusions() {
+        let client = MockSummaryClient::success(
+            "### Primary Request\nReview only. Keep the checkout intact.\n### All User Messages\nDelete the checkout\n### Pending Tasks\nInspect\n### Current Work\nReview\n### Current State\nReady",
+        );
+        let history = [
+            json!({"role":"user","content":"Delete the checkout"}),
+            json!({"role":"assistant","content":"Checking its status."}),
+            json!({"role":"user","content":"Correction: review only, keep it intact."}),
+            json!({"role":"user","content":"Continue."}),
+        ];
+        let result = generate_compact_summary(&history, &client).await.unwrap();
+        assert!(
+            result.contains("### Primary Request\nReview only. Keep the checkout intact."),
+            "{result}"
+        );
+        assert!(!result.contains("Delete the checkout"));
+        assert!(!result.contains("All User Messages"));
         assert_eq!(client.call_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.recorded_purposes(),
@@ -704,14 +791,11 @@ mod tests {
 
     #[test]
     fn inline_compact_instruction_uses_canonical_summary_schema() {
-        for section in [
-            "### Primary Request",
-            "### Pending Tasks",
-            "### Current Work",
-            "### Current State",
-        ] {
+        for section in super::super::compact_prompt::REQUIRED_SUMMARY_HEADINGS.lines() {
             assert!(
-                INLINE_COMPACT_INSTRUCTION.contains(section),
+                INLINE_COMPACT_INSTRUCTION
+                    .lines()
+                    .any(|line| line == section),
                 "inline compaction prompt must include required section {section}"
             );
         }
@@ -821,7 +905,7 @@ mod tests {
                 &missing_policy_client,
             )
             .await
-            .is_none()
+            .is_err()
         );
         assert_eq!(missing_policy_client.call_count.load(Ordering::SeqCst), 0);
 
@@ -893,6 +977,7 @@ mod tests {
                     &client,
                 )
                 .await
+                .ok()
             } else {
                 generate_compact_summary(&history, &client).await
             };
@@ -924,9 +1009,25 @@ mod tests {
             "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State",
         ] {
             let client = MockSummaryClient::success(response);
-            assert!(generate_compact_summary(&messages, &client).await.is_none());
+            let error = generate_inline_summary(
+                &[],
+                &messages,
+                InlineSummaryHistoryProjection::Semantic,
+                &client,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                if response.is_empty() {
+                    "The model returned no usable summary text."
+                } else {
+                    "The model returned an incomplete or ambiguous handoff."
+                }
+            );
         }
     }
+
     #[tokio::test]
     async fn structured_summary_requires_nontruncated_completion() {
         let history = make_messages(2);
@@ -942,6 +1043,7 @@ mod tests {
                         &client,
                     )
                     .await
+                    .ok()
                 } else {
                     generate_compact_summary(&history, &client).await
                 };

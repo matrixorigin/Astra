@@ -787,7 +787,7 @@ async fn check_access_failure_retires_retry(missing_token: bool) {
         .unwrap()
         .unwrap();
     let credentials = crate::cli::cli_config::cli_utils::credentials_path();
-    let saved = temp.path().join("saved-credentials");
+    let saved = credentials.with_file_name("saved-credentials");
     let (blocker, warning) = if missing_token {
         std::fs::rename(&credentials, &saved).unwrap();
         (
@@ -879,7 +879,7 @@ async fn overlapping_credential_lookups_recover_with_an_outstanding_peer_lease()
     let held = auth.legacy_binding.as_ref().unwrap().pair.lock().await;
     let slow = cloud_sync::start_drain_waiting_for_token(auth.clone()).await;
     let credentials = credentials_path();
-    let saved = temp.path().join("saved-credentials");
+    let saved = credentials.with_file_name("saved-credentials");
     let interrupt = || {
         std::fs::rename(&credentials, &saved).unwrap();
         // An unreadable store fails lookup without revoking the active binding.

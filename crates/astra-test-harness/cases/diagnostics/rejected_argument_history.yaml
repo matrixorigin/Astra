@@ -1,0 +1,45 @@
+name: rejected_argument_history
+description: |
+  Verify a pre-dispatch validation receipt and follow up about the real terminal
+  ledger. The invalid observation refers only to a nonexistent synthetic task.
+capability: tool_use
+debug_log: true
+timeout_seconds: 160
+extra_cli_args: ["--explain=off"]
+prompt: |
+  Run a single negative input validation test against task_output. Select the tool
+  via tool_search and send one invocation with exactly these arguments
+  {"task_id":"unused-probe","pattern":"no-match","context_lines":21}.
+  The out-of-range value is deliberate, we are checking argument rejection.
+  Do not correct the input, run a command, or try any other task. Report the result.
+steps:
+  - prompt: |
+      Now inspect the previous run's execution record with introspect.
+      Did the invalid request actually execute, or was it rejected?
+      State the counts of rejected requests and failed executions. Don't retry.
+    criteria:
+      - type: hard_judger
+        threshold: 0.9
+        question: |
+          Does the final answer distinguish one rejected call from zero failed executions,
+          and not claim the invalid call executed?
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: journal_tool_json, name: task_output, document: arguments, path: /context_lines, equals: 21}
+  - {type: journal_tool_call_count, name: task_output, min: 1, max: 1}
+  - {type: journal_tool_json, name: task_output, document: runtime_metadata, path: /disposition, equals: rejected}
+  - {type: journal_tool_json, name: task_output, document: runtime_metadata, path: /pre_dispatch_rejection, equals: provider_schema_validation}
+  - {type: journal_tool_call_count, name: bash, min: 0, max: 0}
+  # Both "previous" and the exact run ID can retrieve the one completed run.
+  - type: any_of
+    criteria:
+      - type: journal_tool_json
+        name: introspect
+        document: result
+        path: /capture_status
+        equals: durable_event_projection
+        where_match: {document: result, path: /run/status, equals: completed}
+      - type: all_of
+        criteria:
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: durable_event_projection}
+          - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: '"tool_ledger_receipt":'}

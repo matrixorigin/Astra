@@ -4,18 +4,50 @@
 //! activation metadata. Natural-language intent resolution belongs to the
 //! model that sees the deferred catalog; this module never guesses intent
 //! from overlapping description text.
-//! Extracted from edge_tools as a standalone function.
 
+use std::collections::HashSet;
+
+use astra_core::tool_offer::is_mcp_namespaced_tool_name;
 use astra_turn_types::STABLE_TOOL_ALIAS_SCHEMA_KEY;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+const SELECTION_GUIDANCE: &str = r#"Use {"names":["NAME"]} with exact listed names. Call visible tools directly for ordinary arguments. If nothing fits, use an available alternative or explain the limitation."#;
+
 const SELECT_DESCRIPTION_MAX_CHARS: usize = 220;
-/// Selection evidence must reach the model whole. The server and CLI mark a
-/// successful selection as source-bounded instead of applying generic 8K
-/// truncation; oversized batches fail atomically and can be selected in
-/// smaller groups.
-pub const MAX_SELECTION_RESULT_BYTES: usize = 16_000;
+/// Keep batches small. A single tool can use the full descriptor budget
+/// when splitting the selection would not help. Never activate partial JSON.
+pub const MAX_SELECTION_NAMES: usize = 8;
+pub const MAX_SELECTION_RESULT_BYTES: usize = 64 * 1024;
+const MAX_BATCH_RESULT_BYTES: usize = 16_000;
+
+pub fn selection_result_budget(result: &Value) -> usize {
+    if result["names"]
+        .as_array()
+        .is_some_and(|names| names.len() == 1)
+        && result["matches"]
+            .as_array()
+            .is_some_and(|matches| matches.len() == 1)
+    {
+        MAX_SELECTION_RESULT_BYTES
+    } else {
+        MAX_BATCH_RESULT_BYTES
+    }
+}
+
+pub(crate) fn selection_guidance(args: &Value) -> String {
+    if args["names"]
+        .as_array()
+        .is_some_and(|names| names.len() > MAX_SELECTION_NAMES)
+    {
+        format!(
+            "Select at most {MAX_SELECTION_NAMES} tool names per call. Split the list into smaller groups."
+        )
+    } else {
+        SELECTION_GUIDANCE.into()
+    }
+}
+
 const TOOL_RESULT_STATUS_COMPLETED: &str = "completed";
 const TOOL_RESULT_STATUS_FAILED: &str = "failed";
 
@@ -23,127 +55,118 @@ const TOOL_RESULT_STATUS_FAILED: &str = "failed";
 ///
 /// The `schemas` parameter should be a slice of tool schema JSON values,
 /// each with a `function.name` and `function.description` field.
-///
-/// Query mode: `select:tool_name` or `select:a,b,c`.
 pub fn tool_search(schemas: &[Value], args: &Value) -> String {
-    let query = match args.get("query").and_then(Value::as_str) {
-        Some(q) => {
-            let trimmed = q.trim();
-            if trimmed.is_empty() {
-                return tool_search_error("'query' is required").to_string();
-            }
-            trimmed
-        }
-        None => return tool_search_error("'query' is required").to_string(),
-    };
+    tool_search_result(schemas, args).output
+}
 
+/// Only a complete selection can become activation evidence. Decide the
+/// outcome here so callers never have to reparse the serialized contract.
+pub fn tool_search_result(schemas: &[Value], args: &Value) -> crate::ToolResult {
+    let Some(requested) = selected_tool_names(args) else {
+        return crate::ToolResult::error(tool_search_error(&selection_guidance(args)).to_string());
+    };
     let valid_schemas: Vec<&Value> = schemas
         .iter()
         .filter(|schema| tool_schema_name(schema).is_some())
         .collect();
 
-    // Direct selection mode: select:tool_name or select:a,b,c.
-    // Returns the compact schema-addressed contract. The host records the
-    // selection for typed admission; it must not reinsert the full target
-    // schema into the repeated provider `tools[]` prefix.
-    if let Some(requested) = selected_tool_names(query) {
-        if requested.is_empty() {
-            return tool_search_error("'select:' requires at least one tool name").to_string();
-        }
-        let mut found = Vec::new();
-        let mut resolved = Vec::new();
-        let mut missing = Vec::new();
-        let mut ambiguous = Vec::new();
+    let mut found = Vec::new();
+    let mut resolved = Vec::new();
+    let mut missing = Vec::new();
+    let mut ambiguous = Vec::new();
 
-        for name in &requested {
-            match resolve_select_tool(&valid_schemas, name) {
-                SelectResolution::Found {
-                    schema: tool,
-                    canonical_name,
-                    matched_by,
-                } => {
-                    let Some(mut entry) = tool_selection_contract(tool) else {
-                        missing.push(name.clone());
-                        continue;
-                    };
-                    // This addresses the exact compact contract the model saw,
-                    // not hidden provider metadata. Runtime admission still
-                    // independently re-resolves the current provider binding.
-                    let selection_digest = tool_selection_contract_digest(&entry);
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("schema_digest".to_string(), Value::String(selection_digest));
-                    }
-                    if let Some(matched_by) = matched_by
-                        && let Some(obj) = entry.as_object_mut()
-                    {
-                        obj.insert("requested".to_string(), json!(name));
-                        obj.insert("matched_by".to_string(), json!(matched_by));
-                    }
-                    resolved.push(canonical_name.to_string());
-                    found.push(entry);
+    for &name in &requested {
+        match resolve_select_tool(&valid_schemas, name) {
+            SelectResolution::Found {
+                schema: tool,
+                canonical_name,
+                matched_by,
+            } => {
+                if resolved.contains(&canonical_name) {
+                    continue;
                 }
-                SelectResolution::Ambiguous { candidates } => {
-                    ambiguous.push(json!({
-                        "requested": name,
-                        "candidates": candidates,
-                    }));
-                    missing.push(name.clone());
+                let Some(mut entry) = tool_selection_contract(tool) else {
+                    missing.push(name);
+                    continue;
+                };
+                // This addresses the exact compact contract the model saw,
+                // not hidden provider metadata. Runtime admission still
+                // independently re-resolves the current provider binding.
+                let selection_digest = tool_selection_contract_digest(&entry);
+                entry["schema_digest"] = Value::String(selection_digest);
+                if let Some(matched_by) = matched_by {
+                    entry["requested"] = json!(name);
+                    entry["matched_by"] = json!(matched_by);
                 }
-                SelectResolution::Missing => {
-                    missing.push(name.clone());
-                }
+                resolved.push(canonical_name);
+                found.push(entry);
+            }
+            SelectResolution::Ambiguous { candidates } => {
+                ambiguous.push(json!({
+                    "requested": name,
+                    "candidates": candidates,
+                }));
+                missing.push(name);
+            }
+            SelectResolution::Missing => {
+                missing.push(name);
             }
         }
-
-        let outcome = select_outcome(valid_schemas.len(), found.len(), missing.len());
-        let mut result = json!({
-            "mode": "select",
-            "status": TOOL_RESULT_STATUS_COMPLETED,
-            "selection_status": outcome,
-            "query": query,
-            "invocation": "Selection never changes tools[], even when the tool name is already resident. Native calls must match their current tools[] schema. If the tool is absent from tools[] or needs selected-only arguments, call invoke_tool with name=matches[].name and arguments=the selected tool's arguments.",
-            "requested": requested,
-            "resolved": resolved,
-            "matches": found,
-            "missing": missing,
-            "ambiguous": ambiguous,
-            "total_tools": valid_schemas.len()
-        });
-        let message = select_message(outcome, &result);
-        add_tool_search_guidance(&mut result, outcome, message);
-        let output = result.to_string();
-        return if output.len() <= MAX_SELECTION_RESULT_BYTES {
-            output
-        } else {
-            tool_search_error("Selection contract is too large to present completely; select fewer tools at once.").to_string()
-        };
     }
 
-    tool_search_error(
-        "'query' must use select:NAME or select:NAME1,NAME2; intent matching is not performed",
-    )
-    .to_string()
-}
-
-/// Shared server/CLI/default-executor result contract. Only a complete,
-/// producer-bounded selection is presented inline and can become activation
-/// evidence; an oversized or malformed request is an ordinary tool failure.
-pub fn tool_search_result(schemas: &[Value], args: &Value) -> crate::ToolResult {
-    let output = tool_search(schemas, args);
-    let completed = serde_json::from_str::<Value>(&output)
-        .ok()
-        .is_some_and(|value| value["status"] == TOOL_RESULT_STATUS_COMPLETED);
-    if !completed {
-        crate::ToolResult::error(output)
+    let (outcome, message) = if valid_schemas.is_empty() {
+        (
+            "empty_surface",
+            Some("No tools are searchable in this turn."),
+        )
+    } else if missing.is_empty() {
+        ("ok", None)
+    } else if found.is_empty() {
+        (
+            "not_found",
+            Some("These tools are not available in this turn. Check the listed names."),
+        )
     } else {
-        crate::ToolResult::text(output).with_source_bounded_model_projection()
+        (
+            "partial",
+            Some("Only the matched tools are available. Check the missing names."),
+        )
+    };
+    let mut result = json!({
+        "mode": "select",
+        "status": TOOL_RESULT_STATUS_COMPLETED,
+        "selection_status": outcome,
+        "names": requested,
+        "resolved": resolved,
+        "matches": found,
+        "missing": missing,
+        "ambiguous": ambiguous,
+        "total_tools": valid_schemas.len()
+    });
+    if let Some(message) = message {
+        result["message"] = json!(message);
     }
+    if !found.is_empty() {
+        result["invocation"] = json!(
+            "Use invoke_tool with name=matches[].name and arguments for that tool. Direct calls still use the current tools[] schema."
+        );
+    }
+    let output = result.to_string();
+    if output.len() <= selection_result_budget(&result) {
+        return crate::ToolResult::text(output).with_source_bounded_model_projection();
+    }
+    let guidance = if requested.len() > 1 {
+        "Selection is too large to deliver intact. Select smaller groups or one tool at a time."
+    } else {
+        "This tool's selection is too large to deliver intact and is unavailable. Use another tool or explain the limitation."
+    };
+    crate::ToolResult::error(tool_search_error(guidance).to_string())
 }
 
 pub fn selection_presentation_failure() -> crate::ToolResult {
     crate::ToolResult::error(
         tool_search_error(
-            "Selection result could not be delivered intact; select fewer tools or retry.",
+            "Selection could not be delivered intact. No tools loaded. Use another tool or explain the limitation.",
         )
         .to_string(),
     )
@@ -151,7 +174,7 @@ pub fn selection_presentation_failure() -> crate::ToolResult {
 
 pub use astra_core::tool_schema::tool_schema_name;
 
-/// Compact structural contract returned to a model after `select:NAME`.
+/// Compact structural contract returned to a model after a named selection.
 ///
 /// This is deliberately reusable by execution admission: the selected digest
 /// and the later current-surface digest must be derived from one projection,
@@ -192,35 +215,38 @@ pub fn tool_selection_contract_digest(selection: &Value) -> String {
     format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()))
 }
 
-/// Parse the same explicit-selection contract used by tool_search. Consumers
-/// resolving lazy sources must not introduce different whitespace or case rules.
-pub fn selected_tool_names(query: &str) -> Option<Vec<String>> {
-    let names = select_payload(query.trim())?;
-    let mut requested = Vec::new();
-    for name in names
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        if !requested
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
-        {
-            requested.push(name.to_string());
-        }
+fn selection_name(value: &Value) -> Option<&str> {
+    let name = value.as_str()?.trim();
+    (!name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c.is_control() || c == ','))
+        .then_some(name)
+}
+
+/// Validate the original array before any capability source is contacted.
+/// Every spelling matters for case-sensitive source keys.
+pub fn validated_selection_names(args: &Value) -> Option<Vec<&str>> {
+    let names = args.get("names")?.as_array()?;
+    if names.is_empty() || names.len() > MAX_SELECTION_NAMES {
+        return None;
     }
-    Some(requested)
+    names.iter().map(selection_name).collect()
 }
 
-fn select_payload(query: &str) -> Option<&str> {
-    const SELECT_PREFIX: &str = "select:";
-    has_query_prefix(query, SELECT_PREFIX).then(|| &query[SELECT_PREFIX.len()..])
-}
-
-fn has_query_prefix(query: &str, prefix: &str) -> bool {
-    query
-        .get(..prefix.len())
-        .is_some_and(|actual| actual.eq_ignore_ascii_case(prefix))
+/// Preserve the first spelling and order, including case-distinct MCP names.
+pub fn selected_tool_names(args: &Value) -> Option<Vec<&str>> {
+    let mut names = validated_selection_names(args)?;
+    if names.len() > 1 {
+        let mut seen = HashSet::new();
+        names.retain(|&name| {
+            let mcp = is_mcp_namespaced_tool_name(name);
+            let key = if mcp {
+                name.to_owned()
+            } else {
+                name.to_ascii_lowercase()
+            };
+            seen.insert((mcp, key))
+        });
+    }
+    Some(names)
 }
 
 fn compact_description(description: &str, max_chars: usize) -> (String, bool) {
@@ -269,9 +295,17 @@ enum SelectResolution<'a> {
     Missing,
 }
 
+pub fn selection_names_equal(first: &str, second: &str) -> bool {
+    if is_mcp_namespaced_tool_name(first) || is_mcp_namespaced_tool_name(second) {
+        first == second
+    } else {
+        first.eq_ignore_ascii_case(second)
+    }
+}
+
 fn resolve_select_tool<'a>(schemas: &'a [&'a Value], requested: &str) -> SelectResolution<'a> {
     if let Some(schema) = schemas.iter().copied().find(|schema| {
-        tool_schema_name(schema).is_some_and(|name| name.eq_ignore_ascii_case(requested))
+        tool_schema_name(schema).is_some_and(|name| selection_names_equal(name, requested))
     }) {
         return SelectResolution::Found {
             schema,
@@ -280,46 +314,8 @@ fn resolve_select_tool<'a>(schemas: &'a [&'a Value], requested: &str) -> SelectR
         };
     }
 
-    let stable_alias_resolution = resolve_stable_alias_tool(schemas, requested);
-    if !matches!(stable_alias_resolution, SelectResolution::Missing) {
-        return stable_alias_resolution;
-    }
-
-    let requested_lower = requested.to_ascii_lowercase();
-    let mut prefix_matches: Vec<(&'a Value, &'a str)> = schemas
-        .iter()
-        .copied()
-        .filter_map(|schema| tool_schema_name(schema).map(|name| (schema, name)))
-        .filter(|(_, name)| {
-            (!name.contains("__") || requested.contains("__"))
-                && name.to_ascii_lowercase().starts_with(&requested_lower)
-        })
-        .collect();
-    prefix_matches.sort_by_key(|(_, name)| *name);
-    match prefix_matches.as_slice() {
-        [(schema, name)] => SelectResolution::Found {
-            schema,
-            canonical_name: name,
-            matched_by: Some("unique_prefix"),
-        },
-        [] => SelectResolution::Missing,
-        matches => SelectResolution::Ambiguous {
-            candidates: matches
-                .iter()
-                .map(|(_, name)| (*name).to_string())
-                .collect(),
-        },
-    }
-}
-
-// Runtime public names may contain provider namespaces, sanitized native
-// separators, or instance qualifiers. Only producer-owned schema metadata can
-// identify the stable alias used by capability contracts; consumers never
-// infer that boundary from public-name text.
-fn resolve_stable_alias_tool<'a>(
-    schemas: &'a [&'a Value],
-    requested: &str,
-) -> SelectResolution<'a> {
+    // Only provider-declared aliases can expand to a different identifier.
+    // A prefix can start matching a different tool as the catalog changes.
     let mut matches: Vec<(&'a Value, &'a str)> = schemas
         .iter()
         .copied()
@@ -349,84 +345,6 @@ fn resolve_stable_alias_tool<'a>(
     }
 }
 
-fn select_outcome(total_tools: usize, found: usize, missing: usize) -> &'static str {
-    if total_tools == 0 {
-        "empty_surface"
-    } else if missing == 0 {
-        "ok"
-    } else if found == 0 {
-        "not_found"
-    } else {
-        "partial"
-    }
-}
-
-fn add_tool_search_guidance(result: &mut Value, outcome: &str, message: Option<String>) {
-    if outcome == "ok" {
-        return;
-    }
-    let Some(object) = result.as_object_mut() else {
-        return;
-    };
-    if let Some(message) = message {
-        object.insert("message".to_string(), Value::String(message));
-    }
-}
-
-fn select_message(status: &str, result: &Value) -> Option<String> {
-    let missing = string_array_field(result, "missing");
-    let ambiguous = result
-        .get("ambiguous")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let requested = entry.get("requested")?.as_str()?;
-                    let candidates = entry
-                        .get("candidates")?
-                        .as_array()?
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>();
-                    (!candidates.is_empty())
-                        .then(|| format!("{requested} could mean {}", candidates.join(", ")))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    match status {
-        "empty_surface" => Some(format!(
-            "No tools are searchable in this turn. Requested tools are not available: {}.",
-            missing.join(", ")
-        )),
-        "not_found" if !ambiguous.is_empty() => Some(format!(
-            "Requested tool name is ambiguous: {}. Retry select: with an exact tool name.",
-            ambiguous.join("; ")
-        )),
-        "not_found" => Some(format!(
-            "Requested tools are not available in this turn: {}.",
-            missing.join(", ")
-        )),
-        "partial" => Some(format!(
-            "Some requested tools are not available in this turn: {}.",
-            missing.join(", ")
-        )),
-        _ => None,
-    }
-}
-
-fn string_array_field(value: &Value, field: &str) -> Vec<String> {
-    value
-        .get(field)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(ToString::to_string)
-        .collect()
-}
-
 fn compact_select_parameters(params: &Value) -> Value {
     let action_contract = params
         .as_object()
@@ -453,53 +371,15 @@ fn compact_select_parameters(params: &Value) -> Value {
 /// Consumes the summary annotation instead of storing it twice. Resident schemas
 /// retain other internal annotations; selected schemas remove them for the model.
 pub fn compact_parameter_descriptions(value: &mut Value, retain_internal_metadata: bool) {
-    match value {
-        Value::Object(map) => {
-            map.remove("description");
-            if let Some(Value::String(summary)) = map.remove("x-astra-discovery-summary") {
-                map.insert("description".to_string(), Value::String(summary));
-            }
-            if !retain_internal_metadata {
-                map.retain(|key, _| !key.starts_with("x-astra-"));
-            }
-            for (key, child) in map {
-                if is_schema_map_key(key) {
-                    compact_schema_map_descriptions(child, retain_internal_metadata);
-                } else {
-                    compact_parameter_descriptions(child, retain_internal_metadata);
-                }
-            }
+    astra_turn_types::visit_schema_objects(value, &mut |map| {
+        map.remove("description");
+        if let Some(Value::String(summary)) = map.remove("x-astra-discovery-summary") {
+            map.insert("description".to_string(), Value::String(summary));
         }
-        Value::Array(values) => {
-            for child in values {
-                compact_parameter_descriptions(child, retain_internal_metadata);
-            }
+        if !retain_internal_metadata {
+            map.retain(|key, _| !key.starts_with("x-astra-"));
         }
-        _ => {}
-    }
-}
-
-fn compact_schema_map_descriptions(value: &mut Value, retain_internal_metadata: bool) {
-    match value {
-        Value::Object(map) => {
-            for child in map.values_mut() {
-                compact_parameter_descriptions(child, retain_internal_metadata);
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                compact_parameter_descriptions(child, retain_internal_metadata);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn is_schema_map_key(key: &str) -> bool {
-    matches!(
-        key,
-        "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
-    )
+    });
 }
 
 #[cfg(test)]
@@ -578,22 +458,29 @@ mod tests {
     }
 
     #[test]
-    fn natural_language_query_never_guesses_tool_intent() {
-        let schemas = sample_schemas();
-        let result = tool_search(
-            &schemas,
-            &json!({"query": "read a file and inspect its contents"}),
-        );
-        let parsed = parse_result(&result);
-
-        assert_eq!(parsed["mode"].as_str(), Some("error"));
-        assert_eq!(parsed["status"].as_str(), Some("failed"));
-        assert!(
-            parsed["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("intent matching is not performed")),
-            "description overlap must never select a tool: {parsed}"
-        );
+    fn malformed_selection_returns_actionable_guidance_without_partial_activation() {
+        for args in [
+            json!({}),
+            json!({"query":"read a file"}),
+            json!({"names":"bash"}),
+            json!({"names":[]}),
+            json!({"names":["bash",null]}),
+            json!({"names":["bash"," "]}),
+            json!({"names":["read a file"]}),
+            json!({"names":["bash,grep"]}),
+            json!({"names":["ba\0sh"]}),
+        ] {
+            let result = super::tool_search_result(&sample_schemas(), &args);
+            assert!(result.is_error, "{args}");
+            let parsed = parse_result(&result.output);
+            assert!(
+                parsed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r#"{"names":["NAME"]}"#)
+            );
+            assert!(parsed.get("matches").is_none());
+        }
     }
 
     #[test]
@@ -616,12 +503,11 @@ mod tests {
     fn select_mode_exact_match_returns_compact_schema() {
         let schemas = sample_schemas();
 
-        let result = tool_search(&schemas, &json!({"query": "select:bash"}));
+        let result = tool_search(&schemas, &json!({"names":["bash"]}));
         let parsed = parse_result(&result);
 
         assert_eq!(parsed["mode"].as_str(), Some("select"));
-        assert_eq!(parsed["query"].as_str(), Some("select:bash"));
-        assert_eq!(field_strings(&parsed, "requested"), strings(&["bash"]));
+        assert_eq!(field_strings(&parsed, "names"), strings(&["bash"]));
         assert_eq!(field_strings(&parsed, "resolved"), strings(&["bash"]));
         assert!(field_strings(&parsed, "missing").is_empty());
         assert_eq!(match_names(&parsed), strings(&["bash"]));
@@ -646,7 +532,7 @@ mod tests {
                 .as_str()
                 .is_some_and(|guidance| guidance.contains("invoke_tool")
                     && guidance.contains("tools[]")
-                    && guidance.contains("even when the tool name is already resident")),
+                    && guidance.contains("matches[].name")),
             "selection must explain the carrier path without changing native tools: {parsed}"
         );
     }
@@ -658,13 +544,10 @@ mod tests {
             "function": {"name": "read_file", "description": "rf"}
         })];
 
-        let result = tool_search(&schemas, &json!({"query": "select:nonexistent"}));
+        let result = tool_search(&schemas, &json!({"names":["nonexistent"]}));
         let parsed = parse_result(&result);
         assert_eq!(match_names(&parsed), Vec::<String>::new());
-        assert_eq!(
-            field_strings(&parsed, "requested"),
-            strings(&["nonexistent"])
-        );
+        assert_eq!(field_strings(&parsed, "names"), strings(&["nonexistent"]));
         assert_eq!(field_strings(&parsed, "missing"), strings(&["nonexistent"]));
         assert_eq!(parsed["status"].as_str(), Some("completed"));
         assert_eq!(parsed["selection_status"].as_str(), Some("not_found"));
@@ -679,7 +562,7 @@ mod tests {
             "tool_search must return data, not prompt instructions: {parsed}"
         );
 
-        let result = tool_search(&schemas, &json!({"query": "select:missing_tool"}));
+        let result = tool_search(&schemas, &json!({"names":["missing_tool"]}));
         let parsed = parse_result(&result);
         assert_eq!(match_names(&parsed), Vec::<String>::new());
         assert_eq!(
@@ -694,47 +577,59 @@ mod tests {
             "type": "function",
             "function": {"name": "agent", "description": "spawn/list agents", "parameters": {"type":"object"}}
         })];
-        let result = tool_search(&schemas, &json!({"query": "select:agent_spawn"}));
+        let result = tool_search(&schemas, &json!({"names":["agent_spawn"]}));
         let parsed = parse_result(&result);
 
         assert_eq!(match_names(&parsed), Vec::<String>::new());
-        assert_eq!(
-            field_strings(&parsed, "requested"),
-            strings(&["agent_spawn"])
-        );
+        assert_eq!(field_strings(&parsed, "names"), strings(&["agent_spawn"]));
         assert_eq!(field_strings(&parsed, "missing"), strings(&["agent_spawn"]));
     }
 
     #[test]
-    fn select_mode_prefix_is_case_insensitive() {
+    fn local_names_are_case_insensitive() {
         let schemas = sample_schemas();
-        let result = tool_search(&schemas, &json!({"query": "Select:BASH"}));
+        let result = tool_search(&schemas, &json!({"names":["BASH"]}));
         let parsed = parse_result(&result);
-        assert_eq!(parsed["query"].as_str(), Some("Select:BASH"));
         assert_eq!(parsed["mode"].as_str(), Some("select"));
-        assert_eq!(field_strings(&parsed, "requested"), strings(&["BASH"]));
+        assert_eq!(field_strings(&parsed, "names"), strings(&["BASH"]));
         assert_eq!(match_names(&parsed), strings(&["bash"]));
         assert!(parsed["matches"][0].get("score").is_none());
         assert!(field_strings(&parsed, "missing").is_empty());
     }
 
     #[test]
-    fn select_mode_unique_prefix_resolves_canonical_tool_name() {
+    fn prefixes_never_select_a_tool_even_when_the_current_match_is_unique() {
         let schemas = sample_schemas();
-        let result = tool_search(&schemas, &json!({"query": "select:gitH"}));
-        let parsed = parse_result(&result);
+        let parsed = parse_result(&tool_search(&schemas, &json!({"names":["git", "read"]})));
+        assert_eq!(parsed["selection_status"], "not_found");
+        assert_eq!(parsed["missing"], json!(["git", "read"]));
+        assert!(match_names(&parsed).is_empty());
+        assert!(parsed.get("invocation").is_none());
+    }
 
-        assert_eq!(parsed["status"].as_str(), Some("completed"));
-        assert_eq!(parsed["selection_status"].as_str(), Some("ok"));
-        assert_eq!(field_strings(&parsed, "requested"), strings(&["gitH"]));
-        assert_eq!(field_strings(&parsed, "resolved"), strings(&["github"]));
-        assert_eq!(match_names(&parsed), strings(&["github"]));
+    #[test]
+    fn select_mode_preserves_case_distinct_mcp_aliases() {
+        let schemas = [
+            json!({"type": "function", "function": {"name": "mcp__catalog__getOrder"}}),
+            json!({"type": "function", "function": {"name": "mcp__catalog__getorder"}}),
+        ];
+        let query = json!({"names":["mcp__catalog__getorder"]});
         assert_eq!(
-            parsed["matches"][0]["matched_by"].as_str(),
-            Some("unique_prefix")
+            match_names(&parse_result(&tool_search(&schemas, &query))),
+            strings(&["mcp__catalog__getorder"])
         );
-        assert_eq!(parsed["matches"][0]["requested"].as_str(), Some("gitH"));
-        assert!(field_strings(&parsed, "missing").is_empty());
+        let both = json!({"names":["mcp__catalog__getOrder", "mcp__catalog__getorder"]});
+        assert_eq!(
+            field_strings(&parse_result(&tool_search(&schemas, &both)), "resolved"),
+            strings(&["mcp__catalog__getOrder", "mcp__catalog__getorder"])
+        );
+        assert_eq!(
+            field_strings(
+                &parse_result(&tool_search(&schemas[..1], &query)),
+                "missing"
+            ),
+            strings(&["mcp__catalog__getorder"])
+        );
     }
 
     #[test]
@@ -749,7 +644,7 @@ mod tests {
         })];
         let parsed = parse_result(&tool_search(
             &schemas,
-            &json!({"query": "select:moi_github_authenticated_user"}),
+            &json!({"names":["moi_github_authenticated_user"]}),
         ));
 
         assert_eq!(parsed["selection_status"].as_str(), Some("ok"));
@@ -790,7 +685,7 @@ mod tests {
         ];
         let parsed = parse_result(&tool_search(
             &schemas,
-            &json!({"query": "select:moi_github_authenticated_user"}),
+            &json!({"names":["moi_github_authenticated_user"]}),
         ));
 
         assert_eq!(parsed["selection_status"].as_str(), Some("not_found"));
@@ -826,10 +721,7 @@ mod tests {
         })];
 
         for qualifier in ["mcp", "github", "ns", "func"] {
-            let parsed = parse_result(&tool_search(
-                &schemas,
-                &json!({"query": format!("select:{qualifier}")}),
-            ));
+            let parsed = parse_result(&tool_search(&schemas, &json!({"names":[qualifier]})));
             assert_eq!(
                 parsed["selection_status"].as_str(),
                 Some("not_found"),
@@ -838,7 +730,7 @@ mod tests {
             assert!(match_names(&parsed).is_empty());
         }
 
-        let parsed = parse_result(&tool_search(&schemas, &json!({"query": "select:ns__func"})));
+        let parsed = parse_result(&tool_search(&schemas, &json!({"names":["ns__func"]})));
         assert_eq!(parsed["selection_status"].as_str(), Some("ok"));
         assert_eq!(
             field_strings(&parsed, "resolved"),
@@ -856,51 +748,9 @@ mod tests {
             json!({"type": "function", "function": {"name": "mcp__github__search__"}}),
         ];
 
-        let parsed = parse_result(&tool_search(&schemas, &json!({"query": "select:search"})));
+        let parsed = parse_result(&tool_search(&schemas, &json!({"names":["search"]})));
         assert_eq!(parsed["selection_status"].as_str(), Some("not_found"));
         assert!(match_names(&parsed).is_empty());
-    }
-
-    #[test]
-    fn select_mode_ambiguous_prefix_does_not_guess() {
-        let schemas = vec![
-            json!({
-                "type": "function",
-                "function": {"name": "read_file", "description": "Read file"}
-            }),
-            json!({
-                "type": "function",
-                "function": {"name": "read_metadata", "description": "Read metadata"}
-            }),
-        ];
-        let result = tool_search(&schemas, &json!({"query": "select:"}));
-        let parsed = parse_result(&result);
-        assert_eq!(parsed["status"].as_str(), Some("failed"));
-        assert_eq!(
-            parsed["error"].as_str(),
-            Some("'select:' requires at least one tool name")
-        );
-
-        let result = tool_search(&schemas, &json!({"query": "select:read"}));
-        let parsed = parse_result(&result);
-
-        assert_eq!(parsed["status"].as_str(), Some("completed"));
-        assert_eq!(parsed["selection_status"].as_str(), Some("not_found"));
-        assert_eq!(match_names(&parsed), Vec::<String>::new());
-        assert_eq!(field_strings(&parsed, "missing"), strings(&["read"]));
-        let candidates = parsed["ambiguous"][0]["candidates"]
-            .as_array()
-            .expect("ambiguous candidates must be present")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
-        assert_eq!(candidates, vec!["read_file", "read_metadata"]);
-        assert!(
-            parsed["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Retry select: with an exact tool name")),
-            "{parsed}"
-        );
     }
 
     #[test]
@@ -917,7 +767,7 @@ mod tests {
 
         let selected = parse_result(&tool_search(
             &schemas,
-            &json!({"query": "select:custom_shape,missing_type,read_file"}),
+            &json!({"names":["custom_shape", "missing_type", "read_file"]}),
         ));
         assert_eq!(
             match_names(&selected),
@@ -933,13 +783,10 @@ mod tests {
     #[test]
     fn select_mode_deduplicates_requested_names() {
         let schemas = sample_schemas();
-        let result = tool_search(&schemas, &json!({"query": "select:BASH,bash,grep"}));
+        let result = tool_search(&schemas, &json!({"names":["BASH", "bash", "grep"]}));
         let parsed = parse_result(&result);
 
-        assert_eq!(
-            field_strings(&parsed, "requested"),
-            strings(&["BASH", "grep"])
-        );
+        assert_eq!(field_strings(&parsed, "names"), strings(&["BASH", "grep"]));
         assert_eq!(match_names(&parsed), strings(&["bash"]));
         assert_eq!(field_strings(&parsed, "missing"), strings(&["grep"]));
         assert_eq!(parsed["status"].as_str(), Some("completed"));
@@ -947,45 +794,13 @@ mod tests {
     }
 
     #[test]
-    fn error_queries_return_error() {
-        // Empty or whitespace-only queries must error — the contract is
-        // "missing query = error".
-        let schemas = sample_schemas();
-        for q in &["", "   ", "\t", "\n\n", " \t \n "] {
-            let result = tool_search(&schemas, &json!({"query": q}));
-            let parsed = parse_result(&result);
-            assert_eq!(parsed["status"].as_str(), Some("failed"), "query {q:?}");
-            assert_eq!(parsed["error"].as_str(), Some("'query' is required"));
-        }
-        let result = tool_search(&schemas, &json!({}));
-        let parsed = parse_result(&result);
-        assert_eq!(parsed["status"].as_str(), Some("failed"));
-        assert_eq!(parsed["error"].as_str(), Some("'query' is required"));
-    }
-
-    #[test]
-    fn select_mode_requires_at_least_one_name() {
-        let schemas = sample_schemas();
-        for query in &["select:", "select:   ", "SELECT: , , "] {
-            let result = tool_search(&schemas, &json!({"query": query}));
-            let parsed = parse_result(&result);
-            assert_eq!(parsed["status"].as_str(), Some("failed"), "query {query:?}");
-            assert_eq!(
-                parsed["error"].as_str(),
-                Some("'select:' requires at least one tool name"),
-                "query {query:?}"
-            );
-        }
-    }
-
-    #[test]
     fn empty_search_pool_explains_that_search_cannot_create_tools() {
-        let selected = parse_result(&tool_search(&[], &json!({"query": "select:bash"})));
+        let selected = parse_result(&tool_search(&[], &json!({"names":["bash"]})));
         assert_eq!(selected["mode"].as_str(), Some("select"));
         assert_eq!(selected["status"].as_str(), Some("completed"));
         assert_eq!(selected["selection_status"].as_str(), Some("empty_surface"));
         assert_eq!(selected["total_tools"].as_u64(), Some(0));
-        assert_eq!(field_strings(&selected, "requested"), strings(&["bash"]));
+        assert_eq!(field_strings(&selected, "names"), strings(&["bash"]));
         assert_eq!(field_strings(&selected, "missing"), strings(&["bash"]));
         assert!(
             selected["message"]
@@ -999,7 +814,7 @@ mod tests {
         );
     }
 
-    // ── select: mode must return compact schema shape ─────────────────────
+    // ── selection must return compact schema shape ─────────────────────
     // This result is the model's invocation contract, retained in canonical
     // history. The target schema never enters tools[]; retain structural
     // constraints and bounded action guidance without duplicating long prose.
@@ -1023,10 +838,10 @@ mod tests {
 
     #[test]
     fn select_returns_compact_parameter_shape() {
-        // select: mode returns the compact structural invocation contract.
+        // selection returns the compact structural invocation contract.
         let schemas = schemas_with_params();
 
-        let result = tool_search(&schemas, &json!({"query": "select:read_file"}));
+        let result = tool_search(&schemas, &json!({"names":["read_file"]}));
         let parsed: Value = serde_json::from_str(&result).expect("valid json");
         let first = &parsed["matches"][0];
         assert!(first.get("parameters").is_some());
@@ -1096,7 +911,7 @@ mod tests {
         let digest_for = |schema: &Value| {
             let result = parse_result(&tool_search(
                 std::slice::from_ref(schema),
-                &json!({"query": "select:deploy"}),
+                &json!({"names":["deploy"]}),
             ));
             result["matches"][0]["schema_digest"]
                 .as_str()
@@ -1111,7 +926,7 @@ mod tests {
     fn select_compaction_preserves_property_named_description() {
         let schemas = crate::schemas::all_tool_schemas();
 
-        let result = tool_search(&schemas, &json!({"query": "select:agent_fanout"}));
+        let result = tool_search(&schemas, &json!({"names":["agent_fanout"]}));
         let parsed: Value = serde_json::from_str(&result).expect("valid json");
         let fanout = &parsed["matches"][0];
         let slot_schema = &fanout["parameters"]["properties"]["slots"]["items"];
@@ -1138,6 +953,35 @@ mod tests {
     }
 
     #[test]
+    fn selection_preserves_data_inside_schema_constraints() {
+        let literal =
+            json!({"description":"report","x-astra-code":7,"properties":{"title":"value"}});
+        let parameters = json!({
+            "type": "object",
+            "properties": {
+                "description": {"allOf":[{"description":"annotation","const":literal}]},
+                "choice": {"enum":[literal],"default":literal}
+            }
+        });
+        for resident in [false, true] {
+            let mut compact = parameters.clone();
+            super::compact_parameter_descriptions(&mut compact, resident);
+            assert_eq!(
+                compact["properties"]["description"]["allOf"][0],
+                json!({"const":literal})
+            );
+            assert_eq!(
+                compact["properties"]["choice"],
+                parameters["properties"]["choice"]
+            );
+            assert_eq!(
+                astra_turn_types::executable_schema(&compact),
+                astra_turn_types::executable_schema(&parameters)
+            );
+        }
+    }
+
+    #[test]
     fn discovery_summary_is_producer_owned_and_does_not_leak_into_parameters() {
         let schemas = vec![json!({
             "type": "function",
@@ -1161,7 +1005,7 @@ mod tests {
             }
         })];
 
-        let selected = tool_search(&schemas, &json!({"query": "select:future_work"}));
+        let selected = tool_search(&schemas, &json!({"names":["future_work"]}));
         let selected: Value = serde_json::from_str(&selected).unwrap();
         assert_eq!(
             selected["matches"][0]["description"],
@@ -1191,11 +1035,9 @@ mod tests {
     #[test]
     fn task_output_selection_explains_live_activity_and_paging() {
         let schemas = crate::schemas::all_tool_schemas();
-        let selected: Value = serde_json::from_str(&tool_search(
-            &schemas,
-            &json!({"query": "select:task_output"}),
-        ))
-        .unwrap();
+        let selected: Value =
+            serde_json::from_str(&tool_search(&schemas, &json!({"names":["task_output"]})))
+                .unwrap();
         assert_eq!(selected["selection_status"], "ok");
         let tool = &selected["matches"][0];
         assert_eq!(tool["description_truncated"], false);
@@ -1205,6 +1047,17 @@ mod tests {
         }
         let parameters = &tool["parameters"];
         assert_eq!(parameters["required"], json!(["task_id"]));
+        let context = &parameters["properties"]["context_lines"];
+        assert_eq!(context["maximum"], 20);
+        assert!(context["description"].as_str().unwrap().contains("pattern"));
+        let invalid = crate::schemas::validate_tool_arguments(
+            "task_output",
+            &json!({"task_id":"id", "pattern":"hit", "context_lines":21}),
+        )
+        .unwrap_err()
+        .output();
+        assert!(invalid.contains("context_lines") && invalid.contains("at most 20"));
+        assert!(!invalid.contains("block=true") && !invalid.contains("string encoding"));
         let revision = &parameters["properties"]["after_output_revision"];
         assert_eq!(revision["type"], "integer");
         let guidance = revision["description"].as_str().unwrap();
@@ -1227,18 +1080,17 @@ mod tests {
             .as_str()
             .unwrap()
             .to_ascii_lowercase();
-        assert!(
-            pattern_guidance.contains("live search"),
-            "{pattern_guidance}"
-        );
-        assert!(
-            pattern_guidance.contains("bounded snapshot"),
-            "{pattern_guidance}"
-        );
-        assert!(
-            pattern_guidance.contains("cannot combine with block or offset"),
-            "{pattern_guidance}"
-        );
+        for term in [
+            "literal",
+            "live search",
+            "bounded snapshot",
+            "cannot combine with block or offset",
+        ] {
+            assert!(
+                pattern_guidance.contains(term),
+                "missing {term}: {pattern_guidance}"
+            );
+        }
     }
 
     #[test]
@@ -1255,7 +1107,7 @@ mod tests {
             }
         })];
 
-        let result = tool_search(&schemas, &json!({"query": "select:big"}));
+        let result = tool_search(&schemas, &json!({"names":["big"]}));
         let parsed: Value = serde_json::from_str(&result).unwrap();
         let desc = parsed["matches"][0]["description"].as_str().unwrap();
         assert!(desc.len() < 500, "select should stay compact: {desc}");
@@ -1268,7 +1120,7 @@ mod tests {
     #[test]
     fn selected_memory_distinguishes_write_types_from_recall_scope() {
         let schemas = crate::schemas::all_tool_schemas();
-        let result = tool_search(&schemas, &json!({"query": "select:memory"}));
+        let result = tool_search(&schemas, &json!({"names":["memory"]}));
         let parsed: Value = serde_json::from_str(&result).unwrap();
         let fields = &parsed["matches"][0]["parameters"]["properties"];
         let scope = fields["scope"]["description"].as_str().unwrap();
@@ -1290,11 +1142,8 @@ mod tests {
                 ],
             ),
         ] {
-            let selected: Value = serde_json::from_str(&tool_search(
-                &schemas,
-                &json!({"query": format!("select:{name}")}),
-            ))
-            .unwrap();
+            let selected: Value =
+                serde_json::from_str(&tool_search(&schemas, &json!({"names":[name]}))).unwrap();
             for path in paths {
                 let field = selected["matches"][0]["parameters"].pointer(path).unwrap();
                 let guidance = field["description"].as_str().unwrap();
@@ -1306,7 +1155,7 @@ mod tests {
             }
         }
 
-        let result = tool_search(&schemas, &json!({"query": "select:agent_fanout"}));
+        let result = tool_search(&schemas, &json!({"names":["agent_fanout"]}));
         let parsed: Value = serde_json::from_str(&result).unwrap();
         let fanout = &parsed["matches"][0];
         let desc = fanout["description"].as_str().unwrap_or_default();
@@ -1324,11 +1173,11 @@ mod tests {
     fn agent_selection_is_complete_within_source_bound() {
         let schemas = crate::schemas::all_tool_schemas();
         for query in [
-            "select:agent",
-            "select:agent_fanout",
-            "select:agent,agent_fanout",
+            json!(["agent"]),
+            json!(["agent_fanout"]),
+            json!(["agent", "agent_fanout"]),
         ] {
-            let selected = tool_search(&schemas, &json!({"query": query}));
+            let selected = tool_search(&schemas, &json!({"names":query}));
             let parsed: Value = serde_json::from_str(&selected).unwrap();
             assert_eq!(parsed["selection_status"], "ok", "{query}: {parsed}");
             for selected in parsed["matches"].as_array().unwrap() {
@@ -1441,7 +1290,7 @@ mod tests {
                 "{query} exceeds the source-bounded presentation: {} bytes",
                 selected.len()
             );
-            let result = super::tool_search_result(&schemas, &json!({"query":query}));
+            let result = super::tool_search_result(&schemas, &json!({"names":query}));
             assert!(!result.is_error);
             assert_eq!(result.output, selected);
             assert_eq!(
@@ -1452,45 +1301,56 @@ mod tests {
     }
 
     #[test]
-    fn oversized_selection_fails_atomically_without_activation_evidence() {
-        let schemas = (0..100)
-            .map(|index| {
-                json!({"type":"function","function":{
-                    "name":format!("tool_{index}"),
-                    "description":"bounded selection test",
-                    "parameters":{"type":"object","properties":{
-                        "value":{"type":"string","enum":["x".repeat(200)]}
-                    }}
-                }})
-            })
-            .collect::<Vec<_>>();
-        let query = format!(
-            "select:{}",
-            (0..100)
-                .map(|index| format!("tool_{index}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let result = super::tool_search_result(&schemas, &json!({"query":query}));
-        assert!(result.is_error);
-        let parsed: Value = serde_json::from_str(&result.output).unwrap();
-        assert_eq!(parsed["status"], "failed");
-        assert!(parsed.get("matches").is_none());
-        assert!(result.output.len() <= super::MAX_SELECTION_RESULT_BYTES);
+    fn oversized_selection_distinguishes_splittable_batches_from_unavailable_tools() {
+        let schema = |name: &str, bytes| {
+            json!({"type":"function","function":{
+                "name":name,
+                "parameters":{"type":"object","properties":{"payload":{"enum":["x".repeat(bytes)]}}}
+            }})
+        };
+        let pool = [
+            schema("one", 20_000),
+            schema("two", 100),
+            schema("huge", 70_000),
+        ];
+        let select = |names: Value| super::tool_search_result(&pool, &json!({"names":names}));
+        let one = select(json!(["one"]));
+        assert!(!one.is_error, "{}", one.output);
+        let parsed: Value = serde_json::from_str(&one.output).unwrap();
         assert_eq!(
-            crate::model_result_presentation(result.metadata.as_ref()),
-            crate::ModelResultPresentation::Generic
+            parsed["matches"][0]["parameters"],
+            pool[0]["function"]["parameters"]
         );
+        assert_eq!(
+            crate::model_result_presentation(one.metadata.as_ref()),
+            crate::ModelResultPresentation::SourceBounded
+        );
+        for (names, hint) in [
+            (json!(["one", "two"]), "smaller groups"),
+            (json!(["huge"]), "unavailable"),
+            (json!(vec!["one"; 9]), "at most 8"),
+        ] {
+            let result = select(names);
+            assert!(result.is_error);
+            let parsed: Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(parsed["status"], "failed");
+            assert!(parsed["error"].as_str().unwrap().contains(hint), "{parsed}");
+            assert!(parsed.get("matches").is_none());
+        }
     }
 
     #[test]
     fn explicit_selection_materializes_conditional_required_fields() {
         let schemas = crate::schemas::all_tool_schemas();
         for (query, required) in [
-            ("select:agent", "spawn requires description + prompt"),
-            ("select:worktree", "enter requires branch"),
+            (json!(["agent"]), "spawn requires description + prompt"),
+            (json!(["worktree"]), "enter requires branch"),
+            (
+                json!(["memory"]),
+                "forget requires reason (other allowed: memory_id, memory_ids, selection_id); forget also requires one of memory_id or memory_ids or selection_id",
+            ),
         ] {
-            let selected = tool_search(&schemas, &json!({"query": query}));
+            let selected = tool_search(&schemas, &json!({"names":query}));
             let selected: Value = serde_json::from_str(&selected).expect("valid json");
             let parameters = &selected["matches"][0]["parameters"];
             let description = parameters["description"]

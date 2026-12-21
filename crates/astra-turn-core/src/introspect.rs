@@ -30,6 +30,10 @@ pub struct IntrospectSnapshot {
     /// not manufacture zero-valued progress or capacity from that absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_feedback: Option<crate::context_feedback::RuntimeFeedbackFrame>,
+    /// Link to an earlier run in retained history. The server still resolves
+    /// scope and authority on an exact lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_retained_run_id: Option<uuid::Uuid>,
     /// Number of user/session turns elapsed since this snapshot was captured.
     /// Live snapshots use 0; holders that serve older snapshots can increment
     /// this before rendering.
@@ -913,6 +917,13 @@ pub fn render_introspect_request(
         ObservationFacet::Overview => render_all(snapshot),
         ObservationFacet::Cache => render_edge_local_unavailable(&live_request),
     };
+    let body = if let Some(run) = prior_run_link(snapshot, request) {
+        format!(
+            "Earlier run in retained history. Read its record with explain={{\"target\":\"run\",\"run_id\":\"{run}\"}}.\n\n{body}"
+        )
+    } else {
+        body
+    };
     let body = if let Some(usage) = judgment_usage_view(snapshot, request) {
         format!("{body}\n\n{}", usage.render_for_depth(request.depth))
     } else {
@@ -1032,6 +1043,19 @@ fn valid_evidence_revision(value: &str) -> Option<&str> {
         return None;
     }
     Some(value)
+}
+
+fn prior_run_link(
+    snapshot: &IntrospectSnapshot,
+    request: &IntrospectRequest,
+) -> Option<uuid::Uuid> {
+    match request.facet {
+        ObservationFacet::Session
+        | ObservationFacet::Recent
+        | ObservationFacet::Trace
+        | ObservationFacet::Overview => snapshot.prior_retained_run_id,
+        _ => None,
+    }
 }
 
 fn render_edge_local_unavailable(request: &IntrospectRequest) -> String {
@@ -1228,17 +1252,35 @@ fn render_summary(s: &IntrospectSnapshot) -> String {
     out.push_str(&format!(
         "## Current Runtime Snapshot\n\
          Scope: current live runtime snapshot; prompt-cache values are not durable session-wide aggregates.\n\
-         Pressure: {} | Prompt cache read share: {} | Current progress: {} | Tier: {}\n\
+         Pressure: {} | Prompt cache read share: {} | Current progress: {}\n\
          Prompt tokens: input_total={} fresh={} cached_read={} cache_create={} | Output tokens: {}\n",
         pressure,
         cache_share,
         turn_budget_label(s),
-        format_args!("{:?}", frame.context.compaction_tier),
         input_total,
         fresh,
         cached_read,
         cache_create,
         output,
+    ));
+    let request_cache = frame
+        .request_usage
+        .filter(|usage| usage.total_input() > 0)
+        .map_or_else(
+            || "unknown".to_owned(),
+            |usage| {
+                format!(
+                    "{:.0}% ({}/{})",
+                    usage.cache_hit_ratio() * 100.0,
+                    usage.cache_read,
+                    usage.total_input()
+                )
+            },
+        );
+    out.push_str(&format!(
+        "Cache: run totals above; last request read share={request_cache}, cache break={}\nPrompt compaction: applied tier={:?} (last request, not a count)\n",
+        frame.cache_break_detected.as_ref().map_or_else(|| "not reported".to_owned(), |reason| reason.to_string().chars().take(160).collect()),
+        frame.context.compaction_tier,
     ));
     out.push_str("Current model: ");
     out.push_str(&frame.identity.model_id);
@@ -1435,9 +1477,13 @@ pub fn mark_snapshot_age(snapshot: &mut IntrospectSnapshot, current_session_turn
 }
 
 pub fn prompt_cache_read_share_pct(s: &IntrospectSnapshot) -> Option<f64> {
+    // All sibling counters are run aggregates. The last physical request
+    // can have a very different hit ratio, especially after compaction.
     s.runtime_feedback
-        .as_ref()
-        .and_then(|frame| frame.cache_hit_ratio().map(|ratio| ratio * 100.0))
+        .as_ref()?
+        .run_usage
+        .filter(|usage| usage.total_input() > 0)
+        .map(|usage| usage.cache_hit_ratio() * 100.0)
 }
 
 pub fn prompt_cache_fresh_input_tokens(s: &IntrospectSnapshot) -> Option<u64> {
@@ -1531,7 +1577,7 @@ fn render_full(s: &IntrospectSnapshot) -> String {
         ));
         if let Some(generation) = lifecycle.compaction_cursor_generation {
             out.push_str(&format!(
-                "Compaction cursor: generation={} updated_at={}\n",
+                "Invocation ledger compaction cursor (not prompt compaction): generation={} updated_at={}\n",
                 generation,
                 lifecycle
                     .compaction_cursor_updated_at
@@ -1730,11 +1776,29 @@ pub fn render_stall_state(s: &IntrospectSnapshot) -> String {
     out
 }
 
+/// Error samples are a bounded view, independent of aggregate health counters.
+fn missing_error_samples(s: &IntrospectSnapshot) -> String {
+    let failures: u64 = s.tool_health.iter().map(|t| u64::from(t.errors)).sum();
+    let rejects: u64 = s
+        .tool_health
+        .iter()
+        .map(|t| u64::from(t.input_validation_failures))
+        .sum();
+    if failures > 0 || rejects > 0 {
+        format!(
+            "Tool health reports executor_failures={failures} input_rejects={rejects}; no recent error samples retained."
+        )
+    } else {
+        "No recent tool error samples recorded. This does not establish zero failures.".to_owned()
+    }
+}
+
 /// Render `facet=errors` — recent tool failures with error previews.
 pub fn render_errors(s: &IntrospectSnapshot) -> String {
     if s.tool_errors.is_empty() {
+        let evidence = missing_error_samples(s);
         return format!(
-            "## Recent Tool Errors\n(No tool failures in this live runtime projection. Admission rejections and durable session alerts may exist outside this recent-tool view; use reflect for session-wide evidence.)\n{}",
+            "## Recent Tool Errors\n({evidence} Admission rejections and durable session alerts may exist outside this recent-tool view; use reflect for session-wide evidence.)\n{}",
             render_provider_failures(s, s.provider_failures.len())
         );
     }
@@ -1939,6 +2003,7 @@ pub(crate) fn test_runtime_feedback(
             run_id: "run-1".into(),
             agent_id: "agent-1".into(),
             model_id: "deepseek-v4-flash".into(),
+            offering_id: None,
             topology: astra_services::ModelRequestTopology::ServerOnly,
             request: None,
         },
@@ -1951,6 +2016,7 @@ pub(crate) fn test_runtime_feedback(
             absolute_round_ceiling: None,
         },
         context: crate::context_feedback::RuntimeContextFeedback {
+            partial_cache_read: None,
             prompt_cache_identity: None,
             model_context_window_tokens: Some(1_000_000),
             effective_input_limit_tokens: Some(800_000),
@@ -2156,6 +2222,7 @@ mod tests {
                         ExplainAnalyzeAuxiliaryUsageStatusV1::Unavailable
                     },
                     usage: (index == 0).then_some(ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: ExplainAnalyzeUsageBasisV1::ProviderPartial,
                         fresh_input_tokens: Some(10),
                         cache_read_tokens: Some(20),
@@ -2289,6 +2356,7 @@ mod tests {
         let last = facts.attempts.last_mut().unwrap();
         last.usage_status = astra_turn_types::ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact;
         last.usage = Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+            measured_input_tokens: None,
             basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
             fresh_input_tokens: Some(100),
             cache_read_tokens: Some(200),
@@ -2454,6 +2522,7 @@ mod tests {
     fn sample_snapshot() -> IntrospectSnapshot {
         IntrospectSnapshot {
             runtime_feedback: Some(test_runtime_feedback(8, 8, 12)),
+            prior_retained_run_id: None,
             snapshot_age_turns: 0,
             alerts: vec![
                 "cache_regression: hit rate dropped 20% in 3 turns".into(),
@@ -2667,6 +2736,8 @@ mod tests {
         assert!(hint.contains("invocation_artifact_refs:4"));
         let full = render_introspect(&snapshot, IntrospectTextDepth::Full);
         assert!(full.contains("## Durable Invocation Lifecycle"));
+        assert!(full.contains("not prompt compaction): generation=7"));
+        assert!(full.contains("Prompt compaction: applied tier=Normal"));
         assert!(full.contains("outcome_unknown=1"));
         assert!(full.contains("invocation_artifact_refs=4"));
         assert!(full.contains("not an Explain catalog"));
@@ -2694,6 +2765,20 @@ mod tests {
                 .iter()
                 .any(|entry| { entry["source"] == "matrixone.tool_invocation_lifecycle" })
         );
+    }
+
+    #[test]
+    fn cache_share_uses_the_denominator_displayed_alongside_it() {
+        let mut snapshot = sample_snapshot();
+        snapshot.runtime_feedback.as_mut().unwrap().request_usage = Some(
+            crate::token_accounting::TokenAccounting::from_fields(90, 10, 0, 2),
+        );
+        let summary = render_summary(&snapshot);
+        assert!(summary.contains("Prompt cache read share: 66%"));
+        assert!(summary.contains("last request read share=10% (10/100)"));
+        snapshot.runtime_feedback.as_mut().unwrap().run_usage = None;
+        assert_eq!(prompt_cache_read_share_pct(&snapshot), None);
+        assert!(render_summary(&snapshot).contains("last request read share=10%"));
     }
 
     #[test]
@@ -3538,13 +3623,17 @@ mod tests {
     // ── Tests for render_errors ──────────────────────────────────────────
 
     #[test]
-    fn render_errors_empty_reports_no_failures() {
-        let snap = IntrospectSnapshot::default();
+    fn render_errors_distinguishes_missing_samples_from_healthy_tools() {
+        let out = render_errors(&IntrospectSnapshot::default());
+        assert!(out.contains("does not establish zero failures"));
+        let mut snap = sample_snapshot();
+        snap.tool_errors.clear();
+        snap.tool_health.truncate(1);
+        snap.tool_health[0].errors = 3;
+        snap.tool_health[0].input_validation_failures = 2;
         let out = render_errors(&snap);
-        assert!(
-            out.contains("No tool failures in this live runtime projection"),
-            "empty errors should state the bounded evidence scope: {out}"
-        );
+        assert!(out.contains("executor_failures=3 input_rejects=2"), "{out}");
+        assert!(!out.contains("No tool failures"));
     }
 
     #[test]

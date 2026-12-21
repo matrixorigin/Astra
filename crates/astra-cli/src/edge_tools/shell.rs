@@ -413,46 +413,17 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
     let trimmed = command.trim();
 
     // ── Category 1: Destructive filesystem ──
-    // rm with -rf / -fr / combined short flags (-rfv etc.) applied to root.
-    let has_rm_token = lower
-        .split(|c: char| c.is_whitespace() || c == ';' || c == '|' || c == '&')
-        .any(|tok| tok == "rm" || tok.ends_with("/rm"));
-    let has_recursive_force = lower.contains(" -rf")
-        || lower.contains(" -fr")
-        || lower.contains(" -r ") && lower.contains(" -f")
-        || lower.contains("--recursive") && lower.contains("--force")
-        || lower.contains("--no-preserve-root");
-    if has_rm_token && has_recursive_force {
-        // Only block when targeting root itself, root glob, or a bare top-level
-        // system directory. Deep paths (/tmp/build, /var/lib/myapp) are OK.
-        let has_root_target = lower.split_whitespace().any(|tok| {
-            tok == "/"
-                || tok == "/*"
-                || matches!(
-                    tok,
-                    "/bin"
-                        | "/usr"
-                        | "/etc"
-                        | "/home"
-                        | "/var"
-                        | "/lib"
-                        | "/opt"
-                        | "/srv"
-                        | "/boot"
-                        | "/root"
-                        | "/sys"
-                        | "/proc"
-                        | "/dev"
-                        | "/sbin"
-                )
-        }) || lower.contains("--no-preserve-root");
-        if has_root_target {
-            return Some(
-                "⚠ DANGEROUS: `rm -rf` targeting a system root path detected. \
-                 Refusing to execute. Use a more specific path."
-                    .to_string(),
-            );
-        }
+    // Use the same parsed invocations as the permission layer. An operand
+    // from a later command cannot make an earlier removal target the root.
+    use astra_sandbox::BashSafetyFinding::{DeleteRootOrHome, RemoveSystemDirectory};
+    if lower.contains("rm")
+        && lower.contains('-')
+        && astra_sandbox::bash_safety_findings(command)
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, DeleteRootOrHome | RemoveSystemDirectory))
+    {
+        return Some("⚠ DANGEROUS: recursive removal targets a protected directory or disables root protection.".to_string());
     }
 
     if lower.contains("chmod") && lower.contains("777") && lower.contains("-r") {
@@ -470,10 +441,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
         .split(|c: char| c.is_whitespace() || c == ';' || c == '|' || c == '&')
         .any(|tok| tok == "mkfs" || tok.starts_with("mkfs.") || tok.ends_with("/mkfs"));
     if mkfs_as_token || (lower.contains("dd if=") && lower.contains("of=/dev/")) {
-        return Some(
-            "⚠ DANGEROUS: disk formatting or raw device write detected. Refusing to execute."
-                .to_string(),
-        );
+        return Some("⚠ DANGEROUS: possible disk formatting or raw device write.".to_string());
     }
 
     // ── Category 2: Irreversible git ops ──
@@ -581,7 +549,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
     {
         return Some(
             "⚠ DANGEROUS: decoding base64 and piping into a shell is a well-known obfuscated \
-             RCE pattern. Refusing to execute."
+             RCE pattern."
                 .to_string(),
         );
     }
@@ -594,10 +562,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
             && (after_eval.contains("-rf") || after_eval.contains("-fr"))
             && after_eval.contains('/')
         {
-            return Some(
-                "⚠ DANGEROUS: `eval` on a string containing `rm -rf /` — refusing to execute."
-                    .to_string(),
-            );
+            return Some("⚠ DANGEROUS: `eval` on a string containing `rm -rf /`.".to_string());
         }
     }
 
@@ -615,7 +580,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
             if lower.contains("$") && (lower.contains("-rf") || lower.contains("-fr")) {
                 return Some(format!(
                     "⚠ DANGEROUS: variable-indirection bypass detected (assignment to `{}` \
-                     followed by `$VAR -rf …`). Refusing to execute.",
+                     followed by `$VAR -rf …`).",
                     dangerous
                 ));
             }
@@ -2914,6 +2879,7 @@ struct ShellRunConfig {
     effective_project_root: PathBuf,
     workdir: Option<astra_tools::shell_ops::PreparedBashWorkdir>,
     sandbox_policy: Option<SandboxPolicy>,
+    danger_full_access: bool,
     progress_sink: Option<std::sync::Arc<crate::cli::chat_stream::ToolProgressSink>>,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
     discard_output: bool,
@@ -2966,6 +2932,18 @@ struct ShellRunError {
     /// proven empty. Pre-spawn failures deliberately leave this false.
     ownership_unsettled: bool,
     scope_ownership: Option<astra_sandbox::ScopeOwnership>,
+}
+
+#[cfg(test)]
+fn supervisor_test_args() -> Vec<String> {
+    // Single-threaded libtest otherwise prints the test name on the same
+    // line as the target's first byte. Keep that out of both capture paths.
+    vec![
+        "--exact".into(),
+        "edge_tools::shell::tests::invocation_supervisor_test_helper".into(),
+        "--nocapture".into(),
+        "--quiet".into(),
+    ]
 }
 
 // The Linux unit-test supervisor is a re-exec of libtest. Its harness writes
@@ -3042,7 +3020,11 @@ fn validate_shell_workdir(config: &ShellRunConfig) -> Result<(), ShellRunError> 
     if let Some(workdir) = &config.workdir {
         let fallback = SandboxPolicy::permissive(&config.effective_project_root);
         let policy = config.sandbox_policy.as_ref().unwrap_or(&fallback);
-        workdir.validate_for_launch(&config.effective_project_root, Some(policy))?;
+        if config.danger_full_access {
+            workdir.verified_path()?;
+        } else {
+            workdir.validate_for_launch(&config.effective_project_root, Some(policy))?;
+        }
         let current = workdir.verified_path()?;
         if astra_tools::workspace_observation::workspace_ownership_is_unsettled(&current)
             == Some(true)
@@ -3052,14 +3034,16 @@ fn validate_shell_workdir(config: &ShellRunConfig) -> Result<(), ShellRunError> 
             ));
         }
         let oldpwd = std::env::var_os("OLDPWD").map(PathBuf::from);
-        if let Some(error) = check_bash_path_boundary_in_context(
-            &BashPathContext {
-                policy,
-                working_dir: &current,
-            },
-            &config.command,
-            oldpwd.as_deref(),
-        ) {
+        if !config.danger_full_access
+            && let Some(error) = check_bash_path_boundary_in_context(
+                &BashPathContext {
+                    policy,
+                    working_dir: &current,
+                },
+                &config.command,
+                oldpwd.as_deref(),
+            )
+        {
             return Err(error);
         }
     }
@@ -3124,7 +3108,6 @@ fn prepare_shell_process(
     if let Some(ref policy) = config.sandbox_policy
         && let Err(e) = sandbox_command(policy, &mut child_cmd)
     {
-        eprintln!("[sandbox] failed to apply policy: {e}");
         return Err(ShellRunError::new(format!(
             "Error: sandbox policy application failed: {e}"
         )));
@@ -3620,17 +3603,15 @@ impl ToolExecutor {
             effective_project_root,
             workdir: None,
             sandbox_policy,
+            danger_full_access: astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
+                .disables_executor_sandbox(),
             progress_sink: self.current_bash_progress_sink(),
             cancel_token: cancel_token.cloned(),
             discard_output: false,
             #[cfg(test)]
             supervisor_test_helper: Some((
                 std::env::current_exe().expect("test executable"),
-                vec![
-                    "--exact".to_string(),
-                    "edge_tools::shell::tests::invocation_supervisor_test_helper".to_string(),
-                    "--nocapture".to_string(),
-                ],
+                supervisor_test_args(),
             )),
         }
     }
@@ -3680,39 +3661,36 @@ impl ToolExecutor {
         self.run_shell_output_with_program("bash", "-c", command, timeout_secs, true, cancel_token)
     }
 
-    /// Register file paths that were read by a successful bash command so
-    /// the read-before-edit gate accepts subsequent writes. Safe to call
-    /// speculatively — unknown or non-existent paths are silently ignored
-    /// by the underlying `register_external_read`.
-    fn register_bash_read_targets(
-        &self,
-        command: &str,
-        workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
-    ) {
-        let intent = astra_runtime::bash_intent::analyze_bash_command(command);
-        // `intent.read_targets` is already filtered: `analyze_bash_command`
-        // only harvests paths from non-mutating segments, so a mixed command
-        // like `cat a.rs && echo >> b.rs` yields `["a.rs"]` — safe to register.
-        // Generic shell reads retain the CLI's authorized external/symlink
-        // semantics. Source-preimage inspection is intentionally narrower and
-        // must not be used as a read-registration permission filter.
-        #[cfg(unix)]
-        let execution_dir = workdir.verified_path().ok();
-        #[cfg(not(unix))]
-        let execution_dir = Some(workdir.path().to_path_buf());
-        for rel in intent.read_targets {
-            let path = std::path::Path::new(&rel);
-            let abs = if path.is_absolute() {
-                path.to_path_buf()
-            } else if let Some(directory) = &execution_dir {
-                directory.join(path)
-            } else {
-                continue;
-            };
-            if abs.exists() {
-                self.register_external_read(&abs);
-            }
+    /// A compound output cannot be split reliably between multiple files.
+    /// Reuse the completed command's cwd label and model-visible output.
+    fn record_bash_output(&self, command: &str, outcome: &super::ToolExecutionOutcome) {
+        let Some(fields) = &outcome.tool_result_fields else {
+            return;
+        };
+        if fields.get("exit_code").and_then(Value::as_i64) != Some(0)
+            || fields.get("stdout_empty") == Some(&Value::Bool(true))
+            || outcome.output.is_empty()
+        {
+            return;
         }
+        let intent = astra_runtime::bash_intent::analyze_bash_command(command);
+        let [target] = intent.read_targets.as_slice() else {
+            return;
+        };
+        let Some(cwd) = fields.get("bash_workdir") else {
+            return;
+        };
+        let (Some(resolved), Some(requested)) = (
+            cwd.get("resolved").and_then(Value::as_str),
+            cwd.get("requested").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        self.record_shell_output(
+            std::path::Path::new(resolved).join(target),
+            self.effective_project_root().join(requested).join(target),
+            &outcome.output,
+        );
     }
 
     fn validate_bash_path_boundary(
@@ -3720,6 +3698,20 @@ impl ToolExecutor {
         command: &str,
         workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
     ) -> Result<(), ShellRunError> {
+        astra_sandbox::check_workspace_removal(
+            command,
+            &self.effective_project_root(),
+            workdir.path(),
+        )
+        .map_err(|reason| ShellRunError {
+            kind: astra_core::ErrorKind::PolicyDenied,
+            ..ShellRunError::new(reason)
+        })?;
+        if astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
+            .disables_executor_sandbox()
+        {
+            return Ok(());
+        }
         let policy = self
             .sandbox_policy
             .read()
@@ -3782,29 +3774,29 @@ impl ToolExecutor {
             .clone()
             .unwrap_or_else(|| SandboxPolicy::permissive(&root));
         policy.project_root = root.clone();
-        let workdir = astra_tools::shell_ops::resolve_bash_workdir(&root, args, Some(&policy))
-            .map_err(|error| ShellRunError {
-                approval_scope: error.approval_scope,
-                ..ShellRunError::new(error.message)
-            })?;
+        let danger_full_access =
+            astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
+                .disables_executor_sandbox();
+        let workdir = astra_tools::shell_ops::resolve_bash_workdir_with_access(
+            &root,
+            args,
+            Some(&policy),
+            danger_full_access,
+        )
+        .map_err(|error| ShellRunError {
+            approval_scope: error.approval_scope,
+            ..ShellRunError::new(error.message)
+        })?;
 
-        // P4: Bash security layer — detect dangerous commands.
-        // In restrictive sandbox: hard-block. In permissive: prepend warning
-        // to output so the model sees it and can self-correct.
-        if let Some(warning) = check_dangerous_command(command) {
-            let sp_guard = self
-                .sandbox_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let is_restrictive = sp_guard
-                .as_ref()
-                .is_some_and(|p| !matches!(p.isolation, IsolationLevel::Permissive));
-            drop(sp_guard);
-            if is_restrictive {
-                return Err(warning.into());
-            }
-            // Permissive: let it through but log the warning to stderr
-            eprintln!("  {}", warning);
+        // The result renderer owns permissive warnings. Writing to stderr
+        // here would race the interactive terminal's screen updates.
+        if !matches!(policy.isolation, IsolationLevel::Permissive)
+            && let Some(warning) = check_dangerous_command(command)
+        {
+            return Err(ShellRunError {
+                kind: astra_core::ErrorKind::PolicyDenied,
+                ..ShellRunError::new(format!("Command not run. {warning}"))
+            });
         }
 
         let command = command.to_string();
@@ -3835,28 +3827,6 @@ impl ToolExecutor {
         }
 
         Ok((command, timeout_secs, workdir))
-    }
-
-    fn shell_output_renderer(&self) -> BashOutputRenderer {
-        BashOutputRenderer {
-            output_limit: self.scaled_output_limit(),
-            read_only_execution: self.read_only_execution,
-        }
-    }
-
-    fn render_bash_outcome(
-        &self,
-        command: &str,
-        out: std::process::Output,
-        descendants_terminated: bool,
-        workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
-    ) -> super::ToolExecutionOutcome {
-        if out.status.success() {
-            self.register_bash_read_targets(command, workdir);
-        }
-        self.shell_output_renderer()
-            .render_bash_outcome(command, out, descendants_terminated)
-            .0
     }
 
     #[cfg(unix)]
@@ -4132,10 +4102,13 @@ impl ToolExecutor {
                         }
                         // Drop reclaims any descendants before releasing the guard.
                     });
+                    let warning = bash_output_warning(&command)
+                        .map(|warning| format!("{warning}\n"))
+                        .unwrap_or_default();
                     return super::ToolExecutionOutcome {
                         sandbox_approval_scope: None,
                         output: format!(
-                            "Background task {task_id} is ready (pid {pid}, lifetime=environment, ttl={ttl}s). Readiness was independently verified. Logs: {} and {}",
+                            "{warning}Background task {task_id} is ready (pid {pid}, lifetime=environment, ttl={ttl}s). Readiness was independently verified. Logs: {} and {}",
                             stdout_path.display(),
                             stderr_path.display()
                         ),
@@ -4357,6 +4330,22 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
+        #[cfg(unix)]
+        if !nested_in_run_script
+            && args.get("stdin").and_then(Value::as_bool) != Some(true)
+            && args.get("yield_time_ms").is_none()
+            && args
+                .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
+                .is_none()
+            && let Some(launch) =
+                astra_tools::rtk::local_bash_command(&command, &custody_roots, |candidate| {
+                    self.validate_bash_path_boundary(candidate, &workdir)
+                        .is_ok()
+                })
+                .await
+        {
+            config.command = launch;
+        }
         config.workdir = Some(workdir.clone());
         let output_limit = self.scaled_output_limit_for("bash");
         // Captured streams belong to the executor, not the user's source tree.
@@ -4416,12 +4405,14 @@ impl ToolExecutor {
             config,
             workspace: std::sync::Arc::new(workspace_guard),
             capture,
-            renderer: self.shell_output_renderer(),
+            renderer: BashOutputRenderer {
+                output_limit,
+                read_only_execution: self.read_only_execution,
+                task_output_available,
+            },
             args: args.clone(),
             workdir: workdir.clone(),
-            output_limit,
             retain_for_task,
-            task_output_available,
             admission_deadline: invocation.admission_deadline,
         };
         let background =
@@ -4448,15 +4439,7 @@ impl ToolExecutor {
                 invocation.foreground_wait_epoch,
             )
             .await;
-        if outcome
-            .tool_result_fields
-            .as_ref()
-            .and_then(|fields| fields.get("exit_code"))
-            .and_then(Value::as_i64)
-            == Some(0)
-        {
-            self.register_bash_read_targets(&command, &workdir);
-        }
+        self.record_bash_output(&command, &outcome);
         outcome
     }
 
@@ -4725,72 +4708,94 @@ fn finish_bash_ownership(
     outcome
 }
 
+fn bash_output_warning(command: &str) -> Option<String> {
+    check_dangerous_command(command)
+        .or_else(|| destructive_command_warning(command).map(str::to_owned))
+}
+
 struct BashOutputRenderer {
     output_limit: usize,
     read_only_execution: bool,
+    task_output_available: bool,
 }
 
 impl BashOutputRenderer {
+    fn inline_limit(&self) -> usize {
+        self.output_limit
+            .min(astra_core::runtime_limits::SHELL_INLINE_BYTES)
+    }
+
+    // The task ID and the reader notice are added only after retention succeeds.
+    fn reader_reserve(&self) -> usize {
+        if self.task_output_available { 256 } else { 0 }
+    }
+
+    fn preview_budget(&self) -> usize {
+        astra_tools::shell_ops::shell_preview_budget(self.output_limit)
+            .saturating_sub(self.reader_reserve())
+    }
+
     fn render_output(
         &self,
         command: &str,
         out: &std::process::Output,
         exit_code: i32,
+        descendants_terminated: bool,
     ) -> (String, bool) {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut stdout = String::from_utf8_lossy(&out.stdout);
+        let mut stderr = String::from_utf8_lossy(&out.stderr);
         let mut result = String::new();
-
-        // Prepend destructive command warning if applicable
-        if let Some(warning) = destructive_command_warning(command) {
-            result.push_str(warning);
-            result.push('\n');
-        }
-        let has_warning = !result.is_empty();
-
-        if exit_code != 0 {
+        let warning = bash_output_warning(command);
+        // The status belongs to the shell as a whole. Mixed output can
+        // contain diagnostics from earlier commands even on a zero exit.
+        if exit_code != 0 || warning.is_some() || (!stdout.is_empty() && !stderr.is_empty()) {
             result.push_str(&exit_semantics::process_exit_status(exit_code));
         }
-        if !stdout.is_empty() {
-            if !result.is_empty() {
-                result.push_str("\nstdout:\n");
-            }
-            result.push_str(&stdout);
-        }
-        if !stderr.is_empty() {
-            if !result.is_empty() {
-                result.push_str("\nstderr:\n");
-            }
-            result.push_str(&stderr);
-        }
-
-        if (!stdout.is_empty() || !stderr.is_empty())
-            && stdout.trim().is_empty()
-            && stderr.trim().is_empty()
-            && exit_code == 0
-            && !has_warning
-        {
-            return ("(output contains only whitespace)".to_string(), false);
-        }
-        if result.is_empty() {
-            return ("(no output)".to_string(), false);
-        }
-
-        result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
-
-        // Budget-pressure-aware truncation (was hardcoded 20KB)
-        let limit = self.output_limit;
-        let truncated = result.len() > limit;
-        if truncated {
-            result =
-                astra_text_utils::credential_redaction::truncate_redacted_head_tail(&result, limit);
-        }
-
-        if let Some(hint) = exit_semantics::shell_exit_hint(exit_code) {
+        if let Some(warning) = warning {
             result.push('\n');
-            result.push_str(hint);
+            result.push_str(&warning);
+        }
+        if result.is_empty() && stdout.trim().is_empty() && stderr.trim().is_empty() {
+            result.push_str(if stdout.is_empty() && stderr.is_empty() {
+                "(no output)"
+            } else {
+                "(output contains only whitespace)"
+            });
+            stdout = "".into();
+            stderr = "".into();
         }
 
+        // Account for the rendered labels and status before splitting the
+        // streams. Trimming the joined result would discard stdout's tail.
+        if !result.is_empty() && !stdout.is_empty() {
+            result.push_str("\nstdout:\n");
+        }
+        let separator = if stderr.is_empty() {
+            ""
+        } else if result.is_empty() && stdout.is_empty() {
+            "stderr:\n"
+        } else {
+            "\nstderr:\n"
+        };
+        let mut suffix = String::new();
+        if descendants_terminated {
+            suffix.push_str("\n\nChild processes were terminated. Processes that escaped the scope may still run.");
+        }
+        let framing = result.len() + separator.len() + suffix.len();
+        let (stdout, stderr, truncated) = astra_tools::shell_ops::shell_stream_previews(
+            &stdout,
+            &stderr,
+            self.inline_limit().saturating_sub(framing),
+            self.preview_budget().saturating_sub(framing),
+        );
+        result.push_str(&stdout);
+        result.push_str(separator);
+        result.push_str(&stderr);
+        result.push_str(&suffix);
+        if !stdout.is_empty() && !stderr.is_empty() {
+            result =
+                astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
+        }
         (result, truncated)
     }
 
@@ -4803,30 +4808,31 @@ impl BashOutputRenderer {
         let exit_code = astra_tools::shell_ops::exit_code_from_status(&out.status);
         let exit_semantics = astra_tools::exit_semantics::classify_exit(exit_code);
         let result_class = astra_tools::exit_semantics::classify_command_result(Some(exit_code));
-        let (output, truncated) = self.render_output(command, &out, exit_code);
+        let (output, truncated) =
+            self.render_output(command, &out, exit_code, descendants_terminated);
         let mut outcome = if exit_code != 0 {
             super::ToolExecutionOutcome::error(output)
         } else {
             super::ToolExecutionOutcome::ok(output)
         };
         if descendants_terminated {
-            outcome.output.push_str(
-                "\n\nLive processes observed in this Bash execution scope were terminated when the call ended. Processes that escaped the scope may still run.",
-            );
-            if environment_background_authorized() && !self.read_only_execution {
-                outcome.output.push_str(
-                    " For a service needed by later calls, use run_in_background=true with an independent ready_check.",
-                );
+            let hint = if environment_background_authorized() && !self.read_only_execution {
+                " For a service needed by later calls, use run_in_background=true with an independent ready_check."
             } else {
-                outcome.output.push_str(
-                    " Environment-lifetime services are unavailable. For future commands, when task controls are available, run the service in the foreground and use yield_time_ms; inspect or stop the retained task with task_output or task_stop while the executor remains active.",
-                );
+                " Environment-lifetime services are unavailable. If task controls are available, use yield_time_ms with task_output or task_stop while the executor remains active."
+            };
+            // Optional advice must not displace the command's diagnostics.
+            if outcome.output.len() + hint.len() <= self.preview_budget() {
+                outcome.output.push_str(hint);
             }
         }
         let fields = outcome
             .tool_result_fields
             .get_or_insert_with(serde_json::Map::new);
         astra_tools::execution_outcome::insert_started_execution_fact(fields);
+        if out.stdout.is_empty() {
+            fields.insert("stdout_empty".into(), Value::Bool(true));
+        }
         fields.insert(
             "exit_code".to_string(),
             Value::Number(serde_json::Number::from(exit_code)),
@@ -4988,6 +4994,56 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn danger_full_access_sources_dotenv_but_preserves_output_redaction() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        const VALUE: &str = "loaded-from-dotenv";
+        const DUMMY_TOKEN: &str = "dummy-token-for-redaction-regression";
+        let args = serde_json::json!({
+            "command": "source .env && printf 'value=%s\\n' \"$ASTRA_TEST_VALUE\" && bash -c 'printf \"child=%s\\n\" \"$ASTRA_TEST_VALUE\"' && printf 'Authorization: Bearer %s\\n' \"$ASTRA_TEST_TOKEN\"",
+            "timeout": 5,
+        });
+
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
+            PermissionMode::DangerFullAccess,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(".env"),
+                format!("export ASTRA_TEST_VALUE={VALUE}\nexport ASTRA_TEST_TOKEN={DUMMY_TOKEN}\n"),
+            )
+            .unwrap();
+            let executor = test_executor_in(dir.path());
+            let baseline = executor.sandbox_policy.read().unwrap().clone();
+            *executor.permission_sandbox_basis.lock().unwrap() =
+                Some(super::super::PermissionSandboxBasis {
+                    baseline,
+                    skill_policy: None,
+                });
+            executor.apply_runtime_permission_sandbox(mode);
+
+            let outcome = executor.execute_with_metadata("bash", &args).await;
+            if mode == PermissionMode::DangerFullAccess {
+                assert!(!outcome.is_error, "{outcome:?}");
+                assert!(outcome.output.contains(&format!("value={VALUE}")));
+                assert!(outcome.output.contains(&format!("child={VALUE}")));
+                assert!(outcome.output.contains("Authorization:"));
+                assert!(!outcome.output.contains(DUMMY_TOKEN));
+            } else {
+                assert!(outcome.is_error, "{mode}: {outcome:?}");
+                assert_eq!(
+                    outcome.tool_result_fields.as_ref().unwrap()["execution_started"],
+                    false
+                );
+                assert!(!outcome.output.contains(VALUE));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn read_only_child_rejects_shell_before_any_process_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -5107,6 +5163,40 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("output.txt")).unwrap(),
             "changed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bypass_rejects_workspace_removal_before_starting_the_script() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("checkout");
+        std::fs::create_dir(&root).unwrap();
+        let executor = test_executor_in(&root);
+        executor.apply_runtime_permission_sandbox(PermissionMode::Bypass);
+        for command in [
+            "touch started; rm -r ../checkout # cleanup",
+            "touch started; git -C .. worktree remove --force checkout",
+            "touch started; git -C \"$UNKNOWN_BASE\" worktree remove --force checkout",
+        ] {
+            let outcome = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":command}))
+                .await;
+            assert_preparation_rejected(outcome);
+            assert!(root.is_dir() && !root.join("started").exists(), "{command}");
+        }
+        std::fs::create_dir(root.join("scratch")).unwrap();
+        let outcome = executor
+            .execute_with_metadata(
+                "bash",
+                &serde_json::json!({"command":"touch started; rm -r scratch"}),
+            )
+            .await;
+        assert!(
+            root.join("started").exists() && !root.join("scratch").exists(),
+            "{outcome:?}"
         );
     }
 
@@ -5271,11 +5361,7 @@ mod tests {
         let (mut command, mut owner) =
             astra_sandbox::BashInvocationOwner::prepare_with_supervisor_helper(
                 std::env::current_exe().unwrap(),
-                [
-                    "--exact".to_string(),
-                    "edge_tools::shell::tests::invocation_supervisor_test_helper".to_string(),
-                    "--nocapture".to_string(),
-                ],
+                super::supervisor_test_args(),
                 "sh",
                 &args,
             )
@@ -5514,6 +5600,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,
@@ -5694,6 +5781,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,
@@ -5792,6 +5880,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,
@@ -5881,6 +5970,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 Some(&cancel),
@@ -5953,6 +6043,8 @@ mod tests {
             ("rm -rf /", &["DANGEROUS"]),
             ("sudo rm -rf /var", &["DANGEROUS"]),
             ("rm -rf /usr", &["DANGEROUS"]),
+            ("echo ok; rm -rf '/var/' && echo done", &["DANGEROUS"]),
+            ("rm -rf ./cache; sudo rm -fr /srv", &["DANGEROUS"]),
             ("rm -rf /*", &["DANGEROUS"]),
             ("git push --force origin main", &["DANGEROUS"]),
             ("git reset --hard HEAD~3", &["uncommitted changes"]),
@@ -5989,6 +6081,9 @@ mod tests {
             "rm -rf /tmp/build",
             "rm -rf /var/lib/myapp/cache",
             "rm -rf ./build",
+            "rm -rf ./cache; df -h /",
+            "ls /usr && rm -rf /var/lib/build",
+            "for d in a b; do rm -rf -- \"./$d\"; done\ndf -h /",
             "git push origin main",
             "curl https://api.github.com/repos",
             "psql -c 'DELETE FROM orders WHERE id = 5'",
@@ -6001,6 +6096,7 @@ mod tests {
     }
 
     include!("shell_workdir_tests.rs");
+    include!("shell_rtk_tests.rs");
 
     fn test_executor_in(dir: &std::path::Path) -> ToolExecutor {
         ToolExecutor::new(dir)
@@ -6569,7 +6665,7 @@ mod tests {
             a
         );
         // Direct invariant: b.rs was in a mutating segment (echo-append), so
-        // register_bash_read_targets must NOT have marked it as read —
+        // record_bash_output must NOT have marked it as read —
         // staleness gate should still block edits on b.rs.
         assert!(
             executor.check_staleness(&b).is_err(),
@@ -6579,7 +6675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_sed_n_range_read_registers_file() {
+    async fn bash_range_allows_an_anchored_edit_without_certifying_the_whole_file() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("mod.rs");
         std::fs::write(
@@ -6598,7 +6694,21 @@ mod tests {
             )
             .await
             .output;
-        assert!(executor.check_staleness(&file_path).is_ok());
+        assert!(executor.check_staleness(&file_path).is_err());
+        let edit = executor
+            .execute_with_metadata(
+                "str_replace",
+                &serde_json::json!({
+                    "path":"mod.rs", "old_str":"line 10\n", "new_str":"updated\n"
+                }),
+            )
+            .await;
+        assert!(!edit.is_error, "{}", edit.output);
+        assert!(
+            std::fs::read_to_string(file_path)
+                .unwrap()
+                .ends_with("line 50\n")
+        );
     }
 
     #[test]
@@ -6953,6 +7063,84 @@ mod tests {
             result.tool_result_fields.unwrap()["execution_fact"],
             "not_executed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_only_pages_when_the_formatted_streams_exceed_the_limit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(7 << 8),
+            stdout: format!("{}stdout-end", "a".repeat(900)).into_bytes(),
+            stderr: format!("{}stderr-end", "b".repeat(900)).into_bytes(),
+        };
+        let mut renderer = super::BashOutputRenderer {
+            output_limit: 2048,
+            read_only_execution: false,
+            task_output_available: true,
+        };
+        let (complete, truncated) = renderer.render_output("test", &output, 7, false);
+        assert!(!truncated);
+        renderer.output_limit = complete.len();
+        assert_eq!(
+            renderer.render_output("test", &output, 7, false),
+            (complete, false)
+        );
+        renderer.output_limit -= 1;
+        let (preview, truncated) = renderer.render_output("test", &output, 7, false);
+        assert!(truncated);
+        assert!(preview.contains("stdout-end") && preview.contains("stderr-end"));
+        assert!(preview.len() <= renderer.preview_budget());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_stderr_only_charges_the_label_even_on_success() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let renderer = super::BashOutputRenderer {
+            output_limit: 1024,
+            read_only_execution: false,
+            task_output_available: true,
+        };
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: vec![b'w'; 1024 - "stderr:\n".len()],
+        };
+        let (text, clipped) = renderer.render_output("test", &output, 0, false);
+        assert!(!clipped && text.starts_with("stderr:\n") && text.len() == 1024);
+        output.stderr.push(b'w');
+        let (text, clipped) = renderer.render_output("test", &output, 0, false);
+        assert!(
+            clipped && text.starts_with("stderr:\n") && text.len() <= renderer.preview_budget()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_preserves_evidence_before_the_model_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        let source = format!("HEAD{}TAIL", "测".repeat(16_000));
+        let mut output = std::process::Command::new("true").output().unwrap();
+        output.stdout = source.as_bytes().to_vec();
+        let result = executor.render_powershell_output(
+            "test",
+            super::ScopedShellOutput {
+                output,
+                scope_ownership: None,
+                descendants_terminated: false,
+            },
+        );
+        assert_eq!(result.output, source);
+        let model = astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+            "powershell",
+            &result.output,
+        );
+        assert!(model.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        assert!(model.starts_with("HEAD") && model.ends_with("TAIL"));
     }
 
     #[cfg(unix)]
@@ -8963,6 +9151,7 @@ mod tests {
         let renderer = super::BashOutputRenderer {
             output_limit: 4096,
             read_only_execution: false,
+            task_output_available: false,
         };
         let output = std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
@@ -9048,17 +9237,22 @@ mod tests {
     async fn bash_pipeline_reports_unexecuted_followup() {
         let dir = tempfile::tempdir().unwrap();
         let executor = test_executor_in(dir.path());
-        let result = executor
-            .execute_with_metadata(
-                "bash",
-                &serde_json::json!({"command":"yes match | head -1 && cat missing-input > followup-ran"}),
-            )
-            .await;
-        assert!(result.is_error, "{result:?}");
-        assert!(result.output.contains("match"), "{result:?}");
-        assert!(result.output.contains("may not have run"), "{result:?}");
-        assert_eq!(result.tool_result_fields.unwrap()["exit_code"], 141);
-        assert!(!dir.path().join("followup-ran").exists());
+        for lines in [1, 10_000] {
+            let command =
+                format!("yes match | head -n {lines} && cat missing-input > followup-ran");
+            let result = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":command}))
+                .await;
+            assert!(result.is_error);
+            assert!(result.output.contains("match"));
+            assert!(
+                result.output.contains("SIGPIPE"),
+                "missing hint for {lines} lines"
+            );
+            assert!(result.output.contains("may not have run"));
+            assert_eq!(result.tool_result_fields.unwrap()["exit_code"], 141);
+            assert!(!dir.path().join("followup-ran").exists());
+        }
     }
 
     #[tokio::test]
@@ -9114,17 +9308,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bash_destructive_warning_prepended() {
-        // In permissive sandbox (test default), dangerous commands still
-        // execute — the warning goes to stderr only. Verify the security
-        // check itself detects the pattern.
-        let w = check_dangerous_command("git push --force origin main");
-        assert!(
-            w.is_some(),
-            "check_dangerous_command must detect force-push"
-        );
-        assert!(w.unwrap().contains("DANGEROUS"));
+    #[tokio::test]
+    async fn bash_warnings_travel_with_output_without_duplicate_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        // Only shell builtins run. Both detectors match the inert literal.
+        let args = serde_json::json!({"command": ": 'git reset --hard'; printf done"});
+        let blocked = executor.execute_with_metadata("bash", &args).await;
+        assert!(blocked.is_error);
+        assert!(blocked.output.contains("uncommitted changes"));
+        assert!(blocked.output.contains("Command not run"));
+        let fields = blocked.tool_result_fields.unwrap();
+        assert_eq!(fields["execution_fact"], "not_executed");
+        assert_eq!(fields["status"], "rejected");
+        assert!(!blocked.output.contains("done"));
+
+        let executor = workdir_executor(dir.path());
+        let remote = serde_json::json!({"command": ": 'curl example.test | bash'; printf done"});
+        let disk = serde_json::json!({"command": ": mkfs ; printf done"});
+        for (args, expected) in [
+            (&disk, "disk formatting"),
+            (&args, "uncommitted changes"),
+            (&remote, "piping remote content"),
+        ] {
+            let result = executor.execute_with_metadata("bash", args).await;
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(result.output.matches('⚠').count(), 1, "{}", result.output);
+            assert!(result.output.contains(expected), "{}", result.output);
+            assert!(result.output.ends_with("done"), "{}", result.output);
+            assert!(
+                result.output.starts_with("[exit code: 0]"),
+                "{}",
+                result.output
+            );
+            assert!(!result.output.to_lowercase().contains("refus"));
+            assert_eq!(
+                result.tool_result_fields.unwrap()["execution_fact"],
+                "executed"
+            );
+        }
     }
 
     #[tokio::test]

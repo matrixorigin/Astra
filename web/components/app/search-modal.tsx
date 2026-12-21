@@ -2,7 +2,7 @@
 
 import { Command } from 'cmdk';
 import { useRouter } from 'next/navigation';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { TuiEntityMark } from '@/components/app/tui-entity-mark';
 import { Modal } from '@/components/ui/modal';
 import { searchWorkspace } from '@/lib/api/search';
@@ -14,29 +14,22 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
   const router = useRouter();
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
-  const [results, setResults] = useState<SearchResponse>({ projects: [], chats: [] });
-  const [loading, setLoading] = useState(false);
+  const [page, setPage] = useState<{ query: string; results: SearchResponse } | null>(null);
 
   useEffect(() => {
     if (!open) {
       return;
     }
     let cancelled = false;
-    setLoading(true);
     searchWorkspace(debounced)
       .then((value) => {
         if (!cancelled) {
-          setResults(value);
+          setPage({ query: debounced, results: value });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setResults({ projects: [], chats: [] });
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
+          setPage({ query: debounced, results: { projects: [], chats: [] } });
         }
       });
     return () => {
@@ -44,13 +37,10 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
     };
   }, [debounced, open]);
 
-  const total = results.projects.length + results.chats.length;
-  const emptyText = useMemo(() => {
-    if (loading) {
-      return 'Searching...';
-    }
-    return query.trim() ? `No results for "${query.trim()}"` : 'No recent chats or projects';
-  }, [loading, query]);
+  // The server also matches descriptions and message previews, not just these row labels.
+  const results = page?.query === query ? page.results : null;
+  const emptyText = !results ? 'Searching...'
+    : query.trim() ? `No results for "${query.trim()}"` : 'No recent chats or projects';
 
   function go(href: string) {
     onOpenChange(false);
@@ -59,7 +49,7 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
 
   return (
     <Modal open={open} onOpenChange={onOpenChange} title="Search workspace" titleHidden width={720}>
-      <Command className="bg-surface p-3">
+      <Command shouldFilter={false} className="bg-surface p-3">
         <Command.Input
           autoFocus
           value={query}
@@ -72,12 +62,12 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
             {emptyText}
           </Command.Empty>
 
-          {results.projects.length ? (
+          {results?.projects.length ? (
             <Command.Group heading="Projects" className="py-2 text-xs text-text-muted">
               {results.projects.map((project) => (
                 <Command.Item
                   key={`project-${project.id}`}
-                  value={`project ${project.name}`}
+                  value={`project-${project.id}`}
                   onSelect={() => go(`/projects/${project.id}`)}
                   className="flex cursor-default items-center gap-3 rounded-control px-3 py-2 text-sm text-text outline-none aria-selected:bg-surface-muted"
                 >
@@ -89,12 +79,12 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
             </Command.Group>
           ) : null}
 
-          {results.chats.length ? (
+          {results?.chats.length ? (
             <Command.Group heading="Chats" className="py-2 text-xs text-text-muted">
               {results.chats.map((chat) => (
                 <Command.Item
                   key={`chat-${chat.id}`}
-                  value={`chat ${chat.title ?? 'Untitled'}`}
+                  value={`chat-${chat.id}`}
                   onSelect={() => go(chat.projectId ? `/projects/${chat.projectId}/chats/${chat.id}` : `/chats/${chat.id}`)}
                   className="flex cursor-default items-center gap-3 rounded-control px-3 py-2 text-sm text-text outline-none aria-selected:bg-surface-muted"
                 >
@@ -105,8 +95,6 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
               ))}
             </Command.Group>
           ) : null}
-
-          {!loading && total === 0 ? null : null}
         </Command.List>
       </Command>
     </Modal>

@@ -26,7 +26,7 @@ use crossterm::style::Stylize;
 
 pub(crate) struct SessionStartupArtifacts {
     pub pipeline_modules: PipelineModules,
-    pub edge_heartbeat_task: Option<tokio::task::JoinHandle<()>>,
+    pub edge_registration: Result<Option<tokio::task::JoinHandle<()>>, String>,
     pub shutdown_signal_rx: tokio::sync::watch::Receiver<Option<session_guard::ShutdownSignal>>,
 }
 
@@ -644,10 +644,10 @@ pub(crate) async fn complete_session_startup(
 
     // Proxy details remain in account/status surfaces rather than startup chrome.
 
-    let mut edge_heartbeat_task: Option<tokio::task::JoinHandle<()>> = None;
-    if let Some(tok) = startup_token.as_deref() {
-        edge_heartbeat_task = register_and_start_heartbeat(api, tok, profile).await;
-    }
+    let edge_registration = match startup_token.as_deref() {
+        Some(token) => register_and_start_heartbeat(api, token, profile).await,
+        None => Ok(None),
+    };
     tracer.phase("edge_heartbeat");
 
     if no_server_model {
@@ -670,7 +670,7 @@ pub(crate) async fn complete_session_startup(
 
     Ok(SessionStartupArtifacts {
         pipeline_modules,
-        edge_heartbeat_task,
+        edge_registration,
         shutdown_signal_rx,
     })
 }

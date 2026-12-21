@@ -832,27 +832,36 @@ impl StepRecorder {
         &mut self,
         model: &str,
         purpose: InferencePurpose,
-        input_tokens: u64,
-        output_tokens: u64,
-        cache_read: u64,
-        cache_creation: u64,
+        usage: Option<astra_turn_types::CanonicalTokenUsage>,
         latency_ms: u64,
     ) {
         if !self.llm_round_is_open() {
             return;
         }
-        self.emit_with_payload(
-            StepEventType::LlmRoundCompleted,
-            serde_json::json!({
-                "model": model,
-                "purpose": purpose,
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "cache_read_tokens": cache_read,
-                "cache_creation_tokens": cache_creation,
-                "latency_ms": latency_ms,
-            }),
-        );
+        let mut payload = serde_json::json!({
+            "model": model,
+            "purpose": purpose,
+            "latency_ms": latency_ms,
+        });
+        if let Some(usage) = usage {
+            for (key, count) in [
+                ("input_tokens", usage.input_tokens()),
+                ("output_tokens", usage.output_tokens()),
+                ("cache_read_tokens", usage.cached_input_tokens()),
+                ("cache_creation_tokens", usage.cache_creation_tokens()),
+                (
+                    "measured_input_tokens",
+                    usage
+                        .measured_input_tokens()
+                        .filter(|_| usage.input_column().is_none()),
+                ),
+            ] {
+                if let Some(count) = count {
+                    payload[key] = count.into();
+                }
+            }
+        }
+        self.emit_with_payload(StepEventType::LlmRoundCompleted, payload);
     }
 
     /// Close a failed provider call without inventing a zero-usage response or
@@ -1046,12 +1055,30 @@ impl StepRecorder {
         idempotency_key: Option<&str>,
         args_preview: Option<&str>,
     ) {
+        self.begin_tool_with_dispatch(tool_name, call_id, idempotency_key, args_preview, None);
+    }
+
+    /// When ingesting an Edge receipt, event time is ingestion time. Preserve
+    /// the original Server handoff separately for latency reconstruction.
+    pub fn begin_tool_with_dispatch(
+        &mut self,
+        tool_name: &str,
+        call_id: &str,
+        idempotency_key: Option<&str>,
+        args_preview: Option<&str>,
+        dispatch_started_at_ms: Option<u64>,
+    ) {
         let (sanitized_args_preview, redactions) = sanitize_args_preview_for_storage(args_preview);
-        let slot_idx = self.slot_counter;
-        self.slot_counter += 1;
+        // Admission and dispatch need not run in provider order. Use the same
+        // identity as terminal settlement, even when an earlier slot is pending.
+        let slot_idx = self
+            .find_slot_index_by_call_id(call_id)
+            .or_else(|| self.find_next_pending_slot_index())
+            .unwrap_or(self.slot_counter as usize);
+        self.slot_counter = self.slot_counter.max(slot_idx as u32 + 1);
 
         if let Some(ref mut step) = self.current_step
-            && let Some(slot) = step.execution.cursor.slots.get_mut(slot_idx as usize)
+            && let Some(slot) = step.execution.cursor.slots.get_mut(slot_idx)
         {
             slot.tool_name = tool_name.to_string();
             slot.call_id = call_id.to_string();
@@ -1071,6 +1098,9 @@ impl StepRecorder {
         }
         if redactions > 0 {
             payload["args_preview_redactions"] = serde_json::json!(redactions);
+        }
+        if let Some(started) = dispatch_started_at_ms {
+            payload["dispatch_started_at_ms"] = started.into();
         }
         self.emit_with_payload(StepEventType::ToolCallStarted, payload);
     }
@@ -1454,9 +1484,7 @@ impl StepRecorder {
     }
 
     fn resolve_terminal_slot_index(&self, call_id: Option<&str>) -> usize {
-        if let Some(call_id) = call_id.filter(|value| !value.is_empty())
-            && let Some(idx) = self.find_slot_index_by_call_id(call_id)
-        {
+        if let Some(idx) = call_id.and_then(|id| self.find_slot_index_by_call_id(id)) {
             return idx;
         }
 
@@ -1474,6 +1502,9 @@ impl StepRecorder {
     }
 
     fn find_slot_index_by_call_id(&self, call_id: &str) -> Option<usize> {
+        if call_id.is_empty() {
+            return None;
+        }
         self.current_step.as_ref().and_then(|step| {
             step.execution
                 .cursor
@@ -2157,10 +2188,20 @@ mod tests {
     }
 
     #[test]
-    fn llm_round_events_preserve_inference_purpose() {
+    fn llm_round_events_preserve_purpose_and_partial_input_measurements() {
         let mut rec = StepRecorder::new(TEST_USER_ID, "sess-purpose", "task-1");
         rec.begin_llm_round("model-a", InferencePurpose::SubAgent, "invocation-a", 0);
-        rec.end_llm_round("model-a", InferencePurpose::SubAgent, 10, 4, 3, 2, 25);
+        let usage = astra_turn_types::CanonicalTokenUsage::from_json(&serde_json::json!({
+            "measured_input_tokens": 12, "cached_input_tokens": 3, "output_tokens": 0
+        }))
+        .unwrap();
+        rec.end_llm_round("model-a", InferencePurpose::SubAgent, Some(usage), 25);
+        let completed = rec.events().last().unwrap().payload.as_ref().unwrap();
+        assert!(completed.get("input_tokens").is_none());
+        assert!(completed.get("cache_creation_tokens").is_none());
+        assert_eq!(completed["measured_input_tokens"], 12);
+        assert_eq!(completed["cache_read_tokens"], 3);
+        assert_eq!(completed["output_tokens"], 0);
 
         let round_events = rec
             .events()
@@ -2272,7 +2313,7 @@ mod tests {
         let mut recorder = StepRecorder::new(TEST_USER_ID, "completed-provider", "task");
         recorder.begin_turn(0);
         recorder.begin_llm_round("fixture", InferencePurpose::PrimaryAgent, "invocation", 0);
-        recorder.end_llm_round("fixture", InferencePurpose::PrimaryAgent, 10, 2, 0, 0, 7);
+        recorder.end_llm_round("fixture", InferencePurpose::PrimaryAgent, None, 7);
         recorder.fail_llm_round(
             "fixture",
             InferencePurpose::PrimaryAgent,
@@ -3058,7 +3099,7 @@ mod tests {
             StepRecorder::with_persistence_for_run(TEST_USER_ID, "restore-session", "task", "run");
         original.begin_turn_with_context(7, 3);
         original.begin_llm_round("model", InferencePurpose::PrimaryAgent, "request", 0);
-        original.end_llm_round("model", InferencePurpose::PrimaryAgent, 1, 1, 0, 0, 1);
+        original.end_llm_round("model", InferencePurpose::PrimaryAgent, None, 1);
         original.begin_act_with_slots(vec![ExecutionSlotSpec {
             tool_name: "read_file".into(),
             call_id: "call-1".into(),
@@ -3434,6 +3475,73 @@ mod tests {
         assert_eq!(
             started_count, 1,
             "begin_tool + complete_tool must produce exactly 1 Started, not 2"
+        );
+    }
+
+    #[test]
+    fn mixed_rejection_preserves_slots_for_out_of_order_same_name_completions() {
+        let mut rec = StepRecorder::new(TEST_USER_ID, "sess-mixed", "task-1");
+        rec.begin_turn(0);
+        rec.begin_act_with_slots(
+            ["first", "denied", "last"]
+                .map(|id| ExecutionSlotSpec {
+                    tool_name: "read_file".into(),
+                    call_id: id.into(),
+                    idempotency_key: None,
+                    args_preview: None,
+                })
+                .into(),
+        );
+        // A rejection may reach the terminal recorder before any explicit start.
+        rec.complete_tool_with_result_and_metadata(
+            "read_file",
+            "denied",
+            None,
+            true,
+            0,
+            false,
+            "denied",
+            None,
+            None,
+        );
+        rec.begin_tool("read_file", "first");
+        rec.begin_tool("read_file", "last");
+        for id in ["last", "first"] {
+            rec.complete_tool_with_result_and_metadata(
+                "read_file",
+                id,
+                None,
+                false,
+                1,
+                false,
+                id,
+                None,
+                None,
+            );
+        }
+        let events: Vec<_> = rec
+            .events()
+            .iter()
+            .filter_map(|event| {
+                let payload = event.payload.as_ref()?;
+                Some((
+                    payload["call_id"].as_str()?,
+                    payload["slot_index"].as_u64()?,
+                    &event.event_type,
+                ))
+            })
+            .collect();
+        use StepEventType::{ToolCallCompleted, ToolCallFailed, ToolCallStarted};
+        assert_eq!(
+            events,
+            [
+                ("denied", 1, &ToolCallStarted),
+                ("denied", 1, &ToolCallFailed),
+                ("first", 0, &ToolCallStarted),
+                ("last", 2, &ToolCallStarted),
+                ("last", 2, &ToolCallCompleted),
+                ("first", 0, &ToolCallCompleted),
+            ]
         );
     }
 

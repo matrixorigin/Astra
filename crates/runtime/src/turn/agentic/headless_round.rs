@@ -48,7 +48,17 @@ pub struct HeadlessRoundOutcome {
     /// Exact server call IDs whose terminal event is owned by the shared
     /// headless loop. Runtime-route and edge-owned calls are excluded.
     pub shared_loop_terminal_call_ids: HashSet<String>,
+    pub(crate) fanout_starts:
+        HashMap<String, crate::turn::agentic_loop::host::ForegroundFanoutPagination>,
+    pub(crate) agent_receipts: Vec<crate::orchestration::agent_tool::AgentDeliveryReceipt>,
     pub(crate) accepted_sends: Vec<crate::orchestration::agent_tool::AcceptedAgentSend>,
+}
+
+#[cfg(feature = "e2e-hooks")]
+impl HeadlessRoundOutcome {
+    pub fn agent_receipts(&self) -> &[crate::orchestration::agent_tool::AgentDeliveryReceipt] {
+        &self.agent_receipts
+    }
 }
 
 /// Ordered views of one provider batch at the history/execution boundary.
@@ -198,6 +208,34 @@ struct HeadlessPreparedRound<'a> {
     consumed_edge: Vec<bool>,
 }
 
+/// Admission may already have settled rejected calls. Preserve their slots and
+/// ACT result count when the same provider batch reaches the executor.
+pub(super) fn ensure_headless_tool_slots(recorder: &mut StepRecorder, calls: &[Value]) {
+    if !calls.is_empty()
+        && recorder.current_step().is_some_and(|step| {
+            let slots = &step.execution.cursor.slots;
+            slots.len() == calls.len()
+                && slots.iter().zip(calls).all(|(slot, call)| {
+                    call.get("id").and_then(Value::as_str) == Some(slot.call_id.as_str())
+                })
+        })
+    {
+        return;
+    }
+    let slots = (0..calls.len())
+        .map(|idx| {
+            let slot = resolve_headless_tool_slot(idx, calls);
+            ExecutionSlotSpec {
+                args_preview: make_args_preview(&slot.name, &slot.args),
+                tool_name: slot.name,
+                call_id: slot.id,
+                idempotency_key: None,
+            }
+        })
+        .collect();
+    recorder.begin_act_with_slots(slots);
+}
+
 async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
     permission_context: Option<&PermissionSyncHandle>,
     physical_tool_calls: &'a [Value],
@@ -257,24 +295,7 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
         tool_results.push(tr);
     }
 
-    let slot_specs = opening
-        .indices
-        .iter()
-        .map(|idx| {
-            let slot = resolve_headless_tool_slot(*idx, logical_tool_calls);
-            ExecutionSlotSpec {
-                args_preview: make_args_preview(&slot.name, &slot.args),
-                tool_name: slot.name,
-                call_id: slot.id,
-                idempotency_key: None,
-            }
-        })
-        .collect::<Vec<_>>();
-    if slot_specs.is_empty() {
-        step_recorder.begin_act(opening.tool_count);
-    } else {
-        step_recorder.begin_act_with_slots(slot_specs);
-    }
+    ensure_headless_tool_slots(step_recorder, logical_tool_calls);
     let step_deadline =
         HeadlessStepDeadline::from_scheduling_timeout_ms(step_recorder.scheduling().timeout_ms);
 
@@ -293,12 +314,15 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
 pub async fn run_agentic_headless_tool_round<E: EdgeToolRoundRow>(
     ctx: HeadlessToolRoundCtx<'_, E>,
 ) -> HeadlessRoundOutcome {
-    run_agentic_headless_tool_round_with_action_fence(ctx, None).await
+    run_agentic_headless_tool_round_with_action_fence(ctx, None, None).await
 }
 
-pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundRow>(
+pub(crate) async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundRow>(
     ctx: HeadlessToolRoundCtx<'_, E>,
     action_fence: Option<&dyn HeadlessActionFence>,
+    edge_dispatches: Option<
+        &std::collections::HashMap<String, crate::turn::agentic_loop::host::EdgeDispatch>,
+    >,
 ) -> HeadlessRoundOutcome {
     let HeadlessToolRoundCtx {
         turn_index,
@@ -355,7 +379,6 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
     // step so every result that may later be compacted has an owner without
     // teaching each unhappy-path helper a second identity protocol.
     let history_start = messages.len();
-    let results_start = tool_results.len();
     if round_records_start > tool_call_records.len() {
         return HeadlessRoundOutcome {
             action_admission_error: Some("invalid tool-round record boundary".into()),
@@ -468,6 +491,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             current_turn_chain_id,
             durable_dispatch_admission,
             delegation_model_admissions,
+            edge_dispatches,
             tool_calls: logical_tool_calls,
             deferred_activations_by_call_id,
             runtime_control_calls_by_id,
@@ -574,7 +598,8 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             }
         }
     }
-    let outcome = pipeline.into_round_outcome();
+    let mut agent_deliveries = std::mem::take(&mut pipeline.agent_deliveries);
+    let mut outcome = pipeline.into_round_outcome();
     // Index only this batch: provider call IDs can recur in later rounds, and
     // scanning the full journal for every result is quadratic for large batches.
     #[derive(Default)]
@@ -609,7 +634,8 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             entry.record = Some(index);
         }
     }
-    for (index, result) in tool_results.iter().enumerate().skip(results_start) {
+    // prepare_headless_tool_round clears prior results, unlike the append-only history.
+    for (index, result) in tool_results.iter().enumerate() {
         if let Some(entry) = result["tool_call_id"]
             .as_str()
             .and_then(|id| batch.get_mut(id))
@@ -636,8 +662,19 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             .and_then(|id| batch.get_mut(id))
             && let Some(index) = entry.record
         {
+            let record = &tool_call_records[index];
+            if message["_tool_name"] == "pre_resolved"
+                && let Some(descriptor) = &record.result_artifact
+                && let Err(error) =
+                    astra_turn_core::tool_result_storage::mark_tool_result_artifact_descriptor(
+                        message,
+                        Some(descriptor),
+                    )
+            {
+                tracing::error!(%error, "could not bind pre-resolved result to canonical message");
+            }
             let result = entry.result.map(|index| &tool_results[index]);
-            if let Some(fact) = tool_outcome_advisory(&tool_call_records[index], result) {
+            if let Some(fact) = tool_outcome_advisory(record, result) {
                 entry.advisory = Some(fact.clone());
                 set_tool_outcome_advisory(message, fact, false);
             }
@@ -741,6 +778,25 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
                 // The original execution record remains authoritative, but
                 // the full result was not delivered to the model.
                 tool_call_records[index].runtime_model_result_full = None;
+            }
+        } else if let Some(pending) = message["tool_call_id"]
+            .as_str()
+            .and_then(|id| agent_deliveries.remove(id))
+        {
+            use super::super::headless_tool_pipeline::PendingAgentDelivery;
+            match pending {
+                PendingAgentDelivery::Local(delivery) => delivery.commit().await,
+                PendingAgentDelivery::Edge(challenge) => {
+                    if let (Some(run), Some(content)) =
+                        (current_run_id, message["content"].as_str())
+                    {
+                        outcome.agent_receipts.push(
+                            crate::orchestration::agent_tool::AgentDeliveryReceipt::new(
+                                run, challenge, content,
+                            ),
+                        );
+                    }
+                }
             }
         }
         if let Some(index) = result_index
@@ -1124,13 +1180,10 @@ mod tests {
         use crate::server::tool_local_execution::memory_producer_id;
         let session = uuid::Uuid::new_v4().to_string();
         let state = astra_memoria::memoria_runtime_state();
-        state.record_recall_for_producer(
-            &session,
-            None,
-            &memory_producer_id("run", "current"),
-            1,
-            vec!["m".into()],
-        );
+        state
+            .begin_recall(&session, None, &memory_producer_id("run", "current"), 1)
+            .unwrap()
+            .complete(vec!["m".into()]);
         let record = ToolCallRecord {
             name: "memory".into(),
             ok: true,
@@ -1419,12 +1472,14 @@ mod tests {
         };
         let calls = skill_and_sibling_calls();
         let mut state = crate::turn::agentic_loop::host::tests::make_state();
+        state.step_recorder.begin_turn(0);
         state.skills.resolver = Some(std::sync::Arc::new(TestSkillResolver(size)));
         if client_owned {
             state
                 .skills
                 .client_pipeline_skills
                 .push(astra_turn_types::SkillCatalogIdentity {
+                    owner: astra_turn_types::SkillExecutionOwner::Client,
                     name: "fixture".into(),
                     aliases: Vec::new(),
                 });
@@ -1445,7 +1500,7 @@ mod tests {
             &turn,
             edge,
             &admission.admitted,
-            &calls,
+            true,
             admission.rejected,
         )
         .await
@@ -1482,7 +1537,7 @@ mod tests {
         let scope = format!("sha256:{}", "a".repeat(64));
 
         for size in [10, 600] {
-            let (prepared, _) = intercept_skill_round(size, Vec::new(), false).await;
+            let (prepared, state) = intercept_skill_round(size, Vec::new(), false).await;
             assert_eq!(prepared.physical_tool_calls.len(), 2);
             assert_eq!(prepared.pre_resolved_results.len(), 2);
             let calls = skill_and_sibling_calls();
@@ -1502,7 +1557,7 @@ mod tests {
             .continuation(&scope, "fixture-model");
             let mut messages = vec![json!({"role":"user","content":"use the skill"})];
             let mut tool_results = Vec::new();
-            let mut step = StepRecorder::new("user", "session", "skill-round");
+            let mut step = state.step_recorder;
             let opening = prepare_headless_tool_round(
                 None,
                 &prepared.physical_tool_calls,
@@ -1520,6 +1575,34 @@ mod tests {
             )
             .await;
             assert!(opening.pre_resolved_ids.contains("read-call"));
+            use astra_pipeline::step_protocol::{SlotState, StepEventType, StepResult};
+            let execution = &step.current_step().unwrap().execution;
+            assert_eq!(execution.cursor.slots[0].state, SlotState::Completed);
+            assert_eq!(execution.cursor.slots[1].state, SlotState::Skipped);
+            assert!(matches!(
+                execution.result,
+                Some(StepResult::Act {
+                    tool_results_count: 2,
+                    ..
+                })
+            ));
+            for (id, terminal) in [
+                ("skill-call", StepEventType::ToolCallCompleted),
+                ("read-call", StepEventType::ToolCallSkipped),
+            ] {
+                let events: Vec<_> = step
+                    .events()
+                    .iter()
+                    .filter(|event| {
+                        event
+                            .payload
+                            .as_ref()
+                            .is_some_and(|payload| payload["call_id"] == id)
+                    })
+                    .map(|event| &event.event_type)
+                    .collect();
+                assert_eq!(events, [&StepEventType::ToolCallStarted, &terminal]);
+            }
             assert!(messages.iter().any(|m| m["tool_call_id"] == "read-call"
                 && m["content"].as_str().unwrap().contains("Deferred")));
             let thinking = ThinkingConfig::ModelDefault;
@@ -1654,7 +1737,7 @@ mod tests {
             &turn,
             vec![edge("read_file")],
             &admission.admitted,
-            &calls,
+            true,
             vec![crate::turn::agentic_loop::host::RejectedToolCall::ordinary(
                 calls[1].clone(),
                 "rejected".into(),
@@ -1852,6 +1935,27 @@ mod tests {
         assert_eq!(messages[2]["_tool_name"], "pre_resolved");
         assert_eq!(tool_results[0]["name"], "pre_resolved");
         assert_eq!(tool_results[1]["name"], "pre_resolved");
+    }
+
+    #[test]
+    fn independent_observations_share_a_batch_but_task_control_is_ordered() {
+        let calls = [
+            ("task_output", "a"),
+            ("task_output", "b"),
+            ("task_stop", "a"),
+            ("task_output", "a"),
+            ("task_input", "b"),
+        ]
+        .map(|(name, task_id)| {
+            json!({
+                "function": {"name": name, "arguments": json!({"task_id":task_id}).to_string()}
+            })
+        });
+        let batches = partition_tool_batches(&[0, 1, 2, 3, 4], &calls);
+        assert!(
+            matches!(&batches[..], [ToolBatch::Concurrent(first), ToolBatch::Serial(2),
+            ToolBatch::Concurrent(last), ToolBatch::Serial(4)] if first == &[0, 1] && last == &[3])
+        );
     }
 
     #[test]

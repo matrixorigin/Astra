@@ -921,6 +921,7 @@ struct EventInsertReceipt {
 
 #[derive(Default)]
 struct EventBatchWriteState {
+    admitted: std::collections::BTreeMap<String, crate::storage::SessionWriteAdmissionFacts>,
     existing_events: std::collections::BTreeMap<String, ExistingEventRecord>,
     summaries: std::collections::BTreeMap<String, EventBatchSessionSummary>,
 }
@@ -990,6 +991,7 @@ impl DatabaseEventService {
         &self,
         tx: &mut sqlx::Transaction<'_, MySql>,
         events: &[&PreparedEvent],
+        state: &EventBatchWriteState,
     ) -> Result<std::collections::BTreeMap<String, EventInsertReceipt>, sqlx::Error> {
         let write_id = Uuid::new_v4().to_string();
         let mut sql = QueryBuilder::<MySql>::new(
@@ -997,7 +999,7 @@ impl DatabaseEventService {
              (event_id, session_id, user_id, agent_id, agent_version, event_type, content, \
               parent_event_id, causal_chain_id, `metadata`, tool_call_id, meta_tool_name, \
               meta_duration_ms, payload_hash, ingestion_write_id, run_id, parent_run_id, turn_seq, \
-              token_usage, llm_model_used, token_input, token_output, token_total, created_at) ",
+              token_usage, llm_model_used, token_input, token_output, token_total, tenant_id, created_at) ",
         );
         sql.push_values(events.iter().enumerate(), |mut row, (ordinal, event)| {
             let record = &event.record;
@@ -1024,7 +1026,8 @@ impl DatabaseEventService {
                 .push_bind(&event.llm_model_used)
                 .push_bind(token_fields.token_input)
                 .push_bind(token_fields.token_output)
-                .push_bind(token_fields.token_total);
+                .push_bind(token_fields.token_total)
+                .push_bind(state.admitted[&record.session_id].tenant_id());
             // NOW(6) is constant within a statement. Preserve input order for
             // session keyset pagination even when event IDs sort differently.
             row.push("TIMESTAMPADD(MICROSECOND, ")
@@ -1058,6 +1061,9 @@ impl DatabaseEventService {
                     fields.token_input.is_some(),
                     fields.token_output.is_some(),
                     fields.token_total.is_some(),
+                    state.admitted[&event.record.session_id]
+                        .tenant_id()
+                        .is_some(),
                 ]
             },
         )));
@@ -1154,7 +1160,7 @@ impl DatabaseEventService {
             {
                 return Ok(Self::replay_or_conflict(event, existing));
             }
-            match self.insert_events(tx, &[event]).await {
+            match self.insert_events(tx, &[event], write_state).await {
                 Ok(mut receipts) => receipts.remove(&record.event_id).ok_or_else(|| {
                     internal_error("event INSERT did not return the requested identity")
                 })?,
@@ -1244,15 +1250,35 @@ impl DatabaseEventService {
                 }
             }
         }
-        let mut last_event_id = None;
+        let mut write_state = EventBatchWriteState::default();
         for (session_id, sync_outbox) in &session_sources {
-            last_event_id =
+            let facts =
                 ensure_event_session_requirement(&mut tx, session_id, user_id, *sync_outbox)
                     .await?;
+            write_state.admitted.insert(session_id.clone(), facts);
         }
-        let valid = prepared
-            .iter()
-            .filter_map(|entry| entry.as_ref().ok())
+        let last_event_id = write_state
+            .admitted
+            .values()
+            .next()
+            .and_then(|facts| facts.last_event_id.as_ref());
+        let candidates = prepared.iter().filter_map(|entry| entry.as_ref().ok());
+        let runs = crate::storage::EventRunTenants::load(
+            &mut tx,
+            candidates
+                .clone()
+                .filter_map(|event| event.run_id.as_deref()),
+        )
+        .await
+        .map_err(internal_error)?;
+        let matches_session = |event: &PreparedEvent| {
+            runs.matches(
+                &write_state.admitted[&event.record.session_id],
+                event.run_id.as_deref(),
+            )
+        };
+        let valid = candidates
+            .filter(|event| matches_session(event))
             .collect::<Vec<_>>();
         let event_ids = valid
             .iter()
@@ -1273,10 +1299,7 @@ impl DatabaseEventService {
         let insert_first = bulk
             && write == EventBatchWrite::Fresh
             && event_batch_fits(&valid)
-            && !last_event_id
-                .as_ref()
-                .is_some_and(|id| event_ids.contains(id));
-        let mut write_state = EventBatchWriteState::default();
+            && !last_event_id.is_some_and(|id| event_ids.contains(id));
         if !insert_first {
             write_state.existing_events =
                 Self::load_existing_events(&mut tx, user_id, &event_ids).await?;
@@ -1292,7 +1315,7 @@ impl DatabaseEventService {
                 })
                 .collect::<Vec<_>>();
             if !fresh.is_empty() && (insert_first || event_batch_fits(&fresh)) {
-                match self.insert_events(&mut tx, &fresh).await {
+                match self.insert_events(&mut tx, &fresh, &write_state).await {
                     Ok(inserted) => receipts = inserted,
                     Err(error) if is_duplicate_key_error(&error) => {
                         // Reconcile historical retries and conflicting IDs in
@@ -1309,6 +1332,17 @@ impl DatabaseEventService {
         let mut entries = Vec::with_capacity(prepared.len());
         for entry in prepared {
             entries.push(match entry {
+                Ok(event)
+                    if !runs.matches(
+                        &write_state.admitted[&event.record.session_id],
+                        event.run_id.as_deref(),
+                    ) =>
+                {
+                    EventBatchEntry::Rejected(EventCreateRejection::conflict(
+                        &event.record.event_id,
+                        "Run does not match the admitted session".into(),
+                    ))
+                }
                 Ok(event) => {
                     let receipt = receipts.remove(&event.record.event_id);
                     self.create_event_in_transaction(&mut tx, event, &mut write_state, receipt)
@@ -1685,7 +1719,7 @@ async fn ensure_event_session_requirement(
     session_id: &str,
     user_id: &str,
     sync_outbox_ingestion: bool,
-) -> Result<Option<String>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<crate::storage::SessionWriteAdmissionFacts, (StatusCode, Json<ErrorResponse>)> {
     crate::storage::admit_session_event_write_with_facts(
         tx,
         session_id,
@@ -1693,7 +1727,6 @@ async fn ensure_event_session_requirement(
         sync_outbox_ingestion,
     )
     .await
-    .map(|facts| facts.last_event_id)
     .map_err(|error| match error {
         sqlx::Error::RowNotFound if sync_outbox_ingestion => sync_outbox_error_response(
             StatusCode::CONFLICT,

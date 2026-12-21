@@ -25,21 +25,36 @@ pub(crate) struct RemoteGuidanceProjection {
     pub(crate) message_start: Option<usize>,
     pub(crate) transcript_start: usize,
     pub(crate) projected_count: usize,
+    pub(crate) replies: Vec<astra_turn_core::complete::GuidanceReply>,
 }
 
 pub(crate) fn remote_guidance_messages(
     run_id: &str,
     intents: &[AppliedStreamUserIntent],
 ) -> Vec<serde_json::Value> {
-    ordered_applied_user_intents(intents)
-        .into_iter()
-        .map(|intent| {
-            let mut message = serde_json::json!({"role": "user", "content": intent.content});
-            astra_turn_types::mark_run_user_input(&mut message, run_id, false);
+    guidance_with_replies(run_id, intents, &[])
+}
+
+fn guidance_with_replies(
+    run_id: &str,
+    intents: &[AppliedStreamUserIntent],
+    replies: &[astra_turn_core::complete::GuidanceReply],
+) -> Vec<serde_json::Value> {
+    let mut messages = Vec::new();
+    for intent in ordered_applied_user_intents(intents) {
+        let mut message = serde_json::json!({"role": "user", "content": intent.content});
+        astra_turn_types::mark_run_user_input(&mut message, run_id, false);
+        astra_turn_types::mark_turn_message(&mut message, &intent.intent_id);
+        messages.push(message);
+        for reply in replies.iter().filter(|r| r.intent_id == intent.intent_id) {
+            let mut message = serde_json::json!({
+                "role":"assistant", "content":reply.text, "model_item_id":reply.model_item_id,
+            });
             astra_turn_types::mark_turn_message(&mut message, &intent.intent_id);
-            message
-        })
-        .collect()
+            messages.push(message);
+        }
+    }
+    messages
 }
 
 impl RemoteGuidanceProjection {
@@ -69,7 +84,7 @@ impl RemoteGuidanceProjection {
         {
             return false;
         }
-        let replacement = remote_guidance_messages(&self.run_id, intents);
+        let replacement = guidance_with_replies(&self.run_id, intents, &self.replies);
         messages.splice(
             start..start + self.projected_count,
             replacement.iter().cloned(),
@@ -91,7 +106,7 @@ impl RemoteGuidanceProjection {
         }
         transcript.splice(
             self.transcript_start..self.transcript_start + self.projected_count,
-            remote_guidance_messages(&self.run_id, intents),
+            guidance_with_replies(&self.run_id, intents, &self.replies),
         );
         true
     }
@@ -172,8 +187,9 @@ impl UsageLaneAccumulator {
 pub(crate) struct UsageAttribution {
     pub(crate) primary: Option<AttributedTokenUsage>,
     pub(crate) primary_complete: bool,
-    /// Input-only eligibility, derived from canonical facts; never persisted.
-    pub(crate) primary_input_complete: bool,
+    /// Inclusive input with complete read coverage across verified attempts.
+    /// This measures tokens independently from the split used for pricing.
+    pub(crate) primary_input_tokens: Option<u64>,
     pub(crate) primary_attempts: u32,
     pub(crate) primary_model: Option<String>,
     /// Explain delivery or settlement was degraded. This is independent of
@@ -283,12 +299,14 @@ impl UsageAttribution {
                     && !model.eq_ignore_ascii_case("default")
             });
 
-        let primary_input_complete =
-            !explain_analyze_degraded && graph.primary_prompt_cache_usage().is_some();
+        let primary_input_tokens = (!explain_analyze_degraded)
+            .then(|| graph.primary_prompt_cache_read())
+            .flatten()
+            .map(|usage| usage.input_tokens);
         Self {
             primary: primary_accumulator.finish(),
-            primary_input_complete,
-            primary_complete: primary_input_complete
+            primary_input_tokens,
+            primary_complete: primary_input_tokens.is_some()
                 && provider_attempt_nodes.iter().all(|node| {
                     node.usage
                         .as_ref()
@@ -1030,6 +1048,13 @@ mod user_input_tests {
             message_start: Some(2),
             transcript_start: 2,
             projected_count: 1,
+            replies: ["first", "returned"]
+                .map(|id| astra_turn_core::complete::GuidanceReply {
+                    intent_id: id.into(),
+                    model_item_id: format!("reply-{id}"),
+                    text: "intermediate".into(),
+                })
+                .into(),
         };
         let intents = vec![
             live[0].clone(),
@@ -1040,9 +1065,12 @@ mod user_input_tests {
         assert!(projection.reconcile(&mut messages, &mut transcript, &intents));
         assert_eq!(messages, transcript);
         assert_eq!(messages[0], older_group);
-        assert_eq!(messages.len(), 5);
+        assert_eq!(messages.len(), 6);
         assert_eq!(messages[2]["content"], "same text");
-        assert_eq!(messages[3]["content"], "same text");
+        assert_eq!(messages[3]["role"], "assistant");
+        assert_eq!(messages[3]["model_item_id"], "reply-first");
+        assert_eq!(messages[3]["content"], "intermediate");
+        assert_eq!(messages[4]["content"], "same text");
         assert_eq!(
             astra_turn_types::turn_message_provenance(&messages[2])
                 .unwrap()
@@ -1050,7 +1078,7 @@ mod user_input_tests {
                 .turn_chain_id,
             "first"
         );
-        assert_eq!(messages[4]["content"], "answer");
+        assert_eq!(messages[5]["content"], "answer");
 
         let before = messages.clone();
         let wrong_root = super::RemoteGuidanceProjection {
@@ -1073,6 +1101,7 @@ mod usage_attribution_tests {
             finished_primary(
                 "primary",
                 Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                    measured_input_tokens: None,
                     basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                     fresh_input_tokens: Some(100),
                     cache_read_tokens: Some(900),
@@ -1083,30 +1112,38 @@ mod usage_attribution_tests {
             auxiliary_event(true, vec![]),
         ];
         let usage = UsageAttribution::from_explain_analyze_events(&events, None, false);
-        assert!(usage.primary_input_complete);
+        assert_eq!(usage.primary_input_tokens, Some(1_000));
         assert!(!usage.primary_complete);
         let projection = crate::cli::turn::turn_reporting::project_primary_usage(&usage, false);
         assert_eq!(
-            crate::cli::turn::turn_reporting::format_primary_usage_summary(
-                projection.fresh_input_tokens,
-                projection.output_tokens,
-                projection.cache_read_tokens,
-                projection.cache_creation_tokens,
-                projection.observed,
-                projection.complete,
-                projection.input_complete,
-            )
-            .as_deref(),
+            projection.summary().as_deref(),
             Some("≥1.0k tokens · 90% cached")
         );
         assert!(
-            !UsageAttribution::from_explain_analyze_events(&events, None, true)
-                .primary_input_complete
+            UsageAttribution::from_explain_analyze_events(&events, None, true)
+                .primary_input_tokens
+                .is_none()
         );
         events[1].usage.as_mut().unwrap().cache_creation_tokens = None;
         assert!(
-            !UsageAttribution::from_explain_analyze_events(&events, None, false)
-                .primary_input_complete
+            UsageAttribution::from_explain_analyze_events(&events, None, false)
+                .primary_input_tokens
+                .is_none()
+        );
+
+        let usage = events[1].usage.as_mut().unwrap();
+        usage.basis = astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial;
+        usage.fresh_input_tokens = None;
+        usage.measured_input_tokens = Some(1_000);
+        usage.output_tokens = Some(8);
+        let inclusive = UsageAttribution::from_explain_analyze_events(&events, None, false);
+        assert!(inclusive.primary_complete);
+        assert_eq!(inclusive.primary_input_tokens, Some(1_000));
+        assert_eq!(inclusive.primary.unwrap().fresh_input_tokens, None);
+        let summary = crate::cli::turn::turn_reporting::project_primary_usage(&inclusive, false);
+        assert_eq!(
+            summary.summary().as_deref(),
+            Some("1.0k tokens · 90% cached")
         );
     }
 
@@ -1212,6 +1249,7 @@ mod usage_attribution_tests {
         let primary = finished_primary(
             "primary",
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(100),
                 cache_read_tokens: Some(900),
@@ -1254,6 +1292,7 @@ mod usage_attribution_tests {
                     purpose: "introspection".into(),
                     operation_id: "request_judgment".into(),
                     usage: Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                        measured_input_tokens: None,
                         basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                         fresh_input_tokens: Some(7),
                         cache_read_tokens: Some(3),
@@ -1291,6 +1330,7 @@ mod usage_attribution_tests {
         let primary = finished_primary(
             "primary",
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(100),
                 cache_read_tokens: Some(900),
@@ -1345,6 +1385,7 @@ mod usage_attribution_tests {
         let first_primary = finished_primary(
             "primary-first",
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(100),
                 cache_read_tokens: Some(900),
@@ -1357,6 +1398,7 @@ mod usage_attribution_tests {
         let mut second_primary = finished_primary(
             "primary-second",
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(120),
                 cache_read_tokens: Some(880),
@@ -1393,6 +1435,7 @@ mod usage_attribution_tests {
             "aux-exact",
             astra_turn_types::ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(7),
                 cache_read_tokens: Some(3),
@@ -1432,6 +1475,7 @@ mod usage_attribution_tests {
             "aux-exact",
             astra_turn_types::ExplainAnalyzeAuxiliaryUsageStatusV1::ProviderExact,
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderExact,
                 fresh_input_tokens: Some(7),
                 cache_read_tokens: Some(3),
@@ -1531,6 +1575,7 @@ mod usage_attribution_tests {
         let partial = finished_primary(
             "primary",
             Some(astra_turn_types::ExplainAnalyzeTokenUsageV1 {
+                measured_input_tokens: None,
                 basis: astra_turn_types::ExplainAnalyzeUsageBasisV1::ProviderPartial,
                 fresh_input_tokens: Some(100),
                 cache_read_tokens: Some(900),

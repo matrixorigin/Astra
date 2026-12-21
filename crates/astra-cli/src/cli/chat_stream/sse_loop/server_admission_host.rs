@@ -148,29 +148,18 @@ fn merge_explain_analyze_snapshot(
 }
 
 fn authoritative_provider_surface_report(
-    provider_visible_tools: &[String],
+    visible_tools: &[String],
     registry: &ToolRegistry,
     schema_budget_total: u32,
-) -> (
-    astra_turn_core::tool::registry::report::ToolSelectionReport,
-    Vec<(String, u32)>,
-) {
-    let per_tool_costs = provider_visible_tools
-        .iter()
-        .map(|name| (name.clone(), registry.token_cost(name)))
-        .collect::<Vec<_>>();
-    let schema_budget_used = per_tool_costs
-        .iter()
-        .fold(0_u32, |total, (_, cost)| total.saturating_add(*cost));
-    (
-        astra_turn_core::tool::registry::report::ToolSelectionReport {
-            visible_tools: provider_visible_tools.to_vec(),
-            visible_count: provider_visible_tools.len().min(u32::MAX as usize) as u32,
-            schema_budget_used,
-            schema_budget_total,
-        },
-        per_tool_costs,
-    )
+) -> astra_turn_core::tool::registry::report::ToolSelectionReport {
+    astra_turn_core::tool::registry::report::ToolSelectionReport {
+        visible_tools: visible_tools.to_vec(),
+        visible_count: visible_tools.len().min(u32::MAX as usize) as u32,
+        schema_budget_used: visible_tools.iter().fold(0u32, |sum, name| {
+            sum.saturating_add(registry.token_cost(name))
+        }),
+        schema_budget_total,
+    }
 }
 
 /// RAII guard for the executor's sandbox policy slot.
@@ -1101,31 +1090,24 @@ impl CliServerAdmissionHost<'_> {
             self.retain_ordered_stream_event(event);
         }
 
-        // The server owns the final provider request and may merge schemas
-        // (notably durable Work tools) that are absent from the Edge preflight
-        // payload. Replace the preflight estimate with the first exact runtime
-        // surface so /context, journals, and regressions describe what the
-        // model actually saw.
-        if let Some(provider_visible_tools) = turn_result.core.provider_visible_tools.as_ref() {
-            let schema_budget_total = state
+        // Keep the first selection report stable. The assembly trace follows
+        // the latest observed request, whose visible tools can differ.
+        if let Some(first) = &turn_result.core.first_provider_visible_tools {
+            let budget = state
                 .telemetry
                 .first_selection_report
                 .as_ref()
                 .map_or(0, |report| report.schema_budget_total);
-            let (report, per_tool_costs) = authoritative_provider_surface_report(
-                provider_visible_tools,
+            state.telemetry.first_selection_report = Some(authoritative_provider_surface_report(
+                first,
                 &self.registry,
-                schema_budget_total,
-            );
-            state.telemetry.first_selection_report = Some(report);
-            if let Some(collector) = state.telemetry.turn_trace_collector.as_ref() {
-                collector.record_tool_surface(
-                    provider_visible_tools,
-                    &per_tool_costs,
-                    provider_visible_tools.len().min(u32::MAX as usize) as u32,
-                    0,
-                );
-            }
+                budget,
+            ));
+        }
+        if let Some(latest) = &turn_result.core.latest_provider_tools
+            && let Some(collector) = &state.telemetry.turn_trace_collector
+        {
+            collector.record_provider_tool_surface(latest, |name| self.registry.token_cost(name));
         }
 
         // Server-owned guidance is canonical conversation input, not merely
@@ -1702,7 +1684,7 @@ mod tests {
         let registry = astra_runtime::tool_registry::ToolRegistry::new(
             astra_tools::schemas::all_tool_schemas(),
         );
-        let (report, costs) = authoritative_provider_surface_report(
+        let report = authoritative_provider_surface_report(
             &["agent".to_string(), "start_work".to_string()],
             &registry,
             10_000,
@@ -1711,10 +1693,9 @@ mod tests {
         assert_eq!(report.visible_tools, ["agent", "start_work"]);
         assert_eq!(report.visible_count, 2);
         assert_eq!(report.schema_budget_total, 10_000);
-        assert!(costs.iter().any(|(name, _)| name == "start_work"));
         assert_eq!(
             report.schema_budget_used,
-            costs.iter().map(|(_, cost)| cost).sum::<u32>()
+            registry.token_cost("agent") + registry.token_cost("start_work")
         );
     }
     use crate::cli::permission_manager::PermissionMode;
@@ -1731,6 +1712,7 @@ mod tests {
                 run_id: "run-1".into(),
                 agent_id: "agent-1".into(),
                 model_id: "deepseek-v4-flash".into(),
+                offering_id: None,
                 topology: astra_services::ModelRequestTopology::ServerOnly,
                 request: None,
             },
@@ -1743,6 +1725,7 @@ mod tests {
                 absolute_round_ceiling: None,
             },
             context: astra_turn_core::context_feedback::RuntimeContextFeedback {
+                partial_cache_read: None,
                 prompt_cache_identity: None,
                 model_context_window_tokens: Some(1_000),
                 effective_input_limit_tokens: Some(800),

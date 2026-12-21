@@ -1,15 +1,15 @@
-//! Cloud edge registry + heartbeat (Phase 3). See `docs/design/multi-agent-cloud-runtime.md` §5.5.
+//! Edge registration and heartbeat. See `docs/design/edge-runtime-tool-boundary.md`.
 
 use std::cell::Cell;
 pub(crate) mod native_delivery;
 pub(crate) mod provider_interaction;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use crate::cli::chat_stream::{try_edge_executor_instance_id, try_edge_executor_instance_id_typed};
+use crate::cli::chat_stream::{try_edge_executor_instance_id_typed, workspace_identity};
 use crate::cli::session::session_runtime::{attempt_token_refresh, current_access_token};
 use astra_thin_client::edge::edge_runtime_environment_capabilities;
 use astra_thin_client::{
@@ -26,7 +26,6 @@ const EDGE_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 struct EdgeLifecycleContext {
     completed_request_ids: Mutex<VecDeque<String>>,
     pending_tool_requests: AtomicU32,
-    registered_worktree_path: Mutex<Option<PathBuf>>,
     last_reconciliation_signature: Mutex<Option<HeartbeatReconciliationSignature>>,
 }
 
@@ -67,20 +66,6 @@ impl EdgeLifecycleContext {
 
     fn pending_tool_request_count(&self) -> u32 {
         self.pending_tool_requests.load(Ordering::Acquire)
-    }
-
-    fn set_registered_worktree_path(&self, path: &Path) {
-        if let Ok(mut guard) = self.registered_worktree_path.lock() {
-            *guard = Some(path.to_path_buf());
-        }
-    }
-
-    #[cfg(test)]
-    fn registered_worktree_path(&self) -> Option<PathBuf> {
-        self.registered_worktree_path
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
     }
 
     fn reconciliation_changed(&self, response: &EdgeHeartbeatResponse) -> bool {
@@ -137,9 +122,6 @@ impl EdgeLifecycleContext {
             ids.clear();
         }
         self.pending_tool_requests.store(0, Ordering::Relaxed);
-        if let Ok(mut guard) = self.registered_worktree_path.lock() {
-            *guard = None;
-        }
         if let Ok(mut signature) = self.last_reconciliation_signature.lock() {
             *signature = None;
         }
@@ -240,9 +222,6 @@ fn enrich_register_body(body: &mut EdgeRegisterRequest) {
     {
         body.worktree_path = cwd.to_str().map(String::from);
     }
-    if let Some(ref worktree_path) = body.worktree_path {
-        edge_lifecycle().set_registered_worktree_path(Path::new(worktree_path));
-    }
 }
 
 fn attach_runtime_environment_capabilities(body: &mut EdgeRegisterRequest) {
@@ -256,53 +235,21 @@ fn attach_runtime_environment_capabilities(body: &mut EdgeRegisterRequest) {
     ));
 }
 
-pub async fn register_edge_once(api: &ThinClient, token: &str) -> Result<(), ThinClientError> {
-    register_edge_once_classified(api, token)
-        .await
-        .map_err(RegistrationFailure::into_thin_error)
-}
-
+#[derive(Debug)]
 pub(crate) enum RegistrationFailure {
     Configuration(String),
-    LocalState(ThinClientError),
-    /// A local workspace failure with a producer-owned code (for example
-    /// [`astra_runtime_env::WORKSPACE_CHECKOUT_BINDING_MISMATCH`]). It is never
-    /// retryable and must reach each output boundary with its code intact.
-    Workspace {
-        code: &'static str,
-        message: String,
-    },
+    LocalState(astra_runtime_env::MaterializationIdError),
     Request(ThinClientError),
 }
 
 impl RegistrationFailure {
     fn into_thin_error(self) -> ThinClientError {
         match self {
-            Self::LocalState(error) | Self::Request(error) => error,
+            Self::Request(error) => error,
             Self::Configuration(error) => ThinClientError::InvalidInput(error),
-            Self::Workspace { message, .. } => ThinClientError::InvalidInput(message),
+            Self::LocalState(error) => ThinClientError::InvalidInput(error.into()),
         }
     }
-
-    fn local_state(error: &astra_runtime_env::MaterializationIdError) -> Self {
-        match error.code() {
-            Some(code) => Self::Workspace {
-                code,
-                message: error.message().to_owned(),
-            },
-            None => Self::LocalState(ThinClientError::InvalidInput(error.message().to_owned())),
-        }
-    }
-}
-
-/// Register this process's Edge before admitting a one-shot or app-server
-/// turn. Unlike [`register_edge_once`], a coded local workspace failure keeps
-/// its code so the caller's output boundary can report it (#1341).
-pub(crate) async fn register_edge_before_turn(
-    api: &ThinClient,
-    token: &str,
-) -> Result<(), RegistrationFailure> {
-    register_edge_once_classified(api, token).await
 }
 
 /// How a pre-turn Edge registration failure surfaces at an output boundary.
@@ -316,7 +263,10 @@ pub(crate) enum TurnRegistrationError {
 impl From<RegistrationFailure> for TurnRegistrationError {
     fn from(failure: RegistrationFailure) -> Self {
         match failure {
-            RegistrationFailure::Workspace { code, message } => Self::Workspace { code, message },
+            RegistrationFailure::LocalState(error) => Self::Workspace {
+                code: error.code(),
+                message: error.into(),
+            },
             other => Self::Other(other.into_thin_error()),
         }
     }
@@ -339,30 +289,43 @@ async fn register_interactive_edge_once_classified(
     if !interactive_http_registry_enabled()? {
         return Ok(());
     }
-    register_edge_once_classified(api, token).await
+    register_edge_before_turn(api, token).await
 }
 
-async fn register_edge_once_classified(
+/// Preserve coded local failures at each caller's output boundary.
+pub(crate) async fn register_edge_before_turn(
     api: &ThinClient,
     token: &str,
 ) -> Result<(), RegistrationFailure> {
     if !edge_cloud_registry_enabled() {
         return Ok(());
     }
-    let transport_id =
-        try_edge_executor_instance_id_typed().map_err(RegistrationFailure::local_state)?;
+    post_registration(api, token, &registration_body().await?).await
+}
+
+async fn registration_body() -> Result<EdgeRegisterRequest, RegistrationFailure> {
+    let transport_id = try_edge_executor_instance_id_typed()
+        .await
+        .map_err(RegistrationFailure::LocalState)?;
     let mut body = EdgeRegisterRequest::new(transport_id);
     enrich_register_body(&mut body);
     if let Some(worktree_path) = body.worktree_path.as_deref() {
         body.materialization_id = Some(
-            astra_runtime_env::load_or_create_materialization_id_classified(Path::new(
-                worktree_path,
-            ))
-            .map_err(|error| RegistrationFailure::local_state(&error))?,
+            workspace_identity(Path::new(worktree_path))
+                .await
+                .map_err(RegistrationFailure::LocalState)?,
         );
     }
     attach_runtime_environment_capabilities(&mut body);
-    api.post_agents_edge_register(Some(token), Some(transport_id), &body)
+    Ok(body)
+}
+
+async fn post_registration(
+    api: &ThinClient,
+    token: &str,
+    body: &EdgeRegisterRequest,
+) -> Result<(), RegistrationFailure> {
+    api.post_agents_edge_register(Some(token), Some(&body.edge_agent_id), body)
         .await
         .map_err(RegistrationFailure::Request)?;
     Ok(())
@@ -375,7 +338,8 @@ async fn send_heartbeat(
     if !edge_cloud_registry_enabled() {
         return Ok(None);
     }
-    let id = try_edge_executor_instance_id()
+    let id = try_edge_executor_instance_id_typed()
+        .await
         .map_err(|error| ThinClientError::InvalidInput(error.to_string()))?;
     let hb = EdgeHeartbeatRequest {
         edge_agent_id: id.to_string(),
@@ -560,6 +524,13 @@ pub(crate) fn make_current_checkout_binding_stale_for_test() {
 }
 
 fn login_registration_error(error: &RegistrationFailure) -> String {
+    format!(
+        "Signed in, but {} Your login is saved.",
+        registration_error("login_rebind", error)
+    )
+}
+
+fn registration_error(operation: &'static str, error: &RegistrationFailure) -> String {
     // Raw HTTP bodies, URLs and filesystem paths can contain private data.
     let (kind, status, recovery) = match error {
         RegistrationFailure::Configuration(_) => (
@@ -567,7 +538,7 @@ fn login_registration_error(error: &RegistrationFailure) -> String {
             None,
             "Set ASTRA_NATIVE_COLLABORATORS to true/false or 1/0, then restart Astra.",
         ),
-        RegistrationFailure::LocalState(_) | RegistrationFailure::Workspace { .. } => (
+        RegistrationFailure::LocalState(_) => (
             "local_state",
             None,
             "Check that the workspace and local Astra state are writable, then retry /login or restart Astra before chatting.",
@@ -575,7 +546,13 @@ fn login_registration_error(error: &RegistrationFailure) -> String {
         RegistrationFailure::Request(ThinClientError::Api { status, .. }) => (
             "server",
             Some(status.as_u16()),
-            "Retry /login or restart Astra before chatting; check the server registration service if the error persists.",
+            match status.as_u16() {
+                403 => "Check your account's workspace access before retrying /login.",
+                429 => "Wait for the server's rate limit to clear, then retry /login.",
+                _ => {
+                    "Retry /login or restart Astra. If the issue persists, check the server registration service."
+                }
+            },
         ),
         RegistrationFailure::Request(ThinClientError::Http(_)) => (
             "transport",
@@ -585,13 +562,14 @@ fn login_registration_error(error: &RegistrationFailure) -> String {
         _ => (
             "response_or_credentials",
             None,
-            "Retry /login or restart Astra before chatting; check the server registration service if the error persists.",
+            "Retry /login or restart Astra. If the issue persists, check the server registration service.",
         ),
     };
-    tracing::warn!(target: "astra.edge.registration", operation = "login_rebind", failure_kind = kind, http_status = status, "Edge registration failed after login");
-    format!(
-        "Signed in, but local execution registration failed ({kind}). Your login is saved; {recovery}"
-    )
+    tracing::warn!(target: "astra.edge.registration", operation, failure_kind = kind, http_status = status, "Edge registration failed");
+    let status = status
+        .map(|code| format!(" (HTTP {code})"))
+        .unwrap_or_default();
+    format!("Astra's local execution registration failed{status}. {recovery}")
 }
 
 pub(crate) async fn stop_heartbeat(heartbeat: &mut Option<tokio::task::JoinHandle<()>>) {
@@ -601,37 +579,58 @@ pub(crate) async fn stop_heartbeat(heartbeat: &mut Option<tokio::task::JoinHandl
     }
 }
 
-/// Register with the cloud (best-effort) and start a background heartbeat task.
-/// Native connections renew through their WebSocket. Returns `None` when
-/// native mode is selected, the registry is disabled, registration failed,
-/// or the heartbeat interval is `0`.
-///
-/// On a 401 from the first register attempt, silently refresh the
-/// token and retry once — the same recovery chat uses. Eliminates
-/// the noisy startup "Edge registry skipped (HTTP 401)" banner that
-/// was firing whenever `try_silent_auth` couldn't reach the refresh
-/// endpoint but the token happened to work later for chat.
-pub async fn register_and_start_heartbeat(
+/// Startup registration is an upsert for this process. Never replay a chat
+/// or tool request to repair a missing registration.
+pub(crate) async fn register_and_start_heartbeat(
     api: &ThinClient,
     token: &str,
     profile: Option<&str>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    if !interactive_http_registry_enabled().ok()? {
-        return None;
+) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    let startup_error = |error| registration_error("startup", &error);
+    if !interactive_http_registry_enabled().map_err(startup_error)? {
+        return Ok(None);
     }
-    let final_token = match register_edge_once(api, token).await {
-        Ok(()) => token.to_owned(),
-        Err(ref e) if is_unauthorized(e) => {
-            if !attempt_token_refresh(api, profile).await {
-                return None;
+    // Freeze identity and capabilities once. A retry only repeats this upsert.
+    let register = async {
+        let body = registration_body().await.map_err(startup_error)?;
+        let mut token = token.to_owned();
+        if let Err(error) = post_registration(api, &token, &body).await {
+            match &error {
+                RegistrationFailure::Request(err) if is_unauthorized(err) => {
+                    if !attempt_token_refresh(api, profile).await {
+                        return Err(startup_error(error));
+                    }
+                    token = current_access_token(profile).ok_or_else(|| startup_error(error))?;
+                }
+                RegistrationFailure::Request(err) if retryable_registration(err) => {
+                    tracing::warn!(target: "astra.edge.registration", operation = "startup", "Retrying a transient Edge registration failure");
+                    tokio::time::sleep(jitter(Duration::from_millis(100))).await;
+                }
+                _ => return Err(startup_error(error)),
             }
-            let fresh = current_access_token(profile)?;
-            register_edge_once(api, &fresh).await.ok()?;
-            fresh
+            post_registration(api, &token, &body)
+                .await
+                .map_err(startup_error)?;
         }
-        Err(_) => return None,
+        Ok::<_, String>(token)
     };
-    spawn_edge_heartbeat(api.clone(), final_token, profile.map(str::to_owned))
+    let token = tokio::time::timeout(EDGE_REGISTER_TIMEOUT, register).await.map_err(|_| {
+        tracing::warn!(target: "astra.edge.registration", operation = "startup", failure_kind = "timeout", "Edge registration timed out");
+        "Local execution registration timed out. Retry /login or restart Astra before chatting.".to_string()
+    })??;
+    Ok(spawn_edge_heartbeat(
+        api.clone(),
+        token,
+        profile.map(str::to_owned),
+    ))
+}
+
+fn retryable_registration(error: &ThinClientError) -> bool {
+    match error {
+        ThinClientError::Http(error) => error.is_connect(),
+        ThinClientError::Api { status, .. } => matches!(status.as_u16(), 500 | 502 | 503 | 504),
+        _ => false,
+    }
 }
 
 /// True when a `ThinClientError` represents a server-side 401.
@@ -647,8 +646,8 @@ mod tests {
     use super::{
         EdgeLifecycleContext, PendingToolRequestGuard, attach_runtime_environment_capabilities,
         backoff_delay, completed_request_ids_snapshot, edge_cloud_registry_enabled, edge_lifecycle,
-        enrich_register_body, heartbeat_period, jitter, record_completed_request,
-        register_edge_once, send_heartbeat,
+        heartbeat_period, jitter, record_completed_request, register_edge_before_turn,
+        send_heartbeat,
     };
     use astra_thin_client::{
         ASTRA_EDGE_ID_HEADER, EdgeHeartbeatReplayPolicy, EdgeHeartbeatResponse,
@@ -711,7 +710,7 @@ mod tests {
         let prev_reg = std::env::var("ASTRA_EDGE_REGISTRY").ok();
         env_set("ASTRA_EDGE_REGISTRY", "0");
         let api = ThinClient::new("http://127.0.0.1:1", None).expect("url");
-        let r = register_edge_once(&api, "token").await;
+        let r = register_edge_before_turn(&api, "token").await;
         assert!(r.is_ok());
         match &prev_reg {
             Some(v) => env_set("ASTRA_EDGE_REGISTRY", v),
@@ -753,7 +752,7 @@ mod tests {
             .mount(&server)
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
-        register_edge_once(&api, "token").await.unwrap();
+        register_edge_before_turn(&api, "token").await.unwrap();
         server.verify().await;
     }
 
@@ -776,6 +775,7 @@ mod tests {
             assert!(
                 super::register_and_start_heartbeat(&api, "token", None)
                     .await
+                    .unwrap()
                     .is_none()
             );
             let mut heartbeat = Some(tokio::spawn(std::future::pending::<()>()));
@@ -863,7 +863,7 @@ mod tests {
         use super::RegistrationFailure;
         use astra_thin_client::ThinClientError;
         let local = super::login_registration_error(&RegistrationFailure::LocalState(
-            ThinClientError::InvalidInput("private-path".into()),
+            String::from("private-path").into(),
         ));
         assert!(local.contains("writable"));
         assert!(!local.contains("private-path"));
@@ -896,7 +896,9 @@ mod tests {
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("url");
-        let mut heartbeat = super::register_and_start_heartbeat(&api, "test-bearer", None).await;
+        let mut heartbeat = super::register_and_start_heartbeat(&api, "test-bearer", None)
+            .await
+            .unwrap();
         assert!(heartbeat.is_some());
         super::stop_heartbeat(&mut heartbeat).await;
 
@@ -905,6 +907,57 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).expect("json body");
         assert!(body.get("edge_agent_id").and_then(|v| v.as_str()).is_some());
         assert!(body.get("capabilities").is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn startup_registration_recovers_once_without_masking_a_rejection() {
+        use crate::test_utils::ProcessEnvGuard;
+        let _registry = ProcessEnvGuard::remove("ASTRA_EDGE_REGISTRY");
+        let _native = ProcessEnvGuard::remove("ASTRA_NATIVE_COLLABORATORS");
+        let _period = ProcessEnvGuard::remove("ASTRA_EDGE_HEARTBEAT_SECS");
+        for (first, second, expected_calls, recovered) in [
+            (503, 200, 2, true),
+            (503, 503, 2, false),
+            (409, 200, 1, false),
+            (429, 200, 1, false),
+            (403, 200, 1, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/agents/edge"))
+                .respond_with(ResponseTemplate::new(first).set_body_string("private-upstream-body"))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/agents/edge"))
+                .respond_with(
+                    ResponseTemplate::new(second).set_body_json(serde_json::json!({"ok":true})),
+                )
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let result = super::register_and_start_heartbeat(&api, "test-token", None).await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), expected_calls, "{first} then {second}");
+            if requests.len() == 2 {
+                assert!(
+                    requests[0].body == requests[1].body,
+                    "the registration changed on retry"
+                );
+            }
+            if recovered {
+                let mut heartbeat = result.unwrap();
+                assert!(heartbeat.is_some());
+                super::stop_heartbeat(&mut heartbeat).await;
+            } else {
+                let warning = result.unwrap_err();
+                assert!(warning.contains("/login"));
+                assert!(warning.contains(&format!("HTTP {first}")));
+                assert!(!warning.contains("private-upstream-body"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -923,7 +976,9 @@ mod tests {
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("url");
-        register_edge_once(&api, "t").await.expect("register");
+        register_edge_before_turn(&api, "t")
+            .await
+            .expect("register");
 
         let received = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).expect("json body");
@@ -1136,25 +1191,6 @@ mod tests {
             assert_eq!(ctx.pending_tool_requests.load(Ordering::Acquire), 1);
         }
         assert_eq!(ctx.pending_tool_requests.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    #[serial]
-    fn enrich_register_body_persists_worktree_path() {
-        let temp = tempfile::TempDir::new().expect("tempdir");
-        let ctx = edge_lifecycle();
-        if let Ok(mut guard) = ctx.registered_worktree_path.lock() {
-            *guard = None;
-        }
-
-        let mut body = EdgeRegisterRequest::new("edge-test");
-        body.worktree_path = Some(temp.path().display().to_string());
-        enrich_register_body(&mut body);
-
-        assert_eq!(
-            ctx.registered_worktree_path(),
-            Some(temp.path().to_path_buf())
-        );
     }
 
     #[test]
