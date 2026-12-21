@@ -5972,6 +5972,10 @@ mod admitted_owner_tests {
             },
         );
         save_credentials(&credentials).unwrap();
+        let binding =
+            cli_utils::legacy_refresh_binding("default", &credentials.profiles["default"])
+                .unwrap()
+                .unwrap();
         let server = MockServer::start().await;
         let (seen, mut observed) = tokio::sync::oneshot::channel();
         let seen = std::sync::Mutex::new(Some(seen));
@@ -6005,6 +6009,16 @@ mod admitted_owner_tests {
                 Err(error) => panic!("refresh request observer failed: {error}"),
             }
         }
+        assert!(binding.pair.try_lock().is_err());
+        assert_eq!(
+            binding.try_validate(true),
+            Ok(()),
+            "Stop must not need the bearer"
+        );
+        assert_eq!(
+            binding.try_validate(false),
+            Err(super::AccessMiss::RefreshInProgress)
+        );
         tokio::time::advance(std::time::Duration::from_secs(31)).await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !refresh.is_finished() {

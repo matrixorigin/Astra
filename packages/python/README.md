@@ -53,11 +53,14 @@ async `approve(approval)` at construction and send `permissionMode="prompt"`
 in the request to enable single-use approvals. Only literal `True` grants
 permission. If guidance or Stop closes an approval before the callback returns,
 the SDK cancels the callback task and continues observing the action.
-Use a cancellation-safe callback to dismiss the prompt. For an explicit retryable
-`credentials_busy` rejection, the SDK retries the same decision twice at most
-on that connection without prompting again. If still busy or credentials are
-unavailable, `run` returns the pending action and the reason. Resume by action
-key after restoring access. Other approval errors propagate.
+Use a cancellation-safe callback to dismiss the prompt.
+The CLI keeps the prompt open during native token refresh. An explicit
+retryable `credentials_busy` rejection allows at most two retries of the same
+approval or live Stop on that connection. An unresolved approval returns a
+pending action and credential reason. A failed Stop leaves the saved Stop
+intent intact. Reattachment retries observation or Stop with the original key
+and configured retry budget. After disconnect, resume the action without
+replaying an approval decision. Other approval errors propagate.
 Call `await client.guide(text, intent_id)` or `await client.interrupt()`
 while attached. To bound a local wait, use `asyncio.wait` with a running task.
 Cancelling a local task closes the pipe without requesting Stop.

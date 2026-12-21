@@ -158,6 +158,7 @@ struct ActiveTurn {
 }
 
 struct PendingApproval {
+    refreshing: bool,
     thread_id: String,
     turn_id: String,
     response_tx: oneshot::Sender<PendingApprovalResponse>,
@@ -530,6 +531,7 @@ async fn dispatch_lines(
         let method = parsed["method"].as_str().unwrap_or_default();
         let mut params = parsed["params"].clone();
         let mut accepted = None;
+        let mut refresh_grant = None;
         if let Some(connection) = writer.1.as_ref() {
             if parsed["jsonrpc"] != "2.0"
                 || method.is_empty()
@@ -557,6 +559,7 @@ async fn dispatch_lines(
                     continue;
                 }
                 Ok(wire::Dispatch::Start(input)) => accepted = Some(input),
+                Ok(wire::Dispatch::RefreshApproval(owner)) => refresh_grant = Some(owner),
                 Ok(wire::Dispatch::Continue) => {}
                 Err(rejection) => {
                     write_json_line(&writer, rejection.response(id)).await?;
@@ -890,76 +893,8 @@ async fn dispatch_lines(
                         continue;
                     }
                 };
-                let pending = state.lock().await.pending_approvals.remove(&approval_id);
-                let Some(pending) = pending else {
-                    write_response_failure(
-                        &writer,
-                        id,
-                        &AppServerFailure::approval_closed("unknown approvalId"),
-                    )
+                dispatch_approval(&state, &writer, id, approval_id, response, refresh_grant)
                     .await?;
-                    continue;
-                };
-                if pending
-                    .response_tx
-                    .send(PendingApprovalResponse::User(response))
-                    .is_err()
-                    || !pending.delivered.await.unwrap_or(false)
-                {
-                    write_response_failure(
-                        &writer,
-                        id,
-                        &AppServerFailure::approval_closed("approval is no longer pending"),
-                    )
-                    .await?;
-                    continue;
-                }
-                if let Some(outcome) = pending.outcome {
-                    let writer = writer.clone();
-                    tokio::spawn(async move {
-                        let outcome =
-                            match tokio::time::timeout(APPROVAL_CONFIRM_TIMEOUT, outcome).await {
-                                Ok(Ok(outcome)) => outcome,
-                                Ok(Err(_)) | Err(_) => ApprovalOutcome::Unconfirmed,
-                            };
-                        if outcome != ApprovalOutcome::Confirmed {
-                            let _ = write_notification(
-                                &writer,
-                                "approval/closed",
-                                serde_json::json!({"threadId": pending.thread_id, "turnId": pending.turn_id, "approvalId": approval_id}),
-                            )
-                            .await;
-                        }
-                        let response = match outcome {
-                            ApprovalOutcome::Confirmed => {
-                                write_response(&writer, id, serde_json::json!({"ok": true})).await
-                            }
-                            ApprovalOutcome::Closed => {
-                                write_response_failure(
-                                    &writer,
-                                    id,
-                                    &AppServerFailure::approval_closed(
-                                        "approval is no longer pending",
-                                    ),
-                                )
-                                .await
-                            }
-                            ApprovalOutcome::Unconfirmed => {
-                                write_response_failure(
-                                    &writer,
-                                    id,
-                                    &AppServerFailure::approval_unconfirmed(),
-                                )
-                                .await
-                            }
-                        };
-                        if let Err(error) = response {
-                            eprintln!("app-server approval response unavailable: {error}");
-                        }
-                    });
-                } else {
-                    write_response(&writer, id, serde_json::json!({"ok": true})).await?;
-                }
             }
             _ => {
                 write_response_error(&writer, id, &format!("unknown method `{method}`")).await?;
@@ -971,6 +906,169 @@ async fn dispatch_lines(
     guidance_task
         .await
         .map_err(|error| format!("guidance worker failed: {error}"))?;
+    Ok(())
+}
+
+async fn refresh_native_grant(owner: &CliOwnerAuthSnapshot) -> bool {
+    let Some(binding) = &owner.native_binding else {
+        return false;
+    };
+    // The binding checks login lineage again after issuer I/O.
+    binding.access_token().await.is_ok()
+        && binding.try_snapshot().is_ok_and(|session| {
+            !session.refresh_pending
+                && astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
+        })
+}
+
+async fn dispatch_approval(
+    state: &Arc<Mutex<AppState>>,
+    writer: &JsonWriter,
+    id: Value,
+    approval_id: String,
+    response: ApprovalResponse,
+    refresh: Option<CliOwnerAuthSnapshot>,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + APPROVAL_CONFIRM_TIMEOUT;
+    let mut guard = state.lock().await;
+    let Some(owner) = refresh else {
+        let pending = guard.pending_approvals.remove(&approval_id);
+        drop(guard);
+        return respond_to_approval(pending, writer, id, approval_id, response, deadline).await;
+    };
+    // Keep the prompt cancellable and reserve at most one refresh per prompt.
+    let cancel = guard.active_turn.as_ref().map(|turn| turn.cancel.clone());
+    let pending = guard.pending_approvals.get_mut(&approval_id);
+    let (Some(cancel), Some(pending)) = (cancel, pending) else {
+        drop(guard);
+        return write_response_failure(
+            writer,
+            id,
+            &AppServerFailure::approval_closed("unknown approvalId"),
+        )
+        .await;
+    };
+    if pending.refreshing {
+        drop(guard);
+        return write_json_line(
+            writer,
+            wire::Reject(-32000, "credentials_busy", None).response(id),
+        )
+        .await;
+    }
+    pending.refreshing = true;
+    drop(guard);
+    let state = state.clone();
+    let writer = writer.clone();
+    tokio::spawn(async move {
+        let refreshed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            result = tokio::time::timeout_at(deadline, refresh_native_grant(&owner)) => result.unwrap_or(false),
+        };
+        let mut guard = state.lock().await;
+        if !cancel.is_cancelled()
+            && (!refreshed || !owner.is_current())
+            && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
+        {
+            prompt.refreshing = false;
+            drop(guard);
+            let _ = write_json_line(
+                &writer,
+                wire::Reject(-32000, ACTION_CREDENTIALS_UNAVAILABLE, None).response(id),
+            )
+            .await;
+            return;
+        }
+        let pending = if cancel.is_cancelled() {
+            None
+        } else {
+            guard.pending_approvals.remove(&approval_id)
+        };
+        drop(guard);
+        if let Err(error) =
+            respond_to_approval(pending, &writer, id, approval_id, response, deadline).await
+        {
+            eprintln!("app-server approval response unavailable: {error}");
+        }
+    });
+    Ok(())
+}
+
+async fn respond_to_approval(
+    pending: Option<PendingApproval>,
+    writer: &JsonWriter,
+    id: Value,
+    approval_id: String,
+    response: ApprovalResponse,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let Some(pending) = pending else {
+        write_response_failure(
+            writer,
+            id,
+            &AppServerFailure::approval_closed("unknown approvalId"),
+        )
+        .await?;
+        return Ok(());
+    };
+    if pending
+        .response_tx
+        .send(PendingApprovalResponse::User(response))
+        .is_err()
+        || !pending.delivered.await.unwrap_or(false)
+    {
+        write_response_failure(
+            writer,
+            id,
+            &AppServerFailure::approval_closed("approval is no longer pending"),
+        )
+        .await?;
+        return Ok(());
+    }
+    if let Some(outcome) = pending.outcome {
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            let outcome = match tokio::time::timeout_at(deadline, outcome).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) | Err(_) => ApprovalOutcome::Unconfirmed,
+            };
+            if outcome != ApprovalOutcome::Confirmed {
+                let _ = write_notification(
+                    &writer,
+                    "approval/closed",
+                    serde_json::json!({
+                        "threadId": pending.thread_id,
+                        "turnId": pending.turn_id,
+                        "approvalId": approval_id,
+                    }),
+                )
+                .await;
+            }
+            let response = match outcome {
+                ApprovalOutcome::Confirmed => {
+                    write_response(&writer, id, serde_json::json!({"ok": true})).await
+                }
+                ApprovalOutcome::Closed => {
+                    write_response_failure(
+                        &writer,
+                        id,
+                        &AppServerFailure::approval_closed("approval is no longer pending"),
+                    )
+                    .await
+                }
+                ApprovalOutcome::Unconfirmed => {
+                    write_response_failure(&writer, id, &AppServerFailure::approval_unconfirmed())
+                        .await
+                }
+            };
+            if let Err(error) = response {
+                eprintln!("app-server approval response unavailable: {error}");
+            }
+        });
+    } else {
+        write_response(writer, id, serde_json::json!({"ok": true})).await?;
+    }
     Ok(())
 }
 
@@ -2184,6 +2282,7 @@ async fn register_pending_approval(
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
+            refreshing: false,
             thread_id,
             turn_id: turn_id.to_string(),
             response_tx,
@@ -3894,7 +3993,14 @@ mod tests {
         let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
         let der = key.to_pkcs1_der().unwrap();
         let encoding = jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes());
-        for transition in ["rotation", "replacement", "refresh_failure"] {
+        for transition in [
+            "rotation",
+            "replacement",
+            "refresh_failure",
+            "approval",
+            "approval_stop",
+        ] {
+            let approval = matches!(transition, "approval" | "approval_stop");
             let root = tempfile::tempdir().unwrap();
             let store =
                 astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
@@ -3910,7 +4016,11 @@ mod tests {
             session.environment.revocation_endpoint =
                 format!("{issuer}/protocol/openid-connect/revoke");
             session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
-            session.expires_at = astra_credentials::native::unix_now().unwrap() + 10;
+            session.expires_at = if approval {
+                1
+            } else {
+                astra_credentials::native::unix_now().unwrap() + 10
+            };
             let (session, _) = store.publish(session).unwrap();
             let binding = crate::cli::native_auth::binding_for_test(store.clone(), session.clone());
             let _active = crate::cli::native_auth::install_active_for_test(binding.clone());
@@ -3938,10 +4048,84 @@ mod tests {
                     "kty":"RSA", "alg":"RS256", "use":"sig", "kid":"stdio-test",
                     "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()), "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
                 }]}))).expect(1).mount(&server).await;
-            Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
+            let token_request = Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
                 .respond_with(ResponseTemplate::new(if transition == "refresh_failure" {400} else {200})
+                    .set_delay(Duration::from_millis(if approval {500} else {0}))
                     .set_body_json(serde_json::json!({"access_token":rotated,"refresh_token":"synthetic-rotated", "expires_in":900,"token_type":"Bearer"})))
-                .expect(1).mount(&server).await;
+                .expect(1).mount_as_scoped(&server).await;
+            if approval {
+                let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                let state = Arc::new(Mutex::new(AppState {
+                    thread_id: Some("thread".into()),
+                    ..Default::default()
+                }));
+                begin_turn(
+                    &mut *state.lock().await,
+                    None,
+                    "turn",
+                    Arc::new(CancellationToken::new()),
+                    None,
+                )
+                .unwrap();
+                let writer = JsonWriter::start(|_| Ok(()));
+                let (target, mut decision) = oneshot::channel();
+                let delivery = register_pending_approval(&state, "prompt", "turn", target, None)
+                    .await
+                    .unwrap();
+                let (sent, notified) = oneshot::channel();
+                sent.send(()).unwrap();
+                tokio::spawn(deliver_approval(
+                    delivery,
+                    notified,
+                    state.clone(),
+                    writer.clone(),
+                    "thread".into(),
+                    "turn".into(),
+                    "prompt".into(),
+                ));
+                super::dispatch_approval(
+                    &state,
+                    &writer,
+                    serde_json::json!("grant"),
+                    "prompt".into(),
+                    ApprovalResponse::AllowOnce,
+                    Some(owner),
+                )
+                .await
+                .unwrap();
+                if transition == "approval_stop" {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        token_request.wait_until_satisfied(),
+                    )
+                    .await
+                    .unwrap();
+                    let params = serde_json::json!({"threadId":"thread","turnId":"turn"});
+                    interrupt_matching_turn(&*state.lock().await, &params).unwrap();
+                    deny_pending_approvals_for_turn(&state, "turn").await;
+                    assert_eq!(decision.await.unwrap(), ApprovalResponse::Deny);
+                    // Drain the rotation that already crossed the network boundary.
+                    assert_eq!(binding.access_token().await.unwrap(), rotated);
+                    continue;
+                }
+                // Longer than the SDK's entire former retry window. No premature
+                // delivery, no second decision, and no blocked input dispatcher.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(350), &mut decision)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), decision)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    ApprovalResponse::AllowOnce
+                );
+                assert_eq!(store.current().unwrap().access_token, rotated);
+                server.verify().await;
+                continue;
+            }
             let replacement_store = store.clone();
             let replacement_session = session.clone();
             Mock::given(method("POST"))

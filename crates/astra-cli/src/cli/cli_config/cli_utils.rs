@@ -137,15 +137,17 @@ fn capture_legacy_auth_binding(
 }
 
 impl LegacyAuthBinding {
-    /// Validate this exact login without waiting for rotation or a file lock.
-    pub(crate) fn try_validate(&self) -> Result<(), astra_credentials::native::AccessMiss> {
+    /// Stop and denial need the original login, not the bearer mutex held
+    /// across a refresh. Check generation even when rotation is pending.
+    pub(crate) fn try_validate(
+        &self,
+        control_only: bool,
+    ) -> Result<(), astra_credentials::native::AccessMiss> {
         use astra_credentials::native::AccessMiss;
-        let mut pair = self
-            .pair
-            .try_lock()
-            .map_err(|_| AccessMiss::CredentialBusy)?;
-        match self.try_validated_token(&mut pair) {
-            Ok(Some(_)) => Ok(()),
+        match self.try_bound_profile() {
+            Ok(Some(_)) if control_only => Ok(()),
+            Ok(Some(profile)) if profile.refresh_pending => Err(AccessMiss::RefreshInProgress),
+            Ok(Some(profile)) if profile.access_token.is_some() => Ok(()),
             Err(astra_credentials::CredentialError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::WouldBlock =>
             {
@@ -155,10 +157,7 @@ impl LegacyAuthBinding {
         }
     }
 
-    fn try_validated_token(
-        &self,
-        pair: &mut TokenPair,
-    ) -> Result<Option<String>, astra_credentials::CredentialError> {
+    fn try_bound_profile(&self) -> Result<Option<Profile>, astra_credentials::CredentialError> {
         let bindings = try_legacy_bindings(&self.key.0)?;
         let Some(entry) = bindings.get(&self.key) else {
             return Ok(None);
@@ -170,21 +169,26 @@ impl LegacyAuthBinding {
             return Ok(None);
         }
         // A read failure denies this read; only confirmed replacement retires the owner.
-        let credentials = credential_store().try_load()?;
-        let profile = credentials.profiles.get(&self.key.1);
-        if profile.is_some_and(|profile| profile.refresh_pending) {
+        let mut credentials = credential_store().try_load()?;
+        let profile = credentials.profiles.remove(&self.key.1);
+        if !profile
+            .as_ref()
+            .is_some_and(|p| self.matches_credentials(p))
+        {
+            self.retire();
             return Ok(None);
         }
-        let matches = profile.is_some_and(|profile| self.matches_credentials(profile));
-        if !matches {
-            self.revoked
-                .store(true, std::sync::atomic::Ordering::Release);
-            return Ok(None);
-        }
-        let Some(profile) = profile else {
+        Ok(profile)
+    }
+
+    fn try_validated_token(
+        &self,
+        pair: &mut TokenPair,
+    ) -> Result<Option<String>, astra_credentials::CredentialError> {
+        let Some(profile) = self.try_bound_profile()?.filter(|p| !p.refresh_pending) else {
             return Ok(None);
         };
-        *pair = (profile.access_token.clone(), profile.refresh_token.clone());
+        *pair = (profile.access_token, profile.refresh_token);
         Ok(pair.0.clone())
     }
 

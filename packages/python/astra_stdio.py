@@ -189,14 +189,22 @@ class Client:
             approvalId=aid,
             decision="allow_once" if allow is True else "deny",
         )
-        # Only an explicit pre-delivery rejection permits retry on this pipe.
+        await self._control("approval/respond", params)
+
+    async def _control(self, method, params):
+        # Retry only explicit pre-delivery contention on this exact pipe.
+        proc = self.proc
         for attempt in range(3):
+            if self.proc is not proc:
+                raise _PipeLoss("attachment closed during control")
             try:
-                await self._rpc("approval/respond", params)
-                return
+                return await self._rpc(method, params)
             except Rejected as exc:
                 data = exc.error.get("data", {})
-                if data.get("code") == "approval_closed":
+                if (
+                    method == "approval/respond"
+                    and data.get("code") == "approval_closed"
+                ):
                     return
                 if (
                     data.get("code") != "credentials_busy"
@@ -352,7 +360,7 @@ class Client:
         await self._save(record, stopPending=True)
         if self.proc is not proc or self.current is not record:
             raise _PipeLoss("attachment closed during Stop")
-        return await self._rpc("turn/interrupt", record["key"])
+        return await self._control("turn/interrupt", record["key"])
 
     async def guide(self, text, intent_id, run_id=None):
         params = dict(self.current["key"], text=text, intentId=intent_id)
@@ -501,7 +509,14 @@ class Client:
                         and code in ("credentials_busy", "credentials_unavailable")
                     ):
                         return {"pending": record, "reason": code}
-                    raise
+                    if not (
+                        record
+                        and exc.method in ("turn/observe", "turn/interrupt")
+                        and code == "credentials_busy"
+                        and exc.error["data"].get("retryable") is True
+                    ):
+                        raise
+                    reason = code
                 except _PipeLoss as exc:
                     reason = (
                         "rpc_timeout"

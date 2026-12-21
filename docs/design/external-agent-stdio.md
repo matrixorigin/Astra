@@ -236,10 +236,16 @@ After initialization, validate each request against the original native or
 legacy login. Signing in again to the same account does not transfer a live
 attachment. Use nonblocking credential reads. On lock contention, retry after
 1, 4 and 10 ms, then reject before delivery with retryable `credentials_busy`.
-Refresh the bearer in the worker before Server access. A live interrupt can
-acknowledge the original attachment during native refresh. Only a confirmed
-outcome settles Stop. Withhold local approval grants while native rotation is
-pending or the token has expired.
+Stop and denial validate the original login independently of bearer rotation.
+A live interrupt can signal cancellation during native or legacy refresh.
+Only a confirmed outcome settles Stop.
+
+For an expired or rotating native token, keep the approval open and refresh
+under the original login outside the input loop. Refresh and confirmation share
+the 25-second approval deadline. Recheck the login before granting. Stop,
+denial or closure can withdraw the prompt while refresh is pending.
+An unsuccessful refresh never grants access. A pending action preserves
+observation and Stop, not permission to replay a decision after disconnect.
 
 A definite credential rejection of the initial `turn/start` settles that
 submission attempt as rejected. Never apply this rule to an approval or
@@ -463,7 +469,8 @@ close independently. No second task or message content crosses the pipe.
 | --- | --- |
 | Wait timed out | Return pending with the original key. Keep the healthy reader running. |
 | `action_not_visible`, `observation_unavailable`, incomplete replay or lost pipe | Reattach with bounded backoff. Use the same interrupt if Stop is pending, otherwise observe. On exhaustion return pending. A miss never clears prior evidence. |
-| Retryable `credentials_busy` on approval | Retry the same decision on the same pipe at most twice. Retain the pending action if still busy. |
+| Retryable `credentials_busy` on approval or live Stop | Retry the same control on the same pipe at most twice. Preserve the saved action and Stop intent on exhaustion. |
+| Retryable `credentials_busy` on reattachment | Use the configured retry budget with the saved key and operation. Return pending with the reason on exhaustion. |
 | `credentials_unavailable` or binding changed during execution | Retain pending. Withhold data and controls until the original authority is restored. |
 | `chat_action_admitted` or verified binding | Preserve admission and follow that action. Never resubmit. |
 | `idempotency_mismatch` | Reject the conflicting input. Only the original owner may reconcile the winning request. Never deliver its answer or send Stop on behalf of the conflict. |

@@ -78,6 +78,10 @@ for line in sys.stdin:
         )
         if profile == "observe-denied" and method == "turn/observe":
             rejection = "scope_denied"
+        if profile == "reattach-busy" and method != "turn/start":
+            with (root / "attempts").open("a") as log:
+                print(method, params["actionId"], file=log)
+            rejection = "credentials_busy"
         if rejection:
             emit(
                 id=rid,
@@ -146,6 +150,10 @@ for line in sys.stdin:
             continue
         with path.open("x") as started:
             json.dump({"runId": "run"}, started)
+        if profile == "reattach-busy":
+            emit(id=rid, result=key)
+            emit(method="turn/admitted", params=key)
+            break
         if profile in ("recover", "observe-denied"):
             if profile == "recover":
                 complete(
@@ -179,7 +187,20 @@ for line in sys.stdin:
             )
             stop = json.loads(sys.stdin.readline())
             assert stop["method"] == "turn/interrupt"
-            emit(id=stop["id"], result=key)
+            emit(
+                id=stop["id"],
+                error={
+                    "code": -32000,
+                    "message": "busy",
+                    "data": {"code": "credentials_busy", "retryable": True},
+                },
+            )
+            retry = json.loads(sys.stdin.readline())
+            assert (
+                retry["method"] == stop["method"] and retry["params"] == stop["params"]
+            )
+            assert retry["id"] != stop["id"]
+            emit(id=retry["id"], result=key)
             emit(method="approval/closed", params=dict(key, approvalId="approval"))
             complete(path, key, runId="run", basis="run", status="cancelled", output=[])
             continue

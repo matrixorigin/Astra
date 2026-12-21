@@ -316,6 +316,27 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["pending"]["admitted"])
             self.assertEqual(result["pending"]["key"], saved[0]["key"])
 
+    async def test_busy_reattachment_preserves_observation_and_stop(self):
+        async def save(record):
+            pass
+
+        client = Client("reattach-busy", save, executable=FIXTURE)
+        original = await client.run(
+            {"input": [{"type": "text", "text": "hello"}]}, retries=0
+        )
+        record = original["pending"]
+        self.assertTrue(record["admitted"])
+        for stop, method in ((False, "turn/observe"), (True, "turn/interrupt")):
+            record["stopPending"] = stop
+            result = await client.run(pending=record, retries=2)
+            self.assertEqual(result, {"pending": record, "reason": "credentials_busy"})
+            log = Path(self.peer) / "attempts"
+            self.assertEqual(
+                log.read_text().splitlines(),
+                [method + " " + record["key"]["actionId"]] * 3,
+            )
+            log.unlink()
+
     async def test_approval_rejection_is_not_ignored(self):
         async def save(record):
             pass

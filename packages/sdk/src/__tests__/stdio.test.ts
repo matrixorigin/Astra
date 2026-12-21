@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
@@ -102,6 +102,18 @@ it.each([['busy', 'credentials_busy'], ['replaced', 'credentials_unavailable']])
     expect(approve).toHaveBeenCalledOnce();
   },
 );
+
+it.each([false, true])('keeps the original action on busy reattachment (Stop: %s)', async stopPending => {
+  const client = new StdioClient({ profile: 'reattach-busy', executable, async save() {} });
+  const first = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
+  if (!('pending' in first)) throw new Error('expected a pending action');
+  const pending = { ...first.pending, stopPending };
+  expect(pending.admitted).toBe(true);
+  expect(await client.run({ pending }, 2)).toEqual({ pending, reason: 'credentials_busy' });
+  const method = stopPending ? 'turn/interrupt' : 'turn/observe';
+  const log = readFileSync(join(process.env.ASTRA_STDIO_FIXTURE_DIR!, 'attempts'), 'utf8');
+  expect(log.trim().split('\n')).toEqual(Array(3).fill(method + ' ' + pending.key.actionId));
+});
 
 it('propagates approval scope denials', async () => {
   const client = new StdioClient({

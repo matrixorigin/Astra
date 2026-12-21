@@ -553,6 +553,7 @@ pub(super) struct Handshake {
 pub(super) enum Dispatch {
     Reply(Value),
     Start(Accepted),
+    RefreshApproval(CliOwnerAuthSnapshot),
     Continue,
 }
 #[derive(Debug)]
@@ -763,15 +764,19 @@ impl Handshake {
                             <= astra_credentials::native::unix_now()
                                 .map_err(|_| AccessMiss::Unavailable)?)
                 {
-                    return Err(AccessMiss::RefreshDeferred);
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             } else {
                 owner
                     .legacy_binding
                     .as_ref()
                     .ok_or(AccessMiss::Unavailable)?
-                    .try_validate()
+                    .try_validate(
+                        matches!(&call, Call::Interrupt(_))
+                            || matches!(&call, Call::Approval(d) if d.decision == "deny"),
+                    )
+                    .map(|()| false)
             }
         };
         // Let a concurrent local reader finish. Never wait for a refresh
@@ -784,7 +789,7 @@ impl Handshake {
             tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
             result = validate();
         }
-        result.map_err(|miss| {
+        let refresh_grant = result.map_err(|miss| {
             if miss.is_transient() {
                 Reject(-32000, "credentials_busy", None)
             } else {
@@ -867,6 +872,7 @@ impl Handshake {
             Call::Approval(d) if wire.active().is_none_or(|a| a["actionId"] != d.action_id) => {
                 Err(Reject(-32000, "approval_closed", None))
             }
+            Call::Approval(_) if refresh_grant => Ok(Dispatch::RefreshApproval(owner.clone())),
             Call::Create(_) if self.created => Err(Reject::denied()),
             Call::Create(_) => {
                 self.created = true;

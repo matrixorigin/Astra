@@ -269,23 +269,26 @@ class Pipe {
     }
   }
 
+  async control(method: 'approval/respond' | 'turn/interrupt', params: ObjectFrame) {
+    // Retry only explicit pre-delivery contention on this exact pipe.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.rpc(method, params);
+      } catch (error) {
+        if (!(error instanceof Rejected)) throw error;
+        const data = error.error.data;
+        if (method === 'approval/respond' && data?.code === 'approval_closed') return;
+        if (data?.code !== 'credentials_busy' || data.retryable !== true || attempt === 2) throw error;
+        await delay(100 * 2 ** attempt);
+      }
+    }
+  }
+
   async next(key: Key) {
     for (;;) {
       const answer = this.takeDecision();
       if (answer) {
-        // Only an explicit pre-delivery rejection permits retry on this pipe.
-        for (let attempt = 0; ; attempt++) {
-          try {
-            await this.rpc('approval/respond', { ...key, ...answer });
-            break;
-          } catch (error) {
-            if (!(error instanceof Rejected)) throw error;
-            const data = error.error.data;
-            if (data?.code === 'approval_closed') break;
-            if (data?.code !== 'credentials_busy' || data.retryable !== true || attempt === 2) throw error;
-            await delay(100 * 2 ** attempt);
-          }
-        }
+        await this.control('approval/respond', { ...key, ...answer });
         continue;
       }
       if (this.queue.length || this.ended) break;
@@ -328,7 +331,7 @@ export class StdioClient {
     const { pipe, record } = this.active;
     await this.save(record, { stopPending: true });
     if (this.active?.pipe !== pipe) throw new PipeLoss();
-    return pipe.rpc('turn/interrupt', record.key);
+    return pipe.control('turn/interrupt', record.key);
   }
 
   async guide(text: string, intentId: string, runId?: string) {
@@ -410,8 +413,15 @@ export class StdioClient {
               return { pending: record, reason: code };
             }
           }
-          if (!(error instanceof PipeLoss) || !record) throw error;
-          reason = error.reason;
+          if (!record) throw error;
+          if (error instanceof PipeLoss) {
+            reason = error.reason;
+          } else if (error instanceof Rejected && ['turn/observe', 'turn/interrupt'].includes(error.method)
+            && error.error.data?.code === 'credentials_busy' && error.error.data.retryable === true) {
+            reason = 'credentials_busy';
+          } else {
+            throw error;
+          }
         } finally {
           this.active = undefined;
           await Promise.all([pipe.close(), this.saved]);

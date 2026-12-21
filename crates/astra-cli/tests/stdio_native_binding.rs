@@ -347,6 +347,11 @@ async fn exercise_control_dispatch(native: bool) {
         fixture.store.publish(replacement).unwrap();
     } else {
         astra_credentials::CredentialStore::with_path(root.join(".astra/credentials.json"))
+            .mutate(|file| file.profiles.get_mut("selected").unwrap().refresh_pending = true)
+            .unwrap();
+        send("stop", "turn/interrupt", key.clone()).await;
+        assert_eq!(reply("stop").await["result"]["requestId"], "start");
+        astra_credentials::CredentialStore::with_path(root.join(".astra/credentials.json"))
             .mutate(|file| {
                 file.profiles.get_mut("selected").unwrap().auth_generation =
                     Some("new-login".into())
