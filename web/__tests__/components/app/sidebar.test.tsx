@@ -1,9 +1,9 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Sidebar } from "@/components/app/sidebar";
-import { getChat } from "@/lib/api/chats";
+import { clearArchivedChats, getChat } from "@/lib/api/chats";
 import { getSidebarData } from "@/lib/api/sidebar";
-import type { ChatDetail } from "@/lib/api/types";
+import type { ChatDetail, SidebarData } from "@/lib/api/types";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 
 vi.mock("next/link", () => ({
@@ -16,6 +16,7 @@ vi.mock("next/link", () => ({
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/chats",
+  useRouter: () => ({ refresh: vi.fn(), push: vi.fn() }),
 }));
 
 vi.mock("@/components/app/chat-actions-menu", () => ({
@@ -34,13 +35,6 @@ vi.mock("@/components/ui/sidebar-section", () => ({
   SidebarSection: ({ children }: { children: ReactNode }) => children,
 }));
 
-vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
-  useChatLifecycleActions: () => ({
-    clearingArchived: false,
-    clearArchived: vi.fn(),
-  }),
-}));
-
 vi.mock("@/lib/api/sidebar", () => ({
   getSidebarData: vi.fn().mockResolvedValue({
     recentProjectGroups: [],
@@ -53,6 +47,7 @@ vi.mock("@/lib/api/sidebar", () => ({
 
 vi.mock("@/lib/api/chats", () => ({
   getChat: vi.fn(),
+  clearArchivedChats: vi.fn(),
 }));
 
 test("keeps desktop actions and navigation accessible when the sidebar collapses", async () => {
@@ -198,5 +193,31 @@ test.each(["older response", "older failure", "early failure", "slow network"])(
     rendered.unmount();
     chat.mockReset();
     vi.useRealTimers();
+  }
+});
+
+test("a failed cleanup refreshes archived rows without repeating a delete", async () => {
+  const sidebar = (ids: string[]): SidebarData => ({
+    recentProjectGroups: [], recentOtherChats: [], untitled: [],
+    archivedChats: ids.map(id => ({
+      kind: "chat", id, title: id, href: `/chats/${id}`, updatedAt: "2026-12-19T00:00:00Z",
+    })),
+    user: { id: "u", name: "User", plan: "free" },
+  });
+  const read = vi.mocked(getSidebarData);
+  read.mockResolvedValueOnce(sidebar(["removed", "remaining"])).mockResolvedValueOnce(sidebar(["remaining"]));
+  vi.mocked(clearArchivedChats).mockRejectedValueOnce(new Error("offline"));
+  const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    fireEvent.click(await screen.findByText("Clear archived"));
+    expect(screen.getByText("removed")).toBeVisible();
+    await act(async () => { fireEvent.click(screen.getByText("Clear")); });
+    expect(screen.queryByText("removed")).not.toBeInTheDocument();
+    expect(screen.getByText("remaining")).toBeVisible();
+    expect(alert).toHaveBeenCalledWith(expect.stringMatching(/some.*deleted/i));
+    expect(clearArchivedChats).toHaveBeenCalledOnce();
+  } finally {
+    alert.mockRestore();
   }
 });

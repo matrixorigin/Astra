@@ -84,7 +84,9 @@ Malformed or out-of-order non-critical stream events should be isolated where po
 - Confirming an input method candidate preserves the draft in chat, Work
   creation and Work guidance. Choosing a starting point preserves tool choices
   and asks before replacing an edited draft. Moving a chat updates its URL in
-  place so the transcript and unsent input stay mounted.
+  place so the transcript and unsent input stay mounted. Persisted chats patch
+  the bound Session's project metadata before publishing the move. A move
+  during Session creation waits for that binding.
 - Chat and project lists use non-negative decimal offsets and positive decimal
   limits within the JavaScript safe integer range. Invalid values return HTTP
   400. A continuation belongs to its query and sort order. A failed page can
@@ -96,7 +98,8 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   upload, refreshing the file list does not resend the file.
 - Archive cleanup checks the current session binding before each delete. If
   cleanup stops partway through, the Web store removes only confirmed deletes
-  that still match their original bindings.
+  that still match their original bindings. The sidebar re-reads the archive
+  after an error without issuing another delete or assuming the open chat is gone.
 - Workspace search distinguishes unavailable results from an empty match.
   Missing events make exact peak concurrency unknown. Failed initial Insights
   reads wait for an explicit retry.

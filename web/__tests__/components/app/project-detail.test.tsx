@@ -147,3 +147,21 @@ describe('ProjectDetail instruction refresh ordering', () => {
     expect(f.put).not.toHaveBeenCalled();
   });
 });
+
+it('opens the confirmed instructions if the editor was reopened during a save', async () => {
+  const f = setup({ holdSave: true });
+  await f.resolveRead(0, 'Original text');
+  edit('Saved text');
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit instructions' }));
+    expect(screen.getByRole('textbox')).toHaveAttribute('readonly');
+    await f.resolveSave('Saved text');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+    expect(screen.getByRole('textbox')).toHaveValue('Saved text');
+  } finally {
+    confirm.mockRestore();
+  }
+});

@@ -193,6 +193,9 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
                     const deleted = await lifecycle.clearArchived({
                       redirectToChats: data.archivedChats.some((item) => pathname === item.href),
                     });
+                    // Partial failure invalidates the list but must not redirect
+                    // someone viewing a chat that may still exist.
+                    if (deleted === null) reloadSidebar();
                     return deleted !== null;
                   }}
                 />

@@ -259,6 +259,9 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
         onSave={async (instructions) => {
           const next = await updateProject(detail.project.id, { instructions });
           instructionRevision.current++;
+          // A reopened editor is read-only until this save settles. Advance
+          // its baseline too, without reopening an editor the user closed.
+          setInstructionsAtOpen(open => open === null ? null : next.project.instructions ?? '');
           setDetail(current => ({
             ...current,
             project: { ...current.project, instructions: next.project.instructions },

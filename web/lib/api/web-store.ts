@@ -1451,7 +1451,7 @@ export async function updateChatModel(
     return null;
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  await updateBackendSessionModel(chat, normalized, client);
+  await patchSessionMetadata(backendSessionIdForChat(chat), { current_model: normalized }, client);
   if (!commitChatMetadata(ownerUserId, binding, { model: normalized })) return null;
   return getChat(ownerUserId, chatId);
 }
@@ -1479,29 +1479,35 @@ export async function updateChatWorkspaceSelection(
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
   if (chat.backendSessionId) {
-    await updateBackendSessionWorkspaceSelection(chat, normalized, client, signal);
+    await patchSessionMetadata(chat.backendSessionId, {
+      [WORKSPACE_SELECTION_METADATA_KEY]: normalized ? workspaceSelectionMetadata(normalized) : null,
+    }, client, signal);
   }
   if (!commitChatMetadata(ownerUserId, binding, { workspaceSelection: normalized ?? undefined })) return null;
   return getChat(ownerUserId, chatId);
 }
 
-export function moveChat(
+export async function moveChat(
   ownerUserId: string,
   chatId: string,
   projectId: string | null,
+  client?: WebRuntimeClient,
 ) {
   const store = getStore(ownerUserId);
-  const chat = store.chats.find((item) => item.id === chatId);
-  if (!chat) {
-    return null;
+  if (projectId !== null && !store.projects.some(project => project.id === projectId)) return null;
+  const chat = store.chats.find(item => item.id === chatId);
+  if (!chat) return null;
+
+  // An in-flight creation already captured the previous project. Wait for its
+  // binding before patching. An unsent chat will carry the move on creation.
+  const creating = store.pendingSessionCreations?.get(chatId);
+  const sessionId = creating ? await creating : chat.backendSessionId;
+  if (sessionId) {
+    if (creating && !store.chats.some(item => item.id === chatId && item.backendSessionId === sessionId)) return null;
+    await patchSessionMetadata(sessionId, { project_id: projectId }, client);
   }
-  if (
-    projectId &&
-    !store.projects.some((project) => project.id === projectId)
-  ) {
-    return null;
-  }
-  commitChatMetadata(ownerUserId, chat, { projectId, lastMessageAt: nowIso() });
+  const binding = { id: chatId, backendSessionId: sessionId };
+  if (!commitChatMetadata(ownerUserId, binding, { projectId, lastMessageAt: nowIso() })) return null;
   return getChat(ownerUserId, chatId);
 }
 
@@ -2327,52 +2333,20 @@ async function updateBackendSessionArchive(
   }
 }
 
-async function updateBackendSessionModel(
-  chat: ChatRecord,
-  model: string,
-  admittedClient?: WebRuntimeClient,
-): Promise<void> {
-  const sessionId = backendSessionIdForChat(chat);
-  const client = admittedClient ?? await requireRuntimeClient({
-    auth: "required",
-    operation: `update persisted session ${sessionId} model`,
-  });
-  try {
-    await client.sdk.updateRuntimeSession(sessionId, {
-      metadata_patch: { current_model: model },
-    });
-  } catch (error) {
-    throw runtimeOperationError(
-      `Cannot update persisted session ${sessionId} model`,
-      error,
-    );
-  }
-}
-
-async function updateBackendSessionWorkspaceSelection(
-  chat: ChatRecord,
-  selection: WorkspaceSelection | null,
+async function patchSessionMetadata(
+  sessionId: string,
+  patch: Record<string, unknown>,
   admittedClient?: WebRuntimeClient,
   signal?: AbortSignal,
 ): Promise<void> {
-  const sessionId = backendSessionIdForChat(chat);
   const client = admittedClient ?? await requireRuntimeClient({
     auth: "required",
-    operation: `update persisted session ${sessionId} workspace selection`,
+    operation: `update persisted session ${sessionId} metadata`,
   });
   try {
-    await client.sdk.updateRuntimeSession(sessionId, {
-      metadata_patch: {
-        [WORKSPACE_SELECTION_METADATA_KEY]: selection
-          ? workspaceSelectionMetadata(selection)
-          : null,
-      },
-    }, { signal });
+    await client.sdk.updateRuntimeSession(sessionId, { metadata_patch: patch }, { signal });
   } catch (error) {
-    throw runtimeOperationError(
-      `Cannot update persisted session ${sessionId} workspace selection`,
-      error,
-    );
+    throw runtimeOperationError(`Cannot update persisted session ${sessionId} metadata`, error);
   }
 }
 

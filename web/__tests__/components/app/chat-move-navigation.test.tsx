@@ -40,7 +40,7 @@ async function openMove() {
   }];
   vi.mocked(listProjects).mockResolvedValue(readProjects(owner, {}));
   vi.mocked(getChat).mockResolvedValue(initial);
-  vi.mocked(updateChatProject).mockReset().mockImplementation(async (id, projectId) => moveChat(owner, id, projectId)!);
+  vi.mocked(updateChatProject).mockReset().mockImplementation(async (id, projectId) => (await moveChat(owner, id, projectId))!);
   const path = `/projects/${source.id}/chats/${chatId}`;
   history.replaceState(null, "", path);
   HTMLElement.prototype.scrollTo = vi.fn();
@@ -87,7 +87,7 @@ it.each([false, true])("blocks repeated moves and preserves later navigation (un
     });
     if (unmount) view.unmount();
     history.replaceState(null, "", "/projects");
-    await act(async () => request.resolve(moveChat(owner, chatId, target.id)!));
+    await act(async () => request.resolve((await moveChat(owner, chatId, target.id))!));
     expect(updateChatProject).toHaveBeenCalledTimes(1);
     expect(location.pathname).toBe("/projects");
     expect(changed).toHaveBeenCalledWith(expect.objectContaining({ action: "move", chatId }));
