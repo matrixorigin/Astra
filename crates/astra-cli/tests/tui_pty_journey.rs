@@ -529,28 +529,20 @@ fn selected_task_slot(screen: &str) -> Option<usize> {
 
 fn select_task_slot(astra: &mut PtyAstra, target: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
+    let mut previous = None;
     loop {
-        let before = selected_task_slot(&astra.current_screen());
-        if before == Some(target) {
+        // A PTY read may end after clearing the old selection but before
+        // painting the new one. Only a visible slot acknowledges navigation.
+        astra.wait_for_screen(
+            &format!("selection moving toward slot {target}"),
+            deadline.saturating_duration_since(Instant::now()),
+            |screen| selected_task_slot(screen).is_some_and(|slot| Some(slot) != previous),
+        );
+        previous = selected_task_slot(&astra.current_screen());
+        if previous == Some(target) {
             return;
         }
         astra.write(b"\x1b[B");
-        loop {
-            astra.receive(Duration::from_millis(50));
-            if selected_task_slot(&astra.current_screen()) != before {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "task selection did not move toward {target}\n{}",
-                astra.current_screen()
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "could not select task slot {target}\n{}",
-            astra.current_screen()
-        );
     }
 }
 
