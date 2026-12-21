@@ -111,8 +111,11 @@ impl Binding {
     }
 
     pub(crate) fn try_account_id(&self) -> Result<String, native::CredentialFailure> {
+        self.try_snapshot().map(|session| session.astra_user_id)
+    }
+
+    pub(crate) fn try_snapshot(&self) -> Result<native::NativeSession, native::CredentialFailure> {
         self.check_identity(self.store.try_current()?)
-            .map(|session| session.astra_user_id)
             .map_err(|_| native::CredentialFailure::AccountChanged)
     }
 

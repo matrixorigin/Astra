@@ -10,8 +10,8 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
-import { Composer } from '@/components/app/composer';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Composer, type ComposerHandle } from '@/components/app/composer';
 import { createChat, getEdgeStatus } from '@/lib/api/chats';
 import { isAuthRequiredError } from '@/lib/api/errors';
 import type { EdgeStatusResponse, WorkspaceSelection } from '@/lib/api/types';
@@ -57,7 +57,7 @@ const journeys: Journey[] = [
 
 export function HomeScreen() {
   const router = useRouter();
-  const [initialValue, setInitialValue] = useState('');
+  const composerRef = useRef<ComposerHandle>(null);
   const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
     useState<WorkspaceSelection | null>(null);
@@ -122,8 +122,7 @@ export function HomeScreen() {
 
           <section className="mt-7">
             <Composer
-              key={initialValue}
-              initialValue={initialValue}
+              ref={composerRef}
               disabled={busy}
               className="w-full max-w-none"
               workspaceSelection={workspaceSelection}
@@ -173,8 +172,9 @@ export function HomeScreen() {
                 <button
                   key={journey.title}
                   type="button"
-                  onClick={() => setInitialValue(journey.prompt)}
-                  className="group flex min-h-[88px] items-start gap-3 rounded-card border border-border/80 bg-surface px-4 py-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition hover:border-border-strong hover:bg-surface-raised hover:shadow-[0_8px_22px_rgba(15,23,42,0.055)]"
+                  disabled={busy}
+                  onClick={() => composerRef.current?.applyStartingPoint(journey.prompt)}
+                  className="group flex min-h-[88px] disabled:opacity-50 items-start gap-3 rounded-card border border-border/80 bg-surface px-4 py-3.5 text-left shadow-[0_1px_2px_rgba(15,23,42,0.025)] transition hover:border-border-strong hover:bg-surface-raised hover:shadow-[0_8px_22px_rgba(15,23,42,0.055)]"
                 >
                   <span className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-control bg-accent/10 text-accent">
                     <journey.icon className="size-4" />

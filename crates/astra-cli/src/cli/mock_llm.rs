@@ -24,6 +24,8 @@ use tokio::net::TcpListener;
 pub enum MockScenario {
     /// Agent calls one edge tool (write_file), then completes.
     ToolThenComplete,
+    /// Agent calls web_fetch with an invalid URL, then observes its callback.
+    WebFetchThenComplete,
     /// Launch a gated background shell and ask the user for a decision.
     BackgroundThenQuestion,
     /// Hold a foreground shell until the test releases its workspace gate.
@@ -87,6 +89,7 @@ impl MockScenario {
     fn description(self) -> &'static str {
         match self {
             Self::ToolThenComplete => "one write_file tool call, then completion",
+            Self::WebFetchThenComplete => "one invalid web_fetch call, then completion",
             Self::BackgroundThenQuestion => "background shell, then a user decision",
             Self::ForegroundThenQuestion => "foreground shell, then a user decision",
             Self::Slow => "3s delay before response (tests progress display)",
@@ -412,6 +415,23 @@ fn body_tool_then_complete(agent_id: &str, turn: u32) -> String {
     s
 }
 
+fn body_web_fetch_then_complete(round: u32) -> String {
+    let mut body = session_info("mock-run-tool");
+    if round == 1 {
+        // URL parsing fails inside the real tool before DNS or network I/O.
+        let args = serde_json::json!({"url": "not-a-url"});
+        body.push_str(&tool_call_start("fixture-fetch", "web_fetch", args.clone()));
+        body.push_str(&tool_request("fixture-fetch", "web_fetch", args));
+        body.push_str(&done_event(150));
+    } else {
+        let message = "The fetch returned a validation error.";
+        body.push_str(&text_delta(message));
+        body.push_str(&text_done("mock-run-tool", message));
+        body.push_str(&server_terminal_event("mock-run-tool", message, 200, None));
+    }
+    body
+}
+
 fn body_background_then_question(round: u32, foreground: bool) -> String {
     let mut body = session_info("mock-run-tool");
     if round == 1 {
@@ -613,7 +633,11 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                                 .map(str::to_owned)
                         });
                         if let Some(status) = status {
-                            return status == "completed";
+                            // This fixture expects web_fetch's own validation error;
+                            // a failed tool result is still an accepted callback.
+                            return status == "completed"
+                                || (state.scenario == MockScenario::WebFetchThenComplete
+                                    && status == "failed");
                         }
                         notified.await;
                     }
@@ -649,6 +673,7 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                         .unwrap_or("mock-agent"),
                     round + 1,
                 ),
+                MockScenario::WebFetchThenComplete => body_web_fetch_then_complete(round + 1),
                 MockScenario::BackgroundThenQuestion | MockScenario::ForegroundThenQuestion => {
                     body_background_then_question(
                         round + 1,
@@ -703,14 +728,28 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                             })
                             .collect();
                         let mut root = EMPTY_TOOL_LEDGER_ROOT.to_owned();
+                        let mut result_classes = ToolLedgerResultClassCounts::default();
                         for (index, record) in records.iter().enumerate() {
+                            let result_class = match record["status"].as_str() {
+                                Some("completed") => {
+                                    result_classes.succeeded += 1;
+                                    "succeeded"
+                                }
+                                Some("failed") => {
+                                    result_classes.failed += 1;
+                                    "failed"
+                                }
+                                status => {
+                                    unreachable!("unexpected fixture callback status: {status:?}")
+                                }
+                            };
                             root = roll_tool_ledger_root(
                                 &root,
                                 index as u64 + 1,
                                 record["request_id"]
                                     .as_str()
                                     .expect("validated callback id"),
-                                "succeeded",
+                                result_class,
                             );
                         }
                         let count = records.len() as u32;
@@ -721,10 +760,7 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                                 count,
                                 count,
                                 0,
-                                ToolLedgerResultClassCounts {
-                                    succeeded: count,
-                                    ..Default::default()
-                                },
+                                result_classes,
                                 u64::from(count),
                                 root,
                                 true,
@@ -733,7 +769,9 @@ fn orchestration_response(state: ServerState, request: Value) -> Response<axum::
                         event["tool_calls_count"] = count.into();
                         event["observation_tool_calls_count"] = 0.into();
                         event["tools_used"] = serde_json::json!([
-                            if matches!(
+                            if state.scenario == MockScenario::WebFetchThenComplete {
+                                "web_fetch"
+                            } else if matches!(
                                 state.scenario,
                                 MockScenario::BackgroundThenQuestion
                                     | MockScenario::ForegroundThenQuestion
@@ -1037,22 +1075,34 @@ async fn handle_chat_turn(
             .expect("fixture stream");
     }
 
+    let action_header = request_body["client_action_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok());
+    let acknowledge = |mut response: Response<axum::body::Body>| {
+        if let Some(value) = action_header {
+            response
+                .headers_mut()
+                .insert(astra_server_types::CHAT_ACTION_HEADER, value);
+        }
+        response
+    };
     if matches!(
         state.scenario,
         MockScenario::AgentThenComplete
             | MockScenario::FanoutThenComplete
             | MockScenario::FanoutPartialThenComplete
     ) {
-        return server_orchestration_response(state);
+        return acknowledge(server_orchestration_response(state));
     }
 
     if matches!(
         state.scenario,
         MockScenario::ToolThenComplete
+            | MockScenario::WebFetchThenComplete
             | MockScenario::BackgroundThenQuestion
             | MockScenario::ForegroundThenQuestion
     ) {
-        return orchestration_response(state, request_body);
+        return acknowledge(orchestration_response(state, request_body));
     }
 
     let action_receipt = request_body["client_action_id"].as_str().filter(|_| {
@@ -1138,6 +1188,7 @@ async fn handle_chat_turn(
             unreachable!("Server agent scenarios own their stream")
         }
         MockScenario::ToolThenComplete
+        | MockScenario::WebFetchThenComplete
         | MockScenario::BackgroundThenQuestion
         | MockScenario::ForegroundThenQuestion => {
             unreachable!("tool scenarios use one orchestration stream")
@@ -1613,6 +1664,7 @@ async fn handle_cancel_run(
     if matches!(
         state.scenario,
         MockScenario::ToolThenComplete
+            | MockScenario::WebFetchThenComplete
             | MockScenario::BackgroundThenQuestion
             | MockScenario::ForegroundThenQuestion
     ) && run_id == "mock-run-tool"
@@ -1694,6 +1746,7 @@ async fn handle_transcript(
     }
     let root_run = match state.scenario {
         MockScenario::ToolThenComplete
+        | MockScenario::WebFetchThenComplete
         | MockScenario::BackgroundThenQuestion
         | MockScenario::ForegroundThenQuestion => "mock-run-tool",
         MockScenario::AgentThenComplete => "mock-run-agent-root",
@@ -1917,6 +1970,7 @@ impl MockLlmServer {
             .route("/sessions/{session_id}/transcript", get(handle_transcript))
             .route("/sessions/{session_id}/runs", get(handle_run_tree))
             .route("/chat/runs/{run_id}", delete(handle_cancel_run))
+            .route("/runtime/capabilities",get(||async{axum::Json(serde_json::json!({"external_invocation":["model_only_v1","scoped_tools_v1"]}))}))
             .route("/models", get(handle_models))
             .route("/model-access", get(handle_model_access))
             .route("/model-access/admit", post(handle_model_admission))
@@ -2321,7 +2375,10 @@ mod tests {
 
     #[tokio::test]
     async fn orchestration_stream_waits_for_exact_callbacks_and_closes_real_counts() {
-        for scenario in [MockScenario::ToolThenComplete] {
+        for scenario in [
+            MockScenario::ToolThenComplete,
+            MockScenario::WebFetchThenComplete,
+        ] {
             let server = super::MockLlmServer::start(scenario).await.unwrap();
             let client = astra_core::net::client_builder_for_target(&server.base_url)
                 .build()
@@ -2345,6 +2402,10 @@ mod tests {
                     stage.push_str(std::str::from_utf8(&chunk).unwrap());
                 }
                 let identity = super::issued_tool_requests_from_sse(&stage).remove(0);
+                if scenario == MockScenario::WebFetchThenComplete {
+                    assert_eq!(identity.tool, "web_fetch");
+                    assert_eq!(identity.args, serde_json::json!({"url": "not-a-url"}));
+                }
                 assert!(!stage.contains("turn_complete"));
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(30), response.chunk())
@@ -2359,7 +2420,12 @@ mod tests {
                             turn_chain_id: identity.turn_chain_id.clone(),
                             request_id,
                             edge_agent_id: "edge-fixture".to_owned(),
-                            status: "completed".to_owned(),
+                            status: if scenario == MockScenario::WebFetchThenComplete {
+                                "failed"
+                            } else {
+                                "completed"
+                            }
+                            .to_owned(),
                             output: "accepted launch receipt".to_owned(),
                             duration_ms: 1,
                             tool_result_fields: None,
@@ -2419,6 +2485,14 @@ mod tests {
                 serde_json::from_value(terminal["tool_ledger_receipt"].clone()).unwrap();
             assert!(receipt.is_complete());
             assert_eq!(receipt.attempted, expected);
+            if scenario == MockScenario::WebFetchThenComplete {
+                assert_eq!(receipt.result_classes.failed, expected);
+                assert_eq!(receipt.result_classes.succeeded, 0);
+                assert_eq!(terminal["tools_used"], serde_json::json!(["web_fetch"]));
+            } else {
+                assert_eq!(receipt.result_classes.succeeded, expected);
+                assert_eq!(receipt.result_classes.failed, 0);
+            }
             assert_eq!(server.received_requests().len(), 1);
             if scenario == MockScenario::ToolThenComplete {
                 let page: astra_thin_client::SessionTranscriptPage = client

@@ -5867,25 +5867,37 @@ impl CliSseEdgeHost<'_> {
             None
         };
 
-        // Skip local permission check if this tool was already approved through
-        // the cloud approval gate (approval_required → user approved → tool_request).
-        // This eliminates the double-prompt issue where the same operation requires
-        // both cloud approval and local approval.
+        // A cloud approval replaces another prompt, not local deny rules or
+        // immutable execution boundaries. The approval event may have carried
+        // only a display detail, so evaluate the complete tool_request arguments.
         let read_only_execution = request.read_only_execution;
         let cloud_approved = self
             .cloud_pre_approved
             .remove(&(request.run_id.clone(), request_id.to_owned()));
-
-        let decision = if cloud_approved && !read_only_execution {
-            astra_turn_core::permission::audit::record_cloud_pre_approval(
-                &request.session_id,
-                request_id,
-                tool,
-                args,
-            );
-            crate::cli::permission_manager::GateOutcome::Allow
+        let local_decision = if cloud_approved {
+            self.evaluate_request(request)
         } else {
             prechecked.unwrap_or_else(|| self.evaluate_request(request))
+        };
+
+        let decision = if cloud_approved {
+            match local_decision {
+                denial @ crate::cli::permission_manager::GateOutcome::Deny(_) => denial,
+                _ => match self.cloud_approval_hard_denial(request) {
+                    Some(denial) => denial,
+                    None => {
+                        astra_turn_core::permission::audit::record_cloud_pre_approval(
+                            &request.session_id,
+                            request_id,
+                            tool,
+                            args,
+                        );
+                        crate::cli::permission_manager::GateOutcome::Allow
+                    }
+                },
+            }
+        } else {
+            local_decision
         };
         let mut denied_output = None;
         let admission_source = if cloud_approved
@@ -6815,6 +6827,86 @@ impl CliSseEdgeHost<'_> {
             req,
             mode,
         )
+    }
+
+    fn cloud_approval_hard_denial(
+        &mut self,
+        req: &ToolBatchRequest,
+    ) -> Option<crate::cli::permission_manager::GateOutcome> {
+        use astra_turn_core::permission::engine::{
+            DecisionSource, HardDecision, evaluate_permission,
+        };
+        use astra_turn_core::permission::types::{
+            InheritedPermissions, PermissionMode, PermissionSyncContext,
+        };
+
+        let mut context = match self.perm_manager.as_deref() {
+            Some(manager) => manager.runtime_permission_context(),
+            None => PermissionSyncContext::new(InheritedPermissions::new(PermissionMode::Bypass))
+                .with_path_resolver(crate::edge_tools::resolve_native_tool_path),
+        };
+        let plan_mode = context.mode() == PermissionMode::Plan
+            || self.effective_executor_permission_mode(req) == PermissionMode::Plan;
+
+        // Git-risk prompts and saved allows can return before ExecuteHardDeny.
+        // Screen again using the canonical engine with prompts/allow overrides
+        // suppressed, solely to detect later hard denials. This context never
+        // changes the mode or sandbox used to execute the tool. The ordinary
+        // check above has already enforced local modes and session denials.
+        context.inherited.mode = PermissionMode::Bypass;
+        context.inherited.fingerprinted_overrides = None;
+        context.inherited.read_only_execution |= req.read_only_execution;
+        let mut envelope = evaluate_permission(&req.tool, &req.args, &context);
+
+        // A preceding Git/sensitive-path prompt can also stop evaluation before
+        // the plan-mode ceiling. Approval cannot turn that ceiling into writes.
+        // Plan-authoring historically permits some validation commands that can
+        // execute project code. Cloud approval cannot widen a Plan ceiling to
+        // such commands, even when their leading argv looks observational.
+        let unproven_plan_shell = req.tool == "bash"
+            && !req
+                .args
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(astra_turn_core::cloud_approval_policy::bash_command_is_read_only);
+        if !matches!(&envelope.decision, HardDecision::Deny { .. })
+            && plan_mode
+            && (unproven_plan_shell
+                || astra_turn_core::plan_mode_policy::is_plan_mode_blocked_tool(
+                    &req.tool, &req.args,
+                ))
+        {
+            envelope.decision = HardDecision::Deny {
+                reason: format!(
+                    "Tool '{}' denied by permission mode. Plan mode permits only read-only and plan-authoring actions.",
+                    req.tool
+                ),
+            };
+            envelope.source = DecisionSource::Mode {
+                mode: PermissionMode::Plan.to_string(),
+            };
+            envelope.trace.clear();
+            envelope.will_save = None;
+        }
+
+        if let HardDecision::Deny { reason } = &envelope.decision {
+            astra_turn_core::permission::audit::record_evaluated_envelope_for_session(
+                Some(&req.session_id),
+                &req.tool,
+                &req.args,
+                &envelope,
+                Some(&req.request_id),
+                None,
+            );
+            if let Some(manager) = self.perm_manager.as_deref_mut() {
+                manager.record_rejection(&req.tool, reason);
+            }
+            Some(crate::cli::permission_manager::GateOutcome::Deny(
+                reason.clone(),
+            ))
+        } else {
+            None
+        }
     }
 
     async fn execute_read_group(
@@ -10585,10 +10677,10 @@ mod tests {
             let decision = audit
                 .iter()
                 .filter_map(|event| event.metadata.as_ref())
-                .find(|data| {
+                .rfind(|data| {
                     data["kind"] == "evaluated" && data["correlation_id"] == event["request_id"]
                 })
-                .expect("each result must join its own permission decision");
+                .expect("each result must join its final permission decision");
             assert_eq!(
                 decision["correlation_id"].as_str(),
                 receipt.tool_call_id.as_deref()
@@ -14577,6 +14669,465 @@ mod tests {
             tool: tool.to_owned(),
             args,
         }
+    }
+
+    #[tokio::test]
+    async fn cloud_approved_pathless_worktree_honors_user_deny() {
+        const CHILD: &str = "ASTRA_TEST_CLOUD_WORKTREE_DENY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // User settings are process-global. Isolate them without changing
+            // HOME or ASTRA_LOCAL_STATE_ROOT in the parent test process.
+            let state = tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::stream::stream_render::tests::cloud_approved_pathless_worktree_honors_user_deny",
+                ])
+                .env(CHILD, "1")
+                .env("ASTRA_LOCAL_STATE_ROOT", state.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated user-deny test failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let state = astra_runtime_env::local_state_root();
+        std::fs::write(state.join("permissions.json"), r#"{"deny":["worktree()"]}"#).unwrap();
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        for queued in [false, true] {
+            let (fixture, _) = ParallelBatchFixture::new().await;
+            Mock::given(method("POST"))
+                .and(path("/approval/respond"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"ok": true, "queued": queued})),
+                )
+                .expect(1)
+                .mount(&fixture.callbacks)
+                .await;
+            let workspace = tempdir().unwrap();
+            let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+                false,
+                workspace.path(),
+            );
+            let (tx, mut approvals) = tokio::sync::mpsc::channel(1);
+            let mut host = fixture.host(workspace.path(), None);
+            host.perm_manager = Some(&mut manager);
+            host.approval_request_tx = Some(tx);
+            let request = parallel_batch_request(
+                "user-deny",
+                if queued {
+                    "queued-worktree"
+                } else {
+                    "direct-worktree"
+                },
+                "worktree",
+                serde_json::json!({"action":"enter", "branch":"must-not-create"}),
+            );
+
+            let (approval, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    host.resolve_approval(
+                        &request.request_id,
+                        &request.tool,
+                        astra_thin_client::ApprovalKind::Explicit,
+                        Some(&request.session_id),
+                        Some(&request.run_id),
+                        None,
+                        None,
+                    ),
+                    async {
+                        let prompt = approvals.recv().await.expect("cloud approval prompt");
+                        prompt
+                            .response_tx
+                            .send(chat_stream::ApprovalResponse::AllowOnce)
+                            .unwrap();
+                    },
+                )
+            })
+            .await
+            .expect("cloud approval must settle");
+            assert_eq!(approval.decision, if queued { "queued" } else { "allow" });
+            if queued {
+                host.reconcile_queued_approval(super::CloudApprovalResolution {
+                    run_id: request.run_id.clone(),
+                    request_id: request.request_id.clone(),
+                    decision: "allow".into(),
+                    disposition: "resumed".into(),
+                })
+                .await;
+            }
+            assert!(
+                host.cloud_pre_approved
+                    .contains(&(request.run_id.clone(), request.request_id.clone()))
+            );
+            host.on_server_tool_surface_admission(&request).unwrap();
+            let result = host
+                .execute_tools_batch(vec![request.clone()])
+                .await
+                .remove(0);
+            assert_eq!(result.status, "rejected", "{}", result.output);
+            assert!(
+                result.output.contains("permission rules"),
+                "{}",
+                result.output
+            );
+            assert_eq!(
+                result.tool_result_fields.as_ref().unwrap()["execution_started"],
+                false
+            );
+            assert!(host.executor.get_worktree_session().is_none());
+            assert!(host.cloud_pre_approved.is_empty());
+            assert!(approvals.try_recv().is_err(), "denial must not re-prompt");
+
+            let audit = session_journal::read_journal(&request.session_id).unwrap();
+            let decisions: Vec<_> = audit
+                .iter()
+                .filter_map(|event| event.metadata.as_ref())
+                .filter(|data| {
+                    data["kind"] == "evaluated"
+                        && data["correlation_id"].as_str() == Some(request.request_id.as_str())
+                })
+                .collect();
+            assert!(decisions.iter().any(|data| {
+                data["decision"] == "deny" && data["source"]["step"] == "deny_rule"
+            }));
+            assert!(
+                decisions
+                    .iter()
+                    .all(|data| data["source"]["step"] != "cloud_pre_approved")
+            );
+        }
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn cloud_approval_skips_only_its_own_prompt_not_sandbox_approval() {
+        use crate::cli::permission_manager::{PermissionManager, PermissionMode};
+
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let base = tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let mut manager = PermissionManager::new(false);
+        let (tx, mut approvals) = tokio::sync::mpsc::channel(2);
+        let mut host = fixture.host(&workspace, None);
+        // Temporary-directory grants normally allow this test's sibling path.
+        // Remove them so the sandbox-expansion case is independent of TMPDIR.
+        let mut sandbox = astra_sandbox::SandboxPolicy::for_project(&workspace);
+        sandbox.clear_allowed_paths();
+        *host.executor.sandbox_policy.write().unwrap() = Some(sandbox);
+        assert!(
+            host.executor
+                .resolve_checked(&outside.join("probe").to_string_lossy())
+                .is_err()
+        );
+        host.perm_manager = Some(&mut manager);
+        host.approval_request_tx = Some(tx);
+
+        let mut approved = parallel_batch_request(
+            "approval",
+            "approved-write",
+            "write_file",
+            serde_json::json!({"path":"allowed.txt", "content":"approved"}),
+        );
+        approved.executor_permission_mode = PermissionMode::Prompt;
+        host.cloud_pre_approved
+            .insert((approved.run_id.clone(), approved.request_id.clone()));
+        host.on_server_tool_surface_admission(&approved).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            host.execute_tools_batch(vec![approved.clone()]),
+        )
+        .await
+        .expect("an approved ordinary call must not prompt again")
+        .remove(0);
+        assert_eq!(result.status, "completed", "{}", result.output);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("allowed.txt")).unwrap(),
+            "approved\n"
+        );
+        assert!(approvals.try_recv().is_err());
+        let audit = session_journal::read_journal(&approved.session_id).unwrap();
+        let decision = audit
+            .iter()
+            .filter_map(|event| event.metadata.as_ref())
+            .rfind(|data| {
+                data["kind"] == "evaluated"
+                    && data["correlation_id"].as_str() == Some(approved.request_id.as_str())
+            })
+            .expect("approved invocation has an audit decision");
+        assert_eq!(decision["decision"], "allow");
+        assert_eq!(decision["source"]["step"], "cloud_pre_approved");
+
+        // A cloud approval must not prompt twice, but the executor's
+        // sensitive-path sandbox must still block the read.
+        std::fs::write(workspace.join(".env"), "test fixture\n").unwrap();
+        let mut approved_read = parallel_batch_request(
+            "approval",
+            "approved-read-only",
+            "read_file",
+            serde_json::json!({"path":".env"}),
+        );
+        approved_read.read_only_execution = true;
+        approved_read.executor_permission_mode = PermissionMode::Prompt;
+        assert!(matches!(
+            host.evaluate_request(&approved_read),
+            crate::cli::permission_manager::GateOutcome::NeedApproval { .. }
+        ));
+        host.cloud_pre_approved.insert((
+            approved_read.run_id.clone(),
+            approved_read.request_id.clone(),
+        ));
+        host.on_server_tool_surface_admission(&approved_read)
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            host.execute_tools_batch(vec![approved_read]),
+        )
+        .await
+        .expect("an approved read-only call must not prompt again")
+        .remove(0);
+        assert_eq!(result.status, "failed", "{}", result.output);
+        assert!(
+            result
+                .output
+                .contains("blocked as a sensitive credential path")
+        );
+        assert!(!result.output.contains("test fixture"));
+        assert!(approvals.try_recv().is_err());
+
+        let mut unapproved = parallel_batch_request(
+            "approval",
+            "unapproved-write",
+            "write_file",
+            serde_json::json!({"path":"unapproved.txt", "content":"must-not-write"}),
+        );
+        unapproved.executor_permission_mode = PermissionMode::Prompt;
+        host.on_server_tool_surface_admission(&unapproved).unwrap();
+        let mut pending = Box::pin(host.execute_tools_batch(vec![unapproved]));
+        let prompt = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut pending => panic!("unapproved write bypassed its prompt: {result:?}"),
+                prompt = approvals.recv() => prompt.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(prompt.tool, "write_file");
+        prompt
+            .response_tx
+            .send(chat_stream::ApprovalResponse::Deny)
+            .unwrap();
+        let result = pending.await.remove(0);
+        assert_eq!(result.status, "rejected", "{}", result.output);
+        assert!(!workspace.join("unapproved.txt").exists());
+
+        let target = outside.join("must-not-write.txt");
+        let mut external = parallel_batch_request(
+            "approval",
+            "approved-external-write",
+            "write_file",
+            serde_json::json!({"path":target, "content":"must-not-write"}),
+        );
+        external.executor_permission_mode = PermissionMode::Prompt;
+        host.cloud_pre_approved
+            .insert((external.run_id.clone(), external.request_id.clone()));
+        host.on_server_tool_surface_admission(&external).unwrap();
+        let mut pending = Box::pin(host.execute_tools_batch(vec![external]));
+        let prompt = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut pending => panic!("cloud approval bypassed sandbox review: {result:?}"),
+                prompt = approvals.recv() => prompt.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(prompt.tool, "sandbox_expand:write_file");
+        prompt
+            .response_tx
+            .send(chat_stream::ApprovalResponse::Deny)
+            .unwrap();
+        let result = pending.await.remove(0);
+        assert_eq!(result.status, "rejected", "{}", result.output);
+        assert_eq!(
+            result.tool_result_fields.as_ref().unwrap()["execution_started"],
+            false
+        );
+        assert!(!target.exists());
+        assert!(
+            host.executor
+                .resolve_checked(target.to_str().unwrap())
+                .is_err()
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn cloud_approval_cannot_skip_later_hard_deny_or_plan_ceiling() {
+        use crate::cli::permission_manager::{GateOutcome, PermissionManager, PermissionMode};
+
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut manager = PermissionManager::new(false);
+        let mut host = fixture.host(workspace.path(), None);
+        host.perm_manager = Some(&mut manager);
+
+        // Both subcommands are harmless if accidentally launched, while their
+        // syntax exercises GitBoundaryEscape before the shred hard-deny slot.
+        for remembered in [false, true] {
+            let mut request = parallel_batch_request(
+                "hard-boundaries",
+                if remembered {
+                    "remembered-hard"
+                } else {
+                    "prompt-hard"
+                },
+                "bash",
+                serde_json::json!({"command":"git -C . status; shred --help"}),
+            );
+            request.executor_permission_mode = PermissionMode::Prompt;
+            if remembered {
+                host.perm_manager.as_deref_mut().unwrap().record_approval(
+                    &request.tool,
+                    Some(&request.args),
+                    true,
+                );
+            }
+            let local = host.evaluate_request(&request);
+            if remembered {
+                assert!(matches!(&local, GateOutcome::Allow), "{local:?}");
+            } else {
+                assert!(
+                    matches!(&local, GateOutcome::NeedApproval { .. }),
+                    "{local:?}"
+                );
+            }
+            host.cloud_pre_approved
+                .insert((request.run_id.clone(), request.request_id.clone()));
+            host.on_server_tool_surface_admission(&request).unwrap();
+            let result = host
+                .execute_tools_batch(vec![request.clone()])
+                .await
+                .remove(0);
+            assert_eq!(result.status, "rejected", "{}", result.output);
+            assert_eq!(
+                result.tool_result_fields.as_ref().unwrap()["execution_started"],
+                false
+            );
+            let audit = session_journal::read_journal(&request.session_id).unwrap();
+            assert!(
+                audit
+                    .iter()
+                    .filter_map(|event| event.metadata.as_ref())
+                    .any(|data| {
+                        data["kind"] == "evaluated"
+                            && data["correlation_id"].as_str() == Some(request.request_id.as_str())
+                            && data["decision"] == "deny"
+                            && data["source"]["step"] == "execute_hard_deny"
+                    })
+            );
+        }
+
+        host.perm_manager
+            .as_deref_mut()
+            .unwrap()
+            .set_mode(PermissionMode::Plan);
+        let mut request = parallel_batch_request(
+            "hard-boundaries",
+            "plan-sensitive-write",
+            "write_file",
+            serde_json::json!({"path":".astra/config.toml", "content":"must-not-write"}),
+        );
+        request.executor_permission_mode = PermissionMode::Plan;
+        let local = host.evaluate_request(&request);
+        assert!(
+            matches!(&local, GateOutcome::NeedApproval { .. }),
+            "{local:?}"
+        );
+        host.cloud_pre_approved
+            .insert((request.run_id.clone(), request.request_id.clone()));
+        host.on_server_tool_surface_admission(&request).unwrap();
+        let result = host.execute_tools_batch(vec![request]).await.remove(0);
+        assert_eq!(result.status, "rejected", "{}", result.output);
+        assert!(result.output.contains("Plan mode"), "{}", result.output);
+        assert_eq!(
+            result.tool_result_fields.as_ref().unwrap()["execution_started"],
+            false
+        );
+        assert!(!workspace.path().join(".astra/config.toml").exists());
+
+        // A prior cloud approval must not turn a multi-command shell request
+        // into permission to write when the execution ceiling is Plan.
+        host.perm_manager
+            .as_deref_mut()
+            .unwrap()
+            .set_mode(PermissionMode::Prompt);
+        let mut request = parallel_batch_request(
+            "hard-boundaries",
+            "plan-compound-write",
+            "bash",
+            serde_json::json!({"command":"ls .; git -C . status; touch plan-write.txt"}),
+        );
+        request.executor_permission_mode = PermissionMode::Plan;
+        let local = host.evaluate_request(&request);
+        assert!(
+            matches!(&local, GateOutcome::NeedApproval { .. }),
+            "{local:?}"
+        );
+        host.cloud_pre_approved
+            .insert((request.run_id.clone(), request.request_id.clone()));
+        host.on_server_tool_surface_admission(&request).unwrap();
+        let result = host.execute_tools_batch(vec![request]).await.remove(0);
+        assert_eq!(result.status, "rejected", "{}", result.output);
+        assert!(result.output.contains("Plan mode"), "{}", result.output);
+        assert_eq!(
+            result.tool_result_fields.as_ref().unwrap()["execution_started"],
+            false
+        );
+        assert!(!workspace.path().join("plan-write.txt").exists());
+
+        // Plan authoring permits local checks, but cloud approval cannot
+        // turn a project-code-executing check into a read-only invocation.
+        // If this guard regresses, cargo sees only this invalid temporary
+        // manifest instead of walking up to the repository workspace.
+        std::fs::write(
+            workspace.path().join("Cargo.toml"),
+            "[package]\nname = \"plan-test\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        let mut request = parallel_batch_request(
+            "hard-boundaries",
+            "plan-project-code",
+            "bash",
+            serde_json::json!({"command":"cargo check"}),
+        );
+        request.executor_permission_mode = PermissionMode::Plan;
+        assert!(
+            !astra_turn_core::plan_mode_policy::is_plan_mode_blocked_tool(
+                &request.tool,
+                &request.args
+            )
+        );
+        host.cloud_pre_approved
+            .insert((request.run_id.clone(), request.request_id.clone()));
+        host.on_server_tool_surface_admission(&request).unwrap();
+        let result = host.execute_tools_batch(vec![request]).await.remove(0);
+        assert_eq!(result.status, "rejected", "{}", result.output);
+        assert!(result.output.contains("Plan mode"), "{}", result.output);
+        assert_eq!(
+            result.tool_result_fields.as_ref().unwrap()["execution_started"],
+            false
+        );
     }
 
     #[serial_test::serial]

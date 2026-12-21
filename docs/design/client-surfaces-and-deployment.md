@@ -1,7 +1,7 @@
 # Client surfaces and deployment
 
 > Status: target design contract.
-> Last updated: 2026-07-07.
+> Last updated: 2026-12-15.
 
 Client surfaces and deployment owns Web, CLI, TUI, Edge process, API clients, and deployment topology boundaries. It does not own agent semantics.
 
@@ -89,6 +89,12 @@ inside that stream; their completion never grants the client another model
 round. The client uses shared ingestion, context trace and continuity checkpoint
 projections without constructing the runtime execution-loop state. Provider
 recovery, action admission and completion policy remain with the Server.
+
+For parent processes driving the CLI, the
+[external agent stdio contract](external-agent-stdio.md) defines the wire
+protocol and how a trusted launcher restricts one caller. The
+[CLI reference](../reference/cli-commands.md#stdio-app-server) describes
+the supported interface.
 
 Process-local runtime notifications remain with the turn's local control owner
 until successful durable settlement. Authentication and session retries resend
