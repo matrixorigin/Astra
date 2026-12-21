@@ -3956,6 +3956,84 @@ async fn scoped_stdio_makes_granted_deferred_tool_callable_without_extra_grants(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_stdio_fails_closed_when_user_permissions_cannot_be_loaded() {
+    for invalid in [
+        r#"{"allow":["write_file("],"deny":["write_file()"]}"#,
+        r#"{"deny":["write_file()"]"#,
+    ] {
+        let mock = start_mock("completed").await;
+        let home = isolated_home();
+        let project = home.path().join("workspace");
+        std::fs::create_dir(&project).unwrap();
+        let permissions = home.path().join(".astra/permissions.json");
+        std::fs::write(&permissions, invalid).unwrap();
+        save_scoped_grant(&mock, &home, &project, &["write_file"]);
+        let mut child = spawn_configured(&home, false);
+        let mut pipe = Pipe::new(child.stdin.take().unwrap(), &mock);
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        send(&mut pipe, 1, "initialize", json!({})).await;
+        until(&mut lines, |event| event["id"] == "1").await;
+        send(&mut pipe, 2, "thread/start", json!({})).await;
+        let thread =
+            until(&mut lines, |event| event["id"] == "2").await["result"]["threadId"].clone();
+        send(
+            &mut pipe,
+            3,
+            "turn/start",
+            json!({"threadId": thread, "input": [{"type":"text","text":"write a fixture"}],
+                "permissionMode":"prompt"}),
+        )
+        .await;
+        until(&mut lines, |event| event["id"] == "3").await;
+        let failed = until(&mut lines, |event| event["method"] == "turn/completed").await;
+        assert_eq!(failed["params"]["status"], "failed");
+        assert_eq!(
+            failed["params"]["error"]["code"],
+            "permission_policy_unavailable"
+        );
+        assert_eq!(failed["params"]["committed"], false);
+        assert!(mock.received_requests().is_empty());
+        assert!(!project.join("mock-output-mock-agent.txt").exists());
+
+        // Repairing the file permits a later turn without restarting the pipe.
+        std::fs::write(&permissions, json!({"deny": []}).to_string()).unwrap();
+        send(
+            &mut pipe,
+            4,
+            "turn/start",
+            json!({"threadId": thread, "input": [{"type":"text","text":"write a fixture"}],
+                "permissionMode":"prompt"}),
+        )
+        .await;
+        until(&mut lines, |event| event["id"] == "4").await;
+        let approval = until(&mut lines, |event| event["method"] == "approval/requested").await;
+        send(
+            &mut pipe,
+            5,
+            "approval/respond",
+            json!({"approvalId": approval["params"]["approval"]["id"], "decision":"allow_once"}),
+        )
+        .await;
+        let mut acknowledged = false;
+        let mut completed = false;
+        while !acknowledged || !completed {
+            let event = until(&mut lines, |event| {
+                event["id"] == "5" || event["method"] == "turn/completed"
+            })
+            .await;
+            acknowledged |= event["id"] == "5";
+            if event["method"] == "turn/completed" {
+                assert_eq!(event["params"]["status"], "completed");
+                completed = true;
+            }
+        }
+        assert_eq!(mock.received_requests().len(), 1);
+        assert!(project.join("mock-output-mock-agent.txt").exists());
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_stdio_ignores_workspace_runtime_and_permission_overrides() {
     let mock = start_mock("completed").await;
     let home = isolated_home();

@@ -109,6 +109,8 @@ impl Caller {
 pub(crate) struct Grant {
     pub(crate) offering: String,
     pub(crate) tools: Option<Vec<String>>,
+    /// Canonical workspace authorized by the caller profile, not the session.
+    pub(crate) workspace: Option<PathBuf>,
     pub(crate) hard_limit: u32,
     pub(crate) prompt: bool,
 }
@@ -818,6 +820,7 @@ impl Handshake {
                     grant: Grant {
                         offering: caller.offering_id.clone(),
                         tools: caller.workspace.as_ref().map(|_| tools),
+                        workspace: caller.workspace.clone(),
                         hard_limit,
                         prompt,
                     },

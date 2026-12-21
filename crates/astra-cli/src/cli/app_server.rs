@@ -1194,6 +1194,27 @@ async fn run_turn(
     )
     .await?;
 
+    // A scoped caller inherits user deny rules, so a corrupt or unreadable
+    // user policy must not silently become an empty deny set. Check before
+    // registration or admission; model-only callers have no local tools.
+    let mut pm = PermissionManager::with_load_policy(
+        permission_mode,
+        &std::env::current_dir().unwrap_or_default(),
+        &PermissionLoadPolicy::ScopedExternal,
+    );
+    let has_scoped_tools = accepted
+        .as_ref()
+        .and_then(|input| input.grant.tools.as_ref())
+        .is_some_and(|tools| !tools.is_empty());
+    if has_scoped_tools && !pm.load_errors().is_empty() {
+        return Err(AppServerFailure {
+            code: "permission_policy_unavailable",
+            ..AppServerFailure::turn_failed(
+                "User permission settings are invalid or unavailable; repair them before using scoped tools",
+            )
+        });
+    }
+
     // The stdio entrypoint bypasses interactive startup, but its turns still
     // advertise this checkout as an Edge executor. Register its stable
     // materialization before asking the Server to admit a turn, as one-shot
@@ -1391,11 +1412,6 @@ async fn run_turn(
 
     let scoped_api = action_id.map(|_| ctx.api.clone().without_bearer_provider());
     let turn_api = scoped_api.as_ref().unwrap_or(&ctx.api);
-    let mut pm = PermissionManager::with_load_policy(
-        permission_mode,
-        &std::env::current_dir().unwrap_or_default(),
-        &PermissionLoadPolicy::ScopedExternal,
-    );
 
     pm.set_danger_full_access_opt_in(cli_context.danger_full_access());
     let unified_skill_registry = astra_runtime::skills::default_unified_registry();
