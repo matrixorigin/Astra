@@ -276,6 +276,7 @@ test('reopening from an abort listener retains the replacement controller', asyn
   bodies[2] = `${last}\n\ndata: [DONE]\n\n`;
   const lines: string[] = [];
   const events: unknown[] = [];
+  const states: ConnectionState[] = [];
   let client: SSEClient;
   let fromAbort: Promise<void> | undefined;
   let reopened: Promise<void> | undefined;
@@ -288,6 +289,7 @@ test('reopening from an abort listener retains the replacement controller', asyn
   client = new SSEClient({
     url: 'https://example.test/stream', transport, maxRetries: 0,
     requireTerminalEvent: true, heartbeatTimeoutMs: 10_000,
+    onStateChange: state => states.push(state),
     onRawLine: (line) => lines.push(line),
     onEvent: (event) => {
       events.push(event);
@@ -304,6 +306,10 @@ test('reopening from an abort listener retains the replacement controller', asyn
   expect(reopened).toBeDefined();
   await reopened;
   expect(transport).toHaveBeenCalledTimes(3);
+  expect(states).toEqual([
+    'connecting', 'connected', 'connecting', 'connected', 'disconnected',
+    'connecting', 'connected', 'disconnected',
+  ]);
   expect(lines).toEqual([first, '', second, '', last, '', 'data: [DONE]', '']);
   expect(events).toEqual([
     { type: 'text_delta', content: 'first' },

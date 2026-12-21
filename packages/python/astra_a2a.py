@@ -239,6 +239,7 @@ class Delivery:
         self.changed = asyncio.Event()
         self.worker = self.client = None
         self.progress = None
+        self.pending_reason = None
         self.subscribers = set()
         self.stop_commit = None
         self.retry_stop = None
@@ -339,6 +340,8 @@ class Delivery:
                 or ("acknowledged" if fact["acknowledged"] else "pending")
                 for mid, fact in self.data["guidance"].items()
             }
+        if self.pending_reason and not receipt:
+            info["pendingReason"] = self.pending_reason
         if self.progress:
             info["event"] = self.progress
         for k in ("basis", "toolOutcomesConfirmed", "usage", "outputError"):
@@ -616,7 +619,11 @@ class Bridge(RequestHandler):
                 event=event,
                 _stop_decision=item.stop_decision,
             )
-            if "pending" not in result:
+            if "pending" in result:
+                # Observation diagnostics do not change the durable action.
+                item.pending_reason = result["reason"]
+                item.notify()
+            else:
                 await self.store(item, receipt=result)
         except Rejected as exc:
             if item.stopping() and exc.method in ("initialize", "turn/interrupt"):
@@ -772,9 +779,12 @@ class Bridge(RequestHandler):
                     if self.shutdown is None:
                         raise
             if item.state() in (t.TASK_STATE_SUBMITTED, t.TASK_STATE_WORKING):
+                detail = {"taskId": item.key["actionId"], "retryable": "true"}
+                if item.pending_reason:
+                    detail["pendingReason"] = item.pending_reason
                 raise InternalError(
                     message="Observation ended before completion. Resume with GetTask.",
-                    data={"taskId": item.key["actionId"], "retryable": "true"},
+                    data=detail,
                 )
         return item.task(history_length(params.configuration))
 

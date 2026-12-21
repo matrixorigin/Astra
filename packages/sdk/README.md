@@ -463,6 +463,9 @@ owner per action. A failed Stop save rejects `interrupt()` and leaves the
 previously committed intent unchanged. Reattachment waits for outstanding
 saves before choosing observation or interrupt. Retire the record after durably accepting a conclusive
 receipt. Preserve it on pending, paused or uncertain outcomes.
+A pending result includes the original `pending` record and a separate
+`reason` from the last attempt, such as `action_not_visible`, `pipe_lost`
+or `rpc_timeout`. Resume with the saved record, never a new submission.
 Use `Rejected.method` to distinguish a rejected submission from a failed
 observation or control. The Node client raises `RangeError` for non-finite
 numbers and integers outside ±(2^53 − 1) before delivering them to callbacks.
@@ -477,7 +480,9 @@ the reader can buffer up to 2,048 events or 16 MiB to reach its reply.
 Exceeding either limit triggers recovery by action key. Keep callbacks short
 and use the receipt for the final answer. Use `guide` with
 a stable intent UUID or `interrupt` on an active client. Only a configured
-async `approve` handler returning `true` can approve once in prompt mode.
+async `approve(approval, signal)` handler returning `true` can approve once in prompt mode.
+Listen for the AbortSignal to dismiss closed prompts. The SDK continues
+processing events while a decision is pending and ignores late answers.
 If the approval has already closed, the client keeps observing the task.
 Other approval errors propagate. Use independent clients for concurrent sessions. The request, frame and
 profile schemas are exported as `@astra/sdk/stdio-v1.schema.json`.

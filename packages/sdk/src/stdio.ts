@@ -23,13 +23,27 @@ export interface Options {
   profile: string;
   executable?: string;
   save(record: Pending): Promise<void>;
-  approve?(approval: ObjectFrame): Promise<boolean>;
+  approve?(approval: ObjectFrame, signal: AbortSignal): Promise<boolean>;
   event?(frame: ObjectFrame): Promise<void>;
 }
 export class Rejected extends Error {
   constructor(readonly error: ObjectFrame, readonly method: string) { super(error.message); }
 }
-class PipeLoss extends Error {}
+class PipeLoss extends Error {
+  constructor(readonly reason = 'pipe_lost') { super(reason); }
+}
+
+function validateReceipt(record: Pending, p: ObjectFrame) {
+  if (p.basis === 'run') {
+    if (typeof p.runId === 'string' && p.runId.trim() && (!record.runId || record.runId === p.runId)
+        && ['completed', 'failed', 'cancelled', 'delegated', 'paused'].includes(p.status)) return;
+  } else if (!record.admitted && !record.runId && p.runId === undefined) {
+    if ((p.basis === 'attempt_rejected' && p.status === 'failed') ||
+        (p.basis === 'stopped_before_admission' && p.status === 'cancelled')) return;
+  }
+  throw new Error('contradictory receipt');
+}
+
 const limit = 8 * 1024 * 1024;
 
 function checkNumber(_key: string, value: unknown) {
@@ -45,6 +59,11 @@ function encode(method: string, params: ObjectFrame, id: string) {
   return data;
 }
 
+type Prompt = {
+  controller: AbortController;
+  decision?: { allow: boolean } | { error: unknown };
+};
+
 class Pipe {
   private readonly child;
   private readonly closed: Promise<void>;
@@ -55,6 +74,7 @@ class Pipe {
   private previews = 0;
   private wake?: () => void;
   private space?: () => void;
+  private readonly prompts = new Map<string, Prompt>();
   private ended = false;
   private failure: Error = new PipeLoss();
 
@@ -70,6 +90,8 @@ class Pipe {
 
   private end() {
     this.ended = true;
+    for (const prompt of this.prompts.values()) prompt.controller.abort();
+    this.prompts.clear();
     for (const reply of this.replies.values()) reply.reject(this.failure);
     this.replies.clear();
     this.wake?.();
@@ -176,7 +198,10 @@ class Pipe {
   async send(method: string, id: string, data: string): Promise<any> {
     if (this.ended) throw this.failure;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.end(), 30000);
+      const timer = setTimeout(() => {
+        this.failure = new PipeLoss('rpc_timeout');
+        this.end();
+      }, 30000);
       this.replies.set(id, {
         method,
         resolve(value) { clearTimeout(timer); resolve(value); },
@@ -187,8 +212,54 @@ class Pipe {
     });
   }
 
-  async next() {
-    if (!this.queue.length && !this.ended) await new Promise<void>(resolve => { this.wake = resolve; });
+  closePrompt(id: string) {
+    this.prompts.get(id)?.controller.abort();
+    this.prompts.delete(id);
+  }
+
+  // Only the host decision runs concurrently. The consumer still owns all
+  // writes and errors, so a late decision cannot reply on a new attachment.
+  prompt(approval: ObjectFrame, approve: Options['approve']) {
+    if (this.ended) return;
+    const id = approval.id;
+    if (this.prompts.has(id) || this.prompts.size >= 32) throw new PipeLoss();
+    const prompt: Prompt = { controller: new AbortController() };
+    this.prompts.set(id, prompt);
+    const { signal } = prompt.controller;
+    const ready = (decision: Prompt['decision']) => {
+      if (signal.aborted) return;
+      prompt.decision = decision;
+      this.wake?.();
+    };
+    Promise.resolve(approve?.(structuredClone(approval), signal)).then(
+      allow => ready({ allow: allow === true }),
+      error => ready({ error }),
+    );
+  }
+
+  private takeDecision() {
+    for (const [id, { decision }] of this.prompts) {
+      if (!decision) continue;
+      this.prompts.delete(id);
+      if ('error' in decision) throw decision.error;
+      return { approvalId: id, decision: decision.allow ? 'allow_once' : 'deny' };
+    }
+  }
+
+  async next(key: Key) {
+    for (;;) {
+      const answer = this.takeDecision();
+      if (answer) {
+        try {
+          await this.rpc('approval/respond', { ...key, ...answer });
+        } catch (error) {
+          if (!(error instanceof Rejected) || error.error.data?.code !== 'approval_closed') throw error;
+        }
+        continue;
+      }
+      if (this.queue.length || this.ended) break;
+      await new Promise<void>(resolve => { this.wake = resolve; });
+    }
     const entry = this.queue.shift();
     if (!entry) throw this.failure;
     if (entry.frame.method === 'item/agentMessage/delta') this.previews--;
@@ -235,7 +306,7 @@ export class StdioClient {
   }
 
   async run(input: { request: Start; thread?: string } | { pending: Pending }, retries = 2):
-    Promise<Receipt | { pending: Pending }> {
+    Promise<Receipt | { pending: Pending; reason: string }> {
     if (this.busy) throw new Error('busy');
     if (!Number.isInteger(retries) || retries < 0 || retries > 6) throw new RangeError('expected 0 to 6 retries');
     if ('request' in input) {
@@ -246,6 +317,7 @@ export class StdioClient {
     this.busy = true;
     this.saved = Promise.resolve();
     const { profile, approve, event } = this.options;
+    let reason = 'pipe_lost';
     try {
       for (let attempt = 0; ; attempt++) {
         const thread = record?.key.threadId ?? ('thread' in input ? input.thread : undefined);
@@ -277,10 +349,12 @@ export class StdioClient {
           if (receipt.requestId !== id || receipt.actionId !== key.actionId || receipt.threadId !== key.threadId)
             throw new Error('attachment changed');
           for (;;) {
-            const frame = await pipe.next();
+            const frame = await pipe.next(key);
             const p = frame.params;
             if (p.requestId !== id || p.threadId !== key.threadId || p.actionId !== key.actionId)
               throw new Error('attachment changed');
+            if (frame.method === 'turn/completed') validateReceipt(record, p);
+            if (frame.method === 'approval/closed') pipe.closePrompt(p.approvalId);
             if (frame.method === 'turn/admitted' && !record.admitted) {
               await this.save(record, { admitted: true });
             }
@@ -289,30 +363,21 @@ export class StdioClient {
               await this.save(record, { runId: p.runId });
             }
             await event?.(structuredClone(frame));
-            if (frame.method === 'approval/requested') {
-              const allow = await approve?.(structuredClone(p.approval));
-              try {
-                await pipe.rpc('approval/respond', { ...key, approvalId: p.approval.id,
-                  decision: allow === true ? 'allow_once' : 'deny' });
-              } catch (error) {
-                // Guidance or Stop may have closed only this approval.
-                if (!(error instanceof Rejected) || error.error.data?.code !== 'approval_closed') throw error;
-              }
+            if (frame.method === 'approval/requested') pipe.prompt(p.approval, approve);
+            if (frame.method === 'turn/completed') return p;
+            if (frame.method === 'turn/deferred') {
+              reason = typeof p.reason === 'string' && p.reason ? p.reason : 'observation_unavailable';
+              break;
             }
-            if (frame.method === 'turn/completed') {
-              if ((record.runId && record.runId !== p.runId) || (record.admitted && p.basis !== 'run'))
-                throw new Error('contradictory receipt');
-              return p;
-            }
-            if (frame.method === 'turn/deferred') break;
           }
         } catch (error) {
           if (!(error instanceof PipeLoss) || !record) throw error;
+          reason = error.reason;
         } finally {
           this.active = undefined;
           await Promise.all([pipe.close(), this.saved]);
         }
-        if (attempt >= retries) return { pending: record! };
+        if (attempt >= retries) return { pending: record!, reason };
         await delay(100 * 2 ** attempt);
       }
     } finally {

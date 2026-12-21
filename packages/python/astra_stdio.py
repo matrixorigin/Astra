@@ -13,6 +13,25 @@ class _PipeLoss(ConnectionError):
     """Only subprocess transport failures are eligible for reattachment."""
 
 
+def _validate_receipt(record, receipt):
+    basis, status, run = (receipt.get(k) for k in ("basis", "status", "runId"))
+    if basis == "run":
+        if (
+            isinstance(run, str)
+            and run.strip()
+            and record.get("runId", run) == run
+            and status in ("completed", "failed", "cancelled", "delegated", "paused")
+        ):
+            return
+    elif not record["admitted"] and not record.get("runId") and "runId" not in receipt:
+        if (basis, status) in (
+            ("attempt_rejected", "failed"),
+            ("stopped_before_admission", "cancelled"),
+        ):
+            return
+    raise ValueError("contradictory receipt")
+
+
 class Rejected(Exception):
     def __init__(self, method, error):
         self.method = method
@@ -49,6 +68,9 @@ class Client:
 
     async def _reap(self):
         self.closing = True
+        for prompt in self.prompts.values():
+            prompt.cancel()
+        self.prompts.clear()
         self.space.set()
         self.proc.stdin.close()
         try:
@@ -124,8 +146,50 @@ class Client:
         self.queued_bytes += size
         self.available.set()
 
+    def _prompt(self, approval):
+        aid = approval["id"]
+        if aid in self.prompts or len(self.prompts) >= 32:
+            raise _PipeLoss("invalid approval backlog")
+
+        async def decide():
+            return self.approve and await self.approve(deepcopy(approval))
+
+        task = asyncio.create_task(decide())
+        self.prompts[aid] = task
+        available = self.available
+
+        def finished(done):
+            if not done.cancelled():
+                done.exception()  # Retrieve late failures even after closure.
+            available.set()
+
+        task.add_done_callback(finished)
+
+    async def _respond(self, aid, allow):
+        try:
+            await self._rpc(
+                "approval/respond",
+                dict(
+                    self.current["key"],
+                    approvalId=aid,
+                    decision="allow_once" if allow is True else "deny",
+                ),
+            )
+        except Rejected as exc:
+            if exc.error.get("data", {}).get("code") != "approval_closed":
+                raise
+
     async def _next(self):
-        while not self.queue:
+        # Only user decisions run concurrently. Keep RPCs on the consumer.
+        while True:
+            ready = next(
+                (aid for aid, task in self.prompts.items() if task.done()), None
+            )
+            if ready is not None:
+                await self._respond(ready, self.prompts.pop(ready).result())
+                continue
+            if self.queue:
+                break
             if self.reader.done():
                 raise _PipeLoss("stdio closed")
             self.available.clear()
@@ -201,6 +265,7 @@ class Client:
         if thread:
             args += ["--bound-thread", thread]
         self.queue = deque()
+        self.prompts = {}
         self.queued_bytes = 0
         self.previews = 0
         self.space = asyncio.Event()
@@ -289,6 +354,7 @@ class Client:
             raise ValueError("expected 0 to 6 retries")
         self.current = {}
         record = deepcopy(pending)
+        reason = "pipe_lost"
         try:
             for attempt in range(retries + 1):
                 try:
@@ -324,6 +390,8 @@ class Client:
                             raise ValueError("authority changed")
                         try:
                             scope = await self._open(key["threadId"])
+                        except _PipeLoss:
+                            raise
                         except (ConnectionError, TimeoutError) as exc:
                             raise _PipeLoss("reattachment interrupted") from exc
                         if (
@@ -373,6 +441,12 @@ class Client:
                             key["actionId"],
                         ):
                             raise ValueError("attachment changed")
+                        if frame["method"] == "turn/completed":
+                            _validate_receipt(record, p)
+                        if frame["method"] == "approval/closed":
+                            prompt = self.prompts.pop(p["approvalId"], None)
+                            if prompt:
+                                prompt.cancel()
                         if frame["method"] == "turn/admitted" and not record.get(
                             "admitted"
                         ):
@@ -384,38 +458,20 @@ class Client:
                         if event:
                             await event(deepcopy(frame))
                         if frame["method"] == "approval/requested":
-                            approval = p["approval"]
-                            allow = self.approve and await self.approve(
-                                deepcopy(approval)
-                            )
-                            try:
-                                await self._rpc(
-                                    "approval/respond",
-                                    dict(
-                                        key,
-                                        approvalId=approval["id"],
-                                        decision="allow_once"
-                                        if allow is True
-                                        else "deny",
-                                    ),
-                                )
-                            except Rejected as exc:
-                                # Guidance or Stop may have closed only this approval.
-                                if (
-                                    exc.error.get("data", {}).get("code")
-                                    != "approval_closed"
-                                ):
-                                    raise
+                            self._prompt(p["approval"])
                         if frame["method"] == "turn/completed":
-                            if (
-                                record.get("runId")
-                                and p.get("runId") != record["runId"]
-                            ) or (record.get("admitted") and p.get("basis") != "run"):
-                                raise ValueError("contradictory receipt")
                             return p
                         if frame["method"] == "turn/deferred":
+                            reason = p.get("reason")
+                            if not isinstance(reason, str) or not reason:
+                                reason = "observation_unavailable"
                             break
-                except _PipeLoss:
+                except _PipeLoss as exc:
+                    reason = (
+                        "rpc_timeout"
+                        if isinstance(exc.__cause__, TimeoutError)
+                        else "pipe_lost"
+                    )
                     # Only the durable action key permits a retry, including when
                     # initialize fails before a new attachment becomes current.
                     if record is None:
@@ -425,6 +481,6 @@ class Client:
                     await self.close()
                 if attempt < retries:
                     await asyncio.sleep(0.1 * 2**attempt)
-            return {"pending": record}
+            return {"pending": record, "reason": reason}
         finally:
             self.current = None

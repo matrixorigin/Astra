@@ -164,7 +164,78 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                 {"input": [{"type": "text", "text": "hello"}]}, retries=0
             )
         self.assertEqual(result["pending"]["key"], saved[0]["key"])
+        self.assertEqual(result["reason"], "pipe_lost")
         self.assertIsNone(client.proc)
+
+    async def test_stop_closes_prompt_without_user_decision(self):
+        events = []
+        closed = asyncio.Event()
+
+        async def save(record):
+            pass
+
+        async def event(frame):
+            events.append(frame["method"])
+
+        async def approve(_):
+            try:
+                await client.interrupt()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        client = Client("stop-prompt", save, approve=approve, executable=FIXTURE)
+        async with asyncio.timeout(3):
+            result = await client.run(
+                {
+                    "input": [{"type": "text", "text": "wait"}],
+                    "permissionMode": "prompt",
+                },
+                event=event,
+                retries=0,
+            )
+        self.assertEqual(result["status"], "cancelled")
+        self.assertEqual(events[-2:], ["approval/closed", "turn/completed"])
+        self.assertTrue(closed.is_set())
+
+    async def test_invalid_completion_is_not_published(self):
+        events = []
+
+        async def save(record):
+            pass
+
+        async def event(frame):
+            events.append(frame["method"])
+
+        for profile in ("missing-run", "wrong-basis"):
+            client = Client(profile, save, executable=FIXTURE)
+            with self.assertRaisesRegex(ValueError, "contradictory receipt"):
+                await client.run(
+                    {"input": [{"type": "text", "text": "test"}]}, event=event
+                )
+            self.assertNotIn("turn/completed", events)
+
+    async def test_pending_includes_deferred_reason_without_event_handler(self):
+        async def save(record):
+            pass
+
+        client = Client("defer", save, executable=FIXTURE)
+        result = await client.run(
+            {"input": [{"type": "text", "text": "test"}]}, retries=1
+        )
+        self.assertEqual(result["reason"], "observation_unavailable")
+        self.assertEqual(result["pending"]["runId"], "run")
+
+    async def test_callback_failure_propagates_without_reattachment(self):
+        async def save(record):
+            pass
+
+        async def approve(_):
+            raise TimeoutError("prompt unavailable")
+
+        client = Client("prompt", save, approve=approve, executable=FIXTURE)
+        with self.assertRaisesRegex(TimeoutError, "prompt unavailable"):
+            await client.run({"input": [{"type": "text", "text": "hello"}]})
 
     async def test_approval_rejection_is_not_ignored(self):
         async def save(record):

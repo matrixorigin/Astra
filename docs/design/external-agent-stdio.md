@@ -430,6 +430,13 @@ controls. Preserve the key even on loss of the first reply. Return a typed
 receipt, definitive rejection or pending handle with reason. A paused
 receipt keeps its recovery handle.
 
+Validate completion basis, status and Run binding before publishing the
+event or storing a receipt. Keep consuming events during approval decisions.
+Each attachment allows up to 32 outstanding prompts. Close the matching
+prompt on `approval/closed` and all remaining prompts on detach. Ignore
+late decisions. Pending results carry the last observation reason alongside
+the original recovery record.
+
 Drain stdout and stderr independently of callbacks. Bound queues by count
 and bytes. Coalesce only replaceable previews.
 The SDKs normally pause at 32 entries and always cap queued bytes at 16 MiB.

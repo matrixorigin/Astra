@@ -138,7 +138,35 @@ for line in sys.stdin:
             sys.exit(0)
         emit(id=rid, result=key)
         emit(method="turn/admitted", params=key)
+        if profile in ("missing-run", "wrong-basis"):
+            emit(
+                method="turn/completed",
+                params=dict(
+                    key,
+                    basis="run" if profile == "missing-run" else "attempt_rejected",
+                    status="completed",
+                    output=[],
+                ),
+            )
+            continue
         emit(method="turn/runBound", params=dict(key, runId="run"))
+        if profile == "stop-prompt":
+            emit(
+                method="approval/requested",
+                params=dict(key, approval={"id": "approval"}),
+            )
+            stop = json.loads(sys.stdin.readline())
+            assert stop["method"] == "turn/interrupt"
+            emit(id=stop["id"], result=key)
+            emit(method="approval/closed", params=dict(key, approvalId="approval"))
+            complete(path, key, runId="run", basis="run", status="cancelled", output=[])
+            continue
+        if profile == "defer":
+            emit(
+                method="turn/deferred",
+                params=dict(key, reason="observation_unavailable"),
+            )
+            continue
         if profile == "stop-loss":
             sys.exit(0)
         if profile.startswith("burst-"):

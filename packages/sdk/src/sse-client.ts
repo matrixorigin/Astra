@@ -457,7 +457,7 @@ export class SSEClient {
     this.controller = null;
     this.heartbeatController = null;
     controller?.abort();
-    this.options.onStateChange?.('disconnected');
+    if (this.closed) this.options.onStateChange?.('disconnected');
   }
 
   private async readStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {

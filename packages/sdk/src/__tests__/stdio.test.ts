@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { StdioClient, type Pending } from '../stdio';
+import { StdioClient, type Pending, type Start } from '../stdio';
 
 const executable = fileURLToPath(new URL('../../../python/fixture_stdio.py', import.meta.url));
 
@@ -46,7 +46,7 @@ it('retains the original key when the control backlog exceeds the hard limit', a
     async approve() { return true; },
   });
   const result = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
-  expect(result).toMatchObject({ pending: { key: saved[0].key } });
+  expect(result).toMatchObject({ pending: { key: saved[0].key }, reason: 'pipe_lost' });
 });
 
 it.each([1, 0, -1])('checks the encoded UTF-8 frame at limit offset %i', async offset => {
@@ -154,4 +154,51 @@ it.each([true, false])('only a committed Stop survives disconnect (save fails: %
   expect(attempted).toBe(true);
   expect(saved.at(-1)?.stopPending).toBe(!fail);
   expect(result).toMatchObject({ status: fail ? 'completed' : 'cancelled' });
+});
+
+const prompt: Start = { input: [{ type: 'text', text: 'wait' }], permissionMode: 'prompt' };
+
+it('delivers Stop and closes the pending prompt without a user decision', async () => {
+  const events: string[] = [];
+  let closed = false;
+  const client = new StdioClient({
+    profile: 'stop-prompt', executable, async save() {},
+    async event(frame) { events.push(frame.method); },
+    async approve(_, signal) {
+      const decision = new Promise<boolean>(resolve => {
+        signal.addEventListener('abort', () => { closed = true; resolve(true); });
+      });
+      await client.interrupt();
+      return decision;
+    },
+  });
+  const result = await client.run({ request: prompt }, 0);
+  expect(result).toMatchObject({ status: 'cancelled' });
+  expect(events.slice(-2)).toEqual(['approval/closed', 'turn/completed']);
+  expect(closed).toBe(true);
+});
+
+it.each(['missing-run', 'wrong-basis'])('rejects %s before publishing completion', async profile => {
+  const events: string[] = [];
+  const client = new StdioClient({
+    profile, executable, async save() {},
+    async event(frame) { events.push(frame.method); },
+  });
+  await expect(client.run({ request: { input: prompt.input } })).rejects.toThrow('contradictory receipt');
+  expect(events).not.toContain('turn/completed');
+});
+
+it('returns the deferred reason even without an event handler', async () => {
+  const client = new StdioClient({ profile: 'defer', executable, async save() {} });
+  await expect(client.run({ request: { input: prompt.input } }, 1))
+    .resolves.toMatchObject({ reason: 'observation_unavailable', pending: { runId: 'run' } });
+});
+
+it('propagates a failed host decision without reattaching', async () => {
+  const error = new Error('prompt unavailable');
+  const client = new StdioClient({
+    profile: 'prompt', executable, async save() {},
+    async approve() { throw error; },
+  });
+  await expect(client.run({ request: prompt })).rejects.toBe(error);
 });

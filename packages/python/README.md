@@ -27,6 +27,10 @@ and observes the original action. It retries an explicit pending Stop instead
 if one was saved. It never repeats the submission. A transport failure before
 creating the action raises an exception. Preserve the saved record on any
 uncertain outcome, including a failed approval callback.
+Pending results include a separate `reason` from the last attempt, such as
+`observation_unavailable`, `pipe_lost` or `rpc_timeout`. The bridge exposes
+this diagnostic in task metadata as `astra.pendingReason` and in blocking
+SendMessage error metadata. It is local to the current bridge process.
 Host callback errors propagate directly. Only transport failures and explicit
 deferrals trigger automatic reattachment. The client commits Stop to the
 saved record before sending an interrupt or selecting it on reconnect.
@@ -48,7 +52,9 @@ Pass `event=async_callback` to `run` for notifications. Supply an optional
 async `approve(approval)` at construction and send `permissionMode="prompt"`
 in the request to enable single-use approvals. Only literal `True` grants
 permission. If guidance or Stop closes an approval before the callback returns,
-the SDK continues observing the task. Other approval errors propagate.
+the SDK cancels the callback task and continues observing the action.
+Use a cancellation-safe callback to dismiss the prompt. Other approval
+errors propagate.
 Call `await client.guide(text, intent_id)` or `await client.interrupt()`
 while attached. To bound a local wait, use `asyncio.wait` with a running task.
 Cancelling a local task closes the pipe without requesting Stop.

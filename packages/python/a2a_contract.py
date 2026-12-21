@@ -551,9 +551,15 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 await item.changed.wait()
         await self.close()
         await self.open()
-        self.assertEqual(await self.unresolved(post(text="wait")), first["id"])
+        response = await self.rpc("SendMessage", post(text="wait"))
+        info = response["error"]["data"][0]["metadata"]
+        self.assertEqual(info["taskId"], first["id"])
+        self.assertEqual(info["pendingReason"], "observation_unavailable")
         final = (await self.rpc("SendMessage", request))["result"]["task"]
         self.assertEqual(first["id"], final["id"])
+        self.assertEqual(
+            final["metadata"]["astra"]["pendingReason"], "observation_unavailable"
+        )
         self.assertEqual(final["status"]["state"], "TASK_STATE_WORKING")
         self.assertNotIn("artifacts", final)
 
