@@ -684,7 +684,7 @@ export function setProjectStar(
   }
   project.starred = starred;
   project.updatedAt = nowIso();
-  return { starred };
+  return { starred, updatedAt: project.updatedAt };
 }
 
 export function addProjectFile(

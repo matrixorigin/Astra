@@ -35,6 +35,13 @@ it.each(['cancel', 'unmount'])('does not redirect after leaving via %s', async (
   await act(async () => { pending.resolve(created); });
   expect(createProject).toHaveBeenCalledOnce();
   expect(router.replace).not.toHaveBeenCalled();
+  if (action === 'cancel') {
+    expect(screen.getByRole('link', { name: /Open Notes/ })).toHaveAttribute('href', '/projects/p1');
+    expect(screen.getByLabelText('Name')).toBeEnabled();
+    expect(screen.getByLabelText('Name')).not.toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Name')).toHaveValue('');
+    expect(screen.queryByText('Creating...')).not.toBeInTheDocument();
+  }
 });
 
 it('ignores a late rejection after cancel and allows a manual retry if still mounted', async () => {
@@ -51,8 +58,9 @@ it('ignores a late rejection after cancel and allows a manual retry if still mou
   const retry = screen.getByRole('button', { name: 'Create project' });
   expect(retry).toBeEnabled();
   await act(async () => { fireEvent.click(retry); });
-  expect(screen.getByRole('button', { name: 'Creating...' })).toBeDisabled();
-  expect(screen.getByLabelText('Name')).toHaveAttribute('readonly');
+  expect(screen.getByRole('button', { name: 'Create project' })).toBeDisabled();
+  expect(screen.getByRole('link', { name: /Open Notes/ })).toHaveAttribute('href', '/projects/p1');
+  fireEvent.click(retry);
   expect(createProject).toHaveBeenCalledTimes(2);
   expect(router.replace).toHaveBeenCalledOnce();
   expect(router.replace).toHaveBeenCalledWith('/projects/p1');

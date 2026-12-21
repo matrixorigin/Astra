@@ -10,19 +10,23 @@ import type { ProjectSummary } from '@/lib/api/types';
 import { relativeTime } from '@/lib/utils/time';
 
 export function ProjectCard({ project }: { project: ProjectSummary }) {
-  const [starred, setStarred] = useState(project.starred);
-  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'failed'>('idle');
+  const [saved, setSaved] = useState<Pick<ProjectSummary, 'starred' | 'updatedAt'> | null>(null);
+  const [pending, setPending] = useState<boolean | null>(null);
+  const [failed, setFailed] = useState(false);
+  // A page read can race the write. Use the server's most recent acknowledgement.
+  const current = saved && saved.updatedAt >= project.updatedAt ? saved : project;
+  const starred = pending ?? current.starred;
 
   async function toggleStar() {
     const next = !starred;
-    setSaveState('saving');
-    setStarred(next);
+    setPending(next);
+    setFailed(false);
     try {
-      await setProjectStar(project.id, next);
-      setSaveState('idle');
+      setSaved(await setProjectStar(project.id, next));
     } catch {
-      setStarred(starred);
-      setSaveState('failed');
+      setFailed(true);
+    } finally {
+      setPending(null);
     }
   }
 
@@ -43,21 +47,21 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
           ) : null}
         </div>
       </div>
-      {saveState === 'failed' ? (
+      {failed ? (
         <p role="alert" className="text-sm text-danger">Could not update the project star. Try again.</p>
       ) : null}
       <div className="flex items-center gap-2 text-xs text-text-muted">
         <span className="rounded-full bg-surface-muted px-2 py-1 capitalize">
           {project.visibility}
         </span>
-        <span>Updated {relativeTime(project.updatedAt)}</span>
+        <span>Updated {relativeTime(current.updatedAt)}</span>
       </div>
       <span className="absolute right-3 top-3">
         <IconButton
           icon={Star}
           label={starred ? 'Unstar project' : 'Star project'}
           active={starred}
-          disabled={saveState === 'saving'}
+          disabled={pending !== null}
           onClick={toggleStar}
         />
       </span>

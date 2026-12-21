@@ -1,5 +1,6 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 import { ProjectDetail } from '@/components/app/project-detail';
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ back: vi.fn(), push: vi.fn() }) }));
@@ -108,4 +109,48 @@ it('prevents overlapping uploads until the file list refresh completes', async (
   expect(upload).toBeEnabled();
   expect(input).toBeEnabled();
   expect(methods()).toEqual(['GET', 'POST', 'GET']);
+});
+
+it.each(['earlier', 'later'])('only the current file list settles the upload when the %s read returns first', async first => {
+  const { request, user, file, input, methods } = setup();
+  const earlier = Promise.withResolvers<Response>();
+  const later = Promise.withResolvers<Response>();
+  request.mockResolvedValueOnce(Response.json({ file: record }, { status: 201 }))
+    .mockReturnValueOnce(earlier.promise).mockReturnValueOnce(later.promise);
+  await user.upload(input, file);
+  act(() => emitChatLifecycleChange({ action: 'delete', chatId: 'other' }));
+  const settleEarlier = () => act(async () => earlier.resolve(new Response(null, { status: 503 })));
+  if (first === 'earlier') {
+    await settleEarlier();
+    expect(input).toBeDisabled();
+  }
+  await act(async () => later.resolve(Response.json({ ...initial, files: [record] })));
+  expect(await screen.findByText(record.filename)).toBeVisible();
+  expect(input).toBeEnabled();
+  if (first === 'later') await settleEarlier();
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(methods()).toEqual(['GET', 'POST', 'GET', 'GET']);
+});
+
+it('keeps a pending upload locked across an unrelated refresh and a failed replacement read', async () => {
+  const { request, user, file, input, methods } = setup();
+  const upload = Promise.withResolvers<Response>();
+  const stale = Promise.withResolvers<Response>();
+  request.mockReturnValueOnce(upload.promise)
+    .mockResolvedValueOnce(Response.json(initial))
+    .mockReturnValueOnce(stale.promise)
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ ...initial, files: [record] }));
+  await user.upload(input, file);
+  const refresh = () => act(async () => emitChatLifecycleChange({ action: 'delete', chatId: 'other' }));
+  await refresh();
+  expect(input).toBeDisabled();
+  await act(async () => upload.resolve(Response.json({ file: record }, { status: 201 })));
+  await refresh();
+  expect(screen.getByRole('alert')).toHaveTextContent(/file uploaded/i);
+  await user.click(screen.getByRole('button', { name: 'Refresh files' }));
+  await act(async () => stale.resolve(Response.json(initial)));
+  expect(screen.getByText(record.filename)).toBeVisible();
+  expect(input).toBeEnabled();
+  expect(methods().filter(method => method === 'POST')).toHaveLength(1);
 });

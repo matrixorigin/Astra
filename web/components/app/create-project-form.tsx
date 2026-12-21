@@ -22,15 +22,16 @@ export function CreateProjectForm() {
   const [instructions, setInstructions] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const ignoreResult = useRef(false);
+  const [created, setCreated] = useState<{ id: string; name: string } | null>(null);
+  const cancelled = useRef(false);
 
   useEffect(() => () => {
-    ignoreResult.current = true;
+    cancelled.current = true;
   }, []);
 
   function cancel() {
     // Navigation can take longer than the outstanding create request.
-    ignoreResult.current = true;
+    cancelled.current = true;
     router.back();
   }
 
@@ -42,16 +43,26 @@ export function CreateProjectForm() {
       setError(parsed.error.issues[0]?.message ?? 'Invalid project');
       return;
     }
-    ignoreResult.current = false;
+    cancelled.current = false;
+    setCreated(null);
     setSaving(true);
     setError(null);
+    let result;
     try {
-      const result = await createProject(parsed.data);
-      if (!ignoreResult.current) router.replace(`/projects/${result.project.id}`);
+      result = await createProject(parsed.data);
     } catch (err) {
-      if (!ignoreResult.current) setError(err instanceof Error ? err.message : 'Failed to create project');
+      if (!cancelled.current) setError(err instanceof Error ? err.message : 'Failed to create project');
+      return;
+    } finally {
       setSaving(false);
     }
+
+    // A completed write stays visible even if navigation leaves the form mounted.
+    setCreated(result.project);
+    setName('');
+    setDescription('');
+    setInstructions('');
+    if (!cancelled.current) router.replace(`/projects/${result.project.id}`);
   }
 
   return (
@@ -59,6 +70,11 @@ export function CreateProjectForm() {
       <div className="mx-auto w-full max-w-3xl">
         <PageHeader title="New project" description="Group related chats and knowledge into a durable workspace." />
         <form onSubmit={submit} className="mt-8 space-y-5">
+          {created && (
+            <div role="status" className="text-sm">
+              Project created. <Button href={`/projects/${created.id}`} variant="ghost">Open {created.name}</Button>
+            </div>
+          )}
           {error ? <div className="rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">{error}</div> : null}
           <div>
             <label htmlFor="project-name" className="text-sm font-medium">Name</label>
@@ -74,7 +90,7 @@ export function CreateProjectForm() {
           </div>
           <div className="flex justify-end gap-3">
             <Button type="button" variant="ghost" onClick={cancel}>Cancel</Button>
-            <Button type="submit" variant="primary" disabled={saving}>{saving ? 'Creating...' : 'Create project'}</Button>
+            <Button type="submit" variant="primary" disabled={saving || !name.trim()}>{saving ? 'Creating...' : 'Create project'}</Button>
           </div>
         </form>
       </div>

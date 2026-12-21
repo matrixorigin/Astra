@@ -92,10 +92,16 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   400. A continuation belongs to its query and sort order. A failed page can
   be retried without losing earlier results. Overlapping pages show one row
   per ID. Offset pagination does not guarantee a snapshot during concurrent
-  writes.
+  writes. Star and unstar responses include the same `updatedAt` as the
+  project list so a delayed response cannot replace a newer star selection.
+- Leaving a project creation form does not cancel a submitted write. If the
+  form stays mounted after success, it shows a link to the created project
+  and clears the submitted draft without repeating the write.
 - Refreshes keep local instruction edits separate from persisted project data.
   A failed refresh retains the last confirmed details. After an uncertain
-  upload, refreshing the file list does not resend the file.
+  upload, refreshing the file list does not resend the file. If another
+  project read supersedes that refresh, it takes responsibility for confirming
+  the file list. A read during the upload cannot release the upload control.
 - Archive cleanup checks the current session binding before each delete. If
   cleanup stops partway through, the Web store removes only confirmed deletes
   that still match their original bindings. The sidebar re-reads the archive

@@ -27,6 +27,8 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const refreshGeneration = useRef(0);
+  // A newer project read inherits the outstanding file-list confirmation.
+  const fileRefreshError = useRef<FileError | null>(null);
   const instructionRevision = useRef(0);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [detail, setDetail] = useState(initial);
@@ -59,7 +61,10 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   }, []);
 
   const refresh = useCallback(async (fileFailure?: FileError) => {
-    if (fileFailure) setFileStatus('pending');
+    if (fileFailure) {
+      fileRefreshError.current = fileFailure;
+      setFileStatus('pending');
+    }
     const generation = ++refreshGeneration.current;
     const revision = instructionRevision.current;
     try {
@@ -75,13 +80,13 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
         }));
       }
       setRefreshFailed(false);
+      if (fileRefreshError.current) setFileStatus('idle');
     } catch {
       if (generation !== refreshGeneration.current) return;
-      if (fileFailure) setFileStatus(fileFailure);
+      if (fileRefreshError.current) setFileStatus(fileRefreshError.current);
       else setRefreshFailed(true);
-    } finally {
-      if (fileFailure) setFileStatus(status => status === 'pending' ? 'idle' : status);
     }
+    fileRefreshError.current = null;
   }, [detail.project.id]);
 
   useEffect(() => {

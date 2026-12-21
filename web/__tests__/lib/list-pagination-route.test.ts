@@ -2,6 +2,7 @@
 
 import { NextRequest } from 'next/server';
 import { GET as getChats } from '@/app/api/chats/route';
+import { POST as star, DELETE as unstar } from '@/app/api/projects/[projectId]/star/route';
 import { GET as getProjects } from '@/app/api/projects/route';
 import { createChatWithMessage, createProject, listChats, listProjects } from '@/lib/api/web-store';
 
@@ -61,4 +62,19 @@ describe.each([
     expect(first.items).not.toContainEqual(last.items[0]);
     expect(last.nextCursor).toBeNull();
   });
+});
+
+it('returns the same star and timestamp in write receipts and subsequent list pages', async () => {
+  globalThis.__astraWebStores = undefined;
+  const project = createProject('pagination', { name: 'Atlas' });
+  const context = { params: Promise.resolve({ projectId: project.id }) };
+  for (const action of [star, unstar]) {
+    const response = await action(new Request('http://web.test/api/projects/' + project.id + '/star', {
+      method: action === star ? 'POST' : 'DELETE',
+    }), context);
+    const page = await getProjects(new NextRequest('http://web.test/api/projects?cursor=0'));
+    const { items } = await page.json();
+    expect(items[0].starred).toBe(action === star);
+    expect(await response.json()).toEqual({ starred: items[0].starred, updatedAt: items[0].updatedAt });
+  }
 });

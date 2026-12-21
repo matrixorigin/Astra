@@ -89,3 +89,15 @@ it('does not present stale cards or a false empty state when a new search fails'
   expect(screen.queryByText('Load more')).toBeNull();
   expect(screen.queryByText('No projects yet')).toBeNull();
 });
+
+it('applies the whole newer row when an overlapping page updates a project', async () => {
+  const first = createProject(owner, { name: 'Before' });
+  const updated = { ...first, name: 'After', starred: true };
+  list.mockResolvedValueOnce({ items: [first], nextCursor: '1' })
+    .mockResolvedValueOnce({ items: [updated], nextCursor: null });
+  render(<ProjectsList />);
+  fireEvent.click(await screen.findByText('Load more'));
+  expect(await screen.findByText('After')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Unstar project' })).toBeEnabled();
+  expect(screen.queryByText('Before')).not.toBeInTheDocument();
+});
