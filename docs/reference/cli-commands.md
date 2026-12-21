@@ -68,52 +68,113 @@ saved images again while they remain in the conversation context.
 
 ## Stdio app server
 
-`astra serve stdio` accepts JSON-RPC requests over piped stdin/stdout. A
-`turn/start` request with `permissionMode: "prompt"` (or `"accept_edits"`)
-uses the same permission manager as the terminal. When a tool needs approval,
-`approval/requested` carries its approval ID; answer with `approval/respond`
-using `approvalId` and `decision` (`allow_once`, `always`, or `deny`).
-For a Server-owned approval, `approval/respond` succeeds after the Server
-confirms the decision, including a matching resolution for a queued response.
-If the approval has already closed, the error has `data.code: "approval_closed"`.
-`approval_unconfirmed` means the Server outcome is unknown; check the run before
-acting again. When a prompt closes, `approval/closed` identifies it with
-`threadId`, `turnId`, and `approvalId`; clients should remove that prompt.
-`turn/interrupt` closes pending approvals without authorizing execution.
-For a turn without a chat action identity, `turn_stop_unconfirmed` means the
-Server did not confirm cancellation. The run may still be active; check the
-session before retrying.
-The approval transport does not provide the `ask_user` question interface.
-Prompt execution without an approval transport or terminal prompt sink fails
-before a model request is admitted.
+Launch `astra serve stdio --caller-profile reviewer` from a trusted host.
+Upgrade the CLI and parent together. Unversioned calls and numeric IDs are
+rejected. The host controls the binary, environment, login and profile files.
+A caller with unrestricted access to the same OS account can modify those
+files. Use OS isolation for untrusted launchers.
 
-### Authorize Danger Full Access for a stdio turn
+Create `~/.astra/callers/reviewer.json` under the launcher account. Replace the
+example values with the Server, bound login, account ID and exact Offering ID
+from the active model catalog. Keep credentials in the login store.
 
-Only enable this for clients trusted to run unrestricted commands as the
-local OS account. Both steps are required.
+```json
+{
+  "apiUrl": "https://astra.example.org",
+  "login": "reviewer",
+  "accountId": "account-id",
+  "revision": "1",
+  "offeringId": "offering-id",
+  "timeoutSeconds": 120,
+  "hardTurnLimit": 8,
+  "interrupt": true
+}
+```
 
-1. Start the worker with `astra --dangerously-bypass-approvals-and-sandbox serve stdio`
-   or set the [user-level opt-in](#approval-and-sandbox-flags) before starting
-   `astra serve stdio`. Restart existing workers after changing the setting.
-2. Include `"permissionMode": "danger_full_access"` in the parameters of
-   each `turn/start` that needs this access.
+This profile permits model-only execution. For scoped tools supply a canonical
+absolute `workspace`, an explicit `tools` array and optionally `approvals: true`.
+Budget for tool execution and settlement. A tool whose execution window
+cannot fit will be rejected. Enable `images` or `guide` separately.
+For observation alone use `readOnly: true`, omit workspace and controls, and
+launch with `--bound-thread <session-id>`.
 
-Without local authorization, or when the worker uses `--yes`, a Danger request
-fails before turn admission. If a turn omits `permissionMode`, the worker uses
-the ordinary user default, falling back to `auto` when there is no setting or
-the local selection is Danger. Each turn is independent. An explicit ordinary
-turn mode overrides the configured default. Workers started with `--yes` retain
-their existing `auto` behavior.
+Use UTF-8 JSON-RPC 2.0 with one LF-terminated object per line and an 8 MiB
+limit. First send the following request.
+
+```json
+{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"1","approvals":false}}
+```
+
+Verify `protocolVersion`, `actionScope` and `capabilities.methods` before sending
+content. Include the returned scope on each following call. Use `thread/start`
+once, or `thread/resume` for a thread pinned at launch. Save the scope, returned
+`threadId`, a new lowercase UUIDv4 `actionId` and request before `turn/start`.
+One process follows one action at a time. Use separate processes for parallel
+sessions. A sample request follows.
+
+```json
+{"jsonrpc":"2.0","id":"task","method":"turn/start","params":{"actionScope":"<scope>","threadId":"<session-id>","actionId":"03f291d9-8c6f-4e09-a570-944b93c4e60c","input":[{"type":"text","text":"Summarize our discussion."}],"budget":{"hardTurnLimit":4}}}
+```
+
+Supply one nonblank text part followed by optional images, or images alone.
+Images require negotiated support and fields `type: "image"`, `mediaType`
+and `dataBase64`. Unknown parts reject the whole input with `data.partIndex`.
+Enable `artifactRefs: true` in the launch profile to accept up to four trailing
+`{"type":"artifactRef","handle":"artifact://session/explain-analyze/…"}` parts.
+The CLI reads only active, unexpired reports owned by the same account and
+Session. It verifies each handle, payload, size and checksum before including
+the report as untrusted message data. The limit is 256 KiB per report. A path
+or external URL fails before model dispatch.
+
+When `outputSchema` is advertised, pass an object such as
+`{"type":"integer"}` as `turn/start.params.outputSchema`. The `astra-bounded-v1`
+profile requires a single type at each node and supports object properties,
+required keys, boolean additionalProperties, array items and length bounds,
+string length bounds, enum, title and description. Schemas are limited to
+16 KiB and 12 levels below the root. Unsupported keywords and references
+are rejected. The CLI includes the schema in the model message and checks
+one complete recorded JSON value. A match yields `{"type":"json","value":42}`.
+Numbers must round-trip through the wire representation without changing
+their decimal value. Equivalent integer spellings such as `1` and `1.0` match
+the same enum value. A lossy schema is rejected before dispatch.
+A mismatch or a lossy answer preserves the recorded text and Run status and sets
+`outputError.code` to `output_schema_mismatch`. Supply the same saved schema
+on observation or recovered interrupt for the same projection. The SDKs do
+this automatically.
+Requests may narrow `allowTools`, `budget.timeoutSeconds` (minimum 2) and
+`budget.hardTurnLimit`. Permission mode defaults to `deny`. Use `prompt` only
+after both sides enable approvals. Respond to `approval/requested` with
+`approval/respond`, the original scope, thread and action, `approvalId` and
+`decision` of `allow_once` or `deny`. Remove a prompt on `approval/closed`.
+An `approval_unconfirmed` error requires checking the Run before acting again.
+
+Correlate notifications by `requestId`, `threadId` and `actionId`. Read the
+recorded answer from `turn/completed.params.output`. Null indicates missing
+evidence. Tool completions expose status, a typed summary and available
+Server integrity metadata. Raw tool output is omitted. After `turn/deferred`
+or transport loss, relaunch with the original bound thread, verify the same
+scope and call `turn/observe` with that key. Never replay `turn/start` after an
+ambiguous send. Only `turn/interrupt` asks for Stop. See the
+[wire schemas](../../packages/sdk/stdio-v1.schema.json) and
+[recovery design](../design/external-agent-stdio.md).
+
+### Scoped stdio permissions
+
+Stdio v1 derives its authority only from the trusted caller profile. It supports
+`deny` and, when both sides enable approvals, `prompt`; it does not accept
+`danger_full_access`, `auto` or `bypass`. CLI permission flags, user defaults
+and project settings cannot expand the caller's scope. Use an interactive or
+chat session, rather than scoped stdio, when Danger Full Access is required.
 
 ### Send guidance while a turn is running
 
-When `initialize` reports `capabilities.activeRunGuidance: true`, send
-`turn/guide` with `threadId`, `turnId`, a client-generated UUID `intentId`,
+When `capabilities.methods` includes `turn/guide`, send
+`turn/guide` with `actionScope`, `threadId`, `actionId`, a client-generated UUID `intentId`,
 and the user's `text`. The CLI uses the same Server Run and login that were
 bound to that turn. It does not start another turn. New guidance may supersede
 an earlier approval when that action no longer reflects the user's direction.
 The existing Server Run binding is exposed as `turn/runBound` with `threadId`,
-`turnId`, and `runId`, including when an active action is observed again.
+`actionId`, and `runId`, including when an active action is observed again.
 Guidance requests are submitted in stdin order, while interrupt and approval
 handling remain independent. If an earlier request is unconfirmed, new
 guidance for that turn is rejected until the earlier intent is reconciled;
@@ -162,7 +223,7 @@ when local Server evidence proves acceptance without a new acknowledgement.
 A new intent still requires an active Run. Use `turn/interrupt` for an explicit
 stop.
 
-Stdio JSON-RPC IDs are strings of at most 512 bytes, numbers, or null. Invalid
+Use unique nonempty string IDs of at most 512 UTF-8 bytes. Invalid
 or oversized IDs are rejected without echoing the supplied value.
 
 ## Turn summary
@@ -550,9 +611,8 @@ sessions unrestricted execution under the current OS account.
 ```
 
 Use a dedicated state root for a gateway that needs separate permissions.
-The [stdio protocol](#authorize-danger-full-access-for-a-stdio-turn) also
-requires an explicit Danger request on every turn. Restart existing workers
-after changing the setting.
+The [scoped stdio protocol](#scoped-stdio-permissions) does not accept Danger
+Full Access and instead enforces its trusted caller profile.
 
 Print mode (`--print`) is text-only. It disables tools, requires no approval
 channel and sends no Danger authorization, regardless of launch options,

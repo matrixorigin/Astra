@@ -309,8 +309,10 @@ impl Cli {
         &self,
         user_mode: impl FnOnce() -> Result<Option<PermissionMode>, String>,
     ) -> Result<Option<PermissionMode>, String> {
-        // Print is text-only and never grants executor authority.
-        if self.print {
+        // Print and scoped stdio never inherit executor authority from launch options.
+        if self.print
+            || matches!(self.command.as_ref(), Some(Command::Serve(args)) if matches!(args.mode, Some(ServeMode::Stdio { .. })))
+        {
             return Ok(None);
         }
         if self.dangerously_bypass_approvals_and_sandbox {
@@ -336,9 +338,6 @@ impl Cli {
                 | Command::Message(_)
                 | Command::Permissions(_),
             ) => user_mode(),
-            Some(Command::Serve(args)) if matches!(args.mode, Some(ServeMode::Stdio)) => {
-                user_mode()
-            }
             _ => Ok(None),
         }
     }
@@ -442,7 +441,7 @@ pub(crate) struct LoginArgs {
 
 #[derive(Args, Debug)]
 #[command(
-    after_help = "Examples:\n  astra serve\n  astra serve http --host 127.0.0.1 --port 17001\n  astra serve stdio\n\nModes:\n  http   Starts the Axum HTTP API server. This is also the default when no mode is provided.\n  stdio  Starts a long-lived app-server over stdin/stdout JSON-RPC. A parent process sends requests on stdin and reads events/responses from stdout, allowing one child process to keep session and turn state across requests. In stdio mode stdout is reserved for protocol messages; diagnostics must go to stderr or a log file."
+    after_help = "Examples:\n  astra serve\n  astra serve http --host 127.0.0.1 --port 17001\n  astra serve stdio --caller-profile reviewer\n\nModes:\n  http   Starts the Axum HTTP API server. This is also the default when no mode is provided.\n  stdio  Starts a long-lived app-server over stdin/stdout JSON-RPC. A parent process sends requests on stdin and reads events/responses from stdout, allowing one child process to keep session and turn state across requests. In stdio mode stdout is reserved for protocol messages; diagnostics must go to stderr or a log file."
 )]
 pub(crate) struct ServeArgs {
     /// Serve mode. Defaults to `http` for backwards compatibility.
@@ -464,7 +463,14 @@ pub(crate) enum ServeMode {
     #[command(
         after_help = "This mode speaks newline-delimited JSON-RPC on stdin/stdout. The parent process writes requests to stdin, reads responses and notifications from stdout, and may keep the child alive for multiple turns. Do not print human-readable output to stdout in this mode; use stderr or ASTRA_LOG_FILE for diagnostics."
     )]
-    Stdio,
+    Stdio {
+        /// Trusted configuration under ~/.astra/callers/<name>.json
+        #[arg(long)]
+        caller_profile: String,
+        /// Pin this process to a previously issued Server Session.
+        #[arg(long)]
+        bound_thread: Option<String>,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1647,9 +1653,22 @@ mod tests {
             (vec!["astra", "permissions"], Some(DangerFullAccess)),
             (vec!["astra", "chat"], Some(DangerFullAccess)),
             (vec!["astra", "--print", "hello"], None),
-            (vec!["astra", "serve", "stdio"], Some(DangerFullAccess)),
+            (
+                vec!["astra", "serve", "stdio", "--caller-profile", "test"],
+                None,
+            ),
             (vec!["astra", "serve"], None),
-            (vec!["astra", "--yes", "serve", "stdio"], None),
+            (
+                vec![
+                    "astra",
+                    "--yes",
+                    "serve",
+                    "stdio",
+                    "--caller-profile",
+                    "test",
+                ],
+                None,
+            ),
             (vec!["astra", "--yes", "hello"], None),
             (vec!["astra", "chat", "--auto-approve"], Some(Auto)),
             (
@@ -1670,12 +1689,14 @@ mod tests {
             "--dangerously-bypass-approvals-and-sandbox",
             "serve",
             "stdio",
+            "--caller-profile",
+            "test",
         ])
         .unwrap();
         assert_eq!(
             cli.resolve_launch_permission_mode(|| Ok(Some(Deny)))
                 .unwrap(),
-            Some(DangerFullAccess)
+            None
         );
     }
 

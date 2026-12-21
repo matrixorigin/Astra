@@ -1,0 +1,383 @@
+//! Public stdio startup uses only synthetic, isolated login credentials.
+#![cfg(unix)]
+
+use astra_credentials::native::{Environment, NativeSession, NativeStore};
+use serde_json::{Value, json};
+use std::{process::Stdio, time::Duration};
+use tokio::io::AsyncWriteExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header, method, path},
+};
+
+const NATIVE_ACCOUNT: &str = "fixture-native-account";
+const NATIVE_TOKEN: &str = "fixture-native-access";
+const LEGACY_ACCOUNT: &str = "fixture-legacy-account";
+const LEGACY_TOKEN: &str = "fixture-legacy-access";
+const OTHER_TOKEN: &str = "fixture-other-access";
+
+struct Fixture {
+    home: tempfile::TempDir,
+    store: NativeStore,
+    session: NativeSession,
+    native_login: String,
+}
+
+impl Fixture {
+    fn new(origin: &str) -> Self {
+        // Cargo creates this directory for integration tests. Do not use the
+        // machine's default temporary directory or the user's actual HOME.
+        let home = tempfile::Builder::new()
+            .prefix("stdio-native-binding-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let store = NativeStore::with_directory(home.path().join(".moi"));
+        let issuer = format!("{origin}/realms/moi");
+        let session = store
+            .publish(NativeSession {
+                environment: Environment {
+                    issuer: issuer.clone(),
+                    astra_url: origin.to_owned(),
+                    moi_url: format!("{origin}/moi"),
+                    authorization_endpoint: format!("{issuer}/protocol/openid-connect/auth"),
+                    token_endpoint: format!("{issuer}/protocol/openid-connect/token"),
+                    revocation_endpoint: format!("{issuer}/protocol/openid-connect/revoke"),
+                    jwks_uri: format!("{issuer}/protocol/openid-connect/certs"),
+                },
+                generation: String::new(),
+                subject: "fixture-subject".into(),
+                session_id: "fixture-session".into(),
+                astra_user_id: NATIVE_ACCOUNT.into(),
+                moi_principal_id: "fixture-moi-principal".into(),
+                catalog_user_id: "fixture-catalog-account".into(),
+                access_token: NATIVE_TOKEN.into(),
+                refresh_token: "fixture-native-refresh".into(),
+                expires_at: astra_credentials::native::unix_now().unwrap() + 3600,
+                workspace_id: None,
+                role_id: None,
+                refresh_pending: false,
+            })
+            .unwrap()
+            .0;
+        let native_login = format!(
+            "moi-{}-{}",
+            session.environment.key(),
+            session.astra_user_id
+        );
+        Self {
+            home,
+            store,
+            session,
+            native_login,
+        }
+    }
+
+    fn caller(&self, origin: &str, login: &str, account: &str) {
+        let directory = self.home.path().join(".astra/callers");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("test.json"),
+            json!({
+                "apiUrl": origin,
+                "login": login,
+                "accountId": account,
+                "revision": "fixture",
+                "offeringId": "offer-fixture",
+                "timeoutSeconds": 30,
+                "hardTurnLimit": 2
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn legacy(&self, login: &str, account: &str, token: &str, current: bool) {
+        astra_credentials::CredentialStore::with_path(
+            self.home.path().join(".astra/credentials.json"),
+        )
+        .mutate(|credentials| {
+            credentials.profiles.insert(
+                login.into(),
+                astra_credentials::Profile {
+                    account_id: Some(account.into()),
+                    access_token: Some(token.into()),
+                    ..Default::default()
+                },
+            );
+            if current {
+                credentials.current_profile = Some(login.into());
+            }
+        })
+        .unwrap();
+    }
+
+    async fn initialize(&self, environment_bearer: bool) -> std::process::Output {
+        let root = self.home.path();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        command
+            .env_clear()
+            .env("HOME", root)
+            .env("TMPDIR", root)
+            .env("MOI_AUTH_DIR", root.join(".moi"))
+            .env("ASTRA_CLI_CREDENTIALS_DIR", root.join(".astra"))
+            .env("ASTRA_LOCAL_STATE_ROOT", root.join(".astra"))
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("XDG_CACHE_HOME", root.join(".cache"))
+            .env("XDG_DATA_HOME", root.join(".local/share"))
+            .current_dir(root)
+            .args(["serve", "stdio", "--caller-profile", "test"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if environment_bearer {
+            command.env("ASTRA_ACCESS_TOKEN", OTHER_TOKEN);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // A rejected startup may exit before the parent finishes writing.
+        let _ = input
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1\",\"approvals\":false}}\n")
+            .await;
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            .await
+            .expect("stdio process must settle")
+            .unwrap()
+    }
+}
+
+async fn expect_initialized_requests(server: &MockServer, token: &str) {
+    let authorization = format!("Bearer {token}");
+    Mock::given(method("GET"))
+        .and(path("/runtime/capabilities"))
+        .and(header("authorization", authorization.clone()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "external_invocation": ["model_only_v1"]
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("authorization", authorization))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "offering_id": "offer-fixture", "access_id": "fixture",
+                "access_kind": "self_hosted", "access_label": "Fixture",
+                "execution_placement": "server", "name": "fixture",
+                "supports_image_input": false, "provider": "fixture",
+                "description": null, "is_active": true, "context_window": 4096,
+                "max_completion_tokens": null, "architecture": null,
+                "thinking_capability": null
+            }],
+            "next_cursor": null, "limit": 50, "total": 1,
+            "catalog_revision": "fixture-revision"
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+fn assert_initialized(output: &std::process::Output, origin: &str, account: &str) {
+    use sha2::{Digest, Sha256};
+
+    assert!(
+        output.status.success(),
+        "startup failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frame: Value = serde_json::from_slice(&output.stdout).expect("one JSON-RPC response");
+    assert!(frame.get("error").is_none(), "initialize failed: {frame}");
+    assert_eq!(frame["result"]["protocolVersion"], "1");
+    assert_eq!(frame["result"]["callerRevision"], "fixture");
+    let route = url::Url::parse(origin).unwrap().join("./").unwrap();
+    let digest = Sha256::new()
+        .chain_update(b"astra.stdio-chat-action-scope.v1\0")
+        .chain_update(route.as_str())
+        .chain_update([0])
+        .chain_update(account)
+        .finalize();
+    let expected_scope = format!("{digest:x}");
+    assert_eq!(
+        frame["result"]["actionScope"].as_str(),
+        Some(expected_scope.as_str())
+    );
+    let capabilities = &frame["result"]["capabilities"];
+    assert_eq!(capabilities["executionMode"], "model_only_v1");
+    assert_eq!(capabilities["allowTools"], json!([]));
+    let methods = capabilities["methods"].as_array().unwrap();
+    assert!(methods.contains(&json!("thread/start")));
+    assert!(methods.contains(&json!("turn/start")));
+    assert!(!methods.contains(&json!("approval/respond")));
+    assert!(!methods.contains(&json!("turn/interrupt")));
+    for token in [NATIVE_TOKEN, LEGACY_TOKEN, OTHER_TOKEN] {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
+    }
+}
+
+#[tokio::test]
+async fn native_login_is_bound_at_the_public_stdio_entrypoint() {
+    let server = MockServer::start().await;
+    expect_initialized_requests(&server, NATIVE_TOKEN).await;
+    let fixture = Fixture::new(&server.uri());
+    // Even a same-named legacy record is not native authentication authority.
+    fixture.legacy(&fixture.native_login, NATIVE_ACCOUNT, OTHER_TOKEN, true);
+    fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
+    let output = fixture.initialize(false).await;
+    assert_initialized(&output, &server.uri(), NATIVE_ACCOUNT);
+}
+
+#[tokio::test]
+async fn native_login_does_not_depend_on_legacy_metadata() {
+    let server = MockServer::start().await;
+    expect_initialized_requests(&server, NATIVE_TOKEN).await;
+    let fixture = Fixture::new(&server.uri());
+    fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
+    std::fs::write(
+        fixture.home.path().join(".astra/credentials.json"),
+        b"this is not a credentials file",
+    )
+    .unwrap();
+    let output = fixture.initialize(false).await;
+    assert_initialized(&output, &server.uri(), NATIVE_ACCOUNT);
+}
+
+#[tokio::test]
+async fn explicit_legacy_profile_remains_selected_when_moi_is_active() {
+    let server = MockServer::start().await;
+    expect_initialized_requests(&server, LEGACY_TOKEN).await;
+    let fixture = Fixture::new(&server.uri());
+    fixture.legacy("selected", LEGACY_ACCOUNT, LEGACY_TOKEN, false);
+    fixture.legacy("other", "fixture-other-account", OTHER_TOKEN, true);
+    fixture.caller(&server.uri(), "selected", LEGACY_ACCOUNT);
+    let output = fixture.initialize(false).await;
+    assert_initialized(&output, &server.uri(), LEGACY_ACCOUNT);
+}
+
+#[tokio::test]
+async fn mismatched_native_callers_never_fall_back_or_contact_a_server() {
+    let server = MockServer::start().await;
+    let other_server = MockServer::start().await;
+    for scenario in [
+        "account",
+        "login",
+        "endpoint",
+        "environment",
+        "logout",
+        "replacement",
+    ] {
+        let fixture = Fixture::new(&server.uri());
+        let login = if scenario == "login" {
+            let mut other = fixture.native_login.clone();
+            let digit = if other.as_bytes()[4] == b'0' {
+                "1"
+            } else {
+                "0"
+            };
+            other.replace_range(4..5, digit);
+            other
+        } else {
+            fixture.native_login.clone()
+        };
+        let account = if scenario == "account" {
+            "different-account"
+        } else {
+            NATIVE_ACCOUNT
+        };
+        let endpoint = if scenario == "endpoint" {
+            other_server.uri()
+        } else {
+            server.uri()
+        };
+        // An old or malicious legacy record must not provide a downgrade.
+        fixture.legacy(&login, account, LEGACY_TOKEN, true);
+        fixture.caller(&endpoint, &login, account);
+        if scenario == "logout" {
+            fixture.store.logout().unwrap();
+        }
+        if scenario == "replacement" {
+            let mut replacement = fixture.session.clone();
+            replacement.astra_user_id = "fixture-replacement-account".into();
+            fixture.store.publish(replacement).unwrap();
+        }
+        let output = fixture.initialize(scenario == "environment").await;
+        let response = serde_json::from_slice::<Value>(&output.stdout).ok();
+        assert!(
+            !output.status.success()
+                || response.as_ref().is_some_and(|frame| {
+                    frame["error"]["data"]["code"] == "credentials_unavailable"
+                }),
+            "{scenario} unexpectedly admitted: {response:?}"
+        );
+        for token in [NATIVE_TOKEN, LEGACY_TOKEN, OTHER_TOKEN] {
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(token));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
+        }
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "{scenario}"
+        );
+        assert!(
+            other_server.received_requests().await.unwrap().is_empty(),
+            "{scenario}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_stdio_rejects_launch_authority_flags_before_loading_a_profile() {
+    let home = tempfile::Builder::new()
+        .prefix("stdio-launch-flags-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    for flag in ["--print", "--dangerously-bypass-approvals-and-sandbox"] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .current_dir(home.path())
+            .args([flag, "serve", "stdio", "--caller-profile", "test"])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        assert!(output.stdout.is_empty(), "{flag}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("stdio accepts authority only from --caller-profile"),
+            "{flag}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_stdio_rejects_relative_state_root_before_changing_directory() {
+    let home = tempfile::Builder::new()
+        .prefix("stdio-relative-root-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let state = home.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let settings = state.join("settings.json");
+    std::fs::write(&settings, b"sentinel").unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TMPDIR", home.path())
+        .env("ASTRA_LOCAL_STATE_ROOT", "state")
+        .current_dir(home.path())
+        .args(["serve", "stdio", "--caller-profile", "test"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("ASTRA_LOCAL_STATE_ROOT must be an absolute path")
+    );
+    assert_eq!(std::fs::read(settings).unwrap(), b"sentinel");
+}

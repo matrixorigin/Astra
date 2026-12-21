@@ -1,7 +1,7 @@
 # Design documentation index
 
 > Status: canonical documentation map.
-> Last updated: 2026-09-03.
+> Last updated: 2026-12-15.
 
 The design docs are organized by orthogonal ownership boundaries. If a topic appears to belong in multiple places, write the invariant in the owning domain and reference it elsewhere instead of duplicating it.
 
@@ -52,6 +52,7 @@ These documents describe target contracts. They should not be read as proof that
 | Feedback control loop | [feedback-control-loop.md](feedback-control-loop.md) | Feedback collection, classification, proposal, activation, and monitoring. |
 | Tuning jobs | [tuning-jobs.md](tuning-jobs.md) | Controlled prompt/skill/routing/memory/model improvement workflows. |
 | Client/deployment | [client-surfaces-and-deployment.md](client-surfaces-and-deployment.md) | Web/CLI/TUI client boundaries and deployment topology. |
+| External agent invocation | [external-agent-stdio.md](external-agent-stdio.md) | Stdio v1 wire contract, caller restrictions, client recovery and adapter boundaries. |
 | Web Agent runner | [web-agent-runner.md](web-agent-runner.md) | Web-specific stream, reconnect, provider-state, and diagnostic experience. |
 
 ## Anti-duplication rules

@@ -295,6 +295,17 @@ class CiScopeTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 self.assertEqual({k for k, v in classify(paths).items() if v}, expected)
 
+    def test_python_bridge_and_shared_stdio_fixture(self) -> None:
+        for path in (
+            "astra_stdio.py", "astra_a2a.py", "a2a_contract.py",
+            "test_astra_stdio.py", "requirements-a2a.txt", "fixture_stdio.py",
+        ):
+            with self.subTest(path=path):
+                scopes = classify([f"packages/python/{path}"])
+                self.assertTrue(scopes["test_cli"])
+                self.assertEqual(scopes["sdk"], path == "fixture_stdio.py")
+        self.assertFalse(any(classify(["packages/python/README.md"]).values()))
+
     def test_mixed_client_prs_and_pushes_keep_live_checks(self) -> None:
         web = "web/app/page.tsx"
         for path in ("crates/astra-cli/src/main.rs", "deployment/all-in-one/docker-compose.deps.yml",
