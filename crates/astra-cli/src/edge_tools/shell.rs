@@ -3677,15 +3677,18 @@ impl ToolExecutor {
         let [target] = intent.read_targets.as_slice() else {
             return;
         };
-        let Some(directory) = fields
-            .get("bash_workdir")
-            .and_then(|cwd| cwd.get("resolved"))
-            .and_then(Value::as_str)
-        else {
+        let Some(cwd) = fields.get("bash_workdir") else {
+            return;
+        };
+        let (Some(resolved), Some(requested)) = (
+            cwd.get("resolved").and_then(Value::as_str),
+            cwd.get("requested").and_then(Value::as_str),
+        ) else {
             return;
         };
         self.record_shell_output(
-            std::path::Path::new(directory).join(target),
+            std::path::Path::new(resolved).join(target),
+            self.effective_project_root().join(requested).join(target),
             &outcome.output,
         );
     }

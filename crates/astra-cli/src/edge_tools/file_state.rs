@@ -71,7 +71,14 @@ pub(crate) struct FileState {
     pub(super) content_sha256: Option<[u8; 32]>,
     /// Unverified output for a single inferred shell path. Only a later
     /// exact byte match can establish freshness, never overwrite authority.
-    shell_output_sha256: Option<[u8; 32]>,
+    shell_output: Option<ShellOutput>,
+}
+
+struct ShellOutput {
+    digest: [u8; 32],
+    // The map key uses the pinned working directory. Preserve the requested
+    // spelling too, without charging a second cache entry for the same read.
+    alias: Option<PathBuf>,
 }
 
 // File mtimes can tie, predate the session, or be absent for shell output.
@@ -216,11 +223,12 @@ impl ToolExecutor {
 
     /// Shell completion must not reopen paths or resolve aliases. Store only
     /// the returned bytes' digest under the spelling from the command.
-    pub(super) fn record_shell_output(&self, path: PathBuf, output: &str) {
+    pub(super) fn record_shell_output(&self, path: PathBuf, requested: PathBuf, output: &str) {
         let digest = content_sha256(output.as_bytes());
         if let Ok(mut state) = self.file_state.lock() {
+            let alias = (requested != path).then_some(requested);
             let entry = state.entry(path).or_default();
-            entry.shell_output_sha256 = Some(digest);
+            entry.shell_output = Some(ShellOutput { digest, alias });
             entry.recorded_order = next_recorded_order();
             enforce_limits(&mut state);
         }
@@ -301,7 +309,7 @@ impl ToolExecutor {
                     delivered_line_ranges,
                     cached_content,
                     content_sha256,
-                    shell_output_sha256: None,
+                    shell_output: None,
                 },
             );
             enforce_limits(&mut state);
@@ -337,7 +345,7 @@ impl ToolExecutor {
                     delivered_line_ranges: Vec::new(),
                     cached_content,
                     content_sha256,
-                    shell_output_sha256: None,
+                    shell_output: None,
                 },
             );
             enforce_limits(&mut state);
@@ -400,15 +408,21 @@ impl ToolExecutor {
             .map_err(|_| format!("Cannot validate file state for '{rel}' before editing"))?;
         let canonical = state.get(&key);
         let observed = canonical.and_then(|file| file.content_sha256);
-        // The shell knows only its cwd and argument spelling. Resolve aliases
-        // here, under the edit's normal path and content validation.
+        let shell_matches = |file: &FileState| {
+            file.shell_output
+                .as_ref()
+                .is_some_and(|output| output.digest == current_sha256)
+        };
+        // Only scan the bounded cache for a requested cwd alias after both
+        // direct lookups miss. Never resolve cached paths on the filesystem.
         if observed == Some(current_sha256)
-            || canonical.and_then(|file| file.shell_output_sha256) == Some(current_sha256)
-            || (spelling != key
-                && state
-                    .get(spelling)
-                    .and_then(|file| file.shell_output_sha256)
-                    == Some(current_sha256))
+            || canonical.is_some_and(shell_matches)
+            || (spelling != key && state.get(spelling).is_some_and(shell_matches))
+            || state.values().any(|file| {
+                file.shell_output.as_ref().is_some_and(|output| {
+                    output.alias.as_deref() == Some(spelling) && output.digest == current_sha256
+                })
+            })
         {
             return Ok(());
         }
@@ -538,14 +552,18 @@ mod tests {
     use super::DeliveredLineRange;
     use crate::lock_recovery::LockRecovery;
 
-    async fn check_shell_batch_preview(executor: &super::ToolExecutor, spelling: &str) {
+    async fn check_shell_batch_preview(executor: &super::ToolExecutor, cwd: &str, target: &str) {
         use serde_json::json;
+        let spelling = std::path::Path::new(cwd).join(target);
         let read = executor
-            .execute_with_metadata("bash", &json!({"command":format!("cat {spelling}")}))
+            .execute_with_metadata(
+                "bash",
+                &json!({"command":format!("cat {target}"), "workdir":cwd}),
+            )
             .await;
         assert!(
             !read.is_error && read.output.contains("original"),
-            "{spelling}: {}",
+            "{spelling:?}: {}",
             read.output
         );
         for args in [
@@ -568,12 +586,23 @@ mod tests {
         std::fs::write(root.join("file"), "unrelated\n").unwrap();
         symlink("real/file", root.join("link")).unwrap();
         symlink("real/nested", root.join("sub")).unwrap();
-        for spelling in ["real/file", "link", "sub/../file"] {
+        symlink("real", root.join("alias")).unwrap();
+        symlink("file", root.join("real/link")).unwrap();
+        for (cwd, target) in [
+            (".", "real/file"),
+            (".", "link"),
+            (".", "sub/../file"),
+            ("real", "link"),
+            ("alias", "file"),
+            ("alias", "link"),
+        ] {
+            let spelling = std::path::Path::new(cwd).join(target);
             let executor = super::ToolExecutor::new(&root);
             *executor.sandbox_policy.write().unwrap() = Some(
                 astra_runtime::tool_sandbox::SandboxPolicy::for_project(&root),
             );
-            check_shell_batch_preview(&executor, spelling).await;
+            check_shell_batch_preview(&executor, cwd, target).await;
+            assert_eq!(executor.file_state.lock_recover().len(), 1);
             assert_eq!(
                 std::fs::read_to_string(root.join("real/file")).unwrap(),
                 "original\n"
@@ -588,7 +617,7 @@ mod tests {
             })).await;
             assert!(
                 preview.is_error,
-                "stale shell evidence accepted for {spelling}"
+                "stale shell evidence accepted for {spelling:?}"
             );
             std::fs::write(root.join("real/file"), "original\n").unwrap();
         }
@@ -605,7 +634,7 @@ mod tests {
             executor.record_read_cached(&path, false, "cached".into());
         }
         std::fs::write(root.join("file"), "original\n").unwrap();
-        check_shell_batch_preview(&executor, "file").await;
+        check_shell_batch_preview(&executor, ".", "file").await;
         let state = executor.file_state.lock_recover();
         assert_eq!(state.len(), super::MAX_FILE_STATE_ENTRIES);
         assert!(!state.contains_key(&root.join("cached-0")));
@@ -616,7 +645,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("later");
         let executor = crate::edge_tools::ToolExecutor::new(dir.path());
-        executor.record_shell_output(path.clone(), "returned");
+        executor.record_shell_output(path.clone(), path.clone(), "returned");
         std::fs::write(&path, "different").unwrap();
         assert!(executor.check_staleness(&path).is_err());
         std::fs::write(&path, "returned").unwrap();
@@ -625,7 +654,7 @@ mod tests {
 
         // An unrelated preview cannot displace an explicit read.
         executor.record_read_cached(&path, false, "returned".into());
-        executor.record_shell_output(path.clone(), "preview");
+        executor.record_shell_output(path.clone(), path.clone(), "preview");
         assert!(executor.complete_content_digest(&path).is_some());
         assert!(executor.check_staleness(&path).is_ok());
     }
