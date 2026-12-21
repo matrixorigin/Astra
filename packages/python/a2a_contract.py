@@ -1069,9 +1069,20 @@ class Contract(unittest.IsolatedAsyncioTestCase):
                 owner = bridge.items[a].worker
                 await self.rpc("CancelTask", {"id": a})
                 self.assertIs(bridge.items[a].worker, owner)
-                await self.rpc("CancelTask", {"id": b})
+                response = await self.rpc("CancelTask", {"id": b})
+                if "error" in response:
+                    info = response["error"]["data"][0]["metadata"]
+                    self.assertEqual(info["taskId"], b)
+                    self.assertEqual(info["retryable"], "true")
+                # The HTTP deadline can expire before the shielded durable Stop
+                # commit completes. Wait for that commit before joining its worker.
+                commit = bridge.items[b].stop_commit
+                if commit is not None:
+                    await asyncio.shield(commit)
+                next_worker = bridge.items[b].worker
+                self.assertIsNotNone(next_worker)
                 release.set()
-                await asyncio.gather(owner, bridge.items[b].worker)
+                await asyncio.gather(owner, next_worker)
         self.assertEqual(attempts, [a, b, a])
         for key in (a, b):
             self.assertEqual(bridge.items[key].state(), t.TASK_STATE_CANCELED)
