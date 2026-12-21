@@ -146,11 +146,19 @@ def run_command(probe: ProbeCommand, output_dir: Path) -> dict[str, Any]:
 
 
 def build_summary(args: argparse.Namespace, command_result: dict[str, Any]) -> dict[str, Any]:
+    expected_runs = positive_int(args.runs, profile_defaults(args.profile)["runs"])
+    results = command_result["results"]
+    reported_runs = results[0].get("runs") if len(results) == 1 else None
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "profile": args.profile,
         "database": args.database,
-        "ok": command_result["returncode"] == 0 and len(command_result["results"]) == 1,
+        "expected_runs": expected_runs,
+        "ok": (
+            command_result["returncode"] == 0
+            and type(reported_runs) is int
+            and reported_runs == expected_runs
+        ),
         "command": command_result,
     }
 

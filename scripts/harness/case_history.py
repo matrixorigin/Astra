@@ -87,8 +87,10 @@ def _recorded_tasks(jobs_dir: Path) -> set[str]:
             payload = json.loads(config.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+            continue
         configured_paths: set[str] = set()
-        for task in payload.get("tasks", []):
+        for task in payload["tasks"]:
             if isinstance(task, dict) and isinstance(task.get("path"), str):
                 configured_paths.add(task["path"])
         recorded.update(_completed_trial_tasks(job, configured_paths))

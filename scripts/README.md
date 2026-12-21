@@ -123,6 +123,15 @@ Runs a stdlib-only concurrent `POST /chat/stream` SSE capacity probe for the
 100 CLI / 500 CLI rollout model. The probe records per-request JSONL, samples
 `/metrics`, and writes a summary under `tmp/capacity-probe/`.
 
+Use a fresh `--output-dir` for each run. The probe stops before sending requests
+if the directory already contains `requests.jsonl`, `metrics.jsonl`,
+`metrics-snapshots.prom`, `summary.json`, or (with `--register-users`)
+`registered-tokens.json`. Other files can stay in the directory.
+
+HTTP failures cannot supply successful stream outcomes or metric samples.
+The probe follows the root run through recoverable attempt errors. SQL report
+display limits do not limit the evidence used for capacity decisions.
+
 Use `--auth-token` or `--token-file` for existing users. Use `--register-users`
 only against a disposable environment; distinct user testing requires distinct
 real access tokens because the runtime derives ownership from auth, not from a
@@ -330,6 +339,13 @@ maintainer.
 
 ### `scripts/ops/*.sh`
 Operational helpers for health checks, backup/restore, and deployment.
+
+`backup.sh` reserves the timestamp in the destination directory and publishes
+a private compressed archive only after the dump and compression succeed.
+A competing export with the same name fails without replacing the first.
+After an abrupt host shutdown, check that no export is active before removing
+a leftover `.sql.gz.tmp` staging directory.
+
 `deploy.sh [api-replicas]` validates and starts the canonical production
 Compose profile using root `.env.production` (override the path with
 `ASTRA_PRODUCTION_ENV_FILE`). `validate_production_env.sh` enforces required

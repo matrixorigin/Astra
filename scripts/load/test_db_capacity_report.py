@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 import sys
@@ -12,12 +11,13 @@ import unittest
 from pathlib import Path
 
 
+if __package__:
+    from . import db_capacity_report as reporter
+else:
+    import db_capacity_report as reporter
+
+
 SCRIPT = Path(__file__).with_name("db_capacity_report.py")
-SPEC = importlib.util.spec_from_file_location("db_capacity_report", SCRIPT)
-assert SPEC is not None and SPEC.loader is not None
-reporter = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = reporter
-SPEC.loader.exec_module(reporter)
 
 
 def probe_summary(
@@ -64,6 +64,58 @@ def slow_summary(
 
 
 class DbCapacityReportTests(unittest.TestCase):
+    def check_sql_window(
+        self, summaries: list[str], top: int | None, expected_verdict: str, shapes: dict[str, int]
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "api.log"
+            probe = root / "summary.json"
+            probe.write_text(json.dumps(probe_summary()), encoding="utf-8")
+            with log.open("w", encoding="utf-8") as handle:
+                for summary in summaries:
+                    record = {
+                        "timestamp": "2026-07-03T05:54:00Z",
+                        "fields": {
+                            "message": "slow statement: execution time exceeded alert threshold",
+                            "summary": summary,
+                            "elapsed_secs": 12.5,
+                        },
+                    }
+                    print(json.dumps(record), file=handle)
+
+            args = [sys.executable, str(SCRIPT.with_name("extract_slow_sql.py")),
+                    "--log", str(log), "--output-dir", tmp]
+            if top is not None:
+                args.extend(["--top", str(top)])
+            subprocess.run(args, check=True, capture_output=True, text=True)
+            slow = root / "slow-sql-summary.json"
+            extracted = json.loads(slow.read_text(encoding="utf-8"))
+            limit = 30 if top is None else top
+            self.assertEqual(len(extracted["slow_sql_by_summary"]), min(limit, len(set(summaries))))
+            self.assertEqual(len(extracted["top_slow_sql"]), min(limit, len(summaries)))
+
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--probe-summary", str(probe),
+                 "--slow-sql-summary", str(slow), "--require-release-safe"],
+                check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["verdict"], expected_verdict)
+            self.assertFalse(report["release_safe"])
+            evidence = report["evidence"]
+            self.assertEqual(evidence["top_elapsed_secs"], 12.5)
+            self.assertEqual(evidence["sql_shape_counts"], shapes)
+            self.assertEqual(evidence["distinct_slow_sql_summaries"], len(set(summaries)))
+
+    def test_zero_display_rows_preserve_slow_statement_warning(self) -> None:
+        self.check_sql_window(["SELECT 1"], 0, "db_pressure_watch", {"SELECT": 1})
+
+    def test_default_top_does_not_hide_an_infrequent_sql_shape(self) -> None:
+        summaries = [f"SELECT id FROM t{i}" for i in range(30)] * 4 + ["COMMIT"]
+        self.check_sql_window(summaries, None, "db_saturation_boundary", {"SELECT": 120, "COMMIT": 1})
+
     def test_clean_sample_is_release_safe(self) -> None:
         report = reporter.build_report(
             probe_summary(total=300, completed=300),
@@ -91,6 +143,46 @@ class DbCapacityReportTests(unittest.TestCase):
                     self.assertFalse(report["release_safe"])
                     self.assertIn("no_probe_requests", report["failure_modes"])
                     self.assertNotEqual(report["verdict"], "release_safe_capacity_sample")
+
+    def test_release_gate_requires_an_explicit_failure_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.json"
+            for fields, expected_exit in (({}, 1), ({"failed": "0"}, 1), ({"failed": 0}, 0)):
+                with self.subTest(fields=fields):
+                    sample = {"total": 1, "completed": 1, **fields}
+                    path.write_text(json.dumps(sample), encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--probe-summary", str(path),
+                         "--require-release-safe"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected_exit, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["release_safe"], expected_exit == 0)
+                    if expected_exit:
+                        self.assertIsNone(report["evidence"]["failed"])
+
+    def test_invalid_request_counts_cannot_be_a_clean_baseline(self) -> None:
+        for fields in (
+            {"total": True}, {"total": 1.5}, {"total": -1},
+            {"completed": True}, {"completed": 1.0}, {"completed": -1}, {"completed": 2},
+            {"failed": None}, {"failed": False}, {"failed": 0.5},
+            {"failed": -1}, {"failed": 1},
+        ):
+            with self.subTest(fields=fields):
+                sample = {"total": 1, "completed": 1, "failed": 0, **fields}
+                report = reporter.build_report(sample, None, reporter.Thresholds())
+                self.assertFalse(report["release_safe"])
+                self.assertEqual(report["verdict"], "contract_or_request_failure")
+                self.assertIn("invalid_request_counts", report["failure_modes"])
+                self.assertNotIn("clean baseline", reporter.format_markdown(report))
+
+    def test_partial_counts_remain_incomplete(self) -> None:
+        sample = probe_summary(total=10, completed=8, failed=1)
+        report = reporter.build_report(sample, None, reporter.Thresholds())
+        self.assertEqual(report["failure_modes"], ["incomplete_requests"])
+        self.assertFalse(report["release_safe"])
+        self.assertNotIn("clean baseline", reporter.format_markdown(report))
 
     def test_pool_timeouts_and_broad_slowdown_are_db_saturation(self) -> None:
         report = reporter.build_report(

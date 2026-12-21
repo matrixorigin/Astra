@@ -2,11 +2,11 @@
 # Backup MatrixOne database
 
 set -euo pipefail
+umask 077
 
 # Configuration
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-BACKUP_FILE="${BACKUP_DIR}/astra_backup_${TIMESTAMP}.sql"
 
 # Load .env if present so local dev scripts pick up the same explicit secrets.
 if [ -f .env ]; then
@@ -17,6 +17,9 @@ if [ -z "${MATRIXONE_PASSWORD:-}" ]; then
     echo "❌ Error: MATRIXONE_PASSWORD is required (set it explicitly or source .env)"
     exit 1
 fi
+
+BACKUP_NAME="astra_backup_${TIMESTAMP}.sql"
+BACKUP_FILE="${BACKUP_DIR}/${BACKUP_NAME}.gz"
 
 # Database connection
 DB_HOST="${MATRIXONE_HOST:-localhost}"
@@ -32,8 +35,16 @@ echo "   Backup file: ${BACKUP_FILE}"
 
 # Create backup directory
 mkdir -p "${BACKUP_DIR}"
-TEMP_BACKUP="${BACKUP_FILE}.tmp"
-trap 'rm -f "${TEMP_BACKUP}"' EXIT
+# Reserve this timestamp before installing cleanup so a competing job cannot
+# truncate or remove the active dump. Keep staging on the destination filesystem.
+STAGING_DIR="${BACKUP_FILE}.tmp"
+mkdir -m 700 "${STAGING_DIR}"
+TEMP_BACKUP="${STAGING_DIR}/${BACKUP_NAME}"
+trap 'rm -f "${TEMP_BACKUP}" "${TEMP_BACKUP}.gz"; rmdir "${STAGING_DIR}"' EXIT
+if [[ -e "${BACKUP_FILE}" || -L "${BACKUP_FILE}" ]]; then
+    echo "Error: backup already exists: ${BACKUP_FILE}" >&2
+    exit 1
+fi
 
 matrixone_container_ids=""
 if command -v docker >/dev/null 2>&1 && \
@@ -63,12 +74,15 @@ else
         "${DB_NAME}" > "${TEMP_BACKUP}"
 fi
 
-mv "${TEMP_BACKUP}" "${BACKUP_FILE}"
-
-# Compress backup
+# Publish only the completed archive.
 echo "🗜️  Compressing backup..."
-gzip "${BACKUP_FILE}"
-BACKUP_FILE="${BACKUP_FILE}.gz"
+gzip "${TEMP_BACKUP}"
+mv -n "${TEMP_BACKUP}.gz" "${BACKUP_DIR}/"
+# Some mv implementations return success when -n skipped the rename.
+if [[ -e "${TEMP_BACKUP}.gz" ]]; then
+    echo "Error: backup appeared during export: ${BACKUP_FILE}" >&2
+    exit 1
+fi
 
 # Get file size
 BACKUP_SIZE=$(du -h "${BACKUP_FILE}" | cut -f1)

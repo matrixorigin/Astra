@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import codecs
 import json
 import math
 import os
@@ -16,10 +17,11 @@ import re
 import ssl
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 
@@ -111,18 +113,41 @@ class StreamResult:
         }
 
 
+def output_conflict(path: Path) -> ProbeError:
+    return ProbeError(f"{path} already exists. Choose a fresh --output-dir for each probe.")
+
+
+def create_output(path: Path) -> TextIO:
+    try:
+        # Probe artifacts can include registration tokens and raw response data.
+        return open(path, "x", encoding="utf-8", buffering=1,
+                    opener=lambda name, flags: os.open(name, flags, 0o600))
+    except FileExistsError as exc:
+        raise output_conflict(path) from exc
+
+
 class OutputWriter:
-    def __init__(self, output_dir: Path) -> None:
+    def __init__(self, output_dir: Path, *, register_users: bool = False) -> None:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.requests_path = self.output_dir / "requests.jsonl"
         self.metrics_path = self.output_dir / "metrics.jsonl"
         self.metrics_raw_path = self.output_dir / "metrics-snapshots.prom"
         self.summary_path = self.output_dir / "summary.json"
+        paths = [self.requests_path, self.metrics_path, self.metrics_raw_path, self.summary_path]
+        if register_users:
+            paths.append(self.output_dir / "registered-tokens.json")
+        for path in paths:
+            if path.exists() or path.is_symlink():
+                raise output_conflict(path)
+
         self._lock = asyncio.Lock()
-        self._requests_file = self.requests_path.open("a", encoding="utf-8", buffering=1)
-        self._metrics_file = self.metrics_path.open("a", encoding="utf-8", buffering=1)
-        self._metrics_raw_file = self.metrics_raw_path.open("a", encoding="utf-8", buffering=1)
+        # Two probes may pass the preflight together. Claim the same first file exclusively.
+        with ExitStack() as files:
+            self._requests_file = files.enter_context(create_output(self.requests_path))
+            self._metrics_file = files.enter_context(create_output(self.metrics_path))
+            self._metrics_raw_file = files.enter_context(create_output(self.metrics_raw_path))
+            self._files = files.pop_all()
 
     async def write_request(self, result: StreamResult) -> None:
         line = json.dumps(result.to_json(), sort_keys=True)
@@ -139,13 +164,12 @@ class OutputWriter:
                 self._metrics_raw_file.write("\n")
 
     def write_summary(self, summary: dict[str, Any]) -> None:
-        with self.summary_path.open("w", encoding="utf-8") as f:
+        with create_output(self.summary_path) as f:
             json.dump(summary, f, indent=2, sort_keys=True)
             f.write("\n")
 
     def close(self) -> None:
-        for handle in (self._requests_file, self._metrics_file, self._metrics_raw_file):
-            handle.close()
+        self._files.close()
 
 
 def parse_url(base_url: str, path: str | None = None) -> ParsedUrl:
@@ -356,7 +380,7 @@ async def body_chunks(
                 raise ProbeError("timed out while reading body")
             chunk = await asyncio.wait_for(reader.read(min(65536, remaining_bytes)), timeout=remaining)
             if not chunk:
-                break
+                raise ProbeError(f"connection closed before Content-Length ({remaining_bytes} bytes missing)")
             remaining_bytes -= len(chunk)
             yield chunk
         return
@@ -468,17 +492,23 @@ async def stream_sse_request(
         capture_http_error_body = not (200 <= http_status < 300)
         http_error_body_parts: list[str] = []
         http_error_body_chars = 0
+        # HTTP chunks and socket reads can split a UTF-8 code point.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         async for chunk in body_chunks(reader, response_headers, initial, request_timeout_secs):
-            text = chunk.decode("utf-8", errors="replace")
-            if capture_http_error_body and http_error_body_chars < 65536:
-                remaining_chars = 65536 - http_error_body_chars
-                http_error_body_parts.append(text[:remaining_chars])
-                http_error_body_chars += min(len(text), remaining_chars)
+            text = decoder.decode(chunk)
+            if capture_http_error_body:
+                if http_error_body_chars < 65536:
+                    part = text[:65536 - http_error_body_chars]
+                    http_error_body_parts.append(part)
+                    http_error_body_chars += len(part)
+                continue
             for event in parser.feed(text):
                 event_count += 1
                 if first_event_ms is None:
                     first_event_ms = (time.perf_counter() - started) * 1000.0
                 event_type = event.get("type")
+                if run_id is not None and event.get("run_id") not in (None, run_id):
+                    continue
                 if event_type == "session_info":
                     session_id = string_or_none(event.get("session_id")) or session_id
                     run_id = string_or_none(event.get("run_id")) or run_id
@@ -489,21 +519,31 @@ async def stream_sse_request(
                     if event_type == "error":
                         outcome = "sse_error"
                 elif event_type == "run_finished":
-                    terminal_status = string_or_none(event.get("status"))
-                    error_code = error_code or error_code_from_event(event)
-                    error_message = error_message or error_message_from_event(event)
+                    status = string_or_none(event.get("status"))
+                    if not status:
+                        continue
+                    terminal_status = status
                     if terminal_status in ("completed", "succeeded", "success", "ok"):
                         outcome = "completed"
+                        error_code = error_message = retryable = None
                     else:
                         outcome = "terminal_non_success"
+                        error_code = error_code_from_event(event) or error_code
+                        error_message = error_message_from_event(event) or error_message
+                        if "retryable" in event:
+                            retryable = bool(event["retryable"])
                     break
-            if terminal_status is not None or outcome == "sse_error":
+            # An attempt error can recover. Keep it as a fallback only at EOF.
+            if terminal_status is not None:
                 break
         if outcome == "transport_error":
             if http_status and 200 <= http_status < 300:
                 outcome = "eof_without_terminal"
             else:
                 outcome = "http_error"
+                # Preserve replacement of an incomplete final code point at EOF.
+                if http_error_body_chars < 65536:
+                    http_error_body_parts.append(decoder.decode(b"", final=True))
                 body_code, body_message, body_retryable = error_details_from_http_body(
                     "".join(http_error_body_parts)
                 )
@@ -589,7 +629,7 @@ def parse_sse_events_from_text(text: str) -> list[dict[str, Any]]:
 
 
 METRIC_LINE_RE = re.compile(
-    r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?P<labels>\{[^}]*\})?\s+(?P<value>[-+0-9.eE]+)"
+    r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?P<labels>\{[^}]*\})?\s+(?P<value>[-+0-9.eE]+)(?=\s|$)"
 )
 
 EVENT_INGESTION_METRIC_KEYS = {
@@ -660,7 +700,8 @@ def parse_prometheus_metrics(text: str, prefixes: tuple[str, ...] = DEFAULT_METR
             value = float(match.group("value"))
         except ValueError:
             continue
-        metrics[f"{name}{labels}"] = value
+        if math.isfinite(value):
+            metrics[f"{name}{labels}"] = value
     return metrics
 
 
@@ -871,10 +912,8 @@ async def bootstrap_tokens(args: argparse.Namespace, requested_count: int) -> li
     generated = [token for token in results if token]
     token_output = args.output_dir / "registered-tokens.json"
     token_output.parent.mkdir(parents=True, exist_ok=True)
-    token_output.write_text(
-        json.dumps({"tokens": generated}, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    with create_output(token_output) as f:
+        f.write(json.dumps({"tokens": generated}, indent=2, sort_keys=True) + "\n")
     return generated
 
 
@@ -933,8 +972,10 @@ async def metrics_sampler(
 
 async def run_probe(args: argparse.Namespace) -> int:
     defaults = PROFILE_DEFAULTS[args.profile]
-    args.concurrency = args.concurrency or defaults["concurrency"]
-    args.total = args.total or defaults["total"]
+    if args.concurrency is None:
+        args.concurrency = defaults["concurrency"]
+    if args.total is None:
+        args.total = defaults["total"]
     args.output_dir = args.output_dir or default_output_dir(args.profile)
     template = load_body_template(args.body_template)
     if not args.dry_run:
@@ -976,7 +1017,7 @@ async def run_probe(args: argparse.Namespace) -> int:
         )
         return 0
 
-    writer = OutputWriter(args.output_dir)
+    writer = OutputWriter(args.output_dir, register_users=args.register_users)
     try:
         tokens = await bootstrap_tokens(args, args.concurrency if args.register_users else 0)
         if not tokens:
@@ -1174,15 +1215,28 @@ def summarize_metrics_file(path: Path) -> dict[str, Any]:
             except json.JSONDecodeError:
                 errors += 1
                 continue
+            if not isinstance(sample, dict):
+                errors += 1
+                continue
             unix_ms = sample.get("unix_ms")
             if isinstance(unix_ms, int):
                 first_unix_ms = unix_ms if first_unix_ms is None else min(first_unix_ms, unix_ms)
                 last_unix_ms = unix_ms if last_unix_ms is None else max(last_unix_ms, unix_ms)
-            statuses.append(str(sample.get("http_status", "none")))
+            status = sample.get("http_status", "none")
+            statuses.append(str(status))
             if sample.get("error"):
                 errors += 1
+                continue
+            # Error responses can contain parseable metrics. Keep the HTTP
+            # diagnostics above, but only use successful scrapes as evidence.
+            if type(status) is not int or not 200 <= status < 300:
+                continue
             metrics = sample.get("metrics")
             if isinstance(metrics, dict) and metrics:
+                if not all(type(v) in (int, float) and -sys.float_info.max <= v <= sys.float_info.max
+                           for v in metrics.values()):
+                    errors += 1
+                    continue
                 samples_with_metrics += 1
                 # Pair each counter snapshot with its own timestamp. Empty
                 # scrapes still count toward the overall observation window.
@@ -1246,21 +1300,29 @@ def summarize_counter_family(
     metric_name: str,
     label_fields: tuple[str, ...],
 ) -> tuple[float | None, float | None, dict[str, dict[str, float | None]]]:
-    keys = sorted(
-        key
-        for key in set(first_metrics) | set(last_metrics)
-        if split_metric_key(key)[0] == metric_name
-    )
+    # Prometheus series identity depends on the label set, not its text order.
+    # Normalize both snapshots here so previously saved raw metric keys work too.
+    def series(metrics: dict[str, float]) -> dict[tuple[tuple[str, str], ...], float]:
+        result: dict[tuple[tuple[str, str], ...], float] = {}
+        for key, value in metrics.items():
+            name, labels = split_metric_key(key)
+            if name == metric_name:
+                result[tuple(sorted(labels.items()))] = value
+        return result
+
+    first_series = series(first_metrics)
+    last_series = series(last_metrics)
+    keys = sorted(set(first_series) | set(last_series))
     last_total = 0.0
     delta_total = 0.0
     saw_last = False
     saw_delta = False
     by_label: dict[str, dict[str, float | None]] = {}
     for key in keys:
-        _, labels = split_metric_key(key)
+        labels = dict(key)
         label_key = ":".join(labels.get(field, "none") for field in label_fields)
-        first = first_metrics.get(key)
-        last = last_metrics.get(key)
+        first = first_series.get(key)
+        last = last_series.get(key)
         delta = counter_delta(first, last)
         if last is not None:
             saw_last = True
@@ -1680,7 +1742,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=8.0,
         help=(
             "fail when run_control + WS run stream poll attempts exceed this per active worker; "
-            "set to a negative value to disable"
+            "set to a finite negative value to disable"
         ),
     )
     parser.add_argument(
@@ -1694,33 +1756,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip local file-descriptor limit preflight; useful only when a wrapper raises limits after validation",
     )
     parser.add_argument("--progress-every", type=int, default=10)
-    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path, help="Use a fresh directory for each probe.")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
 
 def validate_args(args: argparse.Namespace) -> None:
     defaults = PROFILE_DEFAULTS[args.profile]
-    concurrency = args.concurrency or defaults["concurrency"]
-    total = args.total or defaults["total"]
+    concurrency = defaults["concurrency"] if args.concurrency is None else args.concurrency
+    total = defaults["total"] if args.total is None else args.total
     if concurrency <= 0:
         raise ProbeError("--concurrency must be positive")
     if total <= 0:
         raise ProbeError("--total must be positive")
     if args.register_concurrency <= 0:
         raise ProbeError("--register-concurrency must be positive")
-    if args.connect_timeout_secs <= 0 or args.request_timeout_secs <= 0:
-        raise ProbeError("timeouts must be positive")
-    if args.metrics_interval_secs <= 0:
-        raise ProbeError("--metrics-interval-secs must be positive")
+    for name in ("connect_timeout_secs", "request_timeout_secs", "metrics_interval_secs"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value <= 0:
+            raise ProbeError(f"--{name.replace('_', '-')} must be positive and finite")
     if args.max_control_plane_polls_per_worker_per_sec is not None:
+        if not math.isfinite(args.max_control_plane_polls_per_worker_per_sec):
+            raise ProbeError("--max-control-plane-polls-per-worker-per-sec must be finite")
         if args.max_control_plane_polls_per_worker_per_sec < 0:
             args.max_control_plane_polls_per_worker_per_sec = None
-    if (
-        args.max_edge_dispatch_errors_per_sec is not None
-        and args.max_edge_dispatch_errors_per_sec < 0
-    ):
-        raise ProbeError("--max-edge-dispatch-errors-per-sec must be non-negative")
+    edge_limit = args.max_edge_dispatch_errors_per_sec
+    if edge_limit is not None and (not math.isfinite(edge_limit) or edge_limit < 0):
+        raise ProbeError("--max-edge-dispatch-errors-per-sec must be non-negative and finite")
     if not args.dry_run and not args.skip_nofile_check:
         validate_nofile_capacity(concurrency)
 
