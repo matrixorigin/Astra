@@ -39,7 +39,7 @@ pub(crate) fn background_task_rows(
             let outcome_unsettled = handle.outcome_unsettled();
             let mut row = super::bottom_pane::background_task_view::BackgroundTaskRow::shell(
                 handle.id.clone(),
-                handle.projected_status(),
+                handle.work_unit_status(),
                 handle.elapsed_ms(),
                 handle.description.clone(),
                 Some(handle.output_reference()),
@@ -53,6 +53,8 @@ pub(crate) fn background_task_rows(
             .with_timing(Some(handle.started_at_ms), handle.ended_at_ms)
             .with_input_available(handle.stdin_available())
             .with_terminal_attention(pending_failure || outcome_unsettled, outcome_unsettled)
+            .with_outcome_unknown(handle.outcome_unknown())
+            .with_cleanup_unconfirmed(handle.cleanup_unconfirmed())
             .with_dismissible(handle.can_dismiss_warning(pending_failure))
             .with_dismissed(handle.dismissed())
             .with_local_capture_paths(local_capture_paths);
@@ -443,7 +445,7 @@ pub(crate) fn pending_bash_handoff_row(
     let tail = "Waiting for foreground Bash to hand off its process.".to_string();
     super::bottom_pane::background_task_view::BackgroundTaskRow::shell(
         PENDING_BASH_HANDOFF_TASK_ID,
-        "pending",
+        super::bottom_pane::background_task_view::BackgroundTaskStatus::Pending,
         elapsed_ms,
         title,
         None,
@@ -860,7 +862,11 @@ pub(crate) fn render_background_task_rows_xml(
             ("stdin", row.input_available.to_string()),
         ];
         match row.kind {
-            BackgroundTaskKind::Shell => attrs.push(("command", xml_escape_attr(&row.title))),
+            BackgroundTaskKind::Shell => {
+                attrs.push(("command", xml_escape_attr(&row.title)));
+                attrs.push(("outcome_unknown", row.outcome_unknown.to_string()));
+                attrs.push(("cleanup_unconfirmed", row.cleanup_unconfirmed.to_string()));
+            }
             _ => attrs.push(("description", xml_escape_attr(&row.title))),
         }
         if let Some(started_at_ms) = row.started_at_ms {
@@ -1016,7 +1022,7 @@ mod tests {
     use super::*;
     use crate::tui::bottom_pane::background_task_view::{
         BackgroundTaskFanoutMembership, BackgroundTaskKind, BackgroundTaskRow,
-        BackgroundTaskRowInit, LiveControlState,
+        BackgroundTaskRowInit, BackgroundTaskStatus, LiveControlState,
     };
 
     #[tokio::test]
@@ -1082,10 +1088,138 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn restored_killed_shell_uses_cancelled_projection_without_false_warning() {
+        use crate::edge_tools::background_tasks::BackgroundTaskRegistry;
+        use crate::tui::status_line::BackgroundTaskCounts;
+        use astra_services::session_workspace::{
+            BackgroundShellTaskProjection, BackgroundShellTerminalFacts,
+        };
+
+        for cleanup_unconfirmed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let stdout = tmp.path().join("stdout.log");
+            let stderr = tmp.path().join("stderr.log");
+            // The original private output is intentionally absent after restore.
+            let mut registry = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
+            registry
+                .restore_shell_task_projection(BackgroundShellTaskProjection {
+                    terminal_facts: Some(BackgroundShellTerminalFacts {
+                        unobserved: false,
+                        outcome_unknown: false,
+                        cleanup_unconfirmed,
+                    }),
+                    id: "cancelled-shell".into(),
+                    status: "killed".into(),
+                    title: "sleep 120".into(),
+                    started_at_ms: 1,
+                    ended_at_ms: Some(2),
+                    stdout_path: stdout.display().to_string(),
+                    stderr_path: stderr.display().to_string(),
+                    exit_code: Some(137),
+                    terminal_reason: None,
+                })
+                .unwrap();
+
+            let rows = background_task_rows(&mut registry);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.status, BackgroundTaskStatus::Cancelled);
+            assert_eq!(row.exit_code, Some(137));
+            assert_eq!(row.cleanup_unconfirmed, cleanup_unconfirmed);
+            assert_eq!(row.outcome_unsettled, cleanup_unconfirmed);
+            assert_eq!(row.can_dismiss(), cleanup_unconfirmed);
+            assert!(
+                background_task_output_snapshot(&mut registry, "cancelled-shell", 0, 1024, false)
+                    .await
+                    .is_err(),
+                "missing restored output must not be fabricated"
+            );
+
+            let counts = BackgroundTaskCounts::from_rows(&rows);
+            assert_eq!(counts.unavailable_shells, 0);
+            assert_eq!(counts.stale_snapshots, 0);
+            if cleanup_unconfirmed {
+                assert_eq!(counts.unsettled_shells, 1);
+                assert!(row.needs_attention);
+            } else {
+                assert!(counts.is_empty());
+                assert!(!row.needs_attention);
+            }
+
+            let xml = render_background_task_rows_xml(&rows);
+            assert!(xml.contains("status=\"cancelled\""), "{xml}");
+            assert!(xml.contains("exit_code=\"137\""), "{xml}");
+            assert!(xml.contains("outcome_unknown=\"false\""), "{xml}");
+            assert!(
+                xml.contains(&format!("cleanup_unconfirmed=\"{cleanup_unconfirmed}\"")),
+                "{xml}"
+            );
+            assert!(!xml.contains("status=\"unavailable\""), "{xml}");
+        }
+    }
+
+    #[test]
+    fn restored_nonterminal_and_unknown_outcomes_keep_distinct_facts() {
+        use crate::edge_tools::background_tasks::BackgroundTaskRegistry;
+        use astra_services::session_workspace::{
+            BackgroundShellTaskProjection, BackgroundShellTerminalFacts,
+        };
+
+        for (stored_status, expected_status, stale) in [
+            ("running", BackgroundTaskStatus::Unavailable, true),
+            ("stopping", BackgroundTaskStatus::Unavailable, true),
+            ("failed", BackgroundTaskStatus::Failed, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut registry = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
+            let terminal_facts =
+                (stored_status == "failed").then(|| BackgroundShellTerminalFacts {
+                    unobserved: false,
+                    outcome_unknown: true,
+                    cleanup_unconfirmed: false,
+                });
+            registry
+                .restore_shell_task_projection(BackgroundShellTaskProjection {
+                    terminal_facts,
+                    id: format!("restored-{stored_status}"),
+                    status: stored_status.into(),
+                    title: "restored command".into(),
+                    started_at_ms: 1,
+                    ended_at_ms: (stored_status == "failed").then_some(2),
+                    stdout_path: String::new(),
+                    stderr_path: String::new(),
+                    exit_code: (stored_status == "failed").then_some(1),
+                    terminal_reason: None,
+                })
+                .unwrap();
+
+            let rows = background_task_rows(&mut registry);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.status, expected_status, "{stored_status}");
+            assert_eq!(row.has_stale_nonterminal_status(), stale, "{stored_status}");
+            assert!(row.outcome_unknown, "{stored_status}");
+            assert!(!row.cleanup_unconfirmed, "{stored_status}");
+
+            let xml = render_background_task_rows_xml(&rows);
+            assert!(xml.contains("outcome_unknown=\"true\""), "{xml}");
+            assert!(xml.contains("cleanup_unconfirmed=\"false\""), "{xml}");
+        }
+    }
+
     #[test]
     fn local_capture_paths_do_not_enter_the_model_task_list() {
-        let row = BackgroundTaskRow::shell("task", "running", 0, "interactive", None, None, None)
-            .with_local_capture_paths(Some(("/private/stdout".into(), "/private/stderr".into())));
+        let row = BackgroundTaskRow::shell(
+            "task",
+            BackgroundTaskStatus::Running,
+            0,
+            "interactive",
+            None,
+            None,
+            None,
+        )
+        .with_local_capture_paths(Some(("/private/stdout".into(), "/private/stderr".into())));
         let xml = render_background_task_rows_xml(&[row]);
         assert!(!xml.contains("/private/"), "{xml}");
     }

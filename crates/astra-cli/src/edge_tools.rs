@@ -4963,9 +4963,11 @@ impl ToolExecutor {
                 })
             {
                 if name == "task_output" {
-                    // `killed` is the shell owner's spelling of the canonical
-                    // work-unit status `cancelled`.
-                    if !read_failed
+                    // Output read failures and lifecycle are independent. Prefer
+                    // the producer's typed status in both success and error paths.
+                    if let Some(observation) = observation.as_ref() {
+                        context["status"] = json!(observation.status.as_str());
+                    } else if !read_failed
                         && let Some(status) = snapshot
                             .as_ref()
                             .and_then(|value| value.get("status"))

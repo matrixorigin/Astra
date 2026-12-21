@@ -634,6 +634,109 @@ async fn restored_failure_with_missing_output_delivers_available_facts_once() {
     );
 }
 
+#[tokio::test]
+async fn restored_killed_with_missing_output_keeps_read_failure_and_cancelled_status() {
+    use astra_services::session_workspace::{
+        BackgroundShellTaskProjection, BackgroundShellTerminalFacts,
+    };
+    let (root, _) = fixture();
+    let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+        root.root.path().join("restore-killed-missing"),
+    );
+    registry
+        .restore_shell_task_projection(BackgroundShellTaskProjection {
+            id: "restored-killed-missing".into(),
+            status: "killed".into(),
+            title: "sleep 120".into(),
+            started_at_ms: 1,
+            ended_at_ms: Some(2),
+            stdout_path: String::new(),
+            stderr_path: String::new(),
+            exit_code: Some(137),
+            terminal_reason: Some("cancelled by user".into()),
+            terminal_facts: Some(BackgroundShellTerminalFacts {
+                unobserved: false,
+                outcome_unknown: false,
+                cleanup_unconfirmed: false,
+            }),
+        })
+        .unwrap();
+    let executor = ToolExecutor::new(root.path()).with_background_tasks(registry);
+
+    let result = call(
+        &executor,
+        "task_output",
+        json!({"task_id":"restored-killed-missing"}),
+    )
+    .await;
+    let output: Value = serde_json::from_str(&result.output).unwrap();
+    assert!(
+        matches!(
+            output["status"].as_str(),
+            Some("output_missing" | "output_unavailable")
+        ),
+        "{output}"
+    );
+    assert_eq!(output["task"]["status"], "cancelled", "{output}");
+    assert!(
+        output["output_notice"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable"),
+        "{output}"
+    );
+    assert_eq!(
+        result.tool_result_fields.as_ref().unwrap()["task"]["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
+async fn restored_nonterminal_tasks_do_not_emit_cleanup_notice() {
+    let (root, _) = fixture();
+    for status in ["running", "stopping"] {
+        let id = format!("restored-nonterminal-{status}");
+        let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            root.root.path().join(format!("restore-{status}")),
+        );
+        registry
+            .restore_shell_task_projection(
+                astra_services::session_workspace::BackgroundShellTaskProjection {
+                    id: id.clone(),
+                    status: status.into(),
+                    title: "sleep 120".into(),
+                    started_at_ms: 1,
+                    ended_at_ms: None,
+                    stdout_path: String::new(),
+                    stderr_path: String::new(),
+                    exit_code: None,
+                    terminal_reason: None,
+                    terminal_facts: None,
+                },
+            )
+            .unwrap();
+        let executor = ToolExecutor::new(root.path()).with_background_tasks(registry);
+
+        let result = call(&executor, "task_output", json!({"task_id":id})).await;
+        let output: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(output["task"]["status"], "unavailable", "{output}");
+        assert_eq!(
+            output["task"]["execution"]["outcome_certainty"], "unknown",
+            "{output}"
+        );
+        assert_eq!(
+            output["task"]["execution"]["cleanup_unconfirmed"], false,
+            "{output}"
+        );
+        assert!(output.get("cleanup_notice").is_none(), "{output}");
+        assert!(output.get("execution_notice").is_some(), "{output}");
+        assert!(
+            !result.output.contains("Process cleanup is unconfirmed"),
+            "{output}"
+        );
+    }
+}
+
 async fn recorded(executor: &ToolExecutor, id: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

@@ -397,6 +397,41 @@ impl BackgroundTaskHandle {
         )
     }
 
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        self.completion.as_ref().map_or_else(
+            || {
+                self.restored_terminal_facts
+                    .as_ref()
+                    .is_some_and(|facts| facts.outcome_unknown)
+            },
+            |receiver| {
+                receiver
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|result| result.outcome_unknown())
+            },
+        )
+    }
+
+    pub(crate) fn cleanup_unconfirmed(&self) -> bool {
+        if !self.status().is_terminal() {
+            return false;
+        }
+        self.completion.as_ref().map_or_else(
+            || {
+                self.restored_terminal_facts
+                    .as_ref()
+                    .is_some_and(|facts| facts.cleanup_unconfirmed)
+            },
+            |receiver| {
+                receiver
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|result| result.cleanup_unconfirmed())
+            },
+        )
+    }
+
     fn acknowledge_terminal(&mut self) {
         if let Some(receiver) = self.completion.as_mut() {
             let terminal = receiver.borrow().is_some();
@@ -1239,12 +1274,14 @@ impl BackgroundTaskRegistry {
             }
             facts
         }).or_else(|| handle.restored_terminal_facts.as_ref().and_then(|facts| {
+            let outcome_unknown = handle.outcome_unknown();
+            let cleanup_unconfirmed = handle.cleanup_unconfirmed();
             (facts.outcome_unknown || facts.cleanup_unconfirmed).then(|| {
-                let mut fields = json!({"outcome_certainty": if facts.outcome_unknown { "unknown" } else { "known" },
-                    "cleanup_unconfirmed": facts.cleanup_unconfirmed,
-                    "error": "This restored task no longer has a live process handle; use retained output if available. Do not assume an unknown outcome or unconfirmed cleanup has resolved."})
+                let mut fields = json!({"outcome_certainty": if outcome_unknown { "unknown" } else { "known" },
+                    "cleanup_unconfirmed": cleanup_unconfirmed,
+                    "error": "This restored task no longer has a live process handle; use retained output if available. Do not assume the recorded uncertainty has resolved."})
                     .as_object().expect("object literal").clone();
-                if facts.outcome_unknown {
+                if outcome_unknown {
                     astra_tools::execution_outcome::insert_unknown_execution_fact(&mut fields);
                 }
                 if facts.cleanup_unconfirmed {

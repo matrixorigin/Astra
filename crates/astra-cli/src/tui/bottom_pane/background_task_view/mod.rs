@@ -432,7 +432,7 @@ mod tests {
     fn row(id: &str, status: &str, title: &str) -> BackgroundTaskRow {
         BackgroundTaskRow::shell(
             id,
-            status,
+            BackgroundTaskStatus::parse(status).expect("valid test status"),
             1500,
             title,
             Some(format!("/tmp/{id}.stdout")),
@@ -444,7 +444,7 @@ mod tests {
     fn row_without_output(id: &str, status: &str, title: &str) -> BackgroundTaskRow {
         BackgroundTaskRow::shell(
             id,
-            status,
+            BackgroundTaskStatus::parse(status).expect("valid test status"),
             1500,
             title,
             Some(format!("/tmp/{id}.stdout")),
@@ -546,10 +546,26 @@ mod tests {
 
         let refreshed = sort_rows(vec![
             row("third", "failed", "third task").with_timing(Some(300), Some(350)),
-            BackgroundTaskRow::shell("first", "completed", 99_000, "first task", None, None, None)
-                .with_timing(Some(100), Some(400)),
-            BackgroundTaskRow::shell("second", "running", 1, "second task", None, None, None)
-                .with_timing(Some(200), None),
+            BackgroundTaskRow::shell(
+                "first",
+                BackgroundTaskStatus::Completed,
+                99_000,
+                "first task",
+                None,
+                None,
+                None,
+            )
+            .with_timing(Some(100), Some(400)),
+            BackgroundTaskRow::shell(
+                "second",
+                BackgroundTaskStatus::Running,
+                1,
+                "second task",
+                None,
+                None,
+                None,
+            )
+            .with_timing(Some(200), None),
         ]);
         assert_eq!(
             refreshed
@@ -895,7 +911,7 @@ mod tests {
         let mut view = BackgroundTaskView::new(vec![
             BackgroundTaskRow::shell(
                 "fail",
-                "failed",
+                BackgroundTaskStatus::Failed,
                 41_200,
                 "npm test",
                 Some("/tmp/fail.stdout".to_string()),
@@ -917,8 +933,16 @@ mod tests {
 
     #[test]
     fn detail_shows_local_capture_paths_for_interactive_shell() {
-        let row = BackgroundTaskRow::shell("task", "running", 0, "interactive", None, None, None)
-            .with_local_capture_paths(Some(("/private/stdout".into(), "/private/stderr".into())));
+        let row = BackgroundTaskRow::shell(
+            "task",
+            BackgroundTaskStatus::Running,
+            0,
+            "interactive",
+            None,
+            None,
+            None,
+        )
+        .with_local_capture_paths(Some(("/private/stdout".into(), "/private/stderr".into())));
         let mut view = BackgroundTaskView::new(vec![row]);
         view.handle_key(key(KeyCode::Enter));
         let text = render(&view, 100, 14);
@@ -931,7 +955,7 @@ mod tests {
         let mut view = BackgroundTaskView::new(vec![
             BackgroundTaskRow::shell(
                 "diagnostic",
-                "failed",
+                BackgroundTaskStatus::Failed,
                 41_200,
                 "cargo test --workspace",
                 Some("/tmp/diagnostic.stdout".to_string()),
@@ -963,9 +987,10 @@ mod tests {
         view.handle_key(key(KeyCode::End));
         let bottom = render(&view, 120, 14);
         assert!(
-            bottom.contains("cargo test --workspace · stale · failed"),
+            bottom.contains("cargo test --workspace · failed"),
             "{bottom}"
         );
+        assert!(!bottom.contains("stale · failed"), "{bottom}");
         assert!(bottom.contains("output offset 8192 -> 13244"), "{bottom}");
         assert!(bottom.contains("exit 1"), "{bottom}");
 
@@ -1001,9 +1026,17 @@ mod tests {
     #[test]
     fn detail_renders_started_ended_and_elapsed() {
         let mut view = BackgroundTaskView::new(vec![
-            BackgroundTaskRow::shell("timed", "completed", 2_000, "cargo test", None, None, None)
-                .with_timing(Some(0), Some(2_000))
-                .with_terminal_attention(false, false),
+            BackgroundTaskRow::shell(
+                "timed",
+                BackgroundTaskStatus::Completed,
+                2_000,
+                "cargo test",
+                None,
+                None,
+                None,
+            )
+            .with_timing(Some(0), Some(2_000))
+            .with_terminal_attention(false, false),
         ]);
 
         let list = render(&view, 120, 5);
@@ -1073,6 +1106,134 @@ mod tests {
         let detail = render(&view, 100, 10);
         assert!(detail.contains("Pending · no output yet"), "{detail}");
         assert!(!detail.contains("No output captured yet"), "{detail}");
+    }
+
+    #[test]
+    fn restored_unavailable_shell_keeps_stale_label_without_cleanup_warning() {
+        let mut view = BackgroundTaskView::new(vec![
+            row("restored", "unavailable", "sleep 120")
+                .with_live_control(LiveControlState::StaleHandle)
+                .with_terminal_attention(true, true)
+                .with_outcome_unknown(true),
+        ]);
+
+        let list = render(&view, 100, 5);
+        assert!(list.contains("stale · unavailable"), "{list}");
+        assert!(!list.contains("cleanup unconfirmed"), "{list}");
+        assert!(!list.contains("outcome unknown"), "{list}");
+
+        view.handle_key(key(KeyCode::Enter));
+        let detail = render(&view, 100, 14);
+        assert!(detail.contains("stale · unavailable"), "{detail}");
+        assert!(!detail.contains("cleanup unconfirmed"), "{detail}");
+        assert!(!detail.contains("outcome unknown"), "{detail}");
+    }
+
+    #[test]
+    fn restored_outcome_unknown_remains_visible_after_dismissal() {
+        let mut view = BackgroundTaskView::new(vec![
+            row("failed", "failed", "cargo test")
+                .with_live_control(LiveControlState::StaleHandle)
+                .with_terminal(Some(1), None)
+                .with_terminal_attention(true, true)
+                .with_outcome_unknown(true)
+                .with_dismissed(true),
+        ]);
+
+        let list = render(&view, 100, 5);
+        assert!(
+            list.contains("failed · exit 1 · unknown · dismissed"),
+            "{list}"
+        );
+        assert!(!list.contains("cleanup unconfirmed"), "{list}");
+
+        view.handle_key(key(KeyCode::Enter));
+        let detail = render(&view, 100, 14);
+        assert!(detail.contains("failed · dismissed"), "{detail}");
+        assert!(detail.contains("warning outcome unknown"), "{detail}");
+        assert!(!detail.contains("cleanup unconfirmed"), "{detail}");
+    }
+
+    #[test]
+    fn restored_combined_notices_and_dismissal_fit_within_eighty_columns() {
+        let mut view = BackgroundTaskView::new(vec![
+            row("failed", "failed", "cargo test")
+                .with_live_control(LiveControlState::StaleHandle)
+                .with_terminal(Some(1), None)
+                .with_terminal_attention(true, true)
+                .with_outcome_unknown(true)
+                .with_cleanup_unconfirmed(true)
+                .with_dismissed(true),
+        ]);
+
+        let list = render(&view, 80, 5);
+        assert!(
+            list.contains("failed · exit 1 · unknown · cleanup · dismissed"),
+            "{list}"
+        );
+
+        view.handle_key(key(KeyCode::Enter));
+        let detail = render(&view, 80, 14);
+        assert!(detail.contains("failed · dismissed"), "{detail}");
+        assert!(detail.contains("warning outcome unknown"), "{detail}");
+        assert!(detail.contains("warning cleanup unconfirmed"), "{detail}");
+        assert!(!detail.contains("cleanup u…"), "{detail}");
+    }
+
+    #[test]
+    fn restored_terminal_shells_render_as_history_with_exit_codes() {
+        for (id, status, exit_code, expected) in [
+            ("completed", "completed", 0, "completed · exit 0"),
+            ("cancelled", "cancelled", 137, "stopped · exit 137"),
+            ("failed", "failed", 1, "failed · exit 1"),
+        ] {
+            let mut view = BackgroundTaskView::new(vec![
+                row(id, status, "sleep 120")
+                    .with_live_control(LiveControlState::StaleHandle)
+                    .with_terminal(Some(exit_code), None)
+                    .with_terminal_attention(false, false),
+            ]);
+
+            let list = render(&view, 100, 5);
+            assert!(list.contains(expected), "{list}");
+            assert!(!list.contains("stale ·"), "{list}");
+
+            view.handle_key(key(KeyCode::Enter));
+            let detail = render(&view, 100, 14);
+            assert!(
+                detail.contains(expected.split(" · ").next().unwrap()),
+                "{detail}"
+            );
+            assert!(detail.contains(&exit_code.to_string()), "{detail}");
+            assert!(!detail.contains("stale ·"), "{detail}");
+        }
+    }
+
+    #[test]
+    fn restored_cancelled_shell_keeps_cleanup_warning_visible() {
+        let mut view = BackgroundTaskView::new(vec![
+            row("cancelled", "cancelled", "sleep 120")
+                .with_live_control(LiveControlState::StaleHandle)
+                .with_terminal(Some(137), None)
+                .with_terminal_attention(true, true)
+                .with_cleanup_unconfirmed(true)
+                .with_dismissible(true),
+        ]);
+
+        let list = render(&view, 100, 5);
+        assert!(list.contains("stopped · exit 137 · cleanup"), "{list}");
+        assert!(!list.contains("stale · stopped"), "{list}");
+
+        view.handle_key(key(KeyCode::Enter));
+        let detail = render(&view, 100, 14);
+        assert!(detail.contains(" · stopped"), "{detail}");
+        assert!(detail.contains("warning cleanup unconfirmed"), "{detail}");
+        assert!(detail.contains("137"), "{detail}");
+        assert!(detail.contains("d dismiss"), "{detail}");
+        assert!(
+            !detail.contains("restored running/stopping state"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -1286,7 +1447,7 @@ mod tests {
             .join("\n");
         let mut view = BackgroundTaskView::new(vec![BackgroundTaskRow::shell(
             "tail",
-            "running",
+            BackgroundTaskStatus::Running,
             1_500,
             "streaming command",
             Some("/tmp/tail.stdout".into()),
