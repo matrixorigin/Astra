@@ -11,7 +11,6 @@ import math
 import os
 import re
 import stat
-import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager, nullcontext
@@ -207,6 +206,7 @@ class Outbox:
         self.lock = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             info = os.fstat(self.lock)
+            self.identity = info
             if info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise PermissionError("outbox must be private to the launcher")
             if info.st_mode & 0o700 != 0o700:
@@ -214,18 +214,20 @@ class Outbox:
                     "outbox must be readable, writable and searchable by its owner"
                 )
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self._initialize(info)
+            self._initialize()
             # Persist initialization and reconcile uncertain renames.
             os.fsync(self.lock)
         except BaseException:
             os.close(self.lock)
             raise
 
-    def _initialize(self, info):
+    def _initialize(self):
         # A pre-created directory may never have been synced. Only publish
         # evidence after the entire chain is durable, under the outbox lock.
-        root = self.root
-        identity = digest(os.fsencode(root) + f":{info.st_dev}:{info.st_ino}".encode())
+        info = self.identity
+        identity = digest(
+            os.fsencode(self.root) + f":{info.st_dev}:{info.st_ino}".encode()
+        )
         marker = ".initialized-" + identity
         try:
             proof = os.stat(marker, dir_fd=self.lock, follow_symlinks=False)
@@ -235,7 +237,7 @@ class Outbox:
             if not stat.S_ISREG(proof.st_mode):
                 raise ValueError("invalid outbox initialization marker")
             return
-        for parent in root.parents:
+        for parent in self.root.parents:
             fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -244,26 +246,50 @@ class Outbox:
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         os.close(os.open(marker, flags, 0o600, dir_fd=self.lock))
 
-    def write(self, name, record):
+    def check_identity(self):
         if self.uncertain:
             raise OSError("outbox must be reopened")
-        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as tmp:
-            try:
-                tmp.write(
+        try:
+            if not os.path.samestat(self.identity, self.root.lstat()):
+                raise OSError("outbox directory changed")
+        except OSError:
+            self.uncertain = True
+            raise
+
+    def records(self):
+        for name in os.listdir(self.lock):
+            if name.endswith(".json"):
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.lock)
+                with os.fdopen(fd, "rb") as record:
+                    data = json.load(record)
+                yield data
+        self.check_identity()
+
+    def write(self, name, record):
+        self.check_identity()
+        if "/" in name:
+            raise ValueError("invalid outbox record name")
+        tmp = f".{uuid.uuid4().hex}.tmp"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        fd = os.open(tmp, flags, 0o600, dir_fd=self.lock)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(
                     json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
                 )
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                os.replace(tmp.name, self.root / (name + ".json"))
-                try:
-                    os.fsync(self.lock)
-                except OSError:
-                    # The new name may already survive a restart. Never allocate
-                    # a second action from the stale in-memory message index.
-                    self.uncertain = True
-                    raise
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, name + ".json", src_dir_fd=self.lock, dst_dir_fd=self.lock)
+        except BaseException:
+            os.unlink(tmp, dir_fd=self.lock)
+            raise
+        try:
+            os.fsync(self.lock)
+            self.check_identity()
+        except OSError:
+            # The rename may be durable. Never retry from a stale message index.
+            self.uncertain = True
+            raise
 
     def close(self):
         os.close(self.lock)
@@ -478,8 +504,7 @@ class Bridge(RequestHandler):
         self.stop_slot = asyncio.Lock()
         self.operations = set()
         self.shutdown = None
-        for path in outbox.root.glob("*.json"):
-            data = json.loads(path.read_bytes())
+        for data in outbox.records():
             if data["identity"] != identity:
                 raise PermissionError(
                     "outbox belongs to a different principal or grant"
@@ -551,13 +576,17 @@ class Bridge(RequestHandler):
                 raise cancelled
             return True
 
-    def check_open(self):
+    async def check_open(self):
+        try:
+            await asyncio.to_thread(self.outbox.check_identity)
+        except OSError:
+            raise InternalError(message="Delivery store unavailable") from None
         if self.shutdown is not None or self.outbox.uncertain:
             raise InternalError(message="Delivery store unavailable")
 
     async def owned(self, operation, *args):
         # Disconnecting cancels only the HTTP waiter, never the submission.
-        self.check_open()
+        await self.check_open()
         return await asyncio.shield(self._track(operation(*args)))
 
     def _track(self, operation):
@@ -572,8 +601,8 @@ class Bridge(RequestHandler):
         task.add_done_callback(finished)
         return task
 
-    def lookup(self, params):
-        self.check_open()
+    async def lookup(self, params):
+        await self.check_open()
         if params.tenant or params.id not in self.items:
             raise TaskNotFoundError()
         return self.items[params.id]
@@ -833,13 +862,13 @@ class Bridge(RequestHandler):
         return item.task(history_length(params.configuration))
 
     async def on_get_task(self, params, context):
-        item = self.lookup(params)
+        item = await self.lookup(params)
         length = history_length(params)
         self.follow(item, best_effort=True)
         return item.task(length)
 
     async def on_list_tasks(self, params, context):
-        self.check_open()
+        await self.check_open()
         if params.tenant or (
             params.HasField("page_size") and not 1 <= params.page_size <= 100
         ):
@@ -860,7 +889,7 @@ class Bridge(RequestHandler):
         return page
 
     async def on_cancel_task(self, params, context):
-        item = self.lookup(params)
+        item = await self.lookup(params)
         if "turn/interrupt" not in self.caps["methods"] or item.state() in TERMINAL:
             raise TaskNotCancelableError()
         committed = item.stopping()
@@ -1007,7 +1036,7 @@ class Bridge(RequestHandler):
             yield event
 
     async def on_subscribe_to_task(self, params, context):
-        item = self.lookup(params)
+        item = await self.lookup(params)
         if item.state() in TERMINAL:
             raise UnsupportedOperationError(message="Task already finished")
         self.follow(item)

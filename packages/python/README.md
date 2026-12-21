@@ -196,6 +196,11 @@ storage operations can take longer. Shutdown retains the outbox lock until
 all write threads finish, even if a timeout has already cancelled a worker.
 Shutdown alone does not send Stop to the Run.
 
+Keep the outbox directory and its mount in place while the bridge runs.
+If the path disappears or points to a different directory, the bridge stops
+accepting requests. Stop the bridge and restore the original directory before
+restarting. An empty replacement cannot deduplicate earlier submissions.
+
 If directory sync fails after replacing a record, the bridge stops accepting
 work because the replacement may already be visible. Restore storage and
 restart the bridge with the same outbox. Configure the real directory path

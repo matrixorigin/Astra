@@ -368,6 +368,11 @@ Lock the private, owner-writable outbox before use. For a new or unmarked
 directory, sync its ancestor chain before creating an initialization marker
 bound to the resolved path, device and inode. Sync the outbox itself on
 every open. A matching marker permits recovery through search-only parents.
+Use the locked directory descriptor for recovery, temporary files, atomic
+replacement, cleanup and sync. Check the configured path against the locked
+device and inode on recovery, request admission and before and after writes.
+If the path disappears or changes identity, stop serving requests until the
+operator restores the original store and restarts the bridge.
 Keep the lock until all background writes finish, including on repeated
 cancellation. The bridge owns submissions and Stop handoffs independently of HTTP
 waiters. Use the existing attachment for live Stop. Detached Stop requests

@@ -213,6 +213,60 @@ class Contract(unittest.IsolatedAsyncioTestCase):
             Outbox(alias / "outbox").close()
         Outbox(root).close()
 
+    async def test_replaced_outbox_fences_even_a_duplicate_submission(self):
+        await self.close()
+        parent = Path(self.directory.name)
+        root = parent / "store"
+        await self.open(directory=root)
+        self.assertIn("result", await self.rpc("SendMessage", post()))
+        root.rename(parent / "original")
+        replacement = Outbox(root)
+        self.addCleanup(replacement.close)
+        self.assertIn("error", await self.rpc("SendMessage", post()))
+        self.assertTrue(self.app.state.bridge.outbox.uncertain)
+        self.assertEqual(list(root.glob("*.json")), [])
+
+    def test_recovery_reads_only_the_locked_directory_and_rejects_a_swap(self):
+        parent = Path(self.directory.name)
+        root = parent / "store"
+        store = Outbox(root)
+        self.addCleanup(store.close)
+        store.write("record", {"writer": "original"})
+        root.rename(parent / "original")
+        replacement = Outbox(root)
+        self.addCleanup(replacement.close)
+        replacement.write("record", {"writer": "replacement"})
+        records = store.records()
+        self.assertEqual(next(records), {"writer": "original"})
+        with self.assertRaisesRegex(OSError, "directory changed"):
+            next(records)
+
+    def test_directory_swap_at_replace_cannot_redirect_a_commit(self):
+        parent = Path(self.directory.name)
+        root, original = parent / "store", parent / "original"
+        store = Outbox(root)
+        self.addCleanup(store.close)
+        replacement = Outbox(parent / "replacement")
+        self.addCleanup(replacement.close)
+        replacement.write("record", {"writer": "new"})
+        replace = os.replace
+
+        def swap(*args, **kwargs):
+            root.rename(original)
+            replacement.root.rename(root)
+            return replace(*args, **kwargs)
+
+        with patch("os.replace", side_effect=swap):
+            with self.assertRaises(OSError):
+                store.write("record", {"writer": "old"})
+        self.assertTrue(store.uncertain)
+        self.assertEqual(
+            json.loads((root / "record.json").read_bytes()), {"writer": "new"}
+        )
+        self.assertEqual(
+            json.loads((original / "record.json").read_bytes()), {"writer": "old"}
+        )
+
     def test_precreated_outbox_syncs_parent_before_accepting_work(self):
         parent = Path(self.directory.name)
         root = parent / "precreated"
