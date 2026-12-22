@@ -4399,7 +4399,6 @@ impl ToolExecutor {
                 self.validate_bash_path_boundary(candidate, &workdir)
                     .is_ok()
             })
-            .await
         } else {
             None
         };

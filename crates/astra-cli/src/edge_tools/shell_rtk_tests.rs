@@ -158,6 +158,12 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
         }
         std::fs::remove_file(dir.join("build-error")).unwrap();
 
+        let probes = dir.parent().unwrap().join(".local/bin/probes");
+        assert!(
+            !probes.exists(),
+            "handoffs and failures must not launch RTK"
+        );
+
         // Both real executor configurations run Cargo exactly once. Filter only
         // successful complete output, leaving the task reader on original bytes.
         let foreground_only = test_executor_in(&dir);
@@ -183,6 +189,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
                 }
             }
         }
+        assert_eq!(std::fs::read_to_string(probes).unwrap(), "probe\n");
         let timed = executor
             .execute_with_metadata(
                 "bash",
@@ -310,7 +317,7 @@ printf "%0512d\n" 0"#,
         (
             "rtk",
             r#"case "$1" in
---version) echo "rtk 1.3.0" ;;
+--version) echo probe >> "${0%/*}/probes"; echo "rtk 1.3.0" ;;
 pipe) case "$3" in cargo-test|log) ;; *) exit 1 ;; esac
       input=$(cat)
       case "$input" in
@@ -335,6 +342,7 @@ esac"#,
         .output()
         .unwrap();
     assert_eq!(version.stdout, b"rtk 1.3.0\n");
+    std::fs::remove_file(bin.join("probes")).unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg(std::thread::current().name().unwrap())

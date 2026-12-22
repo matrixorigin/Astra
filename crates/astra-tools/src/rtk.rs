@@ -151,7 +151,9 @@ pub struct OutputFilter {
     filter: &'static str,
 }
 
-pub async fn output_filter(
+/// Capture the admitted executable before Cargo starts. Only a completed
+/// foreground result that can benefit from filtering needs a version probe.
+pub fn output_filter(
     command: &str,
     roots: &[PathBuf],
     admit: impl FnOnce(&str) -> bool,
@@ -167,7 +169,7 @@ pub async fn output_filter(
     }
     Some(OutputFilter {
         binary,
-        identity: verified_identity(binary).await?,
+        identity: identity(binary)?,
         filter,
     })
 }
@@ -180,6 +182,11 @@ impl OutputFilter {
             return None;
         }
         tokio::time::timeout(Duration::from_millis(500), async {
+            if verified_identity(self.binary).await? != self.identity
+                || identity(self.binary)? != self.identity
+            {
+                return None;
+            }
             let mut child = isolated_rtk(self.binary)
                 .args(["pipe", "--filter", self.filter])
                 .stdin(Stdio::piped())
