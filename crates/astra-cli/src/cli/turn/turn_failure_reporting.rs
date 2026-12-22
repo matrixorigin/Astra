@@ -653,6 +653,7 @@ pub(crate) fn report_turn_failure(
         );
         // Never publish a trace for a retry or a missing primary turn.
         if primary.is_ok()
+            && !session_journal::journal_content_redact_enabled()
             && let Some((_, trace)) = &failure.partial.pending_context_assembly_trace
         {
             transcript_events.push(session_journal::JournalEvent::context_assembly_recorded(
