@@ -1678,6 +1678,11 @@ signal. Empty events and duplicate terminal signals cannot extend that window.
 Bedrock returns as soon as both `messageStop` and usage metadata are present;
 missing metadata at the deadline remains a partial transport failure.
 Anthropic completes immediately on `message_stop` and does not enter a tail wait.
+A stop reason closes content delivery. Usage-only updates may follow, but
+new content, another message start or contradictory reasons fail the stream.
+Private replay requires closed blocks and well-formed signature fragments
+after thinking text. Invalid replay does not discard valid public output.
+A missing tool name stays invalid in both streaming and non-streaming responses.
 
 Anthropic stream collection applies one 16 MiB response budget to text,
 thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
