@@ -1174,10 +1174,26 @@ async fn interrupt_cancels_first_artifact_fetch_before_chat_admission() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupt_bypasses_conflicting_start_with_stalled_artifact() {
-    let routes = common_routes().route(
-        "/sessions/{session}/artifacts/{artifact}",
-        axum::routing::get(std::future::pending::<String>),
-    );
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let routes = common_routes()
+        .route(
+            "/sessions/{session}/artifacts/{artifact}",
+            axum::routing::get(std::future::pending::<String>),
+        )
+        .route(
+            "/chat/runs/{action}/stream",
+            axum::routing::get({
+                let attempts = attempts.clone();
+                move || {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    async { axum::http::StatusCode::NOT_FOUND }
+                }
+            }),
+        );
     let mock = MockLlmServer::start_with_routes(MockScenario::UnboundStream, routes)
         .await
         .unwrap();
@@ -1243,6 +1259,11 @@ async fn interrupt_bypasses_conflicting_start_with_stalled_artifact() {
     })
     .await
     .expect("interrupt must not wait for artifact retrieval or Run binding");
+    assert_eq!(
+        attempts.load(Ordering::Relaxed),
+        3,
+        "exhaust stop observations before deferring"
+    );
     child.kill().await.unwrap();
 }
 
