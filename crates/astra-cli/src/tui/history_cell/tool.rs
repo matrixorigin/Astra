@@ -1502,9 +1502,19 @@ mod tests {
     #[test]
     fn bash_rtk_badge_preserves_command_highlighting() {
         let mut t = ToolCell::new_running("bash", "$ cargo test");
-        t.complete("completed", 42, "[RTK] $ cargo test".into(), None, None);
+        t.complete(
+            "completed",
+            42,
+            "[RTK attempted] $ cargo test".into(),
+            None,
+            None,
+        );
         let lines = t.display_lines(80);
-        assert!(lines[1].to_string().contains("[RTK] $ cargo test"));
+        assert!(
+            lines[1]
+                .to_string()
+                .contains("[RTK attempted] $ cargo test")
+        );
         let cargo = lines[1]
             .spans
             .iter()

@@ -8330,7 +8330,7 @@ impl StreamRenderState {
             self.format_tool_description_with_output(&req.tool, &req.args, Some((status, output)));
         if req.tool == "bash"
             && fields
-                .and_then(|f| f.get("rtk_used"))
+                .and_then(|f| f.get("rtk_attempted"))
                 .and_then(Value::as_bool)
                 == Some(true)
         {
@@ -14718,6 +14718,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bash_rtk_indicator_uses_execution_metadata_only() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let req = parallel_batch_request(
+            "rtk",
+            "call",
+            "bash",
+            serde_json::json!({"command":"cargo test"}),
+        );
+        host.last_bound_run_id = Some(req.run_id.clone());
+        host.tool_result_identities.insert(
+            req.request_id.clone(),
+            super::ToolResultIdentity::from_batch_request(&req),
+        );
+        let (tx, _rx) = chat_stream::stream_event_channel();
+        host.stream_event_tx = Some(tx);
+        let output = "cargo test: 40 passed (2 suites, 0.00s)";
+        for (fields, expected) in [
+            (
+                serde_json::json!({"rtk_attempted":true}),
+                "[RTK attempted] $ cargo test",
+            ),
+            (serde_json::json!({}), "$ cargo test"),
+        ] {
+            let events =
+                host.tool_completion_events(&req, output, "completed", 42, fields.as_object());
+            let [
+                chat_stream::StreamEvent::ToolCompleted {
+                    description,
+                    output: Some(text),
+                    ..
+                },
+            ] = events.as_slice()
+            else {
+                panic!("expected the foreground Bash completion");
+            };
+            assert_eq!(description, expected);
+            assert_eq!(text, output);
+        }
+    }
+
+    #[tokio::test]
     async fn cloud_approved_pathless_worktree_honors_user_deny() {
         const CHILD: &str = "ASTRA_TEST_CLOUD_WORKTREE_DENY_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -15174,46 +15217,6 @@ mod tests {
             result.tool_result_fields.as_ref().unwrap()["execution_started"],
             false
         );
-    }
-
-    #[tokio::test]
-    async fn bash_rtk_indicator_uses_execution_metadata_only() {
-        let (fixture, _) = ParallelBatchFixture::new().await;
-        let workspace = tempdir().unwrap();
-        let mut host = fixture.host(workspace.path(), None);
-        let req = parallel_batch_request(
-            "rtk",
-            "call",
-            "bash",
-            serde_json::json!({"command":"cargo test"}),
-        );
-        host.last_bound_run_id = Some(req.run_id.clone());
-        host.tool_result_identities.insert(
-            req.request_id.clone(),
-            super::ToolResultIdentity::from_batch_request(&req),
-        );
-        let (tx, _rx) = chat_stream::stream_event_channel();
-        host.stream_event_tx = Some(tx);
-        let output = "cargo test: 40 passed (2 suites, 0.00s)";
-        for (fields, expected) in [
-            (serde_json::json!({"rtk_used":true}), "[RTK] $ cargo test"),
-            (serde_json::json!({}), "$ cargo test"),
-        ] {
-            let events =
-                host.tool_completion_events(&req, output, "completed", 42, fields.as_object());
-            let [
-                chat_stream::StreamEvent::ToolCompleted {
-                    description,
-                    output: Some(text),
-                    ..
-                },
-            ] = events.as_slice()
-            else {
-                panic!("expected the foreground Bash completion");
-            };
-            assert_eq!(description, expected);
-            assert_eq!(text, output);
-        }
     }
 
     #[serial_test::serial]

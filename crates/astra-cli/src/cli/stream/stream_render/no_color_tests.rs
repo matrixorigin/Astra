@@ -40,8 +40,8 @@ fn tool_progress_respects_no_color() {
         for expected in [
             "[1/2]",
             "Reading: sample.txt",
-            "[RTK] $ cargo test",
-            "[RTK] $ cargo check",
+            "[RTK attempted] $ cargo test",
+            "[RTK attempted] $ cargo check",
             "Running 2 tools in parallel",
             "boom",
             "skipped (duplicate)",
@@ -60,7 +60,7 @@ fn tool_progress_respects_no_color() {
         for command in ["$ cargo test", "$ cargo check"] {
             assert!(
                 text.lines()
-                    .any(|line| line.contains(command) && !line.contains("[RTK]")),
+                    .any(|line| line.contains(command) && !line.contains("[RTK attempted]")),
                 "{text}"
             );
         }
@@ -95,7 +95,7 @@ fn render_tool_progress(case: &str) {
     // Exercise both indexed (serial) and grouped completions on real stderr.
     for (index, command) in [(Some(idx), "cargo test"), (None, "cargo check")] {
         let request = parallel_batch_request("cli", "rtk", "bash", json!({"command":command}));
-        for fields in [json!({"rtk_used":true}), json!({})] {
+        for fields in [json!({"rtk_attempted":true}), json!({})] {
             state.render_edge_completion(index, &request, "completed", 42, "", fields.as_object());
         }
     }

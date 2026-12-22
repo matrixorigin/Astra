@@ -4330,17 +4330,15 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
-        // RTK can buffer test failures until the final suite summary. A
-        // timed wait may hand off to task_output or end before that summary.
-        // Choose raw Cargo up front so stopping the task cannot lose failures.
+        // Timed calls can hand off to task_output. RTK can omit build-script
+        // diagnostics even at natural exit and buffer individual test failures.
+        // Select raw Cargo before launch, without ever rerunning a command.
         #[cfg(not(unix))]
-        let rtk_used = false;
+        let rtk_attempted = false;
         #[cfg(unix)]
-        let rtk_used = if !nested_in_run_script
+        let rtk_attempted = if !nested_in_run_script
             && args.get("stdin").and_then(Value::as_bool) != Some(true)
-            && args.get("yield_time_ms").is_none_or(|wait| {
-                command == "cargo check" && wait.as_u64().is_some_and(|ms| ms > 0)
-            })
+            && args.get("yield_time_ms").is_none()
             && args
                 .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
                 .is_none()
@@ -4413,7 +4411,7 @@ impl ToolExecutor {
         let retain_for_task = self.background_tasks_shared && capture.is_some();
         let owned = OwnedShellInvocation {
             config,
-            rtk_used,
+            rtk_attempted,
             workspace: std::sync::Arc::new(workspace_guard),
             capture,
             renderer: BashOutputRenderer {

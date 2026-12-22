@@ -57,8 +57,16 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
         );
         std::fs::remove_file(dir.join("hold-suite")).unwrap();
 
+        // The filtered stream omits the build script diagnostic even on
+        // natural exit. A timed command must keep the original stderr.
+        std::fs::write(dir.join("build-error"), "").unwrap();
+        let failed = executor.execute_with_metadata("bash",
+            &serde_json::json!({"command":"cargo check","yield_time_ms":30_000})).await;
+        assert!(failed.is_error && failed.output.contains("native dependency DEMO_LIB not found"), "{failed:?}");
+        assert_eq!(failed.tool_result_fields.unwrap()["exit_code"], 101);
+        std::fs::remove_file(dir.join("build-error")).unwrap();
+
         for args in [
-            serde_json::json!({"command":"cargo check","yield_time_ms":30_000}),
             serde_json::json!({"command":"cargo check"}),
             serde_json::json!({"command":"cargo test"}),
         ] {
@@ -69,7 +77,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
                 "{result:?}"
             );
             let fields = result.tool_result_fields.unwrap();
-            assert_eq!(fields["rtk_used"], true);
+            assert_eq!(fields["rtk_attempted"], true);
             assert_eq!(fields["exit_code"], 0);
         }
         let foreground_only = test_executor_in(&dir);
@@ -77,7 +85,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             .execute_with_metadata("bash", &serde_json::json!({"command":"cargo test"}))
             .await;
         assert!(result.output.contains("filtered cargo test"), "{result:?}");
-        assert_eq!(result.tool_result_fields.unwrap()["rtk_used"], true);
+        assert_eq!(result.tool_result_fields.unwrap()["rtk_attempted"], true);
 
         // A short wait can either finish inline or hand off to the task owner.
         // A failed wrapper must never fall back to running Cargo again.
@@ -90,6 +98,11 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             ),
             (
                 serde_json::json!({"command":"cargo check","yield_time_ms":1}),
+                "raw check",
+                0,
+            ),
+            (
+                serde_json::json!({"command":"cargo check"}),
                 "filtered failure",
                 17,
             ),
@@ -125,7 +138,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             let fields = terminal.tool_result_fields.as_ref().unwrap();
             assert_eq!(fields["exit_code"], code);
             assert_eq!(
-                fields.get("rtk_used"),
+                fields.get("rtk_attempted"),
                 (code == 17).then_some(&serde_json::Value::Bool(true))
             );
         }
@@ -141,7 +154,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
                 .execute_with_metadata("bash", &serde_json::json!({"command":command}))
                 .await;
             assert!(result.output.contains(expected), "{command}: {result:?}");
-            assert!(!result.tool_result_fields.unwrap().contains_key("rtk_used"));
+            assert!(!result.tool_result_fields.unwrap().contains_key("rtk_attempted"));
         }
         return;
     }
@@ -159,6 +172,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     echo 'test first ... FAILED'
     exec sleep 60
 fi
+if [ -f build-error ]; then echo 'native dependency DEMO_LIB not found' >&2; exit 101; fi
 echo raw "$@""#,
         ),
         ("go", "echo raw \"$@\""),
@@ -173,6 +187,7 @@ rewrite) echo "rtk $3"; exit 3 ;;
        echo 'running suite'
        exec sleep 60
    fi
+   if [ -f build-error ]; then echo 'failed to run custom build command' >&2; exit 101; fi
    if [ -f fail-rtk ]; then echo filtered failure; exit 17; fi
    echo filtered "$@" ;;
 esac"#,

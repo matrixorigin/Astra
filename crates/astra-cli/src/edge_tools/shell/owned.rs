@@ -31,7 +31,7 @@ fn terminal_facts(outcome: &super::super::ToolExecutionOutcome) -> String {
 
 pub(super) struct OwnedShellInvocation {
     pub(super) config: ShellRunConfig,
-    pub(super) rtk_used: bool,
+    pub(super) rtk_attempted: bool,
     pub(super) workspace: Arc<Option<tokio::sync::OwnedRwLockReadGuard<()>>>,
     pub(super) capture: Option<(
         BashOutputCapture,
@@ -317,8 +317,9 @@ impl OwnedShellInvocation {
                     (outcome, false)
                 };
                 let fields = outcome.tool_result_fields.get_or_insert_default();
-                if self.rtk_used && fields.get("execution_started") == Some(&Value::Bool(true)) {
-                    fields.insert("rtk_used".into(), json!(true));
+                if self.rtk_attempted && fields.get("execution_started") == Some(&Value::Bool(true))
+                {
+                    fields.insert("rtk_attempted".into(), json!(true));
                 }
                 if cancelled {
                     fields.insert("cancelled".into(), json!(true));

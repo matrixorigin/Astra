@@ -1927,6 +1927,8 @@ pub(crate) struct ChatWidget {
     settled_tool_cell_ids: std::collections::HashMap<String, u64>,
     // Display hints for the current session, evicted with the same settled calls.
     local_rtk_runs: std::collections::HashMap<String, String>,
+    // Preserve the original run across a turn boundary until a late Bash receipt.
+    bash_call_runs: std::collections::HashMap<String, String>,
     next_cell_id: u64,
     /// Live parallel TaskCells, keyed by their `tool_use_id`.
     /// Mutating directly (no `Arc`) so each parent can finalize independently.
@@ -1997,6 +1999,7 @@ impl ChatWidget {
             settled_tool_use_order: VecDeque::new(),
             settled_tool_cell_ids: std::collections::HashMap::new(),
             local_rtk_runs: std::collections::HashMap::new(),
+            bash_call_runs: std::collections::HashMap::new(),
             next_cell_id: 1,
             live_tasks: std::collections::HashMap::new(),
             live_task_order: Vec::new(),
@@ -3070,6 +3073,7 @@ impl ChatWidget {
         if self.session_id != sid {
             self.active_root_run_id = None;
             self.local_rtk_runs.clear();
+            self.bash_call_runs.clear();
             self.session_id = sid;
         }
     }
@@ -3616,6 +3620,14 @@ impl ChatWidget {
         // activity before (or without) structured agent metadata.
         if parent_tool_use_id.is_some() {
             return;
+        }
+        if name == "bash"
+            && !tool_use_id.is_empty()
+            && let Some(run) = &self.active_root_run_id
+        {
+            self.bash_call_runs
+                .entry(tool_use_id.clone())
+                .or_insert_with(|| run.clone());
         }
         if name == "agent_fanout" {
             self.fanout_launch_baselines.insert(
@@ -4515,7 +4527,10 @@ impl ChatWidget {
             && !self.settled_tool_use_ids.contains(&tool_use_id)
             && description
                 .starts_with(crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX)
-            && let Some(run_id) = &self.active_root_run_id
+            && let Some(run_id) = self
+                .bash_call_runs
+                .get(&tool_use_id)
+                .or(self.active_root_run_id.as_ref())
         {
             self.local_rtk_runs
                 .insert(tool_use_id.clone(), run_id.clone());
@@ -4950,6 +4965,7 @@ impl ChatWidget {
                 self.settled_tool_use_ids.remove(&expired);
                 self.settled_tool_cell_ids.remove(&expired);
                 self.local_rtk_runs.remove(&expired);
+                self.bash_call_runs.remove(&expired);
             }
         }
     }
@@ -4977,6 +4993,7 @@ impl ChatWidget {
         };
         let Some(TurnEvent::Tool {
             status: crate::tui::turn_event::ToolStatus::Uncertain,
+            name,
             ..
         }) = self.history[index].to_persist()
         else {
@@ -4988,6 +5005,14 @@ impl ChatWidget {
         else {
             return true;
         };
+        if name == "bash"
+            && description
+                .starts_with(crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX)
+            && let Some(run) = self.bash_call_runs.get(tool_use_id)
+        {
+            self.local_rtk_runs
+                .insert(tool_use_id.to_owned(), run.clone());
+        }
         tool.complete(
             status,
             duration_ms,
@@ -6531,6 +6556,38 @@ mod tests {
             assert!(w.drain_new_committed().is_empty());
         }
         assert_eq!(w.history.len(), 2);
+    }
+
+    #[test]
+    fn late_bash_rtk_receipt_belongs_to_original_run() {
+        let mut w = fresh();
+        w.handle_event(AppEvent::wire(WireEvent::RunBound("first".into())));
+        w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+            name: "bash".into(),
+            description: "$ cargo check".into(),
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        w.begin_root_stream();
+        w.handle_event(AppEvent::wire(WireEvent::RunBound("second".into())));
+        w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            name: "bash".into(),
+            description: format!(
+                "{}$ cargo check",
+                crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX
+            ),
+            status: "completed".into(),
+            duration_ms: 42,
+            output_summary: None,
+            output: None,
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        assert_eq!(
+            w.local_rtk_runs().get("late-bash").map(String::as_str),
+            Some("first")
+        );
     }
 
     #[test]
