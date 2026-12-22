@@ -8500,6 +8500,17 @@ fn anthropic_tool_limit_error(block: &Value, count: usize) -> Option<&'static st
     }
 }
 
+// An omitted signature can arrive in later deltas. An explicitly malformed
+// field cannot be repaired by appending a valid suffix.
+fn anthropic_thinking_fields(block: &Value) -> Option<(&str, &str)> {
+    let thinking = block.get("thinking")?.as_str()?;
+    let signature = match block.get("signature") {
+        None => "",
+        Some(value) => value.as_str()?,
+    };
+    Some((thinking, signature))
+}
+
 fn finalize_anthropic_replay_blocks(
     raw_blocks: Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     reasoning: &mut String,
@@ -9045,16 +9056,12 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                             made_progress = true;
                         }
                         Some("thinking") => {
-                            let Some(initial_thinking) =
-                                block.get("thinking").and_then(Value::as_str)
+                            let Some((initial_thinking, initial_signature)) =
+                                anthropic_thinking_fields(&event["content_block"])
                             else {
                                 stream_blocks = None;
                                 continue;
                             };
-                            let initial_signature = block
-                                .get("signature")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
                             charge!(initial_thinking.len() + initial_signature.len());
                             if !initial_thinking.is_empty() {
                                 reasoning.push_str(initial_thinking);
@@ -10144,40 +10151,50 @@ fn parse_anthropic_nonstream_response(
 
     let mut full_text = String::new();
     let mut reasoning = String::new();
-    let mut raw_replay_blocks = Vec::new();
+    let mut raw_replay_blocks = Some(Vec::new());
     let mut tool_calls = Vec::new();
     if let Some(content) = v.get("content").and_then(Value::as_array) {
         for block in content {
+            if raw_replay_blocks.as_ref().is_some_and(|blocks| {
+                blocks.len() >= astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS
+            }) {
+                tracing::warn!("Oversized Anthropic block sequence; omitting private replay");
+                raw_replay_blocks = None;
+            }
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                         full_text.push_str(text);
-                        if !text.is_empty() {
-                            raw_replay_blocks.push(AnthropicReplayBlock::Text {
+                        if !text.is_empty()
+                            && let Some(blocks) = &mut raw_replay_blocks
+                        {
+                            blocks.push(AnthropicReplayBlock::Text {
                                 text: text.to_string(),
                             });
                         }
                     }
                 }
                 Some("thinking") => {
-                    let Some(thinking) = block.get("thinking").and_then(Value::as_str) else {
+                    let Some((thinking, signature)) = anthropic_thinking_fields(block) else {
+                        raw_replay_blocks = None;
                         continue;
                     };
                     reasoning.push_str(thinking);
-                    if let Some(sig) = block.get("signature").and_then(Value::as_str)
-                        && !sig.is_empty()
+                    if !signature.is_empty()
+                        && let Some(blocks) = &mut raw_replay_blocks
                     {
-                        raw_replay_blocks.push(AnthropicReplayBlock::Thinking {
+                        blocks.push(AnthropicReplayBlock::Thinking {
                             thinking: thinking.to_string(),
-                            signature: sig.to_string(),
+                            signature: signature.to_string(),
                         });
                     }
                 }
                 Some("redacted_thinking") => {
                     if let Some(data) = block.get("data").and_then(Value::as_str)
                         && !data.is_empty()
+                        && let Some(blocks) = &mut raw_replay_blocks
                     {
-                        raw_replay_blocks.push(AnthropicReplayBlock::RedactedThinking {
+                        blocks.push(AnthropicReplayBlock::RedactedThinking {
                             data: data.to_string(),
                         });
                     }
@@ -10202,9 +10219,10 @@ fn parse_anthropic_nonstream_response(
                             "arguments": anthropic_tool_arguments(block.get("input")),
                         }
                     }));
-                    if !id.is_empty() {
-                        raw_replay_blocks
-                            .push(AnthropicReplayBlock::ToolUseRef { id: id.to_string() });
+                    if !id.is_empty()
+                        && let Some(blocks) = &mut raw_replay_blocks
+                    {
+                        blocks.push(AnthropicReplayBlock::ToolUseRef { id: id.to_string() });
                     }
                 }
                 _ => {}
@@ -10213,11 +10231,8 @@ fn parse_anthropic_nonstream_response(
     }
     let stop_reason = v.get("stop_reason").and_then(Value::as_str);
     validate_anthropic_tool_stop(!tool_calls.is_empty(), stop_reason)?;
-    let (anthropic_replay_blocks, reasoning_signature) = finalize_anthropic_replay_blocks(
-        Some(raw_replay_blocks),
-        &mut reasoning,
-        !tool_calls.is_empty(),
-    );
+    let (anthropic_replay_blocks, reasoning_signature) =
+        finalize_anthropic_replay_blocks(raw_replay_blocks, &mut reasoning, !tool_calls.is_empty());
     let usage = v.get("usage").and_then(Value::as_object);
     let (usage, usage_presence) = usage
         .and_then(|u| {
@@ -21050,27 +21065,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_signed_thinking_requires_string_content_on_both_transports() {
-        for value in [None, Some(Value::Null), Some(json!(42)), Some(json!(""))] {
-            let mut block = json!({"type":"thinking","signature":"sig"});
-            if let Some(text) = value {
-                block["thinking"] = text;
+    async fn anthropic_malformed_thinking_invalidates_the_whole_replay_on_both_transports() {
+        let first = json!({"type":"thinking","thinking":"first","signature":"valid"});
+        let tool = json!({"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"ok"}});
+        for (block, valid) in [
+            (json!({"type":"thinking","signature":"sig"}), false),
+            (
+                json!({"type":"thinking","thinking":null,"signature":"sig"}),
+                false,
+            ),
+            (
+                json!({"type":"thinking","thinking":42,"signature":"sig"}),
+                false,
+            ),
+            (
+                json!({"type":"thinking","thinking":"","signature":null}),
+                false,
+            ),
+            (
+                json!({"type":"thinking","thinking":"second","signature":42}),
+                false,
+            ),
+            (
+                json!({"type":"thinking","thinking":"","signature":"sig"}),
+                true,
+            ),
+        ] {
+            let mut events = vec![
+                json!({"type":"content_block_start","index":0,"content_block":first}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":block}),
+            ];
+            if !valid {
+                events.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"tail"}}));
             }
-            let streamed = finish_anthropic_replay_fixture(
-                vec![
-                    json!({"type":"content_block_start","index":0,"content_block":block}),
-                    json!({"type":"content_block_stop","index":0}),
-                ],
-                1,
+            events.push(json!({"type":"content_block_stop","index":1}));
+            let streamed = finish_anthropic_replay_fixture(events, 2).await;
+            let direct = parse_anthropic_nonstream_response(
+                &json!({"content":[first,block,tool],"stop_reason":"tool_use"}),
+                "test",
             )
-            .await;
-            let direct = parse_anthropic_nonstream_response(&json!({"content":[block,{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}],"stop_reason":"tool_use"}),"test").unwrap();
+            .unwrap();
             for result in [streamed, direct] {
                 let wire = next_anthropic_tool_continuation_assistant_content(
                     assistant_history_from_anthropic_result(&result),
                 );
-                assert_eq!(wire.last().unwrap()["id"], "toolu_1");
-                assert_eq!(wire[0]["signature"] == "sig", block["thinking"].is_string());
+                if valid {
+                    assert_eq!(wire, vec![first.clone(), block.clone(), tool.clone()]);
+                } else {
+                    assert_eq!(wire, vec![tool.clone()], "{block}");
+                }
             }
         }
     }

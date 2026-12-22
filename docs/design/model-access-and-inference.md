@@ -1681,7 +1681,10 @@ Anthropic completes immediately on `message_stop` and does not enter a tail wait
 A stop reason closes content delivery. Usage-only updates may follow, but
 new content, another message start or contradictory reasons fail the stream.
 Private replay requires closed blocks, string thinking content (including
-an explicit empty string) and well-formed signature fragments after the text. Invalid replay does not discard valid public output.
+an explicit empty string) and well-formed signature fragments after the text.
+An omitted signature may arrive in later deltas. Both transports discard
+the entire private replay on a malformed thinking or signature field.
+Public output and valid tools remain available.
 A missing tool name stays invalid in both streaming and non-streaming responses.
 
 Anthropic stream collection applies one 16 MiB response budget to text,
