@@ -72,7 +72,12 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
   }
 
   if (Object.prototype.hasOwnProperty.call(body, 'projectId')) {
-    detail = moveChat(auth.user.user_id, selectedChatId, body.projectId ?? null);
+    try {
+      detail = await moveChat(auth.user.user_id, selectedChatId, body.projectId ?? null, auth.client);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'failed to move chat';
+      return NextResponse.json({ error: message }, { status: 502 });
+    }
   }
 
   if (body.model !== undefined) {

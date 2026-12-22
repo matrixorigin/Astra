@@ -793,6 +793,237 @@ async fn file_rollback_refuses_edits_from_a_former_workspace() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn scoped_resume_rejects_sibling_and_preserves_session_for_explicit_recovery() {
+    let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+    let repo = init_temp_git_repo();
+    let root = repo.path().canonicalize().unwrap();
+    let session_id = format!("scoped-resume-{}", uuid::Uuid::new_v4());
+    let ordinary = ToolExecutor::new(&root).with_active_session_id(&session_id);
+    let entered = ordinary
+        .execute_with_metadata(
+            "worktree",
+            &json!({"action":"enter", "branch":"scoped-resume"}),
+        )
+        .await;
+    assert!(!entered.is_error, "{entered:?}");
+    let sibling = ordinary.get_worktree_session().unwrap().worktree_path;
+    assert!(!sibling.starts_with(&root));
+    std::fs::write(sibling.join("tracked.txt"), "sibling checkout\n").unwrap();
+
+    // The ordinary path must still select the sibling and use it normally.
+    let ordinary_read = ordinary
+        .execute_with_metadata("read_file", &json!({"path":"tracked.txt"}))
+        .await;
+    assert!(!ordinary_read.is_error && ordinary_read.output.contains("sibling checkout"));
+
+    // Also exercise a root narrowed after the session was created, and an
+    // executor sharing an owner whose selection was already loaded.
+    let narrower = root.join("narrower");
+    std::fs::create_dir(&narrower).unwrap();
+    let narrower = narrower.canonicalize().unwrap();
+    let narrowed = ToolExecutor::new(&narrower)
+        .with_fixed_workspace_root(narrower.clone())
+        .with_active_session_id(&session_id);
+    let shared = ToolExecutor::new(&root)
+        .with_fixed_workspace_root(root.clone())
+        .with_shared_worktree_owner(ordinary.worktree_owner.clone())
+        .with_active_session_id(&session_id);
+    let resumed = ToolExecutor::new(&root).with_fixed_workspace_root(root.clone());
+    // This is also the path for a session bound after SSE admission.
+    resumed.set_active_session_id(&session_id);
+    for executor in [&resumed, &narrowed, &shared] {
+        assert_eq!(
+            executor.active_session_id().as_deref(),
+            Some(session_id.as_str())
+        );
+        assert_eq!(
+            executor.get_worktree_session().unwrap().worktree_path,
+            sibling
+        );
+        for (name, args) in [
+            ("read_file", json!({"path":"tracked.txt"})),
+            ("list_dir", json!({"path":"."})),
+            ("glob", json!({"pattern":"*.txt"})),
+            ("bash", json!({"command":"pwd"})),
+            (
+                "write_file",
+                json!({"path":"forbidden.txt", "content":"no"}),
+            ),
+            ("worktree", json!({"action":"enter", "branch":"another"})),
+            (
+                "worktree",
+                json!({"action":"exit", "exit_action":"remove", "discard_changes":true}),
+            ),
+        ] {
+            let denied = executor.execute_with_metadata(name, &args).await;
+            assert!(denied.is_error, "{name}: {denied:?}");
+            assert_eq!(
+                denied
+                    .tool_result_fields
+                    .as_ref()
+                    .and_then(|f| f.get("execution_started")),
+                Some(&json!(false)),
+                "{name}: {denied:?}"
+            );
+        }
+    }
+    assert_eq!(resumed.effective_project_root(), root);
+    assert_eq!(narrowed.effective_project_root(), narrower);
+    assert!(sibling.exists());
+    assert!(!sibling.join("forbidden.txt").exists());
+
+    // Rejection must not discard session selection; only an explicit keep
+    // switches the same session back to the currently granted root.
+    let still_selected = ToolExecutor::new(&root)
+        .with_fixed_workspace_root(root.clone())
+        .with_active_session_id(&session_id);
+    assert_eq!(
+        still_selected.get_worktree_session().unwrap().worktree_path,
+        sibling
+    );
+    let kept = resumed
+        .execute_with_metadata("worktree", &json!({"action":"exit", "exit_action":"keep"}))
+        .await;
+    assert!(!kept.is_error, "{kept:?}");
+    assert_eq!(
+        resumed.active_session_id().as_deref(),
+        Some(session_id.as_str())
+    );
+    let read = resumed
+        .execute_with_metadata("read_file", &json!({"path":"tracked.txt"}))
+        .await;
+    assert!(
+        !read.is_error && read.output.contains("committed"),
+        "{read:?}"
+    );
+    let restarted = ToolExecutor::new(&root)
+        .with_fixed_workspace_root(root.clone())
+        .with_active_session_id(&session_id);
+    assert!(!restarted.in_worktree_session());
+    assert_eq!(restarted.effective_project_root(), root);
+
+    drop(shared);
+    drop(ordinary);
+    remove_preserved_test_worktree(&root, &sibling);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn scoped_grant_can_resume_its_own_checkout_but_cannot_switch_or_expand() {
+    let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+    let repo = init_temp_git_repo();
+    let original = repo.path().canonicalize().unwrap();
+    let session_id = format!("scoped-allowed-{}", uuid::Uuid::new_v4());
+    let ordinary = ToolExecutor::new(&original).with_active_session_id(&session_id);
+    let entered = ordinary
+        .execute_with_metadata(
+            "worktree",
+            &json!({"action":"enter", "branch":"scoped-allowed"}),
+        )
+        .await;
+    assert!(!entered.is_error, "{entered:?}");
+    let root = ordinary.get_worktree_session().unwrap().worktree_path;
+    std::fs::write(root.join("tracked.txt"), "authorized checkout\n").unwrap();
+
+    // The original session root is outside this new grant, but the selected
+    // checkout itself is the granted root and remains usable.
+    let scoped = ToolExecutor::new(&root)
+        .with_fixed_workspace_root(root.clone())
+        .with_active_session_id(&session_id);
+    let read = scoped
+        .execute_with_metadata("read_file", &json!({"path":"tracked.txt"}))
+        .await;
+    assert!(
+        !read.is_error && read.output.contains("authorized checkout"),
+        "{read:?}"
+    );
+    let write = scoped
+        .execute_with_metadata(
+            "write_file",
+            &json!({"path":"inside.txt", "content":"allowed"}),
+        )
+        .await;
+    assert!(!write.is_error, "{write:?}");
+    assert!(root.join("inside.txt").exists());
+    assert!(!original.join("inside.txt").exists());
+    assert_eq!(
+        scoped.expand_sandbox_path(original.clone()),
+        Err(crate::edge_tools::SandboxExpansionError::FixedWorkspace)
+    );
+    let invocation =
+        scoped.invocation_scoped(crate::cli::permission_manager::PermissionMode::DangerFullAccess);
+    let outside = invocation
+        .execute_with_metadata("read_file", &json!({"path":original.join("tracked.txt")}))
+        .await;
+    assert!(outside.is_error, "{outside:?}");
+    let outside_glob = invocation
+        .execute_with_metadata("glob", &json!({"pattern":original.join("*.txt")}))
+        .await;
+    assert!(outside_glob.is_error, "{outside_glob:?}");
+
+    let remove = scoped
+        .execute_with_metadata(
+            "worktree",
+            &json!({"action":"exit", "exit_action":"remove", "discard_changes":true}),
+        )
+        .await;
+    assert!(remove.is_error && root.exists(), "{remove:?}");
+    let kept = scoped
+        .execute_with_metadata("worktree", &json!({"action":"exit", "exit_action":"keep"}))
+        .await;
+    assert!(!kept.is_error, "{kept:?}");
+    assert_eq!(scoped.effective_project_root(), root);
+    assert_eq!(
+        scoped.active_session_id().as_deref(),
+        Some(session_id.as_str())
+    );
+    let restarted = ToolExecutor::new(&root)
+        .with_fixed_workspace_root(root.clone())
+        .with_active_session_id(&session_id);
+    let read = restarted
+        .execute_with_metadata("read_file", &json!({"path":"tracked.txt"}))
+        .await;
+    assert!(
+        !read.is_error && read.output.contains("authorized checkout"),
+        "{read:?}"
+    );
+    for branch in ["scoped-allowed", "scoped-must-not-be-created"] {
+        let denied = restarted
+            .execute_with_metadata("worktree", &json!({"action":"enter", "branch":branch}))
+            .await;
+        assert!(denied.is_error, "{denied:?}");
+    }
+    assert_eq!(restarted.effective_project_root(), root);
+    drop(ordinary);
+    remove_preserved_test_worktree(&original, &root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scoped_replaced_workspace_symlink_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("workspace");
+    let moved = parent.path().join("moved");
+    let outside = parent.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let root = root.canonicalize().unwrap();
+    let executor = ToolExecutor::new(&root).with_fixed_workspace_root(root.clone());
+    std::fs::rename(&root, &moved).unwrap();
+    symlink(&outside, &root).unwrap();
+    let denied = executor
+        .execute_with_metadata("list_dir", &json!({"path":"."}))
+        .await;
+    assert!(
+        denied.is_error && denied.output.contains("fixed workspace"),
+        "{denied:?}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn resumed_session_keeps_its_selected_worktree() {
     let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
     let repo = init_temp_git_repo();

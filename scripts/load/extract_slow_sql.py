@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 SLOW_SQL_MESSAGE = "slow statement: execution time exceeded alert threshold"
@@ -19,6 +20,21 @@ POOL_WAIT_PATTERNS = (
     "pool timed out while waiting for an open connection",
     "acquired connection, but time to acquire exceeded slow threshold",
 )
+
+
+def sql_shape(summary: str) -> str:
+    first = summary.strip().split(" ", 1)[0].upper()
+    if first in {"SELECT", "INSERT", "UPDATE", "DELETE", "COMMIT", "BEGIN", "ROLLBACK"}:
+        return first
+    return "OTHER"
+
+
+def summarize_sql_shapes(slow_sql_by_summary: dict[str, int]) -> dict[str, int]:
+    shapes: dict[str, int] = {}
+    for summary, count in slow_sql_by_summary.items():
+        shape = sql_shape(summary)
+        shapes[shape] = shapes.get(shape, 0) + count
+    return dict(sorted(shapes.items()))
 
 
 @dataclass(frozen=True)
@@ -65,6 +81,10 @@ class SlowSqlReport:
             "skipped_lines": self.skipped_lines,
             "slow_sql_count": len(self.slow_sql_rows),
             "pool_wait_count": len(self.pool_wait_rows),
+            # Keep the full window's gate evidence independent of the display limit.
+            "distinct_slow_sql_summaries": len(slow_counts),
+            "sql_shape_counts": summarize_sql_shapes(slow_counts),
+            "max_elapsed_secs": max((row.elapsed_secs for row in self.slow_sql_rows), default=0.0),
             "slow_sql_by_summary": dict(slow_counts.most_common(top)),
             "pool_wait_by_kind": dict(pool_counts.most_common()),
             "top_slow_sql": [
@@ -119,23 +139,21 @@ def pool_wait_kind(message: str) -> str:
 
 
 def as_float(value: Any) -> float | None:
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-    return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        duration = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return duration if math.isfinite(duration) else None
 
 
 def as_int(value: Any) -> int | None:
     return value if isinstance(value, int) else None
 
 
-def iter_json_log_records(path: Path) -> tuple[list[dict[str, Any]], int]:
-    records: list[dict[str, Any]] = []
-    skipped = 0
+def iter_json_log_records(path: Path) -> Iterator[dict[str, Any] | None]:
+    """Yield each JSON object, or None for a rejected nonblank line."""
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.strip()
@@ -144,13 +162,8 @@ def iter_json_log_records(path: Path) -> tuple[list[dict[str, Any]], int]:
             try:
                 parsed = json.loads(line)
             except json.JSONDecodeError:
-                skipped += 1
-                continue
-            if isinstance(parsed, dict):
-                records.append(parsed)
-            else:
-                skipped += 1
-    return records, skipped
+                parsed = None
+            yield parsed if isinstance(parsed, dict) else None
 
 
 def build_report(
@@ -159,10 +172,15 @@ def build_report(
     end: datetime | None,
     min_elapsed_secs: float,
 ) -> SlowSqlReport:
-    records, skipped = iter_json_log_records(log_path)
+    json_records = 0
+    skipped = 0
     slow_rows: list[SlowSqlRow] = []
     pool_rows: list[PoolWaitRow] = []
-    for record in records:
+    for record in iter_json_log_records(log_path):
+        if record is None:
+            skipped += 1
+            continue
+        json_records += 1
         timestamp = record.get("timestamp")
         if not isinstance(timestamp, str):
             continue
@@ -215,7 +233,7 @@ def build_report(
     return SlowSqlReport(
         slow_sql_rows=slow_rows,
         pool_wait_rows=pool_rows,
-        json_records=len(records),
+        json_records=json_records,
         skipped_lines=skipped,
         start=start.isoformat().replace("+00:00", "Z") if start else None,
         end=end.isoformat().replace("+00:00", "Z") if end else None,
@@ -281,15 +299,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start", help="inclusive UTC timestamp, e.g. 2026-07-03T05:53:39.971Z")
     parser.add_argument("--end", help="inclusive UTC timestamp, e.g. 2026-07-03T05:54:43.081Z")
     parser.add_argument("--min-elapsed-secs", type=float, default=0.0)
-    parser.add_argument("--top", type=int, default=30)
+    parser.add_argument(
+        "--top", type=int, default=30,
+        help="limit displayed summaries and statements (default: 30), keeping full-window DB statistics",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
-    if args.min_elapsed_secs < 0:
-        print("--min-elapsed-secs must be non-negative", file=sys.stderr)
+    if not math.isfinite(args.min_elapsed_secs) or args.min_elapsed_secs < 0:
+        print("--min-elapsed-secs must be finite and non-negative", file=sys.stderr)
         return 2
     start = parse_timestamp(args.start)
     end = parse_timestamp(args.end)

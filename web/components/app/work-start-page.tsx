@@ -1,5 +1,6 @@
 "use client";
 
+import { isImeConfirmation } from "@/lib/utils/keyboard";
 import { ArrowRight, Target } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
@@ -40,8 +41,10 @@ export function WorkStartPage() {
         );
         return;
       }
-      pending.current = null;
       router.push(`/works/${encodeURIComponent(result.workId)}`);
+      // Navigation may leave this page interactive after the Work is created.
+      pending.current = null;
+      setGoal("");
     } catch {
       setError("Work was not created. You can safely try again.");
     } finally {
@@ -75,6 +78,7 @@ export function WorkStartPage() {
             onChange={(event) => setGoal(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                if (isImeConfirmation(event.nativeEvent)) return;
                 event.preventDefault();
                 void start();
               }

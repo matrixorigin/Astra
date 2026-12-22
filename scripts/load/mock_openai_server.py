@@ -252,7 +252,7 @@ def make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                 if state.config.delay_ms > 0:
                     time.sleep(state.config.delay_ms / 1000.0)
                 if status >= 400:
-                    write_json(self, HTTPStatus(status), build_error_payload(state.config, status))
+                    write_json(self, status, build_error_payload(state.config, status))
                     return
                 if mode == "stream":
                     write_openai_stream(self, state.config, request)
@@ -311,7 +311,7 @@ def write_openai_stream(
     handler.wfile.flush()
 
 
-def write_json(handler: BaseHTTPRequestHandler, status: HTTPStatus, payload: dict[str, Any]) -> None:
+def write_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     handler.send_response(status)
     handler.send_header("content-type", "application/json")

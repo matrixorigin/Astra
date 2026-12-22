@@ -208,6 +208,9 @@ import {
   decodeWorkObservationReportV1,
   decodeWorkArchivedBranchPageV1,
   decodeWorkCatalogPageV1,
+  isOlderArchivedBranch,
+  isOlderWorkCatalogEntry,
+  workCursorTimestamp,
   decodeWorkBranchAttachmentV1,
   decodeWorkBranchControlOperationV2,
   decodeWorkBranchCreationOperationV1,
@@ -332,6 +335,34 @@ function completedMemoryId(value: unknown): string | undefined {
   if (typeof key !== "string" || !key || key === "." || key === ".." ||
       key !== key.trim() || /\p{Cc}/u.test(key)) return;
   return key;
+}
+
+// Rust's str::trim uses Unicode White_Space, which differs from JS trim (e.g. U+0085/U+FEFF).
+function trimServerWhitespace(value: string): string {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
+function decodeModelCatalogCursor(value: unknown): RuntimeModelCatalogCursor {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid model catalog cursor");
+  }
+  const { provider, model_name, model_id } = value as Record<string, unknown>;
+  if (
+    typeof provider !== "string" || !trimServerWhitespace(provider) ||
+    typeof model_name !== "string" || !trimServerWhitespace(model_name) ||
+    typeof model_id !== "string" || !trimServerWhitespace(model_id)
+  ) {
+    throw new Error("Invalid model catalog cursor");
+  }
+  return { provider, model_name, model_id };
+}
+
+function modelCatalogCursorKey(cursor: RuntimeModelCatalogCursor): string {
+  return JSON.stringify([
+    trimServerWhitespace(cursor.provider),
+    trimServerWhitespace(cursor.model_name),
+    trimServerWhitespace(cursor.model_id),
+  ]);
 }
 
 function normalizeSession(w: SessionWire): SessionInfo {
@@ -944,36 +975,51 @@ export class AstraClient {
   async listWorks(
     options: { cursor?: WorkCatalogCursorV1; limit?: number; signal?: AbortSignal } = {},
   ): Promise<WorkCatalogPageV1> {
+    const { limit, signal } = options;
+    const cursor = options.cursor === undefined ? undefined : { ...options.cursor };
     if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 50)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 50)
     ) {
       throw new TypeError("limit must be a safe integer between 1 and 50");
     }
-    if (options.cursor !== undefined) {
-      workPath(options.cursor.work_id);
+    if (cursor !== undefined) {
+      workPath(cursor.work_id);
       if (
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(
-          options.cursor.created_at,
+          cursor.created_at,
         ) ||
-        !Number.isFinite(Date.parse(options.cursor.created_at))
+        !Number.isFinite(Date.parse(cursor.created_at))
       ) {
         throw new TypeError("cursor.created_at must be an RFC 3339 UTC timestamp");
       }
     }
     const raw = await this.fetch<unknown>(
       `${PATH_WORKS}${buildQueryString({
-        before_created_at: options.cursor?.created_at,
-        before_work_id: options.cursor?.work_id,
-        limit: options.limit,
+        before_created_at: cursor?.created_at,
+        before_work_id: cursor?.work_id,
+        limit,
       })}`,
       {
         cache: "no-store",
         headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
-        signal: options.signal,
+        signal,
       },
     );
-    return decodeWorkCatalogPageV1(raw);
+    const page = decodeWorkCatalogPageV1(raw);
+    if (limit !== undefined && page.entries.length > limit) {
+      throw new TypeError("Work catalog page exceeds the requested limit");
+    }
+    // The decoder enforces page order; SQL binds the request cursor at microsecond precision.
+    if (
+      cursor && page.entries.length &&
+      !isOlderWorkCatalogEntry(page.entries[0]!, {
+        ...cursor, created_at: workCursorTimestamp(cursor.created_at),
+      })
+    ) {
+      throw new TypeError("Work catalog page does not advance past the requested cursor");
+    }
+    return page;
   }
 
   /** Atomically start one Work with a server-owned branch and conversation. */
@@ -1142,34 +1188,47 @@ export class AstraClient {
     workId: string,
     params: WorkArchivedBranchListParamsV1 = {},
   ): Promise<WorkArchivedBranchPageV1> {
+    const { limit } = params;
+    const before = params.before === undefined ? undefined : { ...params.before };
     if (
-      params.limit !== undefined &&
-      (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 100)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     ) {
       throw new TypeError("limit must be a positive safe integer at most 100");
     }
-    if (params.before !== undefined) {
-      workBranchActionsPath(workId, params.before.branch_id);
+    if (before !== undefined) {
+      workBranchActionsPath(workId, before.branch_id);
       if (
         !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u.test(
-          params.before.archived_at,
+          before.archived_at,
         ) ||
-        !Number.isFinite(Date.parse(params.before.archived_at))
+        !Number.isFinite(Date.parse(before.archived_at))
       ) {
         throw new TypeError("before.archived_at must be an RFC 3339 UTC timestamp");
       }
     }
     const raw = await this.fetch<unknown>(
       `${workArchivedBranchesPath(workId)}${buildQueryString({
-        before_archived_at: params.before?.archived_at,
-        before_branch_id: params.before?.branch_id,
-        limit: params.limit,
+        before_archived_at: before?.archived_at,
+        before_branch_id: before?.branch_id,
+        limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
     );
     const page = decodeWorkArchivedBranchPageV1(raw);
     if (page.work_id !== workId) {
       throw new TypeError("Archived Work branch page identity disagrees with the request");
+    }
+    if (limit !== undefined && page.branches.length > limit) {
+      throw new TypeError("Archived Work branch page exceeds the requested limit");
+    }
+    if (
+      before && page.branches.length &&
+      !isOlderArchivedBranch(page.branches[0]!, {
+        ...before, archived_at: workCursorTimestamp(before.archived_at),
+      })
+    ) {
+      throw new TypeError("Archived Work branch page does not follow the requested cursor");
     }
     return page;
   }
@@ -1625,7 +1684,7 @@ export class AstraClient {
     workId: string,
     options: { afterEventSeq?: number; limit?: number } = {},
   ): Promise<WorkEventPageV1> {
-    const { afterEventSeq } = options;
+    const { afterEventSeq, limit } = options;
     if (
       afterEventSeq !== undefined &&
       (!Number.isSafeInteger(afterEventSeq) || afterEventSeq < 1)
@@ -1633,15 +1692,15 @@ export class AstraClient {
       throw new TypeError("afterEventSeq must be a positive safe integer");
     }
     if (
-      options.limit !== undefined &&
-      (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100)
+      limit !== undefined &&
+      (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
     ) {
       throw new TypeError("limit must be a safe integer between 1 and 100");
     }
     const raw = await this.fetch<unknown>(
       `${workEventsPath(workId)}${buildQueryString({
         after_event_seq: afterEventSeq,
-        limit: options.limit,
+        limit,
       })}`,
       { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
     );
@@ -1651,6 +1710,9 @@ export class AstraClient {
     }
     if (page.requested_after_event_seq !== (afterEventSeq ?? null)) {
       throw new TypeError("Work event page cursor does not match the request");
+    }
+    if (limit !== undefined && page.events.length > limit) {
+      throw new TypeError("Work event page exceeds the requested limit");
     }
     return page;
   }
@@ -1666,7 +1728,8 @@ export class AstraClient {
       signal?: AbortSignal;
     } = {},
   ): Promise<WorkTaskGraphPageV2> {
-    const cursor = options.cursor;
+    const { itemLimit, dependencyLimit, signal } = options;
+    const cursor = options.cursor === undefined ? undefined : { ...options.cursor };
     if (
       cursor !== undefined &&
       (!Number.isSafeInteger(cursor.graph_revision) ||
@@ -1681,18 +1744,14 @@ export class AstraClient {
       throw new TypeError("cursor is not a bounded canonical Task Graph cursor");
     }
     if (
-      options.itemLimit !== undefined &&
-      (!Number.isSafeInteger(options.itemLimit) ||
-        options.itemLimit < 1 ||
-        options.itemLimit > 8)
+      itemLimit !== undefined &&
+      (!Number.isSafeInteger(itemLimit) || itemLimit < 1 || itemLimit > 8)
     ) {
       throw new TypeError("itemLimit must be a safe integer between 1 and 8");
     }
     if (
-      options.dependencyLimit !== undefined &&
-      (!Number.isSafeInteger(options.dependencyLimit) ||
-        options.dependencyLimit < 1 ||
-        options.dependencyLimit > 128)
+      dependencyLimit !== undefined &&
+      (!Number.isSafeInteger(dependencyLimit) || dependencyLimit < 1 || dependencyLimit > 128)
     ) {
       throw new TypeError(
         "dependencyLimit must be a safe integer between 1 and 128",
@@ -1702,23 +1761,28 @@ export class AstraClient {
       `${workBranchTaskGraphPath(workId, branchId)}${buildQueryString({
         graph_revision: cursor?.graph_revision,
         item_offset: cursor?.item_offset,
-        item_limit: options.itemLimit,
+        item_limit: itemLimit,
         dependency_offset: cursor?.dependency_offset,
-        dependency_limit: options.dependencyLimit,
+        dependency_limit: dependencyLimit,
       })}`,
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR }, signal: options.signal },
+      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR }, signal },
     );
     const page = decodeWorkTaskGraphPageV2(raw);
     if (page.basis.work_id !== workId || page.basis.branch_id !== branchId) {
       throw new TypeError("Task Graph page belongs to a different Work branch");
     }
     if (
-      cursor !== undefined &&
-      (page.cursor.graph_revision !== cursor.graph_revision ||
-        page.cursor.item_offset !== cursor.item_offset ||
-        page.cursor.dependency_offset !== cursor.dependency_offset)
+      (cursor !== undefined && page.cursor.graph_revision !== cursor.graph_revision) ||
+      page.cursor.item_offset !== (cursor?.item_offset ?? 0) ||
+      page.cursor.dependency_offset !== (cursor?.dependency_offset ?? 0)
     ) {
       throw new TypeError("Task Graph page does not continue the requested cursor");
+    }
+    if (
+      (itemLimit !== undefined && page.items.entries.length > itemLimit) ||
+      (dependencyLimit !== undefined && page.dependencies.entries.length > dependencyLimit)
+    ) {
+      throw new TypeError("Task Graph page exceeds the requested limits");
     }
     return page;
   }
@@ -2417,7 +2481,7 @@ export class AstraClient {
     const seenCursors = new Set<string>();
     do {
       if (cursor) {
-        const key = JSON.stringify(cursor);
+        const key = modelCatalogCursorKey(cursor);
         if (seenCursors.has(key)) {
           throw new Error("Model catalog cycled its continuation cursor");
         }
@@ -2445,11 +2509,11 @@ export class AstraClient {
       total ??= page.total;
       revision ??= page.catalog_revision;
       items.push(...page.items);
-      const next = page.next_cursor;
+      const next = page.next_cursor === null ? null : decodeModelCatalogCursor(page.next_cursor);
       if (next && page.items.length === 0) {
         throw new Error("Model catalog returned a cursor without items");
       }
-      if (next && cursor && JSON.stringify(next) === JSON.stringify(cursor)) {
+      if (next && cursor && modelCatalogCursorKey(next) === modelCatalogCursorKey(cursor)) {
         throw new Error("Model catalog repeated its continuation cursor");
       }
       cursor = next;
@@ -2468,7 +2532,7 @@ export class AstraClient {
     const seenCursors = new Set<string>();
     do {
       if (cursor) {
-        const key = JSON.stringify(cursor);
+        const key = modelCatalogCursorKey(cursor);
         if (seenCursors.has(key)) {
           throw new Error("Model Access cycled its continuation cursor");
         }
@@ -2508,11 +2572,11 @@ export class AstraClient {
         result.offerings.push(...page.offerings);
         result.next_cursor = page.next_cursor;
       }
-      const next = page.next_cursor;
+      const next = page.next_cursor === null ? null : decodeModelCatalogCursor(page.next_cursor);
       if (next && page.offerings.length === 0) {
         throw new Error("Model Access returned a cursor without offerings");
       }
-      if (next && cursor && JSON.stringify(next) === JSON.stringify(cursor)) {
+      if (next && cursor && modelCatalogCursorKey(next) === modelCatalogCursorKey(cursor)) {
         throw new Error("Model Access repeated its continuation cursor");
       }
       cursor = next;
@@ -2583,17 +2647,33 @@ export class AstraClient {
     let page = await this.listRuntimeSkills();
     const skills = [...(page.skills ?? [])];
     const seenCursors = new Set<string>();
-    while (page.next_cursor) {
-      const cursor = page.next_cursor;
+    while (page.next_cursor != null) {
+      const cursor: unknown = page.next_cursor;
       if (!page.skills?.length) {
         throw new Error("Skill catalog returned a cursor without skills");
       }
-      const key = JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
+      if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)) {
+        throw new Error("Invalid skill catalog cursor");
+      }
+      const { skill_name, version, skill_id } = cursor as Record<string, unknown>;
+      if (
+        typeof skill_name !== "string" || !trimServerWhitespace(skill_name) ||
+        typeof version !== "string" || !trimServerWhitespace(version) ||
+        typeof skill_id !== "string" || !trimServerWhitespace(skill_id)
+      ) {
+        throw new Error("Invalid skill catalog cursor");
+      }
+      // The server trims these three fields before applying the seek cursor.
+      const key = JSON.stringify([
+        trimServerWhitespace(skill_name),
+        trimServerWhitespace(version),
+        trimServerWhitespace(skill_id),
+      ]);
       if (seenCursors.has(key)) {
         throw new Error("Skill catalog cycled its continuation cursor");
       }
       seenCursors.add(key);
-      page = await this.listRuntimeSkills({ cursor });
+      page = await this.listRuntimeSkills({ cursor: { skill_name, version, skill_id } });
       skills.push(...(page.skills ?? []));
     }
     return skills

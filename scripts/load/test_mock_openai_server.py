@@ -9,8 +9,10 @@ import json
 import sys
 import unittest
 import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 SCRIPT = Path(__file__).with_name("mock_openai_server.py")
@@ -21,9 +23,21 @@ sys.modules[SPEC.name] = mock
 SPEC.loader.exec_module(mock)
 
 
+class RecordingState(mock.ServerState):
+    """Signal the sequential test client after the server updates its counters."""
+
+    def __init__(self, config: Any) -> None:
+        super().__init__(config)
+        self.recorded = threading.Event()
+
+    def record_finish(self, path: str, mode: str, status: int) -> None:
+        super().record_finish(path, mode, status)
+        self.recorded.set()
+
+
 class RunningServer:
     def __init__(self, config: Any) -> None:
-        self.state = mock.ServerState(config)
+        self.state = RecordingState(config)
         self.server = mock.CapacityMockOpenAiServer(("127.0.0.1", 0), mock.make_handler(self.state))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -35,6 +49,9 @@ class RunningServer:
         self.thread.join(timeout=5)
 
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, str]:
+        tracked = method == "POST" and urlparse(path).path in mock.COMPLETIONS_PATHS
+        if tracked:
+            self.state.recorded.clear()
         payload = json.dumps(body or {}, separators=(",", ":")).encode("utf-8")
         conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
         try:
@@ -46,6 +63,9 @@ class RunningServer:
             )
             response = conn.getresponse()
             data = response.read().decode("utf-8")
+            # A complete HTTP body can arrive before the handler runs its finally block.
+            if tracked and not self.state.recorded.wait(timeout=5):
+                raise AssertionError("mock did not finish recording the completion request")
             return response.status, data
         finally:
             conn.close()
@@ -66,6 +86,34 @@ class MockOpenAiServerTests(unittest.TestCase):
         }
         values.update(overrides)
         return mock.MockConfig(**values)
+
+    def test_completed_post_waits_for_request_accounting(self) -> None:
+        server = RunningServer(self.config(status=429))
+        entered = threading.Event()
+        release = threading.Event()
+        finish = server.state.record_finish
+
+        def delayed_finish(path: str, mode: str, status: int) -> None:
+            entered.set()
+            release.wait(timeout=5)
+            finish(path, mode, status)
+
+        server.state.record_finish = delayed_finish
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                post = pool.submit(server.request, "POST", "/chat/completions?probe=1", {})
+                try:
+                    self.assertTrue(entered.wait(timeout=5))
+                    with self.assertRaises(TimeoutError):
+                        post.result(timeout=0.1)
+                finally:
+                    release.set()
+                self.assertEqual(post.result(timeout=5)[0], 429)
+            status, metrics = server.request("GET", "/metrics")
+            self.assertEqual(status, 200)
+            self.assertIn('status="429"} 1', metrics)
+        finally:
+            server.close()
 
     def test_non_streaming_chat_completions_response_is_openai_compatible(self) -> None:
         server = RunningServer(self.config())
@@ -134,6 +182,24 @@ class MockOpenAiServerTests(unittest.TestCase):
             self.assertIn('status="429"', metrics)
         finally:
             server.close()
+
+    def test_configured_error_status_need_not_be_an_httpstatus_member(self) -> None:
+        for expected, stream in ((499, False), (599, True)):
+            with self.subTest(status=expected):
+                args = mock.build_parser().parse_args(["--status", str(expected)])
+                mock.validate_args(args)
+                server = RunningServer(self.config(status=args.status, error_code="upstream_error"))
+                try:
+                    status, body = server.request("POST", "/chat/completions", {"stream": stream})
+                    self.assertEqual(status, expected)
+                    error = json.loads(body)["error"]
+                    self.assertEqual(error["status"], expected)
+                    self.assertEqual(error["code"], "upstream_error")
+                    _, metrics = server.request("GET", "/metrics")
+                    self.assertIn(f'status="{expected}"', metrics)
+                    self.assertNotIn('status="400"', metrics)
+                finally:
+                    server.close()
 
     def test_model_yaml_points_astra_model_loader_at_mock_base_url(self) -> None:
         text = mock.model_yaml(self.config(), "http://127.0.0.1:18080")

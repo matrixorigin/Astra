@@ -325,13 +325,16 @@ export class SSEClient {
   private async connectAttempt(): Promise<void> {
     if (this.closed || this.options.signal?.aborted) return;
     this.sawStreamCompletion = false;
+    // Install this attempt's controller before invoking user code: the callback
+    // may close and immediately reopen the client before it returns.
+    const controller = new AbortController();
+    this.controller = controller;
     this.options.onStateChange?.('connecting');
-    if (this.closed || this.options.signal?.aborted) return;
+    if (this.closed || controller.signal.aborted || this.options.signal?.aborted) return;
 
-    this.controller = new AbortController();
     const linked = this.options.signal
-      ? combineSignals(this.options.signal, this.controller.signal)
-      : { signal: this.controller.signal, dispose: () => {} };
+      ? combineSignals(this.options.signal, controller.signal)
+      : { signal: controller.signal, dispose: () => {} };
     const linkedSignal = linked.signal;
     // Heartbeat aborts only the stalled fetch, not the cancellable retry wait.
     const heartbeatController = new AbortController();
@@ -448,10 +451,13 @@ export class SSEClient {
   close(): void {
     this.closed = true;
     this.clearHeartbeatTimer();
-    this.controller?.abort();
+    // Abort listeners may synchronously reconnect, so release the old
+    // controller before dispatching abort rather than clearing the new one.
+    const controller = this.controller;
     this.controller = null;
     this.heartbeatController = null;
-    this.options.onStateChange?.('disconnected');
+    controller?.abort();
+    if (this.closed) this.options.onStateChange?.('disconnected');
   }
 
   private async readStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
@@ -462,7 +468,8 @@ export class SSEClient {
     const parser = new SseDataParser(
       (data) => { if (!signal.aborted) this.processSSEData(data); },
       (line) => {
-        if (!this.closed && !this.sawStreamCompletion && !this.options.signal?.aborted) {
+        // A close/reopen can reset client state while this parser is still draining.
+        if (!signal.aborted && !this.closed && !this.sawStreamCompletion) {
           this.options.onRawLine?.(line);
         }
       },

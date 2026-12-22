@@ -684,7 +684,7 @@ export function setProjectStar(
   }
   project.starred = starred;
   project.updatedAt = nowIso();
-  return { starred };
+  return { starred, updatedAt: project.updatedAt };
 }
 
 export function addProjectFile(
@@ -1451,7 +1451,7 @@ export async function updateChatModel(
     return null;
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  await updateBackendSessionModel(chat, normalized, client);
+  await patchSessionMetadata(backendSessionIdForChat(chat), { current_model: normalized }, client);
   if (!commitChatMetadata(ownerUserId, binding, { model: normalized })) return null;
   return getChat(ownerUserId, chatId);
 }
@@ -1479,29 +1479,35 @@ export async function updateChatWorkspaceSelection(
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
   if (chat.backendSessionId) {
-    await updateBackendSessionWorkspaceSelection(chat, normalized, client, signal);
+    await patchSessionMetadata(chat.backendSessionId, {
+      [WORKSPACE_SELECTION_METADATA_KEY]: normalized ? workspaceSelectionMetadata(normalized) : null,
+    }, client, signal);
   }
   if (!commitChatMetadata(ownerUserId, binding, { workspaceSelection: normalized ?? undefined })) return null;
   return getChat(ownerUserId, chatId);
 }
 
-export function moveChat(
+export async function moveChat(
   ownerUserId: string,
   chatId: string,
   projectId: string | null,
+  client?: WebRuntimeClient,
 ) {
   const store = getStore(ownerUserId);
-  const chat = store.chats.find((item) => item.id === chatId);
-  if (!chat) {
-    return null;
+  if (projectId !== null && !store.projects.some(project => project.id === projectId)) return null;
+  const chat = store.chats.find(item => item.id === chatId);
+  if (!chat) return null;
+
+  // An in-flight creation already captured the previous project. Wait for its
+  // binding before patching. An unsent chat will carry the move on creation.
+  const creating = store.pendingSessionCreations?.get(chatId);
+  const sessionId = creating ? await creating : chat.backendSessionId;
+  if (sessionId) {
+    if (creating && !store.chats.some(item => item.id === chatId && item.backendSessionId === sessionId)) return null;
+    await patchSessionMetadata(sessionId, { project_id: projectId }, client);
   }
-  if (
-    projectId &&
-    !store.projects.some((project) => project.id === projectId)
-  ) {
-    return null;
-  }
-  commitChatMetadata(ownerUserId, chat, { projectId, lastMessageAt: nowIso() });
+  const binding = { id: chatId, backendSessionId: sessionId };
+  if (!commitChatMetadata(ownerUserId, binding, { projectId, lastMessageAt: nowIso() })) return null;
   return getChat(ownerUserId, chatId);
 }
 
@@ -1531,13 +1537,24 @@ export async function deleteChat(
   if (!chat) {
     return false;
   }
+  const sessionId = backendSessionIdForChat(chat);
   await deleteBackendSession(chat, client);
-  discardChatStreamProjection(chat);
-  store.chats = store.chats.filter((item) => item.id !== chatId);
-  if (chat.projectId) {
-    touchProjectInStore(store, chat.projectId);
-  }
+  discardDeletedChats(store, new Map([[chatId, sessionId]]));
   return true;
+}
+
+function discardDeletedChats(store: Store, deleted: ReadonlyMap<string, string>) {
+  if (!deleted.size) return;
+  const touchedProjectIds = new Set<string>();
+  store.chats = store.chats.filter((chat) => {
+    if (deleted.get(chat.id) !== backendSessionIdForChat(chat)) return true;
+    discardChatStreamProjection(chat);
+    if (chat.projectId) touchedProjectIds.add(chat.projectId);
+    return false;
+  });
+  for (const projectId of touchedProjectIds) {
+    touchProjectInStore(store, projectId);
+  }
 }
 
 export async function deleteArchivedChats(
@@ -1546,22 +1563,24 @@ export async function deleteArchivedChats(
 ): Promise<number> {
   await syncBackendSessions(ownerUserId, client);
   const store = getStore(ownerUserId);
-  const archivedChats = store.chats.filter((chat) => chat.archivedAt);
-  for (const chat of archivedChats) {
-    await deleteBackendSession(chat, client);
+  const candidates = store.chats.flatMap((chat, index) => chat.archivedAt
+    ? [{ id: chat.id, sessionId: backendSessionIdForChat(chat), index }]
+    : []);
+  const deleted = new Map<string, string>();
+  try {
+    for (const { id, sessionId, index } of candidates) {
+      // A concurrent sync may reorder rows, restore a chat or rebind its session.
+      const row = store.chats[index];
+      const current = row?.id === id ? row : store.chats.find((chat) => chat.id === id);
+      if (!current?.archivedAt || backendSessionIdForChat(current) !== sessionId) continue;
+      await deleteBackendSession(current, client);
+      deleted.set(id, sessionId);
+    }
+  } finally {
+    // Backend deletes are independent. Keep confirmed progress even on partial failure.
+    discardDeletedChats(store, deleted);
   }
-  for (const chat of archivedChats) discardChatStreamProjection(chat);
-  const archivedIds = new Set(archivedChats.map((chat) => chat.id));
-  store.chats = store.chats.filter((chat) => !archivedIds.has(chat.id));
-  const touchedProjectIds = new Set(
-    archivedChats
-      .map((chat) => chat.projectId)
-      .filter((projectId): projectId is string => Boolean(projectId)),
-  );
-  for (const projectId of touchedProjectIds) {
-    touchProjectInStore(store, projectId);
-  }
-  return archivedChats.length;
+  return deleted.size;
 }
 
 export async function getSidebar(
@@ -1712,6 +1731,7 @@ export function searchData(ownerUserId: string, query: string): SearchResponse {
           .toLowerCase()
           .includes(q),
     )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 8)
     .map((project) => ({
       id: project.id,
@@ -1727,6 +1747,7 @@ export function searchData(ownerUserId: string, query: string): SearchResponse {
           .toLowerCase()
           .includes(q),
     )
+    .sort((a, b) => b.lastMessageAt.localeCompare(a.lastMessageAt))
     .slice(0, 12)
     .map((chat) => ({
       id: chat.id,
@@ -2312,52 +2333,20 @@ async function updateBackendSessionArchive(
   }
 }
 
-async function updateBackendSessionModel(
-  chat: ChatRecord,
-  model: string,
-  admittedClient?: WebRuntimeClient,
-): Promise<void> {
-  const sessionId = backendSessionIdForChat(chat);
-  const client = admittedClient ?? await requireRuntimeClient({
-    auth: "required",
-    operation: `update persisted session ${sessionId} model`,
-  });
-  try {
-    await client.sdk.updateRuntimeSession(sessionId, {
-      metadata_patch: { current_model: model },
-    });
-  } catch (error) {
-    throw runtimeOperationError(
-      `Cannot update persisted session ${sessionId} model`,
-      error,
-    );
-  }
-}
-
-async function updateBackendSessionWorkspaceSelection(
-  chat: ChatRecord,
-  selection: WorkspaceSelection | null,
+async function patchSessionMetadata(
+  sessionId: string,
+  patch: Record<string, unknown>,
   admittedClient?: WebRuntimeClient,
   signal?: AbortSignal,
 ): Promise<void> {
-  const sessionId = backendSessionIdForChat(chat);
   const client = admittedClient ?? await requireRuntimeClient({
     auth: "required",
-    operation: `update persisted session ${sessionId} workspace selection`,
+    operation: `update persisted session ${sessionId} metadata`,
   });
   try {
-    await client.sdk.updateRuntimeSession(sessionId, {
-      metadata_patch: {
-        [WORKSPACE_SELECTION_METADATA_KEY]: selection
-          ? workspaceSelectionMetadata(selection)
-          : null,
-      },
-    }, { signal });
+    await client.sdk.updateRuntimeSession(sessionId, { metadata_patch: patch }, { signal });
   } catch (error) {
-    throw runtimeOperationError(
-      `Cannot update persisted session ${sessionId} workspace selection`,
-      error,
-    );
+    throw runtimeOperationError(`Cannot update persisted session ${sessionId} metadata`, error);
   }
 }
 

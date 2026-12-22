@@ -129,7 +129,8 @@ export function useChatLifecycleActions({
       }
       return result.deleted;
     } catch (error) {
-      reportError(errorMessage(error, 'Failed to clear archived chats.'));
+      const detail = errorMessage(error, 'Failed to clear archived chats.');
+      reportError(`${detail} Some chats may already have been deleted. Check the archive before retrying.`);
       return null;
     } finally {
       setClearingArchived(false);

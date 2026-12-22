@@ -397,6 +397,74 @@ impl BackgroundTaskHandle {
         )
     }
 
+    pub(crate) fn outcome_unknown(&self) -> bool {
+        self.completion.as_ref().map_or_else(
+            || {
+                self.restored_terminal_facts
+                    .as_ref()
+                    .is_some_and(|facts| facts.outcome_unknown)
+            },
+            |receiver| {
+                receiver
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|result| result.outcome_unknown())
+            },
+        )
+    }
+
+    pub(crate) fn cleanup_unconfirmed(&self) -> bool {
+        self.completion.as_ref().map_or_else(
+            || {
+                self.restored_terminal_facts
+                    .as_ref()
+                    .is_some_and(|facts| facts.cleanup_unconfirmed)
+            },
+            |receiver| {
+                receiver
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|result| result.cleanup_unconfirmed())
+            },
+        )
+    }
+
+    fn apply_completion_metadata(&mut self, completion: &TaskCompletion) {
+        self.ended_at_ms = Some(completion.finished_at_ms);
+        self.exit_code = completion.exit_code;
+        self.terminal_reason = match completion.status {
+            BgTaskStatus::Completed => completion.exit_code.map(|code| format!("exit code {code}")),
+            BgTaskStatus::Failed | BgTaskStatus::Killed => Some(completion.summary.clone()),
+            _ => None,
+        };
+    }
+
+    /// Freeze the producer observation for a read-only task row. A cloned
+    /// receiver would still follow the producer after the registry unlocks.
+    fn attention_projection(&self, pending_failure: bool) -> (Self, bool) {
+        let mut row = self.clone();
+        let Some(receiver) = &self.completion else {
+            return (row, pending_failure);
+        };
+        let observed = receiver.borrow();
+        let Some(result) = observed.as_ref() else {
+            // Preserve the live output contract (no published capture yet).
+            // A missing receiver would expose private restored-file paths.
+            row.completion = Some(watch::channel(None).1);
+            row.status = Arc::new(AtomicU8::new(self.status.load(Ordering::Relaxed)));
+            return (row, pending_failure);
+        };
+        // Producers publish exactly once. Keep the terminal receiver, including
+        // its capture receipt and delivery cursor, even before join is drained.
+        let joining_failure = observed.has_changed()
+            && result.status == BgTaskStatus::Failed
+            && row.ended_at_ms.is_none();
+        if row.ended_at_ms.is_none() {
+            row.apply_completion_metadata(result);
+        }
+        (row, pending_failure || joining_failure)
+    }
+
     fn acknowledge_terminal(&mut self) {
         if let Some(receiver) = self.completion.as_mut() {
             let terminal = receiver.borrow().is_some();
@@ -1239,12 +1307,14 @@ impl BackgroundTaskRegistry {
             }
             facts
         }).or_else(|| handle.restored_terminal_facts.as_ref().and_then(|facts| {
+            let outcome_unknown = handle.outcome_unknown();
+            let cleanup_unconfirmed = handle.cleanup_unconfirmed();
             (facts.outcome_unknown || facts.cleanup_unconfirmed).then(|| {
-                let mut fields = json!({"outcome_certainty": if facts.outcome_unknown { "unknown" } else { "known" },
-                    "cleanup_unconfirmed": facts.cleanup_unconfirmed,
-                    "error": "This restored task no longer has a live process handle; use retained output if available. Do not assume an unknown outcome or unconfirmed cleanup has resolved."})
+                let mut fields = json!({"outcome_certainty": if outcome_unknown { "unknown" } else { "known" },
+                    "cleanup_unconfirmed": cleanup_unconfirmed,
+                    "error": "This restored task no longer has a live process handle; use retained output if available. Do not assume the recorded uncertainty has resolved."})
                     .as_object().expect("object literal").clone();
-                if facts.outcome_unknown {
+                if outcome_unknown {
                     astra_tools::execution_outcome::insert_unknown_execution_fact(&mut fields);
                 }
                 if facts.cleanup_unconfirmed {
@@ -1476,7 +1546,7 @@ impl BackgroundTaskRegistry {
                 .tasks
                 .values()
                 .filter(|task| task.background || task.outcome_unsettled())
-                .map(|task| (task.clone(), pending.contains(task.id.as_str())))
+                .map(|task| task.attention_projection(pending.contains(task.id.as_str())))
                 .collect()
         })
     }
@@ -2093,18 +2163,10 @@ impl TaskRegistryState {
             if handle.ended_at_ms.is_some() {
                 return;
             }
-            handle.ended_at_ms = Some(completion.finished_at_ms);
-            handle.exit_code = completion.exit_code;
+            handle.apply_completion_metadata(&completion);
             // Force one final asynchronous preview after process exit so fast
             // commands and trailing buffered output reach the detail view.
             handle.output_sampled_at = None;
-            handle.terminal_reason = match completion.status {
-                BgTaskStatus::Completed => {
-                    completion.exit_code.map(|code| format!("exit code {code}"))
-                }
-                BgTaskStatus::Failed | BgTaskStatus::Killed => Some(completion.summary.clone()),
-                _ => None,
-            };
             handle.work_revision = handle.work_revision.saturating_add(1);
         }
         if self
@@ -4498,6 +4560,42 @@ mod tests {
                 .unknown,
             [task.id]
         );
+    }
+
+    #[tokio::test]
+    async fn attention_snapshot_does_not_follow_later_completion() {
+        let tmp = crate::tests::test_temp_dir();
+        let registry = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
+        let (send, finish) = tokio::sync::oneshot::channel();
+        let mut task = registry
+            .start_shell(
+                "snapshot",
+                (tmp.path().join("out"), tmp.path().join("err"), None),
+                true,
+                false,
+                None,
+                |_, _| async move {
+                    finish.await.unwrap();
+                    let mut result = ToolExecutionOutcome::ok("done".into());
+                    result.tool_result_fields = Some(serde_json::Map::from_iter([
+                        ("cleanup_unsettled".into(), json!(true)),
+                        ("exit_code".into(), json!(0)),
+                    ]));
+                    result
+                },
+            )
+            .unwrap();
+        let (before, _) = registry.attention_snapshot().pop().unwrap();
+        assert_eq!(before.status(), BgTaskStatus::Running);
+        send.send(()).unwrap();
+        task.wait().await.unwrap();
+        assert_eq!(before.status(), BgTaskStatus::Running);
+        assert!(!before.cleanup_unconfirmed());
+        assert!(!before.outcome_unsettled());
+        let (after, _) = registry.attention_snapshot().pop().unwrap();
+        assert_eq!(after.status(), BgTaskStatus::Completed);
+        assert!(after.cleanup_unconfirmed());
+        assert!(after.outcome_unsettled());
     }
 
     #[tokio::test]

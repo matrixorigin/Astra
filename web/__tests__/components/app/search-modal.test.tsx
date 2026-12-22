@@ -73,6 +73,41 @@ test('a new query does not leave previous results selectable during the debounce
   expect(screen.getByText('No results for "elsewhere"')).toBeVisible();
 });
 
+test('does not report no matches when searching the workspace fails', async () => {
+  vi.mocked(searchWorkspace).mockImplementation(query => query === 'kyoto'
+    ? Promise.reject(new Error('503'))
+    : Promise.resolve(searchData(owner, query)));
+
+  const input = openSearch();
+  fireEvent.change(input, { target: { value: 'kyoto' } });
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('kyoto'));
+  expect(await screen.findByText('Workspace search is unavailable. Try again.')).toBeVisible();
+  expect(screen.queryByText('No results for "kyoto"')).not.toBeInTheDocument();
+  vi.mocked(searchWorkspace).mockResolvedValueOnce(searchData(owner, 'kyoto'));
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('No results for "kyoto"')).toBeVisible();
+  expect(searchWorkspace).toHaveBeenLastCalledWith('kyoto');
+  expect(push).not.toHaveBeenCalled();
+});
+
+test('ignores a failed obsolete query after a newer query succeeds', async () => {
+  createProject(owner, { name: 'Atlas' });
+  let rejectOld!: (reason: Error) => void;
+  vi.mocked(searchWorkspace).mockImplementation(query => query === 'old'
+    ? new Promise((_resolve, reject) => { rejectOld = reject; })
+    : Promise.resolve(searchData(owner, query)));
+
+  const input = openSearch();
+  fireEvent.change(input, { target: { value: 'old' } });
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('old'));
+  fireEvent.change(input, { target: { value: 'Atlas' } });
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Atlas'));
+  expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
+  await act(async () => { rejectOld(new Error('stale lookup failure')); });
+  expect(screen.getByRole('option', { name: /Atlas/ })).toBeVisible();
+  expect(screen.queryByText('Workspace search is unavailable. Try again.')).not.toBeInTheDocument();
+});
+
 test('keyboard selection distinguishes search results with identical titles', async () => {
   const older = createProject(owner, { name: 'Travel' });
   createProject(owner, { name: 'Travel' });

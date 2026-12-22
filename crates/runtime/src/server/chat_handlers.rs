@@ -40,6 +40,27 @@ fn parse_chat_request_body(body: &Bytes) -> Result<ChatRequest, (StatusCode, Jso
             "chat_request_invalid",
         )
     })?;
+    if request.execution_policy.external_invocation.is_some()
+        && (request.client_action_id.is_none()
+            || (request.context.is_some()
+                && request.execution_policy.external_invocation
+                    == Some(astra_services::runs::ExternalInvocation::ModelOnlyV1))
+            || request.stable_runtime_system_prompt.is_some()
+            || request.runtime_system_prompt.is_some()
+            || request.plan_subtask_id.is_some()
+            || request.is_plan_subtask.is_some()
+            || request.resolved_model_selection.is_some()
+            || request.requested_model_policy.is_some()
+            || request.expected_model_name.is_some()
+            || request.user_intent.is_some()
+            || !request.attachments.is_empty())
+    {
+        return Err(error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "External chat requires a scoped action without runtime overrides",
+            "external_invocation_invalid",
+        ));
+    }
     super::model_execution_admission::check_message_image_budget(&request.parts)?;
     Ok(request)
 }
@@ -532,6 +553,19 @@ pub(super) async fn chat_stream_handler(
         .zip(action.as_ref().map(|identity| identity.run_id().to_owned()));
     let mut chat_data = chat_request_into_data(request);
     chat_data.run_start_idempotency = action;
+    if let Err(reason) = chat_data.validate_external_invocation() {
+        let (status, mut error) = error_response_coded(
+            StatusCode::BAD_REQUEST,
+            reason,
+            "external_invocation_invalid",
+        );
+        mark_attempt_rejected(&mut error.0);
+        return sse_error_response_from_error_with_request_id(
+            status,
+            error.0,
+            request_id.as_deref(),
+        );
+    }
     chat_data.forward_headers = collect_forward_headers(&headers);
     if let Some(Extension(trace)) = trace {
         chat_data
@@ -1322,6 +1356,97 @@ pub(crate) mod chat_stream_lifecycle_tests {
             .filter(|data| *data != "[DONE]")
             .map(|data| serde_json::from_str(data).expect("SSE data must be JSON"))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn external_invocation_checks_effective_policy_before_chat_dispatch() {
+        use astra_services::runs::{DurableExecutionRestrictions, ExecutionDeadlineAuthority};
+        use serde_json::json;
+        let lifecycle = RecordingStreamChatLifecycle::default();
+        let app = build_app(
+            AppState::new(ServiceInfo::default(), Arc::new(StubHealthChecker))
+                .with_auth_service(Arc::new(StubAuthService))
+                .with_session_service(Arc::new(CaptureEnabledSessionService))
+                .with_run_lifecycle_service(Arc::new(lifecycle.clone())),
+        );
+        let valid = json!({
+            "session_id":"capture-session","message":"hi","client_action_id":uuid::Uuid::new_v4(),
+            "model_selection":{"offering_id":"small"},
+            "execution_policy":{"external_invocation":"model_only_v1","turn_intent":"fixed_default","skill_auto_route":"disabled"},
+            "execution_budget":{"hard_turn_limit":4},"execution_time_budget":{"remaining_seconds":60},
+            "interaction_mode":"deny","interactive_client":false,
+            "allow_tools":[],"enabled_tools":[],"allow_skills":[],"allow_skill_sources":[]
+        });
+        for (path, value) in [
+            ("/execution_policy/external_invocation", json!("future")),
+            ("/execution_policy/turn_intent", json!("auto")),
+            ("/execution_policy/skill_auto_route", json!("auto")),
+            ("/client_action_id", json!(null)),
+            ("/allow_tools", json!(["shell"])),
+            ("/enabled_tools", json!(null)),
+            ("/allow_skills", json!(null)),
+            ("/allow_skill_sources", json!(null)),
+            ("/interactive_client", json!(true)),
+            ("/interaction_mode", json!("auto")),
+            ("/model_selection", json!(null)),
+            ("/execution_budget/hard_turn_limit", json!(0)),
+            ("/execution_time_budget/remaining_seconds", json!(0)),
+            ("/context", json!({"edge_profile":{}})),
+            ("/agent_id", json!("other")),
+            ("", json!(null)),
+        ] {
+            let mut payload = valid.clone();
+            if !path.is_empty() {
+                if let Some(field) = payload.pointer_mut(path) {
+                    *field = value;
+                } else {
+                    payload[&path[1..]] = value;
+                }
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/chat/stream")
+                        .header("authorization", "Bearer good-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let events = sse_json_events(std::str::from_utf8(&bytes).unwrap());
+            if !path.is_empty() {
+                assert_eq!(
+                    events[0]["metadata"]["attempt_admission_state"], "rejected",
+                    "{path}: {events:?}"
+                );
+                assert!(lifecycle.recorded_requests().await.is_empty());
+            } else {
+                assert_eq!(lifecycle.recorded_requests().await.len(), 1, "{events:?}");
+            }
+        }
+        let mut request = lifecycle.recorded_requests().await.remove(0);
+        assert!(DurableExecutionRestrictions::from_admitted_request(&request).is_err());
+        request.admitted_execution_deadline = Some(
+            ExecutionDeadlineAuthority::from_budget_at(
+                request.execution_time_budget.unwrap(),
+                1000,
+            )
+            .unwrap(),
+        );
+        let frozen = DurableExecutionRestrictions::from_admitted_request(&request).unwrap();
+        assert!(matches!(
+            frozen,
+            DurableExecutionRestrictions::ModelOnly { .. }
+        ));
+        assert_eq!(frozen.execution_deadline_unix_ms(), Some(61000));
+        request.allow_tools = None;
+        assert!(DurableExecutionRestrictions::from_admitted_request(&request).is_err());
     }
 
     #[tokio::test]

@@ -113,7 +113,15 @@ jobs:
         run: cargo build --locked -p astra-cli --bin mock_mcp_server
       - name: Test complete CLI inventory
         id: cli_inventory
-        run: cargo nextest run --locked -p astra-cli --lib --bins --test cli_pipe --test process_supervisor --test shell_execution_boundaries --test cli_mcp_setup --test worktree_lifecycle --test stdio_approval --profile ci
+        run: cargo nextest run --locked -p astra-cli --lib --bins --test cli_pipe --test process_supervisor --test shell_execution_boundaries --test cli_mcp_setup --test worktree_lifecycle --test stdio_approval --test stdio_native_binding --profile ci
+      - name: Test Python stdio and A2A through the CLI
+        run: |
+          python3 -m venv "$RUNNER_TEMP/astra-a2a"
+          export ASTRA_A2A_PYTHON="$RUNNER_TEMP/astra-a2a/bin/python"
+          "$ASTRA_A2A_PYTHON" -m pip install -r packages/python/requirements-a2a.txt
+          (cd packages/python && "$ASTRA_A2A_PYTHON" -m unittest test_astra_stdio a2a_contract)
+          cargo nextest run --locked -p astra-cli --test stdio_approval --profile strict \
+            --run-ignored only --no-tests fail -- --exact official_a2a_client_through_real_stdio_submits_once
       - name: Test CLI recovery and journal harness
         if: ${{ !cancelled() && steps.cli_inventory.outcome != 'skipped' }}
         run: >-
