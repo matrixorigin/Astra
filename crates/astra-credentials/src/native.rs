@@ -1215,7 +1215,8 @@ impl NativeStore {
                 rotation,
                 diagnostic,
                 sync_auth_directory,
-            ));
+            ))
+            .map_err(CredentialFailure::Unavailable)?;
             current = settlement.await.map_err(|_| {
                 tracing::warn!("native token rotation task panicked before settlement");
                 CredentialFailure::Unavailable("native token rotation task failed".into())

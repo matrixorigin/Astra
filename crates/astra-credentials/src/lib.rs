@@ -21,7 +21,7 @@ pub use local_models::{
     LocalModelConfig, LocalModelConfigError, LocalModelConfigLease, LocalModelConfigStore,
     LocalModelDefinition, LocalSecretStore, ResolvedLocalCredential,
 };
-pub use settlement::{drain_refreshes, spawn_refresh};
+pub use settlement::{drain_refreshes, shutdown_refreshes, spawn_refresh};
 
 #[derive(Debug, Error)]
 pub enum CredentialError {

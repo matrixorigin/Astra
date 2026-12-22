@@ -1624,6 +1624,7 @@ async fn refresh_locked_legacy_token(
         .await
         .map_err(|_| SilentRefreshError::SaveFailed("credential write interrupted".into()))?
     })
+    .map_err(SilentRefreshError::SaveFailed)?
     .await
     .map_err(|_| SilentRefreshError::SaveFailed("refresh settlement interrupted".into()))?
 }

@@ -195,6 +195,7 @@ struct AppState {
     // Wake the guidance worker when its current turn loses the active slot.
     turn_changed: CancellationToken,
     pending_approvals: HashMap<String, PendingApproval>,
+    approvals_closed: Arc<std::sync::Mutex<bool>>,
     guidance_bindings: HashMap<(String, String, String), Arc<guidance::RunGuidanceBinding>>,
 }
 
@@ -232,6 +233,7 @@ enum PendingApprovalResponse {
 }
 
 struct ApprovalDelivery {
+    closed: Arc<std::sync::Mutex<bool>>,
     target: oneshot::Sender<ApprovalResponse>,
     response: oneshot::Receiver<PendingApprovalResponse>,
     delivered: oneshot::Sender<bool>,
@@ -555,15 +557,22 @@ async fn run_app_server_lines(
         .as_ref()
         .map(|wire| wire.terminal_lost.clone())
         .unwrap_or_default();
+    let closed = state.lock().await.approvals_closed.clone();
     let result = tokio::select! {
         biased;
         _ = terminal_lost.cancelled() => Err("stdio terminal delivery failed".into()),
         result = dispatch_lines(&mut lines, ctx, state.clone(), writer, session_bind_timeout) => result,
     };
-    if result.is_err() {
-        state.lock().await.pending_approvals.clear();
+    // Fence even responses queued for a tool before awaiting the state lock
+    // or draining guidance. The relay never holds both locks.
+    *closed.lock().unwrap() = true;
+    state.lock().await.pending_approvals.clear();
+    let guidance_task = result?;
+    tokio::select! {
+        biased;
+        _ = terminal_lost.cancelled() => Err("stdio terminal delivery failed".into()),
+        result = guidance_task => result.map_err(|error| format!("guidance worker failed: {error}")),
     }
-    result
 }
 
 async fn dispatch_lines(
@@ -572,7 +581,7 @@ async fn dispatch_lines(
     state: Arc<Mutex<AppState>>,
     writer: JsonWriter,
     session_bind_timeout: Duration,
-) -> Result<(), String> {
+) -> Result<tokio::task::JoinHandle<()>, String> {
     // A single FIFO worker preserves stdin order across authentication and the
     // Server POST without making the RPC reader wait for guidance admission.
     let (guidance_tx, mut guidance_rx) = tokio::sync::mpsc::channel(guidance::QUEUE_CAPACITY);
@@ -985,14 +994,7 @@ async fn dispatch_lines(
         }
     }
 
-    // Withdraw prompts at EOF, before either guidance or credential settlement
-    // drains. A delayed refresh may still persist tokens, never deliver a grant.
-    state.lock().await.pending_approvals.clear();
-    drop(guidance_tx);
-    guidance_task
-        .await
-        .map_err(|error| format!("guidance worker failed: {error}"))?;
-    Ok(())
+    Ok(guidance_task)
 }
 
 async fn dispatch_approval(
@@ -2383,7 +2385,7 @@ async fn register_pending_approval(
     let thread_id = guard
         .active_turn
         .as_ref()
-        .filter(|active| active.turn_id == turn_id)
+        .filter(|active| active.turn_id == turn_id && !*guard.approvals_closed.lock().unwrap())
         .map(|active| active.thread_id.clone());
     let Some(thread_id) = thread_id else {
         let _ = target.send(ApprovalResponse::Deny);
@@ -2403,6 +2405,7 @@ async fn register_pending_approval(
         },
     );
     Some(ApprovalDelivery {
+        closed: guard.approvals_closed.clone(),
         target,
         response,
         delivered,
@@ -2419,6 +2422,7 @@ async fn deliver_approval(
     approval_id: String,
 ) {
     let ApprovalDelivery {
+        closed,
         mut target,
         response,
         delivered,
@@ -2436,7 +2440,17 @@ async fn deliver_approval(
             PendingApprovalResponse::User(response, lease) => (response, false, lease),
             PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true, None),
         };
-        let accepted = target.send(response).is_ok();
+        // The prompt has already left the map. Serialize only the final
+        // synchronous send with disconnect, never await with a credential lease.
+        let accepted = {
+            let closed = closed.lock().unwrap();
+            if *closed {
+                drop(target);
+                false
+            } else {
+                target.send(response).is_ok()
+            }
+        };
         drop(lease);
         let _ = delivered.send(accepted);
         if accepted && !notify_closed {
@@ -3055,6 +3069,76 @@ mod tests {
         );
         assert_eq!(live_rx.await.unwrap(), ApprovalResponse::AllowOnce);
         assert!(state.lock().await.pending_approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnect_withdraws_an_approval_already_queued_for_delivery() {
+        for failure in [false, true] {
+            let state = Arc::new(Mutex::new(AppState {
+                thread_id: Some("thread".into()),
+                ..Default::default()
+            }));
+            begin_turn(
+                &mut *state.lock().await,
+                None,
+                "turn",
+                Arc::new(CancellationToken::new()),
+                None,
+            )
+            .unwrap();
+            let (target, decision) = oneshot::channel();
+            let relay = register_pending_approval(&state, "prompt", "turn", target, None)
+                .await
+                .unwrap();
+            // The RPC has queued the grant and removed the prompt. Hold the
+            // relay until the real input loop observes EOF or a read error.
+            let pending = state
+                .lock()
+                .await
+                .pending_approvals
+                .remove("prompt")
+                .unwrap();
+            pending
+                .response_tx
+                .send(super::PendingApprovalResponse::User(
+                    ApprovalResponse::AllowOnce,
+                    None,
+                ))
+                .unwrap();
+            let ctx = ServerContext {
+                api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap(),
+                auth_profile: None,
+                owner: None,
+                default_model: None,
+                system_prompt: None,
+                runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
+            };
+            let writer = JsonWriter::start(|_| Ok(()));
+            let input = failure.then(|| Err(std::io::Error::other("lost input")));
+            let result = run_app_server_lines(
+                tokio_stream::iter(input),
+                ctx,
+                state.clone(),
+                writer.clone(),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(result.is_err(), failure);
+            let (sent, notified) = oneshot::channel();
+            sent.send(()).unwrap();
+            deliver_approval(
+                relay,
+                notified,
+                state,
+                writer,
+                "thread".into(),
+                "turn".into(),
+                "prompt".into(),
+            )
+            .await;
+            assert!(!pending.delivered.await.unwrap());
+            assert!(!matches!(decision.await, Ok(ApprovalResponse::AllowOnce)));
+        }
     }
 
     #[tokio::test]
