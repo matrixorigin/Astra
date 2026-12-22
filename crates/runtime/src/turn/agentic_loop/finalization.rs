@@ -676,9 +676,17 @@ fn materialize_terminal_text_message(state: &mut AgenticLoopState) {
     {
         if state.final_text_model_item_id.is_some()
             && state.final_text_model_item_id == state.current_model_item_id
-            && let Some(continuation) = state.pending_provider_continuation.as_ref()
         {
-            message[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
+            if let Some(continuation) = state.pending_provider_continuation.as_ref() {
+                message[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
+            }
+            if let Some(blocks) = state
+                .pending_anthropic_replay_blocks
+                .as_deref()
+                .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks)
+            {
+                message[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
+            }
         }
         state.messages.push(message);
     }
@@ -744,6 +752,7 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
     if message[OVERSIZED_TERMINAL_MARKER] != true && !terminal_message_fits(state, &message) {
         note_oversized_terminal(state);
         state.pending_provider_continuation = None;
+        state.pending_anthropic_replay_blocks = None;
         // The answer remains visible in the transcript. Preserve only a
         // scoped loss fact when provider reasoning cannot fit in context.
         let lost_reasoning =

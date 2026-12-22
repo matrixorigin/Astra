@@ -2458,6 +2458,7 @@ mod tests {
 
         run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -2562,6 +2563,7 @@ mod tests {
             let hooks = crate::skills::hooks::ToolEventHookRegistry::default();
             run_agentic_headless_tool_round(HeadlessToolRoundCtx {
                 provider_continuation: None,
+                anthropic_replay_blocks: None,
                 canonical_result_budget: 8192,
                 round_records_start: 0,
                 turn_index: 0,
@@ -2675,6 +2677,7 @@ mod tests {
         let has_executor = executor.is_some();
         Box::pin(run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -2947,6 +2950,7 @@ mod tests {
 
             let outcome = run_agentic_headless_tool_round(HeadlessToolRoundCtx {
                 provider_continuation: None,
+                anthropic_replay_blocks: None,
                 canonical_result_budget: 1024 * 1024,
                 round_records_start: 0,
                 turn_index: 0,
@@ -3055,6 +3059,7 @@ mod tests {
 
         run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -3201,6 +3206,7 @@ mod tests {
 
         run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -3335,6 +3341,7 @@ mod tests {
 
         run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -3448,6 +3455,7 @@ mod tests {
 
         let outcome = run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -3591,6 +3599,7 @@ mod tests {
 
         run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -3736,6 +3745,7 @@ mod tests {
 
         run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,
@@ -3835,6 +3845,7 @@ mod tests {
 
         let outcome = run_agentic_headless_tool_round(HeadlessToolRoundCtx {
             provider_continuation: None,
+            anthropic_replay_blocks: None,
             canonical_result_budget: 1024 * 1024,
             round_records_start: 0,
             turn_index: 0,

@@ -4473,12 +4473,23 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     // state before the canonical transcript owner records those new messages.
     if state.final_text_model_item_id.is_some()
         && state.final_text_model_item_id == state.current_model_item_id
-        && let Some(continuation) = state.pending_provider_continuation.as_ref()
+        && (state.pending_provider_continuation.is_some()
+            || state.pending_anthropic_replay_blocks.is_some())
     {
+        let anthropic_blocks = state
+            .pending_anthropic_replay_blocks
+            .as_deref()
+            .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks);
         for message in &mut state.messages[transcript_append_start..] {
             if astra_turn_types::model_item_id(message) == state.final_text_model_item_id.as_deref()
             {
-                message[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
+                if let Some(continuation) = state.pending_provider_continuation.as_ref() {
+                    message[astra_core::model_wire::responses::CONTINUATION_KEY] =
+                        continuation.clone();
+                }
+                if let Some(blocks) = anthropic_blocks.as_ref() {
+                    message[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks.clone();
+                }
             }
         }
     }

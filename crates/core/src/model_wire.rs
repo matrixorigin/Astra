@@ -2,6 +2,7 @@
 //! Keep this below services/runtime so probes cannot invent a second contract.
 use serde_json::{Value, json};
 
+pub mod anthropic;
 pub mod purpose;
 pub mod responses;
 pub mod thinking;

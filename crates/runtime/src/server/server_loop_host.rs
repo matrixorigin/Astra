@@ -1558,6 +1558,16 @@ fn provider_retry_assistant(result: &LlmCallResult) -> Value {
             Value::String(result.reasoning_signature.clone()),
         );
     }
+    if let Some(blocks) = result
+        .anthropic_replay_blocks
+        .as_deref()
+        .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks)
+    {
+        object.insert(
+            astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY.to_string(),
+            blocks,
+        );
+    }
     if let Some(continuation) = &result.provider_continuation {
         object.insert(
             astra_core::model_wire::responses::CONTINUATION_KEY.to_string(),
@@ -18833,6 +18843,7 @@ impl ServerAgenticLoopHost {
             full_text: result.full_text.clone(),
             reasoning_content: result.reasoning.clone(),
             reasoning_signature: result.reasoning_signature.clone(),
+            anthropic_replay_blocks: result.anthropic_replay_blocks.clone(),
             tool_calls: result.tool_calls.clone(),
             has_tool_calls: !result.tool_calls.is_empty(),
             prompt_tokens,
@@ -19017,6 +19028,7 @@ impl ServerAgenticLoopHost {
         accum.full_text.clear();
         accum.reasoning_content.clear();
         accum.reasoning_signature.clear();
+        accum.anthropic_replay_blocks = None;
         accum.tool_calls = vec![start_work];
         accum.has_tool_calls = true;
         Ok(Some(HostTurnResult {
@@ -22043,6 +22055,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let mut attempt_first_stream_update_ms: Option<u64> = None;
             let mut attempt_first_visible_text_ms: Option<u64> = None;
             state.pending_provider_continuation=None;
+            state.pending_anthropic_replay_blocks = None;
             let r = {
                 let mut attempt_text = String::new();
                 let mut attempt_reasoning = String::new();
@@ -23282,8 +23295,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         // private replay items cannot authenticate the host-created call.
         if scheduler_dispatched.is_none() {
             state.pending_provider_continuation = result.provider_continuation.clone();
+            state.pending_anthropic_replay_blocks = result.anthropic_replay_blocks.clone();
         }
         let mut accum = Self::result_to_accum_with_usage(&result, Some(physical_attempt_usage));
+        if scheduler_dispatched.is_some() {
+            accum.anthropic_replay_blocks = None;
+        }
         accum.model_item_id = state.current_model_item_id.clone();
         accum.qualified_usage = qualified_attempt_usage;
         accum.tool_calls = canonical_tool_calls;
@@ -38835,6 +38852,7 @@ mod tests {
             full_text: "Hello world".to_string(),
             reasoning: "thinking...".to_string(),
             reasoning_signature: String::new(),
+            anthropic_replay_blocks: None,
             tool_calls: vec![json!({"id": "tc1", "function": {"name": "bash"}})],
             usage: Map::from_iter([
                 ("input_tokens".to_string(), json!(100)),

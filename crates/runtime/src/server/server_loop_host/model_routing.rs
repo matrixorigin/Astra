@@ -694,6 +694,9 @@ impl ServerAgenticLoopHost {
                     .get("content")
                     .is_none_or(|content| content.is_string() || content.is_null())
                     && message.get("reasoning_signature").is_none()
+                    && message
+                        .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                        .is_none()
                     && message.get("encrypted_content").is_none()
             });
             let features = astra_turn_types::model_routing::ModelRoutingFeatures::new(

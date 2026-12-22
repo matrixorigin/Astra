@@ -52,6 +52,7 @@ fn validate_tool_group_storage_budget(
     calls: &[Value],
     reasoning: &str,
     signature: &str,
+    anthropic_replay_blocks: Option<&[astra_core::model_wire::anthropic::AnthropicReplayBlock]>,
     assistant_content: &str,
     continuation: Option<&Value>,
     pending_messages: &[Value],
@@ -73,9 +74,15 @@ fn validate_tool_group_storage_budget(
         .ok_or_else(|| {
             "Tool batch is too large to save safely; no requested tool ran".to_string()
         })?;
-    for value in [Some(calls), continuation.map(std::slice::from_ref)]
-        .into_iter()
-        .flatten()
+    let anthropic_blocks_value = anthropic_replay_blocks
+        .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks);
+    for value in [
+        Some(calls),
+        continuation.map(std::slice::from_ref),
+        anthropic_blocks_value.as_ref().map(std::slice::from_ref),
+    ]
+    .into_iter()
+    .flatten()
     {
         if !astra_turn_types::json_serialized_fits(value, available).unwrap_or(false) {
             return Err("Tool batch is too large to save safely; no requested tool ran".into());
@@ -111,6 +118,9 @@ fn validate_tool_group_storage_budget(
             assistant_content,
         )
         .assistant_message;
+    if let Some(blocks) = anthropic_blocks_value {
+        opening[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
+    }
     if let Some(continuation) = continuation {
         opening[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
     }
@@ -1601,6 +1611,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &turn_result.accum.tool_calls,
             &turn_result.accum.reasoning_content,
             &turn_result.accum.reasoning_signature,
+            turn_result.accum.anthropic_replay_blocks.as_deref(),
             &turn_result.accum.full_text,
             state.pending_provider_continuation.as_ref(),
             state.pending_canonical_messages_for_commit(),
@@ -1908,6 +1919,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             assistant_content: turn_result.accum.full_text.as_str(),
             reasoning_content: turn_result.accum.reasoning_content.as_str(),
             reasoning_signature: turn_result.accum.reasoning_signature.as_str(),
+            anthropic_replay_blocks: turn_result.accum.anthropic_replay_blocks.as_deref(),
             provider_continuation: state.pending_provider_continuation.as_ref(),
             canonical_result_budget,
             round_records_start,
@@ -2659,8 +2671,16 @@ mod tests {
     fn tool_group_budget_counts_json_expansion_and_reserves_results() {
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
         assert!(
-            validate_tool_group_storage_budget(std::slice::from_ref(&call), "", "", "", None, &[])
-                .is_ok()
+            validate_tool_group_storage_budget(
+                std::slice::from_ref(&call),
+                "",
+                "",
+                None,
+                "",
+                None,
+                &[]
+            )
+            .is_ok()
         );
         let escaped = "\0".repeat(1_400_000);
         for (reasoning, content) in [(escaped.as_str(), ""), ("", escaped.as_str())] {
@@ -2669,6 +2689,7 @@ mod tests {
                     std::slice::from_ref(&call),
                     reasoning,
                     "",
+                    None,
                     content,
                     None,
                     &[]
@@ -2683,12 +2704,15 @@ mod tests {
                 call
             })
             .collect();
-        let budget = validate_tool_group_storage_budget(&batch, "", "", "", None, &[]).unwrap();
+        let budget =
+            validate_tool_group_storage_budget(&batch, "", "", None, "", None, &[]).unwrap();
         assert!(budget >= 8 * 1024);
         assert!(budget < astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES);
         let pending = vec![json!({"role":"user", "content":"x".repeat(32 * 1024 * 1024)})];
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
-        assert!(validate_tool_group_storage_budget(&[call], "", "", "", None, &pending).is_err());
+        assert!(
+            validate_tool_group_storage_budget(&[call], "", "", None, "", None, &pending).is_err()
+        );
     }
 
     #[tokio::test]

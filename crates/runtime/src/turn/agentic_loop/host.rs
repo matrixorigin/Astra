@@ -3831,6 +3831,8 @@ impl ToolLedgerReceiptAccumulator {
 
 pub struct AgenticLoopState {
     pub(crate) pending_provider_continuation: Option<Value>,
+    pub(crate) pending_anthropic_replay_blocks:
+        Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     /// Selected once for this execution; model changes resolve against this input.
     pub admitted_tool_policy: astra_config::runtime_config::ToolPolicyConfig,
     /// Fixed for this execution, including cooperative owner handoff.
@@ -4229,6 +4231,7 @@ impl AgenticLoopState {
         );
         Self {
             pending_provider_continuation: None,
+            pending_anthropic_replay_blocks: None,
             admitted_tool_policy,
             evaluation_thresholds,
             messages: Vec::new(),
