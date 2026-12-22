@@ -5153,6 +5153,13 @@ impl RuntimeToolExecutor {
         // above. Tool handlers and callback results cannot claim that their
         // own work was rejected before dispatch.
         strip_pre_dispatch_rejection_metadata(&mut executed.result);
+        let request = executed.boundary.request();
+        if request.tool_name == "bash" && !executed.result.is_error {
+            astra_turn_core::evaluation::qualify_shell_success(
+                &request.args,
+                &mut executed.result.metadata,
+            );
+        }
         // Provider protocol metadata is never durable authority. Extract the
         // one allowlisted acknowledgement into a typed value and remove it
         // from result metadata before any event or ledger persistence.
@@ -17058,6 +17065,22 @@ for line in sys.stdin:
             .execute("bash", &json!({"command": "echo hello"}))
             .await;
         assert_eq!(result.trim(), "hello");
+    }
+
+    #[tokio::test]
+    async fn compound_shell_success_qualifies_durable_invocation_payload() {
+        let (exec, _dir) = test_executor();
+        let result = exec
+            .execute_with_metadata("bash", &json!({"command":"false; echo done"}))
+            .await;
+        assert!(!result.is_error, "{result:?}");
+        let astra_turn_types::ToolInvocationTerminalOutcome::Succeeded { result } =
+            crate::server::tool_invocation_runtime::terminal_outcome_from_result(&result)
+        else {
+            panic!("the process succeeded")
+        };
+        assert_eq!(result.metadata["exit_code"], 0);
+        assert_eq!(result.metadata["result_class"], "inconclusive");
     }
 
     #[tokio::test]

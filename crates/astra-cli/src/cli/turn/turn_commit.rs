@@ -276,22 +276,23 @@ impl DeferredTurnSidecarWork {
         // derived projection. This worker owns only artifacts which may lag
         // without making a settled conversation disappear from Ctrl+O.
         let mut sidecar_events = Vec::new();
-        let latest_context_assembly_trace = result
+        let pending_trace = result
             .pending_context_assembly_trace
             .as_ref()
-            .and_then(|(_, trace_json)| {
-                serde_json::from_value::<
-                    astra_turn_core::context_assembly_trace::ContextAssemblyTrace,
-                >(trace_json.clone())
-                .map_err(|error| {
-                    astra_core::agent_warn!(
-                        "context_trace",
-                        "failed to prepare deferred context trace: {error}"
-                    );
-                })
-                .ok()
-            });
-        if let Some((_internal_turn, trace_json)) = &result.pending_context_assembly_trace {
+            .filter(|_| !session_journal::journal_content_redact_enabled());
+        let latest_context_assembly_trace = pending_trace.and_then(|(_, trace_json)| {
+            serde_json::from_value::<astra_turn_core::context_assembly_trace::ContextAssemblyTrace>(
+                trace_json.clone(),
+            )
+            .map_err(|error| {
+                astra_core::agent_warn!(
+                    "context_trace",
+                    "failed to prepare deferred context trace: {error}"
+                );
+            })
+            .ok()
+        });
+        if let Some((_internal_turn, trace_json)) = pending_trace {
             sidecar_events.push(session_journal::JournalEvent::context_assembly_recorded(
                 Some(&session_id),
                 state.turn,

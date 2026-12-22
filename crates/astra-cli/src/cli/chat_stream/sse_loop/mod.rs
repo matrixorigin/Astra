@@ -965,7 +965,7 @@ async fn stream_chat_sse_inner(
                 .map(ToOwned::to_owned),
             effective_explain_analyze_degraded,
         );
-        return Err(crate::TurnFailure {
+        let mut failure = crate::TurnFailure {
             error,
             partial: crate::PartialTurnData {
                 pending_context_assembly_trace: state
@@ -1026,7 +1026,9 @@ async fn stream_chat_sse_inner(
                 output_transport_failure: host.output_transport_failure,
                 interruption: state.interruption.as_ref().map(|i| i.to_json()),
             },
-        });
+        };
+        failure.partial.apply_terminal_rounds();
+        return Err(failure);
     }
 
     // The runtime publishes `AssistantOutputSettled` at the terminal-output

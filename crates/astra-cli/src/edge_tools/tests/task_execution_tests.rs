@@ -189,6 +189,11 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
             WorkUnitObservation::from_fields(waited.tool_result_fields.as_ref().unwrap())
                 .expect("the terminal observation must reach the remote registry");
         assert_eq!(terminal.status, expected);
+        if expected == WorkUnitStatus::Completed {
+            let execution = &waited.tool_result_fields.as_ref().unwrap()["task"]["execution"];
+            assert_eq!(execution["exit_code"], 0);
+            assert_eq!(execution["result_class"], "inconclusive");
+        }
         assert!(terminal.revision > running.revision);
         server.observe(&terminal);
         server.observe(&running);

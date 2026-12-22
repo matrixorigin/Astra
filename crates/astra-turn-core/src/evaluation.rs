@@ -2504,6 +2504,39 @@ pub fn bash_command_has_post_mutation_validation(command: &str) -> bool {
     validation_after_barrier
 }
 
+/// Qualify a successful Bash result before it becomes durable evidence.
+/// Preserve the observed exit and any more specific domain classification.
+pub fn qualify_shell_success(
+    args: &Value,
+    fields: &mut Option<serde_json::Map<String, Value>>,
+) -> bool {
+    let observed = fields.as_ref();
+    if astra_tools::execution_outcome::outcome_is_unknown(observed)
+        || astra_tools::execution_outcome::execution_was_not_started(observed)
+        || observed.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
+        || !args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(shell_status_may_mask_failure)
+    {
+        return false;
+    }
+    if matches!(
+        observed
+            .and_then(|f| f.get("result_class"))
+            .and_then(Value::as_str),
+        None | Some("success")
+    ) {
+        fields.get_or_insert_default().insert(
+            "result_class".into(),
+            astra_tools::exit_semantics::CommandResultClass::Inconclusive
+                .as_str()
+                .into(),
+        );
+    }
+    true
+}
+
 /// A successful shell status can hide an earlier failure. Keep this
 /// distinction out of the raw output and never infer a failure from syntax.
 pub fn shell_status_may_mask_failure(command: &str) -> bool {

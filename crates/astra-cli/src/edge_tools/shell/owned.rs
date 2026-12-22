@@ -351,6 +351,12 @@ impl OwnedShellInvocation {
             &self.workdir,
             &self.args,
         );
+        if !outcome.is_error {
+            astra_turn_core::evaluation::qualify_shell_success(
+                &self.args,
+                &mut outcome.tool_result_fields,
+            );
+        }
         if capture_failed {
             mark_bash_capture_unavailable(&mut outcome);
         }

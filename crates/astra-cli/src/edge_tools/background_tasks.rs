@@ -1128,9 +1128,13 @@ impl BackgroundTaskRegistry {
                 }
                 fields.insert("task_id".into(), serde_json::json!(&task_id));
                 let exit_code = fields.get("exit_code").and_then(serde_json::Value::as_i64).and_then(|n| i32::try_from(n).ok());
-                // Tool transport success is not a successful command result:
-                // builds can return a valid, typed negative result.
-                let successful = !outcome.is_error && fields.get("result_class").is_none_or(|class| matches!(class.as_str(), Some("success" | "empty_result" | "domain_negative")));
+                // A zero exit completes the process even when the script
+                // cannot certify each step. Keep that distinction in execution.
+                let successful = !outcome.is_error && fields.get("result_class").is_none_or(|class| match class.as_str() {
+                    Some("success" | "empty_result" | "domain_negative") => true,
+                    Some("inconclusive") => exit_code == Some(0),
+                    _ => false,
+                });
                 let task_status = if successful { BgTaskStatus::Completed }
                     else if fields.get("error_kind").and_then(serde_json::Value::as_str) == Some("cancelled")
                         && fields.get("execution_fact").and_then(serde_json::Value::as_str) != Some("unknown") { BgTaskStatus::Killed }

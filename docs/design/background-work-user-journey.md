@@ -101,7 +101,11 @@ still triggers a warning. A later conflicting identity cannot redirect writes.
 terminal flag, output and available execution facts. An observation can
 succeed even when the task fails. For a normal command exit, successful reads
 return the requested bytes and exit facts without replaying the notification
-preview in each window. A failed read can still report the owner's failure
+preview in each window. The model receives the sanitized page and its cursor
+together when they fit the requested window (8 KiB by default, up to 64 KiB)
+plus 8 KiB for framing, subject to the tool and round budgets. Larger encoded
+results retain the normal bounded preview and recovery path.
+A failed read can still report the owner's failure
 summary. A truncated preview is distinct from an incomplete capture.
 Literal searches preserve leading and trailing spaces in a nonblank,
 single-line pattern. They search the redacted output, reserve space for

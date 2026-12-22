@@ -668,6 +668,13 @@ fn serialize_journal_events<'a>(
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     for event in events {
+        // Context traces include history and memory previews. Omit the
+        // entire diagnostic event so ingestion cannot project raw content.
+        if event.event_type == JournalEventType::ContextAssemblyRecorded
+            && journal_content_redact_enabled()
+        {
+            continue;
+        }
         let redacted_event = if matches!(&event.event_type, JournalEventType::AgentTerminated)
             && journal_content_redact_enabled()
         {

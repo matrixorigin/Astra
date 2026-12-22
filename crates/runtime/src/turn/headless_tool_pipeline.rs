@@ -3890,6 +3890,13 @@ mod tests {
                 Some(if masked { "inconclusive" } else { "success" }),
                 "{command}"
             );
+            let structured = pipeline.ctx.tool_results.last().unwrap();
+            assert_eq!(structured["exit_semantics"], "success");
+            assert_eq!(
+                structured["result_class"].as_str(),
+                record.result_class.as_deref(),
+                "{command}"
+            );
             assert_eq!(record.result_full.as_deref(), Some("done"));
             let mut wire = pipeline.ctx.messages.last().unwrap().clone();
             let hints = astra_turn_core::tool::result::advisory::advisories(wire.as_object());
@@ -5549,6 +5556,33 @@ mod tests {
         let receipt: Value = serde_json::from_str(content).unwrap();
         assert_eq!(receipt["provider_outcome_acknowledged"], false);
         assert!(!tool_result_storage::tool_results_dir(&session_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn task_output_delivers_requested_window_and_cursor_together() {
+        for max_bytes in [8192, 65536] {
+            let mut harness = PipelineHarness::new();
+            let mut args = json!({"task_id":"build","offset":0});
+            if max_bytes > 8192 {
+                args["max_bytes"] = json!(max_bytes);
+            }
+            harness.valid_tool_names.insert("task_output".into());
+            harness.tool_calls[0]["function"] =
+                json!({"name":"task_output","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "task_output".into();
+            edge.args = args;
+            let page = json!({"task_id":"build","kind":"shell","status":"completed","terminal":true,
+                "output":"line of output. ".repeat(max_bytes / 16),"next_offset":max_bytes});
+            edge.output = page.to_string();
+            let mut pipeline = harness.pipeline();
+            assert!(pipeline.run_slot_with_control(0).await);
+            let shown = pipeline.ctx.messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(shown).unwrap(), page);
+            assert!(pipeline.ctx.tool_call_records[0].result_artifact.is_none());
+        }
     }
 
     #[tokio::test]

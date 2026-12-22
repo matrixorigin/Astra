@@ -779,6 +779,28 @@ impl std::fmt::Display for TurnFailure {
 impl std::error::Error for TurnFailure {}
 
 impl PartialTurnData {
+    /// A failed run may deliver run_finished without a turn_complete summary.
+    /// A round count alone provides no evidence about provider token reporting.
+    pub(crate) fn apply_terminal_rounds(&mut self) {
+        let Some(rounds) = self
+            .observed_run_terminal
+            .as_ref()
+            .filter(|terminal| self.run_id.as_deref() == Some(terminal.run_id.as_str()))
+            .and_then(|terminal| terminal.llm_rounds)
+        else {
+            return;
+        };
+        self.llm_rounds = Some(rounds);
+        if self.token_usage_coverage.attempts != rounds {
+            self.token_usage_coverage =
+                astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage {
+                    attempts: rounds,
+                    provider_reported: 0,
+                    unavailable: rounds,
+                };
+        }
+    }
+
     // Partial records can be a lower bound. Only a consistent Run total
     // distinguishes calls that executed from those suppressed or reused.
     pub(crate) fn canonical_tool_outcomes(

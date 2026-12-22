@@ -1338,6 +1338,57 @@ mod tests {
     }
 
     #[test]
+    fn report_turn_failure_persists_no_context_previews_under_redaction() {
+        // Run the real policy in isolation from tests sharing this process.
+        if std::env::var(session_journal::ASTRA_JOURNAL_CONTENT_REDACT_ENV).as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(session_journal::ASTRA_JOURNAL_CONTENT_REDACT_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (_tmp, _g) = crate::tests::isolated_sessions_dir();
+        let sid = "redacted-failed-context";
+        let mut state = SessionState {
+            session_id: Some(sid.into()),
+            journal: Some(session_journal::JournalWriter::new(sid).unwrap()),
+            ..Default::default()
+        };
+        let mut trace = astra_turn_core::context_assembly_trace::ContextAssemblyTrace::default();
+        trace.memory.query = "private-memory-query".into();
+        let failure = crate::TurnFailure {
+            error: "provider stream ended".into(),
+            partial: crate::PartialTurnData {
+                pending_context_assembly_trace: Some((1, trace.to_json_value())),
+                run_id: Some("failed-run".into()),
+                ..Default::default()
+            },
+        };
+        report_turn_failure(
+            &mut state,
+            None,
+            "hello",
+            &failure,
+            Instant::now(),
+            &mut crate::cli::ui_adapter::LineUiAdapter,
+        );
+        let events = session_journal::read_journal(sid).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == session_journal::JournalEventType::TurnError)
+        );
+        assert!(events.iter().all(|e| e.context_assembly_trace.is_none()));
+        assert!(
+            !std::fs::read_to_string(session_journal::journal_file_path(sid))
+                .unwrap()
+                .contains("private-memory-query")
+        );
+    }
+
+    #[test]
     fn report_turn_failure_persists_captured_root_run_items() {
         let (_tmp, _g) = crate::tests::isolated_sessions_dir();
         let sid = format!("test-turn-failure-transcript-{}", uuid::Uuid::new_v4());
