@@ -2205,6 +2205,22 @@ pub(crate) async fn legacy_refresh_miss(profile: String) -> Option<AccessMiss> {
     }
 }
 
+/// A pending intent outlives a crashed writer. Inspect the rotation lock
+/// after releasing the credential read lease, then re-read on a raced commit.
+pub(crate) async fn resolve_legacy_read<T>(
+    owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    read: Result<T, AccessMiss>,
+) -> Result<T, AccessMiss> {
+    match read {
+        Err(AccessMiss::RefreshInProgress) => Err(legacy_refresh_miss(
+            owner.profile_name.clone().ok_or(AccessMiss::Unavailable)?,
+        )
+        .await
+        .unwrap_or(AccessMiss::CredentialBusy)),
+        other => other,
+    }
+}
+
 pub(crate) async fn authorize_grant(
     api: &astra_thin_client::ThinClient,
     owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -2217,14 +2233,7 @@ pub(crate) async fn authorize_grant(
             .legacy_binding
             .as_ref()
             .ok_or(AccessMiss::Unavailable)?;
-        match binding.check_binding(false, Some(&token)) {
-            Err(AccessMiss::RefreshInProgress) => Err(legacy_refresh_miss(
-                owner.profile_name.clone().ok_or(AccessMiss::Unavailable)?,
-            )
-            .await
-            .unwrap_or(AccessMiss::CredentialBusy)),
-            other => other,
-        }
+        resolve_legacy_read(owner, binding.check_binding(false, Some(&token))).await
     }
 }
 

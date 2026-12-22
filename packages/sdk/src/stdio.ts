@@ -79,6 +79,9 @@ type Prompt = {
   decision?: { allow: boolean } | { error: unknown };
 };
 
+// The CLI drains native refresh settlement for up to 20s after stdin EOF.
+const shutdownGraceMs = 22_000;
+
 class Pipe {
   private readonly child;
   private readonly closed: Promise<void>;
@@ -209,7 +212,7 @@ class Pipe {
       // A malformed or truncated stream cannot establish an outcome.
     } finally {
       this.end();
-      this.child.kill();
+      if (!this.child.stdin.writableEnded) this.child.kill();
     }
   }
 
@@ -305,7 +308,7 @@ class Pipe {
   async close() {
     this.end();
     this.child.stdin.end();
-    const timer = setTimeout(() => this.child.kill('SIGKILL'), 2000);
+    const timer = setTimeout(() => this.child.kill('SIGKILL'), shutdownGraceMs);
     await this.closed;
     clearTimeout(timer);
   }

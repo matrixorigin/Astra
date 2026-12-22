@@ -16,6 +16,12 @@ beforeEach(() => {
   };
 });
 
+it('waits for settlement after stdout closes during shutdown', async () => {
+  const client = new StdioClient({ profile: 'settle', executable, async save() {} });
+  await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
+  expect(readFileSync(join(process.env.ASTRA_STDIO_FIXTURE_DIR!, 'settled'), 'utf8')).toBe('done');
+});
+
 it.each(['31', '32', '33', '80', '80-mixed', '24-mixed-tools5', '0-mixed-tools65', '0-mixed-after-tools65', '24-mixed-after-tools1024', '25-mixed-after-snapshot-tools4', '23-mixed-after-queued-snapshot-tools5', '22-mixed-after-queued-snapshot-gap-tools5'])('keeps approvals and completion after %s deltas', async count => {
   const deltas: string[] = [];
   const tools: string[] = [];

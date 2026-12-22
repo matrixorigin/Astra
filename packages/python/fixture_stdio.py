@@ -408,6 +408,13 @@ for line in sys.stdin:
     else:
         raise ValueError(method)
 
+if profile == "settle":
+    import time
+
+    os.close(sys.stdout.fileno())
+    time.sleep(2.3)
+    (root / "settled").write_text("done")
+
 if profile == "ignore-eof":
     import time
 

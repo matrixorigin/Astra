@@ -262,6 +262,18 @@ On exhaustion a new start reports `attempt_rejected` with retryable
 `credentials_busy`, while observation defers with `credentials_busy`. No chat
 request is replayed. Missing or replaced logins do not enter this retry loop.
 
+For legacy credentials, a pending marker is only retryable while the
+per-profile rotation lock is held. If the marker remains after acquiring the
+lock, report `credentials_unavailable` and require sign-in recovery. A new
+start rejected before admission has no run to observe. Preserve the action
+key and Stop intent when an existing observation cannot authenticate.
+
+Both SDKs close stdin and wait for process exit, even when stdout closes
+first during teardown. The CLI allows 20 seconds for native refresh settlement.
+The SDKs allow 22 seconds before forced termination. This grace period does
+not extend admission or replay a request. Forced termination or a crash can
+still leave an unconfirmed refresh.
+
 A cached legacy token without a usable expiry requires a successful issuer
 refresh before a grant. A busy native login store during initialization,
 an active rotation or a changed bearer under the same login returns retryable

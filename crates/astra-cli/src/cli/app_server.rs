@@ -114,11 +114,12 @@ impl ServerContext {
                 .map_err(AppServerFailure::credential_miss)?;
             token
         } else {
-            let token = owner
+            let binding = owner
                 .legacy_binding
                 .as_ref()
-                .ok_or_else(AppServerFailure::action_credentials_unavailable)?
-                .try_bearer()
+                .ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+            let token = session_runtime::resolve_legacy_read(&owner, binding.try_bearer())
+                .await
                 .map_err(AppServerFailure::credential_miss)?;
             if session_runtime::uses_environment_access_token(&token) {
                 return Err(AppServerFailure::action_credentials_unavailable());
@@ -1540,9 +1541,6 @@ async fn run_turn(
     }.await;
     let (token, auth_owner) = match auth {
         Ok(auth) => auth,
-        Err(failure) if failure.code == ACTION_CREDENTIALS_UNAVAILABLE => {
-            return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
-        }
         Err(_)
             if let Some(scope) = action_scope
                 && cancel.is_cancelled() =>

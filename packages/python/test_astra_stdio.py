@@ -93,6 +93,12 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                     child.kill()
                     await child.wait()
 
+    async def test_close_waits_for_settlement_after_stdout_eof(self):
+        client = Client("settle", None, executable=FIXTURE)
+        await client.discover()
+        self.assertEqual((Path(self.peer) / "settled").read_text(), "done")
+
+    @patch("astra_stdio._SHUTDOWN_GRACE_SECONDS", 0.2)
     async def test_repeated_cancellation_waits_for_forced_reap(self):
         client = Client("ignore-eof", None, executable=FIXTURE)
         await client._open()

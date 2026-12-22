@@ -62,9 +62,14 @@ approval or live Stop on that connection. An unresolved approval returns a
 pending action and credential reason. A failed Stop leaves the saved Stop
 intent intact. Reattachment retries observation or Stop with the original key
 and configured retry budget. If reconnect initialization reports unavailable
-credentials, `run` returns the saved action, Stop intent and reason immediately.
+credentials, `run` returns the saved action, Stop intent and reason after cleanup.
 An initial login failure still raises an error. Resume the action without
 replaying an approval decision. Other approval errors propagate.
+
+On shutdown the client waits for the CLI to finish any in-flight credential
+rotation. It returns as soon as the child exits and forces termination after
+22 seconds. A turn timeout bounds admission separately from this cleanup.
+
 Call `await client.guide(text, intent_id)` or `await client.interrupt()`
 while attached. To bound a local wait, use `asyncio.wait` with a running task.
 Cancelling a local task closes the pipe without requesting Stop.

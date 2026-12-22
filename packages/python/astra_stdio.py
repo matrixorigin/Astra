@@ -7,6 +7,8 @@ from collections import deque
 from copy import deepcopy
 
 LIMIT = 8 * 1024 * 1024
+# The CLI drains native refresh settlement for up to 20s after stdin EOF.
+_SHUTDOWN_GRACE_SECONDS = 22
 
 
 async def _finish_owned(future):
@@ -89,7 +91,7 @@ class Client:
         self.space.set()
         self.proc.stdin.close()
         try:
-            await asyncio.wait_for(self.proc.wait(), 2)
+            await asyncio.wait_for(self.proc.wait(), _SHUTDOWN_GRACE_SECONDS)
         except TimeoutError:
             if self.proc.returncode is None:
                 self.proc.kill()
@@ -257,7 +259,7 @@ class Client:
                 if not reply.done():
                     reply.set_exception(_PipeLoss("stdio closed"))
             self.replies.clear()
-            if self.proc.returncode is None:
+            if not self.closing and self.proc.returncode is None:
                 self.proc.kill()
             self.available.set()
 

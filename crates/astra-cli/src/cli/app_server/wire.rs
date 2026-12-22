@@ -803,6 +803,9 @@ impl Handshake {
             tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
             result = validate();
         }
+        if owner.legacy_binding.is_some() {
+            result = session_runtime::resolve_legacy_read(owner, result).await;
+        }
         result.map_err(|miss| {
             if miss.is_transient() {
                 Reject(-32000, "credentials_busy", None)

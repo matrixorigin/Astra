@@ -112,8 +112,14 @@ impl Fixture {
     }
 
     fn command(&self) -> tokio::process::Command {
+        let mut command = self.isolated_command(env!("CARGO_BIN_EXE_astra"));
+        command.args(["serve", "stdio", "--caller-profile", "test"]);
+        command
+    }
+
+    fn isolated_command(&self, executable: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
         let root = self.home.path();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        let mut command = tokio::process::Command::new(executable);
         command
             .env_clear()
             .env("HOME", root)
@@ -125,7 +131,6 @@ impl Fixture {
             .env("XDG_CACHE_HOME", root.join(".cache"))
             .env("XDG_DATA_HOME", root.join(".local/share"))
             .current_dir(root)
-            .args(["serve", "stdio", "--caller-profile", "test"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -234,6 +239,101 @@ async fn scoped_attachments_wait_for_rotation_after_binding() {
 }
 
 #[tokio::test]
+#[ignore = "requires ASTRA_A2A_PYTHON for the Python SDK"]
+async fn sdk_shutdown_preserves_a_sent_refresh_after_start_times_out() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+
+    let server = MockServer::start().await;
+    let fixture = Fixture::new(&server.uri());
+    fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
+    expect_initialized_requests(&server, NATIVE_TOKEN).await;
+    let session = &fixture.session;
+    let thread = uuid::Uuid::new_v4();
+    let auth = fixture.home.path().join(".moi/auth.json");
+    let environment = session.environment.key();
+    // Expire only after initialization, before the SDK submits its start.
+    Mock::given(method("GET"))
+        .and(path(format!("/sessions/{thread}")))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut state: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+            state["sessions"][&environment]["expires_at"] = json!(1);
+            std::fs::write(&auth, state.to_string()).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({"session_id":thread,"status":"active"}))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+    let now = astra_credentials::native::unix_now().unwrap();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+    header.kid = Some("test".into());
+    let token = jsonwebtoken::encode(
+        &header,
+        &json!({
+            "iss":session.environment.issuer, "sub":session.subject, "sid":session.session_id,
+            "azp":"astra-cli", "aud":["astra-api","aistudio-api"], "iat":now, "exp":now+900
+        }),
+        &jsonwebtoken::EncodingKey::from_rsa_der(key.to_pkcs1_der().unwrap().as_bytes()),
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"keys":[{
+            "kty":"RSA","alg":"RS256","use":"sig","kid":"test",
+            "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
+            "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
+        }]})))
+        .mount(&server)
+        .await;
+    // Outlast the admission window plus the SDK's former two-second grace.
+    Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(4)).set_body_json(json!({
+            "access_token":token,"refresh_token":"rotated","expires_in":900,"token_type":"Bearer"
+        }))).expect(1).mount(&server).await;
+    let mut sdk = fixture.isolated_command(std::env::var_os("ASTRA_A2A_PYTHON").unwrap());
+    sdk.env(
+        "PYTHONPATH",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/python"),
+    )
+    .args([
+        "-c",
+        r#"
+import asyncio, sys
+from astra_stdio import Client
+async def save(record): pass
+client = Client("test", save, executable=sys.argv[1])
+request = dict(input=[dict(type="text",text="hello")],budget=dict(timeoutSeconds=2))
+result = asyncio.run(client.run(request, thread=sys.argv[2], retries=0))
+assert result["basis"] == "attempt_rejected" and result["error"]["code"] == "credentials_busy"
+"#,
+        env!("CARGO_BIN_EXE_astra"),
+        &thread.to_string(),
+    ]);
+    let output = tokio::time::timeout(Duration::from_secs(30), sdk.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = fixture.store.current().unwrap();
+    assert!(!saved.refresh_pending);
+    assert_eq!(saved.refresh_token, "rotated");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.url.path().starts_with("/chat/"))
+    );
+}
+
+#[tokio::test]
 async fn attachment_deadline_includes_issuer_io() {
     exercise_rotation("turn/start", Rotation::SlowIssuer).await;
 }
@@ -246,7 +346,14 @@ async fn legacy_attachments_resume_only_under_the_original_login() {
     exercise_rotation("turn/interrupt", Rotation::Legacy).await;
 }
 
+#[tokio::test]
+async fn abandoned_legacy_refresh_requires_sign_in() {
+    exercise_rotation("turn/start", Rotation::Abandoned).await;
+    exercise_rotation("turn/interrupt", Rotation::Abandoned).await;
+}
+
 enum Rotation {
+    Abandoned,
     Native,
     Legacy,
     Replaced,
@@ -261,7 +368,10 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
     let legacy = astra_credentials::CredentialStore::with_path(
         fixture.home.path().join(".astra/credentials.json"),
     );
-    if matches!(rotation, Rotation::Legacy | Rotation::Replaced) {
+    if matches!(
+        rotation,
+        Rotation::Legacy | Rotation::Replaced | Rotation::Abandoned
+    ) {
         fixture.legacy("selected", LEGACY_ACCOUNT, LEGACY_TOKEN, true);
         fixture.caller(&server.uri(), "selected", LEGACY_ACCOUNT);
         let caller = fixture.home.path().join(".astra/callers/test.json");
@@ -291,7 +401,7 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
         .await;
     let mut params = json!({"threadId":thread,"actionId":action});
     let request = if operation == "turn/start" {
-        if exhaust {
+        if exhaust || matches!(rotation, Rotation::Abandoned) {
             params["budget"] = json!({"timeoutSeconds":2});
         } else {
             expect_models(&server, format!("Bearer {OTHER_TOKEN}")).await;
@@ -304,11 +414,13 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
     let reached = request
         .and(header("authorization", format!("Bearer {OTHER_TOKEN}")))
         .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(10)))
-        .expect(if exhaust || matches!(rotation, Rotation::Replaced) {
-            0
-        } else {
-            1
-        })
+        .expect(
+            if exhaust || matches!(rotation, Rotation::Replaced | Rotation::Abandoned) {
+                0
+            } else {
+                1
+            },
+        )
         .mount_as_scoped(&server)
         .await;
     let mut child = fixture
@@ -331,16 +443,15 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
             .unwrap();
         let frame: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(frame["id"], method);
-        assert!(frame["result"].is_object(), "{frame}");
-        frame["result"].clone()
+        frame
     };
     let init = rpc("initialize", json!({"protocolVersion":"1"})).await;
-    params["actionScope"] = init["actionScope"].clone();
-    rpc(
-        "thread/resume",
-        json!({"threadId":thread,"actionScope":params["actionScope"]}),
-    )
-    .await;
+    params["actionScope"] = init["result"]["actionScope"].clone();
+    let resume = json!({"threadId":thread,"actionScope":params["actionScope"]});
+    assert_eq!(
+        rpc("thread/resume", resume.clone()).await["result"]["threadId"],
+        thread
+    );
 
     let directory = fixture.home.path().join(".moi");
     let key = fixture.session.environment.key();
@@ -358,9 +469,14 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
             state["sessions"][&key]["expires_at"] = json!(1);
             std::fs::write(&auth, state.to_string()).unwrap();
         }
-        Rotation::Legacy | Rotation::Replaced => legacy
-            .mutate(|c| c.profiles.get_mut("selected").unwrap().refresh_pending = true)
-            .unwrap(),
+        Rotation::Legacy | Rotation::Replaced | Rotation::Abandoned => {
+            if !matches!(rotation, Rotation::Abandoned) {
+                lock = Some(legacy.try_lock_refresh("selected").unwrap().unwrap());
+            }
+            legacy
+                .mutate(|c| c.profiles.get_mut("selected").unwrap().refresh_pending = true)
+                .unwrap();
+        }
         _ => {
             use std::os::unix::fs::OpenOptionsExt;
             let file = std::fs::File::options()
@@ -375,7 +491,15 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
             std::fs::write(&auth, state.to_string()).unwrap();
         }
     }
-    rpc(operation, params).await;
+    if matches!(rotation, Rotation::Abandoned) {
+        let denied = rpc("thread/resume", resume).await;
+        assert_eq!(
+            denied["error"]["data"]["code"], "credentials_unavailable",
+            "{denied}"
+        );
+    }
+    let receipt = rpc(operation, params).await;
+    assert!(receipt["result"].is_object(), "{receipt}");
     let mut settled = std::pin::pin!(async {
         loop {
             let line = lines.next_line().await.unwrap().unwrap();
@@ -388,6 +512,22 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
             }
         }
     });
+    if matches!(rotation, Rotation::Abandoned) {
+        let frame = tokio::time::timeout(Duration::from_secs(2), settled)
+            .await
+            .unwrap();
+        if operation == "turn/start" {
+            assert_eq!(frame["method"], "turn/completed", "{frame}");
+            assert_eq!(frame["params"]["basis"], "attempt_rejected");
+            assert_eq!(frame["params"]["error"]["code"], "credentials_unavailable");
+            assert_eq!(frame["params"]["error"]["retryable"], false);
+        } else {
+            assert_eq!(frame["method"], "turn/deferred", "{frame}");
+            assert_eq!(frame["params"]["reason"], "credentials_unavailable");
+        }
+        child.kill().await.unwrap();
+        return;
+    }
     if exhaust {
         let frame = tokio::time::timeout(Duration::from_secs(2), &mut settled)
             .await
@@ -402,7 +542,10 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
     if let Ok(frame) = tokio::time::timeout(Duration::from_millis(150), &mut settled).await {
         panic!("{operation} settled during rotation: {frame}");
     }
-    if matches!(rotation, Rotation::Legacy | Rotation::Replaced) {
+    if matches!(
+        rotation,
+        Rotation::Legacy | Rotation::Replaced | Rotation::Abandoned
+    ) {
         legacy
             .mutate(|c| {
                 let profile = c.profiles.get_mut("selected").unwrap();
@@ -420,8 +563,8 @@ async fn exercise_rotation(operation: &str, rotation: Rotation) {
         state["sessions"][&key]["access_token"] = json!(OTHER_TOKEN);
         std::fs::write(auth, state.to_string()).unwrap();
         drop(transaction);
-        drop(lock);
     }
+    drop(lock);
     if matches!(rotation, Rotation::Replaced) {
         let frame = tokio::time::timeout(Duration::from_secs(2), settled)
             .await
@@ -762,8 +905,8 @@ async fn scoped_stdio_rejects_relative_roots_before_changing_directory() {
             .env("HOME", home.path())
             .env("TMPDIR", home.path())
             .env(name, "state")
-            .current_dir(home.path())
             .args(["serve", "stdio", "--caller-profile", "test"])
+            .current_dir(home.path())
             .stdin(Stdio::null())
             .output()
             .await
