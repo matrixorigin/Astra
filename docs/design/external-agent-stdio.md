@@ -269,7 +269,11 @@ start rejected before admission has no run to observe. Preserve the action
 key and Stop intent when an existing observation cannot authenticate.
 
 Both SDKs close stdin and wait for process exit, even when stdout closes
-first during teardown. The CLI allows 20 seconds for native refresh settlement.
+first during teardown. EOF or transport failure withdraws all approvals
+not yet delivered to tools, including decisions queued for delivery.
+At process shutdown the CLI stops accepting new refreshes, then gives
+already registered native and legacy refreshes a shared 20-second window
+to finish persisting credentials.
 The SDKs allow 22 seconds before forced termination. This grace period does
 not extend admission or replay a request. Forced termination or a crash can
 still leave an unconfirmed refresh.

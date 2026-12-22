@@ -97,8 +97,7 @@ pub fn run() -> i32 {
     match astra_core::process_runtime::build_process_runtime() {
         Ok(runtime) => runtime.block_on(async {
             let result = run_async().await;
-            astra_credentials::native::drain_native_refresh(std::time::Duration::from_secs(20))
-                .await;
+            astra_credentials::shutdown_refreshes(std::time::Duration::from_secs(20)).await;
             result
         }),
         Err(error) => {

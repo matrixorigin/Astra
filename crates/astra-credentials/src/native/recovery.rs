@@ -1,10 +1,7 @@
 //! Optional hints kept outside auth.json (older clients reject unknown fields).
 //! Neither file authorizes a request. Missing or stale data disables recovery.
 use super::*;
-use std::{
-    sync::LazyLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // The original generation-only marker remains readable. A deadline uses
 // wall time because a process-local Instant cannot survive a restart.
@@ -262,27 +259,6 @@ pub(super) async fn confirm_reuse(
         // Keep the intent fenced without claiming that a new login is required.
         None => Err(CredentialFailure::RotationUnconfirmed),
     }
-}
-
-static SETTLING: LazyLock<tokio::sync::watch::Sender<usize>> =
-    LazyLock::new(|| tokio::sync::watch::channel(0).0);
-pub(super) struct Settlement;
-impl Settlement {
-    pub(super) fn start() -> Self {
-        SETTLING.send_modify(|count| *count += 1);
-        Self
-    }
-}
-impl Drop for Settlement {
-    fn drop(&mut self) {
-        SETTLING.send_modify(|count| *count -= 1);
-    }
-}
-
-/// Allow a detached rotation to finish when its caller was cancelled.
-pub async fn drain_native_refresh(timeout: Duration) {
-    let mut count = SETTLING.subscribe();
-    let _ = tokio::time::timeout(timeout, count.wait_for(|n| *n == 0)).await;
 }
 
 /// A connect failure is safe only before the first possible send. Never
