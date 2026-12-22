@@ -93,12 +93,8 @@ pub(crate) fn resolve_local_work_start(
     })
 }
 
-/// Bind the new identity before Chat admits its first turn.
-pub(crate) async fn create_work_session(
-    api: &ThinClient,
-    token: &str,
-    goal: &str,
-) -> Result<String, String> {
+/// Return the durable identity before starting the cancellable binding request.
+pub(crate) async fn create_work_session(api: &ThinClient, token: &str) -> Result<String, String> {
     let request = astra_thin_client::SessionCreateRequest {
         title: Some("Work".into()),
         metadata: Some(serde_json::Map::from_iter([(
@@ -107,9 +103,17 @@ pub(crate) async fn create_work_session(
         )])),
         ..Default::default()
     };
-    let session_id = crate::cli::slash::slash_state::create_server_session(api, token, request)
+    crate::cli::slash::slash_state::create_server_session(api, token, request)
         .await
-        .map_err(|error| format!("Could not create a durable Session for Work: {error}"))?;
+        .map_err(|error| format!("Could not create a durable Session for Work: {error}"))
+}
+
+pub(crate) async fn bind_work_session(
+    api: &ThinClient,
+    token: &str,
+    session_id: &str,
+    goal: &str,
+) -> Result<(), String> {
     // Only an exact replay can confirm this goal. Looking up a binding by
     // session alone does not prove which request created it.
     use astra_thin_client::ThinClientError;
@@ -117,7 +121,7 @@ pub(crate) async fn create_work_session(
         request_id: request_id("start"),
         goal: goal.to_owned(),
     };
-    let bind = || api.post_work_session_binding(token, &session_id, &binding);
+    let bind = || api.post_work_session_binding(token, session_id, &binding);
     let first = bind().await;
     let uncertain = match &first {
         Ok(receipt) => work_identity(receipt, None).is_err(),
@@ -135,8 +139,8 @@ pub(crate) async fn create_work_session(
     };
     let observation = observation.map_err(|error| failure(error.to_string()))?;
     let (work_id, branch_id) = work_identity(&observation, None).map_err(failure)?;
-    eprintln!("Work {work_id} · branch {branch_id}");
-    Ok(session_id)
+    eprintln!("Work {work_id} · branch {branch_id} · Session {session_id}");
+    Ok(())
 }
 
 async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
@@ -893,7 +897,8 @@ Done when:
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
-        let local = create_work_session(&api, "token", &options.goal)
+        let local = create_work_session(&api, "token").await.unwrap();
+        bind_work_session(&api, "token", &local, &options.goal)
             .await
             .expect("Session-backed Work start");
         assert_eq!(local, "session-1");
@@ -931,7 +936,8 @@ Done when:
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
-        let error = create_work_session(&api, "token", &options.goal)
+        let id = create_work_session(&api, "token").await.unwrap();
+        let error = bind_work_session(&api, "token", &id, &options.goal)
             .await
             .expect_err("binding failure must prevent Chat handoff");
         assert!(
@@ -968,9 +974,10 @@ Done when:
                 .mount(&server)
                 .await;
             let api = ThinClient::new(&server.uri(), None).unwrap();
-            let result = create_work_session(&api, "token", "Run tests").await;
+            let id = create_work_session(&api, "token").await.unwrap();
+            let result = bind_work_session(&api, "token", &id, "Run tests").await;
             if recovered {
-                assert_eq!(result.unwrap(), "session-1");
+                result.unwrap();
             } else {
                 assert!(result.unwrap_err().contains("Session session-1"));
             }

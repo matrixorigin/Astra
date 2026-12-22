@@ -2282,6 +2282,80 @@ fn pipe_model_catalog() -> axum::Json<serde_json::Value> {
     }))
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_work_sigint_during_binding_reports_the_created_session_without_chat() {
+    use std::{process::Stdio, sync::Arc, time::Duration};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    const ID: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    let server = MockServer::start().await;
+    for (route, body) in [
+        ("/models", pipe_model_catalog().0),
+        ("/sessions", serde_json::json!({"session_id":ID})),
+        ("/agents/edge", serde_json::json!({"ok":true})),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let started = Arc::new(tokio::sync::Notify::new());
+    let received = started.clone();
+    Mock::given(path(format!("/v1/works/session-bindings/{ID}")))
+        .respond_with(move |_: &wiremock::Request| {
+            received.notify_one();
+            ResponseTemplate::new(201).set_delay(Duration::from_secs(60))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/chat/stream"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+        .env_clear()
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+        .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+        .env("ASTRA_API_URL", server.uri())
+        .args([
+            "--model",
+            "mock-model",
+            "work",
+            "start",
+            "goal",
+            "--workspace",
+            ".",
+            "--permission-mode",
+            "deny",
+        ])
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let timeout = Duration::from_secs(15);
+    tokio::time::timeout(timeout, started.notified())
+        .await
+        .expect("binding sent");
+    let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains(ID) && error.contains("unconfirmed") && error.contains("No Chat"),
+        "{error}"
+    );
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_session() {
     use serde_json::json;

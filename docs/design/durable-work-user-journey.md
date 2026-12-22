@@ -467,7 +467,7 @@ even when no Controller writer lease exists.
   Knowledge uses an 8 KiB excerpt. An explicit `--system-prompt @file` over 1 MiB returns an error.
   The combined goal and completion criteria must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
-  the same Session and request ID. If binding remains unconfirmed, the CLI
+  the same Session and request ID. If binding is interrupted or remains unconfirmed, the CLI
   reports the Session ID and stops before sending Chat.
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It

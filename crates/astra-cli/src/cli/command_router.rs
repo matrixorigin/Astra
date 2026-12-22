@@ -2782,9 +2782,19 @@ async fn execute_cli_command_impl(
                 || (session_routing.server_session_id.is_none() && native_collaborators_requested);
             if fresh_session {
                 let session_id = if local_work {
-                    setup_await!(crate::cli::work_command::create_work_session(
-                        api, &token, &message
-                    ))?
+                    use crate::cli::work_command::{bind_work_session, create_work_session};
+                    let id = setup_await!(create_work_session(api, &token))?;
+                    tokio::select! {
+                        biased;
+                        signal = &mut interrupt => {
+                            signal.map_err(|error| error.to_string())?;
+                            return Err(format!(
+                                "Work binding interrupted for Session {id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
+                            ));
+                        }
+                        result = bind_work_session(api, &token, &id, &message) => result?,
+                    }
+                    id
                 } else {
                     setup_await!(create_native_server_session_identity(
                         api,
