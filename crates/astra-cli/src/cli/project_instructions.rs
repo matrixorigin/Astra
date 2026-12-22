@@ -93,39 +93,43 @@ fn load_instructions(
     home: Option<&Path>,
     warn: impl Fn(&Path, &io::Error),
 ) -> Option<String> {
-    let mut parts = Vec::new();
     let mut seen = Vec::new();
-    for (root, name, limit, excerpt) in [
-        (project_root, "instructions.md", INSTRUCTION_BYTES, false),
-        (project_root, "knowledge.md", KNOWLEDGE_BYTES, true),
-        (home, "instructions.md", INSTRUCTION_BYTES, false),
-    ] {
-        let Some(root) = root else { continue };
-        let path = root.join(".astra").join(name);
+    let mut load = |root: Option<&Path>, name: &str, limit, excerpt| {
+        let path = root?.join(".astra").join(name);
         let handle = match open_regular_file(&path).and_then(Handle::from_file) {
             Ok(handle) => handle,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
-                warn(&path, &error);
-                continue;
+                if error.kind() != io::ErrorKind::NotFound {
+                    warn(&path, &error);
+                }
+                return None;
             }
         };
         if seen.contains(&handle) {
-            continue;
+            return None;
         }
-        match read_prompt(handle.as_file(), limit, excerpt) {
-            Ok(text) if !text.trim().is_empty() => {
-                parts.push(format!(
-                    "<!-- source: {} -->\n{}",
-                    path.display(),
-                    text.trim()
-                ));
-                seen.push(handle);
+        let result = read_prompt(handle.as_file(), limit, excerpt);
+        // A rejected rule file must not reappear as a partial excerpt.
+        seen.push(handle);
+        match result {
+            Ok(text) if !text.trim().is_empty() => Some(format!(
+                "<!-- source: {} -->\n{}",
+                path.display(),
+                text.trim()
+            )),
+            Ok(_) => None,
+            Err(error) => {
+                warn(&path, &error);
+                None
             }
-            Ok(_) => {}
-            Err(error) => warn(&path, &error),
         }
-    }
+    };
+
+    // Full rules take precedence over aliases. Keep the original prompt order.
+    let project = load(project_root, "instructions.md", INSTRUCTION_BYTES, false);
+    let user = load(home, "instructions.md", INSTRUCTION_BYTES, false);
+    let knowledge = load(project_root, "knowledge.md", KNOWLEDGE_BYTES, true);
+    let parts: Vec<_> = [project, knowledge, user].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
@@ -217,6 +221,37 @@ mod tests {
             let text = discover_instructions_from_paths(Some(root), Some(&home)).unwrap();
             assert_eq!(text.matches("only-once").count(), 1);
         }
+    }
+
+    #[test]
+    fn instruction_aliases_never_use_the_knowledge_excerpt_policy() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        let home = dir.path().join("home");
+        for root in [&project, &home] {
+            fs::create_dir_all(root.join(".astra")).unwrap();
+        }
+        let rules = home.join(".astra/instructions.md");
+        let knowledge = project.join(".astra/knowledge.md");
+        let read = || discover_instructions_from_paths(Some(&project), Some(&home));
+        let text = format!("first\n{}\nlast", "x".repeat(super::KNOWLEDGE_BYTES));
+        fs::write(&rules, &text).unwrap();
+        fs::hard_link(&rules, &knowledge).unwrap();
+        let prompt = read().unwrap();
+        assert!(prompt.ends_with(&text));
+        assert_eq!(prompt.matches("first").count(), 1);
+        assert!(!prompt.contains("knowledge.md"));
+
+        fs::write(&rules, "x".repeat(super::INSTRUCTION_BYTES + 1)).unwrap();
+        assert!(read().is_none(), "oversized rules cannot be excerpted");
+
+        fs::remove_file(knowledge).unwrap();
+        fs::write(project.join(".astra/knowledge.md"), "summary").unwrap();
+        fs::write(project.join(".astra/instructions.md"), "project rules").unwrap();
+        fs::write(rules, "user rules").unwrap();
+        let prompt = read().unwrap();
+        assert!(prompt.find("project rules").unwrap() < prompt.find("summary").unwrap());
+        assert!(prompt.find("summary").unwrap() < prompt.find("user rules").unwrap());
     }
 
     #[test]

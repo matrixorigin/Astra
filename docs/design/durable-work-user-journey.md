@@ -460,9 +460,11 @@ even when no Controller writer lease exists.
   workspace. The runtime prompt contains the explicit system prompt, project
   instructions and any appended prompt in that order. `--no-instructions`
   skips automatic discovery only. These instructions never change the Work goal.
-  Only regular files are loaded, once per file identity. Automatic instruction
-  files over 64 KiB are skipped with a warning on stderr. Knowledge uses an 8 KiB
-  excerpt. An explicit `--system-prompt @file` over 1 MiB returns an error.
+  Only regular files are loaded, once per file identity. If a knowledge file
+  aliases an instruction file, the complete instruction policy wins even if
+  the file is skipped. Distinct sources retain project, knowledge, user order.
+  Automatic instruction files over 64 KiB are skipped with a warning on stderr.
+  Knowledge uses an 8 KiB excerpt. An explicit `--system-prompt @file` over 1 MiB returns an error.
   The combined goal and completion criteria must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
   the same Session and request ID. If binding remains unconfirmed, the CLI
