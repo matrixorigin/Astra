@@ -10710,11 +10710,22 @@ impl ServerAgenticLoopHost {
             .iter()
             .rev()
             .find_map(|record| {
+                // Handler-originated `work_precondition_error` results set
+                // `execution_started: false` with `result_class: "execution_error"`,
+                // which maps to `ToolCallDisposition::Rejected` rather than
+                // `Executed`. Match those typed receipts while keeping
+                // pre-dispatch admission/schema/capability rejections distinct.
+                let handler_rejection = record.pre_dispatch_rejection.is_none()
+                    && record.error_kind != Some(astra_core::ErrorKind::ToolInvalidArgs)
+                    && (record.was_executed()
+                        || (record.effective_disposition()
+                            == astra_services::session_journal::ToolCallDisposition::Rejected
+                            && record.result_class.as_deref() == Some("execution_error")));
                 if record.tool_call_id.as_deref() != Some(call_id)
                     || record.name
                         != astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkEstablishment
                             .tool_name()
-                    || !record.was_executed()
+                    || !handler_rejection
                     || record.ok
                 {
                     return None;
@@ -47929,7 +47940,8 @@ mod tests {
                 tool_call_id: Some(first_call_id),
                 name: "start_work".to_string(),
                 ok: false,
-                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Rejected),
+                result_class: Some("execution_error".to_string()),
                 runtime_work_establishment_receipt: Some(
                     astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
                         error_kind: "work_establishment_terminal".to_string(),
@@ -47942,7 +47954,7 @@ mod tests {
 
         assert!(
             host.take_admitted_work_establishment_call(&state).is_none(),
-            "retryable:false rejection must never trigger a second start_work"
+            "retryable:false precondition rejection with Rejected disposition must never trigger a second start_work"
         );
         let err = host
             .admitted_work_turn_result(&mut state, &LlmCallResult::default(), None)
@@ -48037,6 +48049,73 @@ mod tests {
             .expect("exhausted transient retries still fail with contract_violation");
         assert_eq!(err.kind, astra_core::ErrorKind::ContractViolation);
         assert!(err.message.contains("after the bounded retry"));
+    }
+
+    #[test]
+    fn pre_dispatch_work_rejection_is_not_matched_as_handler_precondition_failure() {
+        let host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735-predispatch".to_string(),
+            "s-work-1735-predispatch".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        let receipt = astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+            error_kind: "work_establishment_binding_changed".to_string(),
+            error: "binding changed".to_string(),
+            next_action: Some("refresh_work_state".to_string()),
+        };
+
+        // Pre-dispatch schema/capability rejection or blocked_tool admission rejection
+        // must never be matched as a handler-originated precondition failure.
+        for (call_id, pre_dispatch, error_kind, result_class) in [
+            (
+                "call-schema",
+                Some(
+                    astra_services::session_journal::ToolPreDispatchRejection::ProviderSchemaValidation,
+                ),
+                Some(astra_core::ErrorKind::ToolInvalidArgs),
+                Some("execution_error"),
+            ),
+            (
+                "call-cap",
+                Some(
+                    astra_services::session_journal::ToolPreDispatchRejection::CapabilityUnavailable,
+                ),
+                Some(astra_core::ErrorKind::ToolUnavailable),
+                Some("execution_error"),
+            ),
+            (
+                "call-blocked",
+                None,
+                None,
+                Some(astra_services::session_journal::BLOCKED_TOOL_RESULT_CLASS),
+            ),
+        ] {
+            state
+                .stall
+                .tool_call_records
+                .push(astra_services::session_journal::ToolCallRecord {
+                    tool_call_id: Some(call_id.to_string()),
+                    name: "start_work".to_string(),
+                    ok: false,
+                    disposition: Some(astra_services::session_journal::ToolCallDisposition::Rejected),
+                    pre_dispatch_rejection: pre_dispatch,
+                    error_kind,
+                    result_class: result_class.map(str::to_string),
+                    runtime_work_establishment_receipt: Some(receipt.clone()),
+                    ..Default::default()
+                });
+            assert!(
+                host.matching_non_retryable_work_establishment_rejection(&state, call_id)
+                    .is_none(),
+                "pre-dispatch rejection {call_id} must stay distinct from handler precondition failure"
+            );
+        }
     }
 
     #[test]

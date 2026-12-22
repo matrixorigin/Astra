@@ -1995,22 +1995,29 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             };
             record.runtime_model_result_full =
                 (complete && !model_result_str.is_empty()).then(|| model_result_str.clone());
-            record.runtime_work_establishment_receipt = if record.was_executed() {
-                match runtime_work_establishment_receipt {
-                    Some(
-                        receipt @ (astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Started
-                        | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Continued
-                        | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Deferred { .. }),
-                    ) if !is_err => Some(receipt),
-                    Some(
-                        receipt @ astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
-                            ..
-                        },
-                    ) if is_err => Some(receipt),
-                    _ => None,
-                }
-            } else {
-                None
+            // `work_precondition_error` marks `execution_started: false` with
+            // `result_class: "execution_error"`, which maps to
+            // `ToolCallDisposition::Rejected`. Preserve its typed receipt while
+            // keeping pre-dispatch admission, schema, and capability rejections
+            // distinct.
+            let handler_work_precondition_rejection = is_err
+                && record.pre_dispatch_rejection.is_none()
+                && record.error_kind != Some(astra_core::ErrorKind::ToolInvalidArgs)
+                && (record.was_executed()
+                    || (record.effective_disposition() == ToolCallDisposition::Rejected
+                        && record.result_class.as_deref() == Some("execution_error")));
+            record.runtime_work_establishment_receipt = match runtime_work_establishment_receipt {
+                Some(
+                    receipt @ (astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Started
+                    | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Continued
+                    | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Deferred { .. }),
+                ) if !is_err && record.was_executed() => Some(receipt),
+                Some(
+                    receipt @ astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                        ..
+                    },
+                ) if handler_work_precondition_rejection => Some(receipt),
+                _ => None,
             };
         }
 
