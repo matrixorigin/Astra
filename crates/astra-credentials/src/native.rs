@@ -4,10 +4,9 @@
 use fs2::FileExt;
 mod device_models;
 mod diagnostics;
-mod recovery;
-pub use recovery::drain_native_refresh;
 #[cfg(all(test, unix))]
 mod publication_tests;
+mod recovery;
 use diagnostics::{RotationDiagnostic, response_request_id, transport_cause};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1208,20 +1207,15 @@ impl NativeStore {
             // this caller (a 5s accounting deadline, or an aborted turn) must
             // not abandon an in-flight rotation or clear a token that may
             // already have been consumed.
-            let guard = recovery::Settlement::start();
-            let settlement = tokio::spawn(async move {
-                let _guard = guard;
-                settle_token_rotation(
-                    store,
-                    expected,
-                    client,
-                    request,
-                    rotation,
-                    diagnostic,
-                    sync_auth_directory,
-                )
-                .await
-            });
+            let settlement = crate::spawn_refresh(settle_token_rotation(
+                store,
+                expected,
+                client,
+                request,
+                rotation,
+                diagnostic,
+                sync_auth_directory,
+            ));
             current = settlement.await.map_err(|_| {
                 tracing::warn!("native token rotation task panicked before settlement");
                 CredentialFailure::Unavailable("native token rotation task failed".into())

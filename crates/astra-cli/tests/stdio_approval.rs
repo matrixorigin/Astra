@@ -4859,3 +4859,101 @@ async fn output_schema_is_checked_on_live_and_recovered_answers() {
             .contains("JSON Schema")
     );
 }
+
+#[tokio::test]
+async fn eof_settles_sent_legacy_refresh_without_delivering_the_grant() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let routes = common_routes().route("/auth/refresh", axum::routing::post({
+        let entered = entered.clone();
+        let release = release.clone();
+        move || async move {
+            entered.notify_one();
+            release.notified().await;
+            axum::Json(json!({"user_id":FIXTURE_ACCOUNT_ID,"access_token":"renewed-access","refresh_token":"renewed-refresh"}))
+        }
+    }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::ToolThenComplete, routes)
+        .await
+        .unwrap();
+    let home = isolated_home();
+    let store =
+        astra_credentials::CredentialStore::with_path(home.path().join(".astra/credentials.json"));
+    store
+        .mutate(|file| {
+            let profile = file.profiles.get_mut(FIXTURE_PROFILE).unwrap();
+            profile.auth_generation = Some("original".into());
+            profile.refresh_token = Some("fixture-refresh".into());
+        })
+        .unwrap();
+    let mut child = spawn_stdio(&mock, &home);
+    let mut stdin = Pipe::new(child.stdin.take().unwrap(), &mock);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    send(&mut stdin, 1, "initialize", json!({})).await;
+    until(&mut lines, |e| e["id"] == "1").await;
+    send(&mut stdin, 2, "thread/start", json!({})).await;
+    let thread = until(&mut lines, |e| e["id"] == "2").await;
+    send(
+        &mut stdin,
+        3,
+        "turn/start",
+        json!({
+            "threadId": thread["result"]["threadId"],
+            "input":[{"type":"text","text":"write the requested fixture file"}],
+            "permissionMode":"prompt"
+        }),
+    )
+    .await;
+    let prompt = until(&mut lines, |e| e["method"] == "approval/requested").await;
+    store
+        .mutate(|file| {
+            file.profiles.get_mut(FIXTURE_PROFILE).unwrap().access_token =
+                Some("header.eyJleHAiOjF9.signature".into());
+        })
+        .unwrap();
+    send(
+        &mut stdin,
+        4,
+        "approval/respond",
+        json!({
+            "approvalId":prompt["params"]["approval"]["id"],"decision":"allow_once"
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    assert!(store.load().unwrap().profiles[FIXTURE_PROFILE].refresh_pending);
+    drop(stdin);
+    // Synchronize on prompt withdrawal, not a guessed process-exit delay.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("CLI exited before settlement");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == "4" {
+                assert_eq!(frame["error"]["data"]["code"], "approval_closed");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    release.notify_one();
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+    let saved = store.load().unwrap();
+    let profile = &saved.profiles[FIXTURE_PROFILE];
+    assert!(!profile.refresh_pending);
+    assert_eq!(profile.access_token.as_deref(), Some("renewed-access"));
+    assert_eq!(profile.refresh_token.as_deref(), Some("renewed-refresh"));
+    assert!(!home.path().join("mock-output-mock-agent.txt").exists());
+}

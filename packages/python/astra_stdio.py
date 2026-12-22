@@ -7,7 +7,7 @@ from collections import deque
 from copy import deepcopy
 
 LIMIT = 8 * 1024 * 1024
-# The CLI drains native refresh settlement for up to 20s after stdin EOF.
+# The CLI drains credential refreshes for up to 20s after stdin EOF.
 _SHUTDOWN_GRACE_SECONDS = 22
 
 

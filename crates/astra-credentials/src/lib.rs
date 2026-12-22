@@ -14,12 +14,14 @@ pub mod chatgpt;
 mod local_model_scope;
 mod local_models;
 pub mod native;
+mod settlement;
 pub use local_model_scope::LocalModelScope;
 pub use local_models::{
     LOCAL_MODELS_FILE_VERSION, LocalChatgptModel, LocalCredentialRef, LocalInferenceProtocol,
     LocalModelConfig, LocalModelConfigError, LocalModelConfigLease, LocalModelConfigStore,
     LocalModelDefinition, LocalSecretStore, ResolvedLocalCredential,
 };
+pub use settlement::{drain_refreshes, spawn_refresh};
 
 #[derive(Debug, Error)]
 pub enum CredentialError {

@@ -79,7 +79,7 @@ type Prompt = {
   decision?: { allow: boolean } | { error: unknown };
 };
 
-// The CLI drains native refresh settlement for up to 20s after stdin EOF.
+// The CLI drains credential refreshes for up to 20s after stdin EOF.
 const shutdownGraceMs = 22_000;
 
 class Pipe {

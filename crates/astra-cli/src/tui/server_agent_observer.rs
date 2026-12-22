@@ -1950,7 +1950,7 @@ mod tests {
         ));
         // Once the issuer rules out reuse, another observer must not
         // query policy again or re-submit the pending grant.
-        astra_credentials::native::drain_native_refresh(Duration::from_secs(5)).await;
+        astra_credentials::drain_refreshes(Duration::from_secs(5)).await;
         assert!(matches!(
             binding.sign_in_status().await,
             Ok(astra_credentials::native::SignInStatus::ReauthenticationRequired)

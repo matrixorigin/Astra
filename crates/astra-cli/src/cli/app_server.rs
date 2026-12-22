@@ -555,11 +555,15 @@ async fn run_app_server_lines(
         .as_ref()
         .map(|wire| wire.terminal_lost.clone())
         .unwrap_or_default();
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = terminal_lost.cancelled() => Err("stdio terminal delivery failed".into()),
-        result = dispatch_lines(&mut lines, ctx, state, writer, session_bind_timeout) => result,
+        result = dispatch_lines(&mut lines, ctx, state.clone(), writer, session_bind_timeout) => result,
+    };
+    if result.is_err() {
+        state.lock().await.pending_approvals.clear();
     }
+    result
 }
 
 async fn dispatch_lines(
@@ -981,6 +985,9 @@ async fn dispatch_lines(
         }
     }
 
+    // Withdraw prompts at EOF, before either guidance or credential settlement
+    // drains. A delayed refresh may still persist tokens, never deliver a grant.
+    state.lock().await.pending_approvals.clear();
     drop(guidance_tx);
     guidance_task
         .await
