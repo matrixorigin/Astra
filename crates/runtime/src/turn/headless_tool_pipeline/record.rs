@@ -989,26 +989,36 @@ fn model_tool_result_session_dir(
     }
 }
 
-// Only a nominal success needs a status qualification here. Failure
-// recovery already tells the model to check for partial effects.
-fn shell_status_caution(
+// Only a terminal shell observation can qualify a process exit.
+fn shell_status_is_ambiguous(
     args: &Value,
     fields: Option<&serde_json::Map<String, Value>>,
-) -> Option<&'static str> {
-    if astra_tools::execution_outcome::outcome_is_unknown(fields)
-        || fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
-        || !astra_turn_core::evaluation::shell_status_may_mask_failure(
-            args.get("command")?.as_str()?,
-        )
-    {
-        return None;
-    }
-    Some(
-        "This script can hide individual command failures. Check uncertain results without repeating successful changes.",
-    )
+) -> bool {
+    !astra_tools::execution_outcome::outcome_is_unknown(fields)
+        && !astra_tools::execution_outcome::execution_was_not_started(fields)
+        && !fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
+        && args
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+}
+
+fn confirmed_shell_timeout(
+    execution: &HeadlessResolvedExecution,
+    kind: Option<astra_core::ErrorKind>,
+) -> bool {
+    let fields = execution.tool_result_fields.as_ref();
+    execution.name == "bash"
+        && kind == Some(astra_core::ErrorKind::ToolTimeout)
+        && fields.is_some_and(|f| f.get("timed_out") == Some(&Value::Bool(true)))
+        && !astra_tools::execution_outcome::outcome_is_unknown(fields)
+        && !astra_tools::execution_outcome::execution_was_not_started(fields)
 }
 
 fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
+    if confirmed_shell_timeout(execution, record.error_kind) && record.was_executed() {
+        return format!("command timed out ({} ms elapsed)", record.ms);
+    }
     // An edge wrapper can put a generic status line ahead of the diagnostic.
     // Only the process owner can attest the exit, never the command's text.
     if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
@@ -1406,12 +1416,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        if !is_err
+        let ambiguous_exit = !is_err
             && execution.name == "bash"
-            && let Some(caution) =
-                shell_status_caution(&execution.args, execution.tool_result_fields.as_ref())
-        {
-            runtime_advisories.push(caution.into());
+            && shell_status_is_ambiguous(&execution.args, execution.tool_result_fields.as_ref());
+        if ambiguous_exit {
+            runtime_advisories.push("The final exit can hide earlier failures. Inspect stderr and verify uncertain effects without repeating completed changes.".into());
+        } else if is_err && confirmed_shell_timeout(&execution, error_kind) {
+            runtime_advisories.push("Command timed out. Check partial effects before retrying. Narrow the operation or use yield_time_ms if available to observe long work. Yielding does not extend the timeout.".into());
         }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
@@ -1675,6 +1686,19 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             .map(ToString::to_string)
                             .collect()
                     });
+            }
+            // Keep the process exit and raw output intact. A successful tail
+            // is not a positive receipt for the whole script.
+            if ambiguous_exit
+                && rec.ok
+                && rec.was_executed()
+                && matches!(rec.result_class.as_deref(), None | Some("success"))
+            {
+                rec.result_class = Some(
+                    astra_tools::exit_semantics::CommandResultClass::Inconclusive
+                        .as_str()
+                        .into(),
+                );
             }
             if rec.was_executed() {
                 rec.start_offset_ms = start_offset_ms;
@@ -2041,15 +2065,14 @@ mod tests {
     #[test]
     fn shell_status_caution_requires_a_terminal_observation() {
         let args = json!({"command":"printf evidence; grep absent input"});
-        assert!(shell_status_caution(&args, None).is_some());
+        assert!(shell_status_is_ambiguous(&args, None));
         for fields in [
             json!({"bash_detached":true}),
             json!({"bash_detached":true,"exit_code":0}),
             json!({"exit_code":1,"execution_fact":"unknown"}),
         ] {
-            assert_eq!(
-                shell_status_caution(&args, fields.as_object()),
-                None,
+            assert!(
+                !shell_status_is_ambiguous(&args, fields.as_object()),
                 "{fields}"
             );
         }

@@ -3843,11 +3843,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
+    async fn compound_shell_success_preserves_exit_and_qualifies_journal_and_model() {
         for (command, masked) in [
             ("bash -lc 'false; echo done'", true),
             ("set -e; build; check", false),
             ("false; echo done", true),
+            (
+                "python3 - <<'PY'\nraise RuntimeError()\nPY\nprintf done",
+                true,
+            ),
             (r#"echo "$(cargo test)""#, true),
             ("result=$(cargo test)", false),
             ("false || echo done", true),
@@ -3862,6 +3866,9 @@ mod tests {
             let edge = &mut harness.edge_tool_round[0];
             edge.tool = "bash".into();
             edge.args = args;
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("exit_semantics".into(), json!("success"));
+            fields.insert("result_class".into(), json!("success"));
             edge.output = "done".into();
             let mut pipeline = harness.pipeline();
             let HeadlessPipelineStage::Continue(validated) = pipeline.validate_slot(0) else {
@@ -3877,6 +3884,12 @@ mod tests {
             pipeline.record_execution(executed).await;
             let record = pipeline.ctx.tool_call_records.last().unwrap();
             assert!(record.ok);
+            assert_eq!(record.exit_semantics.as_deref(), Some("success"));
+            assert_eq!(
+                record.result_class.as_deref(),
+                Some(if masked { "inconclusive" } else { "success" }),
+                "{command}"
+            );
             assert_eq!(record.result_full.as_deref(), Some("done"));
             let mut wire = pipeline.ctx.messages.last().unwrap().clone();
             let hints = astra_turn_core::tool::result::advisory::advisories(wire.as_object());
@@ -6342,6 +6355,57 @@ mod tests {
             })
             .collect();
         assert_eq!(emitted, identities);
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_recovery_requires_a_confirmed_process_timeout() {
+        use astra_services::session_journal::{JournalDirGuard, JournalEventType, read_journal};
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(dir.path());
+        for (fact, timed_out, confirmed) in [
+            ("executed", true, true),
+            ("unknown", true, false),
+            ("not_executed", false, false),
+        ] {
+            let mut harness = PipelineHarness::new();
+            let sid = uuid::Uuid::new_v4().to_string();
+            let args = json!({"command":"slow-operation"});
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            harness.valid_tool_names.insert("bash".into());
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.status = "failed".into();
+            edge.output = "status=failed".into();
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("execution_fact".into(), json!(fact));
+            fields.insert("execution_started".into(), json!(fact != "not_executed"));
+            fields.insert("error_kind".into(), json!("tool_timeout"));
+            fields.insert("timed_out".into(), json!(timed_out));
+            let mut pipeline = harness.pipeline();
+            pipeline.ctx.current_session_id = Some(&sid);
+            pipeline.run_slot_with_control(0).await;
+            let event = read_journal(&sid)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_type == JournalEventType::ToolCallError)
+                .unwrap();
+            let record = &event.tool_calls.as_ref().unwrap()[0];
+            assert!(!record.ok);
+            assert_eq!(
+                event.error.unwrap().contains("ms elapsed"),
+                confirmed,
+                "{fact}"
+            );
+            assert_eq!(
+                record
+                    .runtime_advisories
+                    .iter()
+                    .any(|hint| hint.contains("partial effects")),
+                confirmed,
+                "{fact}"
+            );
+        }
     }
 
     #[tokio::test]

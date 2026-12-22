@@ -59,6 +59,20 @@ pub fn tool_batch_coalesce_duration() -> std::time::Duration {
 /// This includes both sync tools (fast local I/O) and async tools (network I/O
 /// that benefits most from parallel execution).
 pub fn is_tool_concurrency_safe(tool: &str, args: Option<&serde_json::Value>) -> bool {
+    // Only ordinary foreground reads can share a batch. Interactive,
+    // retained and managed requests also control an executor-owned task.
+    if tool == "bash" {
+        return args
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|fields| {
+                fields.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "command" | "workdir" | "timeout" | "description"
+                    )
+                }) && crate::tool::categories::classify(tool, args).parallelizable
+            });
+    }
     // `memory` is action-aware: `recall` / `expand` / `profile` are pure
     // reads, safe to parallelize. All other actions (remember / forget /
     // update / focus / reflect / feedback) must be serialized.

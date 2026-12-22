@@ -1222,7 +1222,8 @@ test-workspace: sweep test-mcp-fixture
 # Each lane fails independently on an empty selection. Keep provider hooks
 # local to the runtime suite; all fixtures run offline.
 .PHONY: test-agent-continuity
-test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(transport_timeout_requires_evidence_) | test(pre_header_timeout_preserves_) | test(eof_before_headers_requires_) | \
+test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(compound_shell_success_) | test(shell_timeout_recovery_) | test(foreground_shell_reads_) | \
+    test(transport_timeout_requires_evidence_) | test(pre_header_timeout_preserves_) | test(eof_before_headers_requires_) | \
     test(capability_guidance_has_a_fixed_byte_budget) | test(compact_requires_the_same_root_receipt_) | test(manual_compaction_captures_) | test(edge_profile_advisory_delivery_) | test(core_prompt_enforces_user_acceptance_) | \
     test(introspection_links_only_a_retained_) | test(provider_cache_prefix_survives_) | test(partial_openai_cache_usage_) | test(runtime_feedback_uses_final_measured_) | \
     test(child_mailbox_examples_) | test(only_work_item_children_receive_) | test(finalize_run_events_debugger_pause_) | test(append_only_feedback_changes_) | \
@@ -1242,7 +1243,7 @@ test-agent-continuity: CONTINUITY_RUNTIME_FILTER := test(transport_timeout_requi
     test(exact_run_reports_ledger_) | test(exact_run_budget_keeps_) | test(history_search_preserves_) | test(failed_shell_keeps_) | \
     test(artifact_spill) | test(spilled_duplicate_evidence) | test(spill_keeps_user_text) | \
     test(request_compaction_reuses_accepted_history) | test(summary_tail_budgets)
-test-agent-continuity: CONTINUITY_CLI_FILTER := test(prepare_chat_turn_payload_exposes_task_output_) | test(stopped_stream_preserves_diagnostics_) | \
+test-agent-continuity: CONTINUITY_CLI_FILTER := test(mixed_batch_preserves_read_write_read_order) | test(prepare_chat_turn_payload_exposes_task_output_) | test(stopped_stream_preserves_diagnostics_) | \
     test(startup_registration_recovers_once_) | test(read_file_outline_) | test(one_shot_settlement_persists_) | test(remote_guidance_reconciles_) | test(durable_tail_guidance_) | test(live_output_keeps_) | test(interactive_wait_can_follow_) | \
     test(turn_usage_without_explain_) | test(large_preview_keeps_) | test(primary_input_coverage_is_) | test(complete_input_cache_rate_) | \
     test(task_output_) | test(output_search_) | test(read_file_missing_in_existing_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \

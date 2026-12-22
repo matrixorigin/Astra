@@ -551,6 +551,19 @@ existing identities and limits.
 
 ### Shell output and tool-result recovery
 
+Adjacent foreground Bash reads can share the existing bounded tool batch when
+the command classifier proves the entire invocation read-only. Task controls,
+unknown commands, writes and approvals retain serial ordering.
+
+A zero exit reports the status of the shell. When a script can hide an earlier
+failure, the journal keeps that exit and records an inconclusive result for the
+whole script. The model receives a separate advisory to verify uncertain effects.
+Typed domain results keep their own meaning. A confirmed process timeout carries
+partial-effect guidance. Unknown delivery and pre-dispatch rejection do not
+establish that a command timed out. For long operations, the model can use
+`yield_time_ms` when available and observe the retained task via `task_output`.
+Yielding does not change the process timeout.
+
 The model receives up to 16 KiB of Bash or PowerShell output, measured in
 UTF-8 bytes including truncation and recovery notices. Bash budgets redacted
 streams separately from the raw capture limit. Exit status and diagnostics

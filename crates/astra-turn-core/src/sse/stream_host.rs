@@ -2462,6 +2462,12 @@ mod tests {
         vec![Ok(events.as_bytes().to_vec())]
     }
 
+    fn completed_chunks(events: &str) -> Vec<Result<Vec<u8>, String>> {
+        let mut chunks = chunks_from_sse(events);
+        chunks.push(Ok(b"data: [DONE]\n\n".to_vec()));
+        chunks
+    }
+
     #[tokio::test]
     async fn terminal_contract_failure_differs_from_truncated_stream() {
         for (events, expected) in [
@@ -4081,8 +4087,15 @@ mod tests {
             "tool_request",
             ",\"request_id\":\"tr-1\",\"tool\":\"bash\",\"args\":{\"command\":\"echo hi\"}",
         );
-        let chunks = chunks_from_sse(&events);
-        let mut stream = stream::iter(chunks);
+        // A disconnect closes admission while the read is still coalescing.
+        let mut interrupted = stream::iter(chunks_from_sse(&events));
+        let mut host = RecordingSseStreamHost::new();
+        let (result, _) =
+            consume_sse_stream(&mut interrupted, &mut host, stream_idle_timeout()).await;
+        assert!(result.tool_results.is_empty());
+        assert!(host.edge.admitted_deadlines.is_empty());
+
+        let mut stream = stream::iter(completed_chunks(&events));
         let mut host = RecordingSseStreamHost::new().with_tool_output("bash", "hi\n");
         let (result, abort) = consume_sse_stream(
             &mut stream,
@@ -4367,8 +4380,7 @@ mod tests {
                 ",\"request_id\":\"tr-1\",\"tool\":\"bash\",\"args\":{\"command\":\"echo hi\"}",
             ),
         );
-        let chunks = chunks_from_sse(&events);
-        let mut stream = stream::iter(chunks);
+        let mut stream = stream::iter(completed_chunks(&events));
 
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         #[derive(Clone)]
@@ -4500,8 +4512,7 @@ mod tests {
                 ",\"request_id\":\"tool-1\",\"tool\":\"bash\",\"args\":{\"command\":\"echo hi\"}",
             ),
         );
-        let chunks = chunks_from_sse(&events);
-        let mut stream = stream::iter(chunks);
+        let mut stream = stream::iter(completed_chunks(&events));
 
         #[derive(Default)]
         struct LiveHookHost {
@@ -6161,9 +6172,11 @@ mod tests {
     async fn queued_tool_request_keeps_its_receive_deadline() {
         let (tx, mut stream) = test_channel();
         let bridge = tokio::spawn(async move {
+            // The first operation must be a serial barrier. An independent
+            // read could coalesce with the queued request and start on time.
             tx.send(Ok(sse_event(
                 "tool_request",
-                ",\"request_id\":\"first\",\"tool\":\"bash\",\"args\":{\"command\":\"true\"}",
+                ",\"request_id\":\"first\",\"tool\":\"bash\",\"args\":{\"command\":\"touch marker\"}",
             )
             .into_bytes()))
                 .await
