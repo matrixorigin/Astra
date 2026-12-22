@@ -5351,6 +5351,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_work_precondition_rejection_preserves_typed_receipt_and_keeps_pre_dispatch_distinct()
+     {
+        use astra_services::session_journal::{
+            RuntimeWorkEstablishmentReceipt, ToolCallDisposition, ToolPreDispatchRejection,
+        };
+
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = PipelineHarness::new();
+        harness.session_id = format!("work-precondition-{}", uuid::Uuid::new_v4());
+        let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+
+        // 1. Real `work_precondition_error` metadata shape: `execution_started: false`,
+        // `result_class: "execution_error"`, `status: "rejected"`, `retryable: false`.
+        let precondition_output = json!({
+            "status": "rejected",
+            "error_kind": "work_establishment_binding_changed",
+            "error": "pending Work establishment conflicts with the canonical session binding",
+            "retryable": false,
+            "next_action": "refresh_work_state",
+        })
+        .to_string();
+        let precondition_metadata = serde_json::Map::from_iter([
+            ("status".to_string(), Value::String("rejected".to_string())),
+            (
+                "error_kind".to_string(),
+                Value::String("work_establishment_binding_changed".to_string()),
+            ),
+            ("retryable".to_string(), Value::Bool(false)),
+            ("blocked".to_string(), Value::Bool(true)),
+            ("execution_started".to_string(), Value::Bool(false)),
+            ("side_effects_maybe".to_string(), Value::Bool(false)),
+            (
+                "next_action".to_string(),
+                Value::String("refresh_work_state".to_string()),
+            ),
+            (
+                "result_class".to_string(),
+                Value::String("execution_error".to_string()),
+            ),
+        ]);
+        pipeline
+            .record_execution(ExecutedExecution {
+                execution: HeadlessResolvedExecution {
+                    confirmed_invocation: None,
+                    accepted_send: None,
+                    id: "call-precondition-rejected".to_string(),
+                    name: "start_work".to_string(),
+                    args: json!({"activation": "start", "goal": "Terminal"}),
+                    result_str: precondition_output.clone(),
+                    tool_result_fields: Some(precondition_metadata),
+                    authoritative_is_error: Some(true),
+                    pending_runtime_completion: None,
+                    edge_duration_ms: 0,
+                    is_edge_tool: false,
+                    edge_result_missing: false,
+                    edge_terminal_authority: false,
+                    early_exit_ms: 0,
+                },
+                idem_key: None,
+                pre_tool_context: None,
+                is_err: true,
+                error_kind: None,
+                executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
+            })
+            .await;
+
+        let precondition_record = pipeline
+            .ctx
+            .tool_call_records
+            .last()
+            .expect("precondition record");
+        assert!(!precondition_record.ok);
+        assert_eq!(
+            precondition_record.effective_disposition(),
+            ToolCallDisposition::Rejected
+        );
+        assert!(!precondition_record.was_executed());
+        assert!(precondition_record.pre_dispatch_rejection.is_none());
+        assert_eq!(
+            precondition_record.runtime_work_establishment_receipt,
+            Some(RuntimeWorkEstablishmentReceipt::Rejected {
+                error_kind: "work_establishment_binding_changed".to_string(),
+                error: "pending Work establishment conflicts with the canonical session binding"
+                    .to_string(),
+                next_action: Some("refresh_work_state".to_string()),
+            })
+        );
+
+        // 2. Pre-dispatch schema validation rejection with the same JSON body must
+        // NOT record a handler-originated Work establishment rejection receipt.
+        let pre_dispatch_schema_metadata = serde_json::Map::from_iter([
+            ("execution_started".to_string(), Value::Bool(false)),
+            ("side_effects_maybe".to_string(), Value::Bool(false)),
+            (
+                "result_class".to_string(),
+                Value::String("execution_error".to_string()),
+            ),
+            (
+                crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD.to_string(),
+                Value::String("provider_schema_validation".to_string()),
+            ),
+        ]);
+        pipeline
+            .record_execution(ExecutedExecution {
+                execution: HeadlessResolvedExecution {
+                    confirmed_invocation: None,
+                    accepted_send: None,
+                    id: "call-pre-dispatch-schema".to_string(),
+                    name: "start_work".to_string(),
+                    args: json!({"activation": "start"}),
+                    result_str: precondition_output.clone(),
+                    tool_result_fields: Some(pre_dispatch_schema_metadata),
+                    authoritative_is_error: Some(true),
+                    pending_runtime_completion: None,
+                    edge_duration_ms: 0,
+                    is_edge_tool: false,
+                    edge_result_missing: false,
+                    edge_terminal_authority: false,
+                    early_exit_ms: 0,
+                },
+                idem_key: None,
+                pre_tool_context: None,
+                is_err: true,
+                error_kind: Some(astra_core::ErrorKind::ToolInvalidArgs),
+                executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
+            })
+            .await;
+
+        let schema_record = pipeline
+            .ctx
+            .tool_call_records
+            .last()
+            .expect("schema rejection record");
+        assert_eq!(
+            schema_record.pre_dispatch_rejection,
+            Some(ToolPreDispatchRejection::ProviderSchemaValidation)
+        );
+        assert!(schema_record.runtime_work_establishment_receipt.is_none());
+
+        // 3. Admission/policy `blocked_tool` rejection must also stay distinct.
+        let blocked_metadata = serde_json::Map::from_iter([
+            ("execution_started".to_string(), Value::Bool(false)),
+            (
+                "result_class".to_string(),
+                Value::String(
+                    astra_services::session_journal::BLOCKED_TOOL_RESULT_CLASS.to_string(),
+                ),
+            ),
+        ]);
+        pipeline
+            .record_execution(ExecutedExecution {
+                execution: HeadlessResolvedExecution {
+                    confirmed_invocation: None,
+                    accepted_send: None,
+                    id: "call-pre-dispatch-blocked".to_string(),
+                    name: "start_work".to_string(),
+                    args: json!({"activation": "start", "goal": "Blocked"}),
+                    result_str: precondition_output,
+                    tool_result_fields: Some(blocked_metadata),
+                    authoritative_is_error: Some(true),
+                    pending_runtime_completion: None,
+                    edge_duration_ms: 0,
+                    is_edge_tool: false,
+                    edge_result_missing: false,
+                    edge_terminal_authority: false,
+                    early_exit_ms: 0,
+                },
+                idem_key: None,
+                pre_tool_context: None,
+                is_err: true,
+                error_kind: None,
+                executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
+            })
+            .await;
+
+        let blocked_record = pipeline
+            .ctx
+            .tool_call_records
+            .last()
+            .expect("blocked rejection record");
+        assert!(blocked_record.runtime_work_establishment_receipt.is_none());
+    }
+
+    #[tokio::test]
     async fn source_bounded_introspect_recording_keeps_journal_and_model_inline() {
         use astra_services::SessionArtifactStore;
         use astra_turn_core::tool_result_storage;

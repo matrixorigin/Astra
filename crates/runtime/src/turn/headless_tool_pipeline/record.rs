@@ -975,6 +975,46 @@ fn work_establishment_receipt(
     }
 }
 
+fn work_establishment_rejection_receipt(
+    tool_name: &str,
+    content: &str,
+) -> Option<astra_services::session_journal::RuntimeWorkEstablishmentReceipt> {
+    if tool_name != "start_work" {
+        return None;
+    }
+    let result = serde_json::from_str::<Value>(content).ok()?;
+    if result.get("status").and_then(Value::as_str) != Some("rejected") {
+        return None;
+    }
+    if result.get("retryable").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let error_kind = result
+        .get("error_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())?;
+    let error = result
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .unwrap_or(error_kind);
+    let next_action = result
+        .get("next_action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .map(str::to_string);
+    Some(
+        astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+            error_kind: error_kind.to_string(),
+            error: error.to_string(),
+            next_action,
+        },
+    )
+}
+
 fn model_tool_result_session_dir(
     current_user_id: Option<&str>,
     session_id: &str,
@@ -1079,7 +1119,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let runtime_work_establishment_receipt = if !is_err {
             work_establishment_receipt(&execution.name, &initial_sanitized.content)
         } else {
-            None
+            work_establishment_rejection_receipt(&execution.name, &initial_sanitized.content)
         };
         let edge_challenge = execution
             .tool_result_fields
@@ -1955,10 +1995,29 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             };
             record.runtime_model_result_full =
                 (complete && !model_result_str.is_empty()).then(|| model_result_str.clone());
-            record.runtime_work_establishment_receipt = if !is_err && record.was_executed() {
-                runtime_work_establishment_receipt
-            } else {
-                None
+            // `work_precondition_error` marks `execution_started: false` with
+            // `result_class: "execution_error"`, which maps to
+            // `ToolCallDisposition::Rejected`. Preserve its typed receipt while
+            // keeping pre-dispatch admission, schema, and capability rejections
+            // distinct.
+            let handler_work_precondition_rejection = is_err
+                && record.pre_dispatch_rejection.is_none()
+                && record.error_kind != Some(astra_core::ErrorKind::ToolInvalidArgs)
+                && (record.was_executed()
+                    || (record.effective_disposition() == ToolCallDisposition::Rejected
+                        && record.result_class.as_deref() == Some("execution_error")));
+            record.runtime_work_establishment_receipt = match runtime_work_establishment_receipt {
+                Some(
+                    receipt @ (astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Started
+                    | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Continued
+                    | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Deferred { .. }),
+                ) if !is_err && record.was_executed() => Some(receipt),
+                Some(
+                    receipt @ astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                        ..
+                    },
+                ) if handler_work_precondition_rejection => Some(receipt),
+                _ => None,
             };
         }
 
@@ -2949,6 +3008,41 @@ mod tests {
             canonical_work_task_board_update_for_record("start_work", &compact_result).is_none(),
             "a model-facing compact receipt is not a canonical board event"
         );
+    }
+
+    #[test]
+    fn work_establishment_rejection_receipt_captures_only_non_retryable_rejections() {
+        let binding_conflict = json!({
+            "status": "rejected",
+            "error_kind": "work_establishment_binding_changed",
+            "error": "pending Work establishment conflicts with the canonical session binding",
+            "retryable": false,
+            "next_action": "refresh_work_state",
+        })
+        .to_string();
+        assert_eq!(
+            work_establishment_rejection_receipt("start_work", &binding_conflict),
+            Some(
+                astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                    error_kind: "work_establishment_binding_changed".to_string(),
+                    error:
+                        "pending Work establishment conflicts with the canonical session binding"
+                            .to_string(),
+                    next_action: Some("refresh_work_state".to_string()),
+                }
+            )
+        );
+        // Retryable rejections and transient execution errors must remain retryable.
+        let retryable_rejection = json!({
+            "status": "rejected",
+            "error_kind": "transient_conflict",
+            "error": "try again",
+            "retryable": true,
+        })
+        .to_string();
+        assert!(work_establishment_rejection_receipt("start_work", &retryable_rejection).is_none());
+        assert!(work_establishment_rejection_receipt("start_work", "database timeout").is_none());
+        assert!(work_establishment_rejection_receipt("read_file", &binding_conflict).is_none());
     }
 
     #[test]
