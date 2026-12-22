@@ -85,9 +85,13 @@ pub(crate) fn resolve_local_work_start(
 }
 
 /// Return the durable identity before starting the cancellable binding request.
-pub(crate) async fn create_work_session(api: &ThinClient, token: &str) -> Result<String, String> {
+pub(crate) async fn create_work_session(
+    api: &ThinClient,
+    token: &str,
+    name: Option<&str>,
+) -> Result<String, String> {
     let request = astra_thin_client::SessionCreateRequest {
-        title: Some("Work".into()),
+        title: Some(name.unwrap_or("Work").to_owned()),
         metadata: Some(serde_json::Map::from_iter([(
             "created_by".into(),
             json!("cli_work_start"),
@@ -423,9 +427,7 @@ async fn load_task_graph(
             )
             .await
             .map_err(|error| format!("Unable to continue Task Graph read: {error}"))?;
-        if page.basis.graph_revision != graph_revision
-            || page.cursor != cursor
-            || page.items.total != item_total
+        if page.items.total != item_total
             || page.dependencies.total != dependency_total
             || page.basis.graph_manifest_hash != snapshot.basis.graph_manifest_hash
         {
@@ -480,21 +482,24 @@ fn render_work_snapshot(
     observation: &Value,
     graph: &WorkTaskGraphPageV2,
 ) -> Result<String, String> {
-    let (work_id, branch_id) = work_identity(observation, None)?;
-    let goal = required_str(observation, "/overview/goal/goal", "Work goal")?;
+    let (work_id, delivery_branch) = work_identity(observation, None)?;
+    let basis = &graph.basis;
     let delivery = required_str(
         observation,
         "/overview/delivery/status",
         "Work delivery status",
     )?;
-    let graph_revision = graph.basis.graph_revision;
     let items = &graph.items.entries;
     let dependencies = &graph.dependencies.entries;
 
     let mut lines = vec![
         format!("Work {work_id}"),
-        format!("Goal: {goal}"),
-        format!("Status: {delivery} · branch {branch_id} · graph r{graph_revision}"),
+        format!("Goal: {}", basis.goal),
+        format!("Delivery: {delivery} · branch {delivery_branch}"),
+        format!(
+            "Plan branch: {} · graph r{}",
+            basis.branch_id, basis.graph_revision
+        ),
         String::new(),
         "Plan".to_string(),
     ];
@@ -685,6 +690,7 @@ mod tests {
         assert!(rendered.contains("task-a → task-b"));
 
         let mut blocked = graph;
+        blocked.basis.branch_id = "branch-2".into();
         blocked.items.entries[0].delivery.status = WorkItemDeliveryStatusV2::Blocked;
         blocked.items.entries[0].delivery.summary = Some("Network access is unavailable".into());
         blocked.items.entries[0].delivery.blocker_kind =
@@ -692,6 +698,8 @@ mod tests {
         blocked.items.entries[0].delivery.unavailable_capabilities = vec!["web_fetch".into()];
         blocked.validate().expect("coherent blocked Task");
         let rendered = render_work_snapshot(&observation, &blocked).expect("blocked snapshot");
+        assert!(rendered.contains("Delivery: needs_verification · branch branch-1"));
+        assert!(rendered.contains("Plan branch: branch-2 · graph r1"));
         assert!(rendered.contains("! Implement task-a  [task-a · Blocked]"));
         assert!(rendered.contains("Network access is unavailable"));
         assert!(rendered.contains("Unavailable: web_fetch"));
@@ -907,7 +915,7 @@ Done when:
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
-        let local = create_work_session(&api, "token").await.unwrap();
+        let local = create_work_session(&api, "token", None).await.unwrap();
         bind_work_session(&api, "token", &local, &options.goal)
             .await
             .expect("Session-backed Work start");
@@ -946,7 +954,7 @@ Done when:
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
-        let id = create_work_session(&api, "token").await.unwrap();
+        let id = create_work_session(&api, "token", None).await.unwrap();
         let error = bind_work_session(&api, "token", &id, &options.goal)
             .await
             .expect_err("binding failure must prevent Chat handoff");
@@ -1042,7 +1050,7 @@ Done when:
                 .mount(&server)
                 .await;
             let api = ThinClient::new(&server.uri(), None).unwrap();
-            let id = create_work_session(&api, "token").await.unwrap();
+            let id = create_work_session(&api, "token", None).await.unwrap();
             let result = bind_work_session(&api, "token", &id, "Ship the feature").await;
             if recovered {
                 result.unwrap();

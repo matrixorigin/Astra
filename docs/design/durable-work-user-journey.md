@@ -454,7 +454,8 @@ even when no Controller writer lease exists.
 - CLI `astra work start --workspace <PATH> --permission-mode deny <goal>`
   binds a new Session and starts turn one through local Chat. The workspace
   requires an explicit non-interactive permission mode. The CLI acquires the
-  new Session’s execution lease before binding Work. If acquisition fails,
+  new Session’s execution lease before binding Work. A global `--name`
+  sets the Session title, which defaults to `Work`. If acquisition fails,
   it reports the Session ID without binding Work or sending Chat.
   Both start paths require valid Work and branch IDs, a matching branch owner
   and the exact requested goal before starting the turn.
@@ -482,7 +483,12 @@ even when no Controller writer lease exists.
   must separately contain text. Together they must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
   the same Session and request ID. If binding is interrupted or remains unconfirmed, the CLI
-  reports the Session ID and stops before sending Chat.
+  reports the Session ID and stops before sending Chat. An interrupt during
+  Session creation leaves creation unconfirmed. After binding, an interrupt
+  during setup identifies the bound Session and states that Chat did not start.
+  Each Task Graph page must match the requested Work and branch. The CLI
+  labels delivery status with the delivery branch and the plan with the
+  selected branch and graph revision.
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It
   reuses the Session on exact retry, and prints the Work id, the next action,

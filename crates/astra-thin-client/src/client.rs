@@ -1583,6 +1583,23 @@ impl ThinClient {
         page.validate().map_err(|reason| {
             ThinClientError::Json(<serde_json::Error as serde::de::Error>::custom(reason))
         })?;
+        if page.basis.work_id != work_id || page.basis.branch_id != branch_id {
+            return Err(ThinClientError::Json(
+                <serde_json::Error as serde::de::Error>::custom(
+                    "Task Graph identity disagrees with the requested Work or branch",
+                ),
+            ));
+        }
+        if graph_revision.is_some_and(|revision| revision != page.cursor.graph_revision)
+            || page.cursor.item_offset != item_offset
+            || page.cursor.dependency_offset != dependency_offset
+        {
+            return Err(ThinClientError::Json(
+                <serde_json::Error as serde::de::Error>::custom(
+                    "Task Graph response did not match the requested pinned cursor",
+                ),
+            ));
+        }
         Ok(page)
     }
 
@@ -3904,6 +3921,8 @@ mod tests {
             .and(header("authorization", "Bearer work-token"))
             .and(header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR))
             .respond_with(ResponseTemplate::new(200).set_body_json(first.clone()))
+            .expect(1)
+            .up_to_n_times(1)
             .mount(&srv)
             .await;
 
@@ -3940,12 +3959,38 @@ mod tests {
             .and(query_param("item_offset", "1"))
             .and(query_param("dependency_offset", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(continuation))
+            .expect(1)
             .mount(&srv)
             .await;
         client
             .get_work_branch_task_graph_page("work-token", "work-1", "branch-1", Some(1), 1, 1)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_task_graph_rejects_foreign_work_and_branch_pages() {
+        let srv = MockServer::start().await;
+        let page: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/work_task_graph_v2.json"
+        ))
+        .unwrap();
+        let client = ThinClient::new(&srv.uri(), None).unwrap();
+        for (work, branch) in [("work-2", "branch-1"), ("work-1", "branch-2")] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v1/works/{work}/branches/{branch}/task-graph"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            let error = client
+                .get_work_branch_task_graph_page("token", work, branch, None, 0, 0)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Task Graph identity"), "{error}");
+        }
     }
 
     #[tokio::test]

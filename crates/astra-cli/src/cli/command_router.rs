@@ -2619,7 +2619,7 @@ async fn execute_cli_command_impl(
             tokio::pin!(interrupt);
             if let std::task::Poll::Ready(result) = futures_util::poll!(&mut interrupt) {
                 result.map_err(|error| error.to_string())?;
-                return interrupted_before_chat_admission(args.json);
+                return interrupted_before_chat_admission(args.json, local_work);
             }
             let mut chat_context = cli_context.clone();
             if let Some(model) = args.model.as_deref() {
@@ -2657,11 +2657,17 @@ async fn execute_cli_command_impl(
             // including authentication/catalog waits before the stream exists.
             macro_rules! setup_await {
                 ($future:expr) => {
+                    setup_await!(
+                        $future,
+                        interrupted_before_chat_admission(args.json, local_work)
+                    )
+                };
+                ($future:expr, $on_interrupt:expr) => {
                     tokio::select! {
                         biased;
                         signal = &mut interrupt => {
                             signal.map_err(|error| error.to_string())?;
-                            return interrupted_before_chat_admission(args.json);
+                            return $on_interrupt;
                         }
                         result = $future => result,
                     }
@@ -2815,7 +2821,10 @@ async fn execute_cli_command_impl(
                 || (session_routing.server_session_id.is_none() && native_collaborators_requested);
             if fresh_session {
                 let session_id = if local_work {
-                    setup_await!(crate::cli::work_command::create_work_session(api, &token))?
+                    setup_await!(
+                        crate::cli::work_command::create_work_session(api, &token, cli_context.session_name.as_deref()),
+                        Err("Interrupted while creating the Session. Session creation is unconfirmed. No Work binding was requested. No Chat turn was sent.".into())
+                    )?
                 } else {
                     setup_await!(create_native_server_session_identity(
                         api,
@@ -2834,16 +2843,12 @@ async fn execute_cli_command_impl(
                     })?;
                 if local_work {
                     use crate::cli::work_command::bind_work_session;
-                    tokio::select! {
-                        biased;
-                        signal = &mut interrupt => {
-                            signal.map_err(|error| error.to_string())?;
-                            return Err(format!(
-                                "Work binding interrupted for Session {session_id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
-                            ));
-                        }
-                        result = bind_work_session(api, &token, &session_id, &message) => result?,
-                    }
+                    setup_await!(
+                        bind_work_session(api, &token, &session_id, &message),
+                        Err(format!(
+                            "Work binding interrupted for Session {session_id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
+                        ))
+                    )?;
                 }
                 session_routing.bind_fresh_server_session(session_id);
             }
@@ -2854,7 +2859,18 @@ async fn execute_cli_command_impl(
             } else {
                 session_routing.continuation_turn_inputs()?
             };
-            let _pipeline = setup_await!(create_pipeline_modules(api, profile.as_deref()));
+            let interrupted_during_setup = || {
+                if local_work && let Some(id) = session_id.as_deref() {
+                    return Err(format!(
+                        "Interrupted after Work was bound to Session {id}. No Chat turn was sent. Resume this session to continue."
+                    ));
+                }
+                interrupted_before_chat_admission(args.json, local_work)
+            };
+            let _pipeline = setup_await!(
+                create_pipeline_modules(api, profile.as_deref()),
+                interrupted_during_setup()
+            );
             let mut pm = {
                 let project_root = std::env::current_dir().unwrap_or_default();
                 PermissionManager::with_load_policy(
@@ -2897,7 +2913,8 @@ async fn execute_cli_command_impl(
                             executor,
                             pm.subscribe_permission_policy(),
                             one_shot_terminal_deadline,
-                        )
+                        ),
+                        interrupted_during_setup()
                     )?
                 } else {
                     None
@@ -2941,7 +2958,8 @@ async fn execute_cli_command_impl(
                     api,
                     profile.as_deref(),
                     &token,
-                )
+                ),
+                interrupted_during_setup()
             );
 
             let chat_ctx = crate::cli::chat_stream::BasicCliChatContext {
@@ -4152,7 +4170,10 @@ async fn execute_cli_command_impl(
 /// that field to avoid treating those as tool failures — a grep that
 /// finds nothing or a diff that reports differences is a successful tool
 /// execution, not an error the agent needs to recover from.
-fn interrupted_before_chat_admission(json: bool) -> Result<ExitCode, String> {
+fn interrupted_before_chat_admission(json: bool, local_work: bool) -> Result<ExitCode, String> {
+    if local_work {
+        return Err("Interrupted before creating the Work session. No Chat turn was sent.".into());
+    }
     if json {
         write_headless_stdout_line(
             &hard_failure_json_output(crate::TurnFailure {
