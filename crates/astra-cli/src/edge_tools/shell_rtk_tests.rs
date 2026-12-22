@@ -236,7 +236,36 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             assert_eq!(fields["exit_code"], 0);
             assert!(!fields.contains_key("rtk_filtered"));
         }
+        std::fs::write(dir.join("filter-mode"), "timeout").unwrap();
+        let timed = executor
+            .execute_with_metadata(
+                "bash",
+                &serde_json::json!({"command":"cargo test","yield_time_ms":350}),
+            )
+            .await;
+        assert!(timed.output.contains("fallback original"), "{timed:?}");
+        let fields = timed.tool_result_fields.unwrap();
+        assert_eq!(fields["exit_code"], 0);
+        assert!(!fields.contains_key("background_task_id"));
         std::fs::remove_file(dir.join("filter-mode")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::write(dir.join("leave-child"), "").unwrap();
+            let cleaned = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command":"cargo test"}))
+                .await;
+            assert!(
+                cleaned.output.contains("Child processes were terminated"),
+                "{cleaned:?}"
+            );
+            assert!(
+                !cleaned
+                    .tool_result_fields
+                    .unwrap()
+                    .contains_key("rtk_filtered")
+            );
+            std::fs::remove_file(dir.join("leave-child")).unwrap();
+        }
         for (command, expected) in [
             ("git status", "raw status"),
             ("go test ./...", "raw test ./..."),
@@ -272,6 +301,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     exec sleep 60
 fi
 if [ -f build-error ]; then echo 'native dependency DEMO_LIB not found' >&2; exit 101; fi
+if [ -f leave-child ]; then sleep 10 </dev/null >/dev/null 2>&1 & fi
 if [ -f filter-mode ]; then echo "fallback original $(cat filter-mode)"; else echo raw "$@" raw diagnostics; fi
 printf "%0512d\n" 0"#,
         ),

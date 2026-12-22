@@ -4405,8 +4405,6 @@ impl ToolExecutor {
         };
         let owned = OwnedShellInvocation {
             config,
-            #[cfg(unix)]
-            output_filter,
             workspace: std::sync::Arc::new(workspace_guard),
             capture,
             renderer: BashOutputRenderer {
@@ -4441,6 +4439,8 @@ impl ToolExecutor {
                 cancel_token,
                 task_output_available,
                 invocation.foreground_wait_epoch,
+                #[cfg(unix)]
+                output_filter,
             )
             .await;
         self.record_bash_output(&command, &outcome);
@@ -4730,8 +4730,14 @@ impl BashOutputRenderer {
     }
 
     // The task ID and the reader notice are added only after retention succeeds.
+    const READER_RESERVE: usize = 256;
+
     fn reader_reserve(&self) -> usize {
-        if self.task_output_available { 256 } else { 0 }
+        if self.task_output_available {
+            Self::READER_RESERVE
+        } else {
+            0
+        }
     }
 
     fn preview_budget(&self) -> usize {

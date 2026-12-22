@@ -288,6 +288,7 @@ pub(crate) struct BackgroundTaskHandle {
     output_probe_in_flight: bool,
     last_activity: Instant,
     work_revision: u64,
+    retain_foreground_capture: bool,
     completion: Option<watch::Receiver<Option<Arc<TaskCompletion>>>>,
     restored_terminal_facts:
         Option<astra_services::session_workspace::BackgroundShellTerminalFacts>,
@@ -323,27 +324,12 @@ impl ShellTaskSubscription {
 impl BackgroundTaskHandle {
     /// A completed foreground command can retain its capture for task_output
     /// without becoming a background task or producing a second notification.
-    fn has_retained_output(&self) -> bool {
-        self.capture.is_some()
-            && self.completion.as_ref().is_some_and(|receiver| {
-                receiver.borrow().as_ref().is_some_and(|terminal| {
-                    terminal
-                        .outcome
-                        .tool_result_fields
-                        .as_ref()
-                        .and_then(|fields| fields.get("task_output_retained"))
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                })
-            })
-    }
-
     fn retention_key(&self) -> (u64, &str) {
         (self.ended_at_ms.unwrap_or(self.started_at_ms), &self.id)
     }
 
     fn retain_terminal(&self) -> bool {
-        self.background || self.has_retained_output()
+        self.background || self.retain_foreground_capture
     }
 
     pub(crate) fn dismissed(&self) -> bool {
@@ -1107,7 +1093,7 @@ impl BackgroundTaskRegistry {
                 last_output_size: 0, output_tail: None, output_error: None, output_sampled_at: None,
                 output_probe_in_flight: false,
                 last_activity: Instant::now(), work_revision: 1,
-                completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
+                retain_foreground_capture: false, completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
                 reads: Arc::default(), dismissed: false,
             });
             if background {
@@ -1194,10 +1180,14 @@ impl BackgroundTaskRegistry {
     /// when its inline result cannot contain all of its output.
     pub(crate) fn retain_completed_output(&self, id: &str) -> bool {
         self.with_state(|state| {
-            let Some(task) = state.tasks.get(id) else {
+            let Some(task) = state.tasks.get_mut(id) else {
                 return false;
             };
-            task.status().is_terminal() && task.has_retained_output()
+            if !task.status().is_terminal() || task.capture.is_none() {
+                return false;
+            }
+            task.retain_foreground_capture = true;
+            true
         })
     }
 
@@ -2029,6 +2019,7 @@ impl TaskRegistryState {
             output_probe_in_flight: false,
             last_activity: Instant::now(),
             work_revision,
+            retain_foreground_capture: false,
             completion: None,
             restored_terminal_facts: Some(
                 trust_projection_details
@@ -3572,6 +3563,7 @@ mod tests {
             output_probe_in_flight: false,
             last_activity: Instant::now(),
             work_revision: 1,
+            retain_foreground_capture: false,
             completion: None,
             restored_terminal_facts: None,
             input: None,

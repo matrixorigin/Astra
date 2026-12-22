@@ -162,7 +162,10 @@ streams before optionally passing a complete, successful preview to
 space after accounting for the task reader notice. With task controls,
 `task_output` reads the original capture even after handoff or cancellation.
 Immediate background requests, open stdin and managed services skip filtering.
-A failed or timed-out filter leaves the preview unchanged.
+The task publishes its original terminal result before foreground filtering.
+The filter may use only the remaining wait budget. A slow filter cannot
+promote a completed command to the background. Incomplete output and
+child-process cleanup warnings always keep the original preview.
 
 The local `[RTK]` label means a smaller preview was delivered. Approval and
 model-facing text do not include the label. Ctrl+O matches recent local
