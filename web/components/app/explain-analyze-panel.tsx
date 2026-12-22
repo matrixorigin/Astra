@@ -103,7 +103,6 @@ export function ExplainAnalyzePanel({
   const slowestRequest = [...completedAttempts]
     .filter((node) => node.durationMs !== undefined)
     .sort((left, right) => (right.durationMs ?? 0) - (left.durationMs ?? 0))[0];
-  const maxConcurrency = explainAnalyzeMaxConcurrency(graph);
   const measuredWaitMs = graph.nodes
     .filter((node) => node.kind === "wait" && node.terminalObserved && !node.conflicted && node.durationMs !== undefined)
     .reduce((total, node) => total + (node.durationMs ?? 0), 0);
@@ -159,6 +158,7 @@ export function ExplainAnalyzePanel({
   const terminalTurn = [...turnNodes].reverse().find((node) => node.terminalObserved);
   const hasTerminalTurn = terminalTurn !== undefined;
   const showWarning = hasGap || unresolvedTerminalNodes;
+  const maxConcurrency = showWarning ? null : explainAnalyzeMaxConcurrency(graph);
   const allExact = !hasGap && observedAttempts.length === completedAttempts.length && completedAttempts.length > 0 && completedAttempts.every(
     (node) => node.usage?.basis === "provider_exact",
   );

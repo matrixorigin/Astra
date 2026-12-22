@@ -166,14 +166,14 @@ export const MessageBubble = memo(function MessageBubble({
   message: ChatMessage;
 }) {
   const isUser = message.role === "user";
-  const splitContent = splitThinkingTags(message.content);
-  const rawContent = splitContent.visibleText;
-  const rawReasoning = message.reasoning?.trim() || splitContent.reasoning;
+  const splitContent = isUser ? null : splitThinkingTags(message.content);
+  const rawContent = splitContent?.visibleText ?? message.content;
+  const rawReasoning = message.reasoning?.trim() || splitContent?.reasoning || "";
   const orphanStreamingReasoning =
     !isUser &&
     message.status === "streaming" &&
     !rawReasoning.trim() &&
-    !splitContent.hasThinking &&
+    !splitContent?.hasThinking &&
     isLikelyOrphanStreamingReasoning(rawContent);
   const content = orphanStreamingReasoning ? "" : rawContent;
   const reasoning = orphanStreamingReasoning ? rawContent : rawReasoning;
@@ -185,7 +185,7 @@ export const MessageBubble = memo(function MessageBubble({
     assistantStillStreaming &&
     (reasoningPending ||
       hasReasoning ||
-      splitContent.reasoningOpen ||
+      splitContent?.reasoningOpen ||
       orphanStreamingReasoning);
   const showReasoning = !isUser && (hasReasoning || reasoningStreaming);
   const isStreamingEmpty =

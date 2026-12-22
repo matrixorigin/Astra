@@ -275,17 +275,24 @@ export function WorkSurfacePanel({
         ...current,
         loading: false,
         error:
-          error instanceof Error ? error.message : "Failed to load insights.",
+          error instanceof Error && error.message.trim()
+            ? error.message
+            : "Failed to load insights.",
       }));
     }
   }, [onLoadInsights]);
 
   useEffect(() => {
-    if (tab !== "insights" || insightsState.loading || insightsState.payload) {
+    if (
+      tab !== "insights" ||
+      insightsState.loading ||
+      insightsState.payload ||
+      insightsState.error
+    ) {
       return;
     }
     void loadInsights();
-  }, [insightsState.loading, insightsState.payload, loadInsights, tab]);
+  }, [insightsState, loadInsights, tab]);
 
   useEffect(() => {
     if (openSignal === undefined || openSignalRef.current === openSignal) {

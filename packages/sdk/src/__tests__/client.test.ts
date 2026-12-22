@@ -1397,6 +1397,47 @@ describe("AstraClient — Models", () => {
     );
   });
 
+  for (const endpoint of ["listModels", "getModelAccess"] as const) {
+    const first = { provider: "p", model_name: "same", model_id: "a" };
+    const second = { ...first, model_id: "b" };
+    const envelope = (cursor: unknown) => ({
+      ...(endpoint === "listModels"
+        ? { items: [{ offering_id: "a", name: "same", provider: "p" }] }
+        : { offerings: [{ offering_id: "a", name: "same", provider: "p" }], accesses: [] }),
+      next_cursor: cursor,
+      limit: 1,
+      total: 4,
+      catalog_revision: "sha256:catalog",
+    });
+
+    test.each([
+      { kind: "reordered keys", cursors: [first, { model_id: "a", model_name: "same", provider: "p" }] },
+      { kind: "extra metadata", cursors: [first, second, { ...first, extra: "ignored" }] },
+      { kind: "server-trimmed whitespace", cursors: [first, { ...first, provider: " p\u0085" }] },
+    ])(`${endpoint} rejects a repeated seek tuple with $kind`, async ({ cursors }) => {
+      const fetchMock = vi.fn();
+      for (const cursor of cursors) {
+        fetchMock.mockResolvedValueOnce(await mockFetch(200, envelope(cursor))());
+      }
+      globalThis.fetch = fetchMock;
+      await expect(createClient()[endpoint]()).rejects.toThrow(/continuation cursor/i);
+      expect(fetchMock).toHaveBeenCalledTimes(cursors.length);
+    });
+
+    test.each([
+      false, 0, "", undefined, [], {},
+      { provider: "p", model_name: "same" },
+      { provider: "p", model_name: "same", model_id: null },
+      { provider: "p", model_name: "same", model_id: 1 },
+      { provider: "\u0085", model_name: "same", model_id: "a" },
+    ])(`${endpoint} rejects malformed cursor %j before another GET`, async (cursor) => {
+      const fetchMock = mockFetch(200, envelope(cursor));
+      globalThis.fetch = fetchMock;
+      await expect(createClient()[endpoint]()).rejects.toThrow(/cursor/i);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  }
+
   test("getModelAccess preserves product source and execution placement", async () => {
     globalThis.fetch = mockFetch(200, {
       accesses: [
@@ -1681,6 +1722,39 @@ describe("AstraClient — Skills", () => {
 
     await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  test.each([
+    false, 0, "", "not-an-object", [], {},
+    { skill_name: "alpha", version: "1" },
+    { skill_name: "alpha", version: null, skill_id: "a" },
+    { skill_name: 1, version: "1", skill_id: "a" },
+    { skill_name: "alpha", version: " ", skill_id: "a" },
+    { skill_name: "alpha", version: "1", skill_id: "\t" },
+  ])("listSkills rejects malformed continuation %j before another GET", async (next) => {
+    const skill = { skill_id: "a", skill_name: "alpha", version: "1" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, { skills: [skill], next_cursor: next })())
+      .mockResolvedValueOnce(mockFetch(200, { skills: [skill], next_cursor: null })());
+    globalThis.fetch = fetchMock;
+
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("listSkills detects a cursor repeated after server whitespace normalization", async () => {
+    const first = { skill_id: " a ", skill_name: " alpha ", version: " 1 " };
+    const repeated = { skill_id: "a", skill_name: "alpha", version: "1" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(mockFetch(200, { skills: [first], next_cursor: first })())
+      .mockResolvedValueOnce(mockFetch(200, { skills: [repeated], next_cursor: repeated })());
+    globalThis.fetch = fetchMock;
+
+    await expect(createClient().listSkills()).rejects.toThrow(/cursor/i);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(Object.fromEntries(new URL(fetchMock.mock.calls[1][0]).searchParams)).toEqual({
+      after_skill_name: " alpha ", after_version: " 1 ", after_skill_id: " a ",
+    });
   });
 
   test("listSkills rejects an empty page with a continuation cursor", async () => {

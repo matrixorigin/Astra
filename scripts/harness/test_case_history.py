@@ -2,6 +2,7 @@
 import json
 import multiprocessing
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -55,6 +56,45 @@ class CaseHistoryTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(case_history._recorded_tasks(jobs), set())
+
+    def test_malformed_job_configs_do_not_block_or_erase_other_history(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            jobs = Path(temporary)
+            old = jobs / "old"
+            old.mkdir()
+            measured = jobs / "measured"
+            trial = measured / "alpha__trial"
+            trial.mkdir(parents=True)
+            task = {"path": "/dataset/alpha"}
+            (measured / "config.json").write_text(
+                json.dumps({"tasks": [None, task, {"path": 42}]}), encoding="utf-8"
+            )
+            (trial / "result.json").write_text(
+                json.dumps({
+                    "finished_at": "2026-01-01T00:00:00Z",
+                    "task_name": "terminal-bench/alpha",
+                    "task_id": task,
+                    "verifier_result": {"rewards": {"reward": 0.0}},
+                }),
+                encoding="utf-8",
+            )
+            command = [
+                sys.executable, case_history.__file__, "--jobs-dir", temporary,
+                "--task", "/dataset/beta", "--task", "/dataset/gamma", "--task",
+            ]
+            for config in (None, [], {"tasks": None}, {"tasks": 42}):
+                with self.subTest(config=config):
+                    (old / "config.json").write_text(json.dumps(config), encoding="utf-8")
+                    fresh = subprocess.run(
+                        [*command, "/dataset/new"], capture_output=True, text=True
+                    )
+                    self.assertEqual(fresh.returncode, 0, fresh.stderr)
+                    self.assertEqual(json.loads(fresh.stdout)["new_tasks"], ["beta", "gamma", "new"])
+                    repeated = subprocess.run(
+                        [*command, "/dataset/alpha"], capture_output=True, text=True
+                    )
+                    self.assertEqual(repeated.returncode, 78, repeated.stderr)
+                    self.assertIn("regression allowlist: alpha", repeated.stderr)
 
     def test_rejects_an_officially_completed_task_without_regression_marker(self):
         with tempfile.TemporaryDirectory() as temporary:

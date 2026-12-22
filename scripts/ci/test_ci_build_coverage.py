@@ -377,11 +377,21 @@ rm() {
                 "cargo nextest run --locked -p astra-cli --lib --bins "
                 "--test cli_pipe --test process_supervisor "
                 "--test shell_execution_boundaries --test cli_mcp_setup "
-                "--test worktree_lifecycle --test stdio_approval --profile ci"
+                "--test worktree_lifecycle --test stdio_approval --test stdio_native_binding --profile ci"
             ),
             "Preserve the complete selected offline CLI inventory without test filters",
         )
         self.assertLess(producer.index("Prebuild mock MCP server"), producer.index(test_command))
+
+    def test_required_cli_job_covers_both_python_suites_and_real_stdio(self):
+        workflow = (ROOT / ".github/workflows/test.yml").read_text()
+        job = workflow.split("\n  cli-test-build:\n", 1)[1].split("\n  shard-a:\n", 1)[0]
+        step = job.split("      - name: Test Python stdio and A2A through the CLI\n", 1)[1].split("      - name:", 1)[0]
+        self.assertNotIn("continue-on-error", step)
+        self.assertIn("-m unittest test_astra_stdio a2a_contract", step)
+        self.assertIn("--test stdio_approval", step)
+        self.assertIn("--run-ignored only --no-tests fail", step)
+        self.assertIn("--exact official_a2a_client_through_real_stdio_submits_once", step)
 
     def test_cli_recovery_harness_runs_in_the_required_cli_job(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()

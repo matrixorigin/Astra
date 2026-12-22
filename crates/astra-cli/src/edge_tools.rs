@@ -70,6 +70,9 @@ pub enum SandboxExpansionError {
     /// `--add-dir` took effect, but the sandbox was never updated.
     #[error("no sandbox policy installed; cannot expand path")]
     NoSandboxPolicy,
+    /// The external caller's fixed workspace cannot be expanded by approval.
+    #[error("sandbox expansion is outside the caller's fixed workspace grant")]
+    FixedWorkspace,
 }
 
 use serde_json::{Value, json};
@@ -1419,6 +1422,9 @@ pub struct ToolExecutor {
     // A task may outlive a turn only when a session owner holds this registry.
     background_tasks_shared: bool,
     pub project_root: PathBuf,
+    /// Immutable workspace granted to a scoped external caller. Session
+    /// metadata and worktree selection must never change this authority.
+    fixed_workspace_root: Option<PathBuf>,
     /// Cloud API base URL — used to proxy memory tool calls through the server
     /// so the server can add user_id for proper multi-user isolation.
     pub cloud_base: Option<String>,
@@ -1663,10 +1669,19 @@ impl ToolExecutor {
         mode: crate::cli::permission_manager::PermissionMode,
     ) {
         *astra_core::sync_poison::recover_rwlock_write(&self.permission_mode) = mode;
-        self.default_executor
-            .set_danger_full_access(mode.disables_executor_sandbox());
+        self.default_executor.set_danger_full_access(
+            mode.disables_executor_sandbox() && self.fixed_workspace_root.is_none(),
+        );
         let basis = astra_core::sync_poison::recover_mutex_lock(&self.permission_sandbox_basis);
         let Some(basis) = basis.as_ref() else {
+            if self.fixed_workspace_root.is_some() {
+                let mut policy =
+                    astra_core::sync_poison::recover_rwlock_write(&self.sandbox_policy);
+                *policy = Self::limit_workspace_policy(
+                    policy.take(),
+                    self.fixed_workspace_root.as_deref(),
+                );
+            }
             return;
         };
         let next = if mode.disables_executor_sandbox() {
@@ -1678,6 +1693,7 @@ impl ToolExecutor {
                     .flatten()
             })
         };
+        let next = Self::limit_workspace_policy(next, self.fixed_workspace_root.as_deref());
         *astra_core::sync_poison::recover_rwlock_write(&self.sandbox_policy) = next;
     }
 
@@ -1709,11 +1725,14 @@ impl ToolExecutor {
                     .then(|| SandboxPolicy::for_project(self.effective_project_root()))
             })
         };
+        let scoped_policy =
+            Self::limit_workspace_policy(scoped_policy, self.fixed_workspace_root.as_deref());
         Self {
             background_tasks: self.background_tasks.clone(),
             journal_results: self.journal_results.clone(),
             background_tasks_shared: self.background_tasks_shared,
             project_root: self.project_root.clone(),
+            fixed_workspace_root: self.fixed_workspace_root.clone(),
             cloud_base: self.cloud_base.clone(),
             cloud_token: std::sync::Arc::clone(&self.cloud_token),
             sandbox_policy: std::sync::RwLock::new(scoped_policy),
@@ -1769,10 +1788,9 @@ impl ToolExecutor {
             self_mod_mutation_counter: std::sync::Mutex::new(
                 *astra_core::sync_poison::recover_mutex_lock(&self.self_mod_mutation_counter),
             ),
-            default_executor: self
-                .default_executor
-                .clone()
-                .with_danger_full_access(mode.disables_executor_sandbox()),
+            default_executor: self.default_executor.clone().with_danger_full_access(
+                mode.disables_executor_sandbox() && self.fixed_workspace_root.is_none(),
+            ),
             cli_local_provider_schemas: std::sync::RwLock::new(
                 astra_core::sync_poison::recover_rwlock_read(&self.cli_local_provider_schemas)
                     .clone(),
@@ -1809,6 +1827,36 @@ impl ToolExecutor {
             .unwrap_or_default()
     }
 
+    /// Install the caller's immutable workspace before binding a session. The
+    /// session's saved checkout is history, never authority to change the grant.
+    pub(crate) fn with_fixed_workspace_root(mut self, root: PathBuf) -> Self {
+        self.fixed_workspace_root = Some(root);
+        {
+            let mut policy = astra_core::sync_poison::recover_rwlock_write(&self.sandbox_policy);
+            *policy =
+                Self::limit_workspace_policy(policy.take(), self.fixed_workspace_root.as_deref());
+        }
+        self
+    }
+
+    fn limit_workspace_policy(
+        policy: Option<SandboxPolicy>,
+        root: Option<&Path>,
+    ) -> Option<SandboxPolicy> {
+        let Some(root) = root else {
+            return policy;
+        };
+        let mut policy = policy.unwrap_or_else(|| SandboxPolicy::for_project(root));
+        policy.project_root = root.to_path_buf();
+        policy.isolation = policy
+            .isolation
+            .max(astra_sandbox::IsolationLevel::Standard);
+        // Default /tmp grants may include a sibling checkout. They are not
+        // part of an external caller's single-workspace grant.
+        policy.clear_allowed_paths();
+        Some(policy)
+    }
+
     pub fn new(project_root: impl Into<PathBuf>) -> Self {
         let root: PathBuf = project_root.into();
         let sandbox = astra_runtime::tool_sandbox::SandboxPolicy::for_project(&root);
@@ -1831,6 +1879,7 @@ impl ToolExecutor {
             journal_results: Default::default(),
             background_tasks_shared: false,
             project_root: root.clone(),
+            fixed_workspace_root: None,
             cloud_base: None,
             cloud_token: std::sync::Arc::new(std::sync::RwLock::new(None)),
             // TODO: Consider using a zeroize-capable wrapper for tokens to prevent
@@ -4496,6 +4545,13 @@ impl ToolExecutor {
         scope: Option<&astra_sandbox::SandboxApprovalScope>,
     ) -> Result<PathBuf, SandboxExpansionError> {
         Self::validate_sandbox_expansion(&dir)?;
+        if self
+            .fixed_workspace_root
+            .as_ref()
+            .is_some_and(|root| !dir.starts_with(root))
+        {
+            return Err(SandboxExpansionError::FixedWorkspace);
+        }
         let mut basis = astra_core::sync_poison::recover_mutex_lock(&self.permission_sandbox_basis);
         let mut guard = self
             .sandbox_policy
@@ -4622,6 +4678,16 @@ impl ToolExecutor {
         }
         #[cfg(windows)]
         if name == "powershell" {
+            if self.fixed_workspace_root.is_some()
+                && let Some(error) = self.worktree_recovery_error(name, args)
+            {
+                return Some(
+                    EdgeToolRun::from_tool_result(
+                        astra_tools::ToolResult::error(error).with_execution_not_started(),
+                    )
+                    .into_outcome(),
+                );
+            }
             let mut outcome = self.powershell_with_cancel(args, cancel_token, invocation);
             outcome.output = self.finalize_tool_output(outcome.output, name);
             return Some(outcome);
@@ -4963,9 +5029,11 @@ impl ToolExecutor {
                 })
             {
                 if name == "task_output" {
-                    // `killed` is the shell owner's spelling of the canonical
-                    // work-unit status `cancelled`.
-                    if !read_failed
+                    // Output read failures and lifecycle are independent. Prefer
+                    // the producer's typed status in both success and error paths.
+                    if let Some(observation) = observation.as_ref() {
+                        context["status"] = json!(observation.status.as_str());
+                    } else if !read_failed
                         && let Some(status) = snapshot
                             .as_ref()
                             .and_then(|value| value.get("status"))
@@ -4986,11 +5054,14 @@ impl ToolExecutor {
                             .and_then(Value::as_str)
                             == Some("unknown")
                     });
-                    let cleanup_unconfirmed = context
-                        .get("execution")
-                        .and_then(|facts| facts.get("cleanup_unconfirmed"))
-                        .and_then(Value::as_bool)
-                        == Some(true);
+                    // Keep the original uncertainty in the structured task.
+                    // Only a terminal result warrants a cleanup notification.
+                    let show_cleanup_notice = context["status"] != "unavailable"
+                        && context
+                            .get("execution")
+                            .and_then(|facts| facts.get("cleanup_unconfirmed"))
+                            .and_then(Value::as_bool)
+                            == Some(true);
                     if let Some(result) = snapshot.as_mut() {
                         if read_failed {
                             // The read error and the owner's current state are
@@ -5024,7 +5095,7 @@ impl ToolExecutor {
                         if unknown {
                             result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
                         }
-                        if cleanup_unconfirmed {
+                        if show_cleanup_notice {
                             result.insert(
                                 "cleanup_notice".into(),
                                 json!("Process cleanup is unconfirmed."),
@@ -5034,7 +5105,7 @@ impl ToolExecutor {
                         if unknown {
                             outcome.output.push_str("\nThe execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry.");
                         }
-                        if cleanup_unconfirmed {
+                        if show_cleanup_notice {
                             outcome.output.push_str("\nProcess cleanup is unconfirmed.");
                         }
                     }
@@ -5128,6 +5199,15 @@ impl ToolExecutor {
         if cancel_token.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return EdgeToolRun::from_tool_result(astra_tools::cancelled_tool_result(name, false));
         }
+        // A shared owner can change while this scoped executor waits for the
+        // transition guard. Recheck after acquiring it, before resolving roots.
+        if self.fixed_workspace_root.is_some()
+            && let Some(error) = self.worktree_recovery_error(name, args)
+        {
+            return EdgeToolRun::from_tool_result(
+                astra_tools::ToolResult::error(error).with_execution_not_started(),
+            );
+        }
         if name == "worktree"
             && args.get("action").and_then(Value::as_str) == Some("exit")
             && args
@@ -5135,6 +5215,7 @@ impl ToolExecutor {
                 .and_then(Value::as_str)
                 .unwrap_or("keep")
                 == "keep"
+            && self.fixed_workspace_root.is_none()
             && self.workspace_selection_is_unknown()
         {
             if !self.confirm_current_workspace_in_tui(cancel_token).await {
@@ -5819,6 +5900,31 @@ impl ToolExecutor {
                 // CLI+Server edge callbacks, and pure Server runs have one
                 // traversal, ignore, pagination, and failure contract.
                 "glob" => {
+                    if self.fixed_workspace_root.is_some() {
+                        // The shared glob resolver has legacy implicit /tmp
+                        // access. Check the scoped path here and reject absolute
+                        // glob patterns before that resolver can widen the root.
+                        if args
+                            .get("pattern")
+                            .and_then(Value::as_str)
+                            .is_some_and(|pattern| Path::new(pattern).is_absolute())
+                        {
+                            let result = astra_tools::ToolResult::error(
+                                "Absolute glob patterns are unavailable under a fixed workspace grant".into(),
+                            )
+                            .with_execution_not_started();
+                            *source_is_error = Some(result.is_error);
+                            *tool_result_fields = result.metadata;
+                            return result.output;
+                        }
+                        let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                        if let Err(error) = self.resolve_checked_result(path) {
+                            let result = error.into_tool_result().with_execution_not_started();
+                            *source_is_error = Some(result.is_error);
+                            *tool_result_fields = result.metadata;
+                            return result.output;
+                        }
+                    }
                     let mut context = self.default_executor.context().clone();
                     context.project_root = execution_root.to_path_buf();
                     context.workspace_root = execution_root.to_path_buf();

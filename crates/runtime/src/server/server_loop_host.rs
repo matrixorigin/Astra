@@ -4331,6 +4331,25 @@ pub(crate) struct RuntimeExecutionHandoff {
 }
 
 impl RuntimeExecutionHandoff {
+    /// Server catalogs are captured before per-request filtering. Only the
+    /// durable grant can authorize their use after a handoff.
+    pub(crate) fn preserves_model_only_scope(
+        &self,
+        grant: &crate::turn::agentic_loop::host::RequestConstraints,
+    ) -> bool {
+        self.authenticated_edge_discovery.is_none()
+            && self.edge_provider_tool_schemas.is_empty()
+            && self.client_pipeline_skills.is_empty()
+            && grant.memory_disabled
+            && grant.allowed_tools.as_ref().is_some_and(|s| s.is_empty())
+            && grant.enabled_tools.as_ref().is_some_and(|s| s.is_empty())
+            && grant.allowed_skills.as_ref().is_some_and(|s| s.is_empty())
+            && grant
+                .allowed_skill_sources
+                .as_ref()
+                .is_some_and(|s| s.is_empty())
+    }
+
     /// Decode only the immutable checkpoint returned by committed adoption.
     /// Historical provenance is not permission to execute with old credentials.
     pub(crate) fn from_adopted(
@@ -28759,6 +28778,8 @@ mod tests {
             let mut host = test_host_builder("handoff-user", "handoff-session")
                 .with_admitted_execution_deadline(Some(deadline))
                 .build();
+            host.deferred_tool_schemas
+                .push(json!({"type":"function","function":{"name":"read_file"}}));
             let mut state = create_test_state();
             state.current_run_id = Some("handoff-run".into());
             let mut permissions = astra_turn_core::permission::types::PermissionSyncContext::root(
@@ -28953,6 +28974,24 @@ mod tests {
                     astra_services::runs::DurableExecutionHandoff<RuntimeExecutionHandoff>,
                 >(wire)
                 .unwrap();
+            // Exercise the same catalog restore and visibility paths as a
+            // model-only owner adopting a populated server checkpoint.
+            let mut resumed = test_host_builder("handoff-user", "handoff-session").build();
+            let mut resumed_state = create_test_state();
+            resumed_state.skills.request_constraints =
+                crate::turn::agentic_loop::host::RequestConstraints::model_only(Default::default());
+            assert!(!payload.tool_schemas.is_empty());
+            assert!(!payload.deferred_tool_schemas.is_empty());
+            assert!(payload.preserves_model_only_scope(&resumed_state.skills.request_constraints));
+            resumed.restore_handoff_contracts(&payload);
+            assert!(resumed.visible_turn_tools(&mut resumed_state).is_empty());
+            assert!(
+                resumed
+                    .current_deferred_tool_contract_schemas(&resumed_state)
+                    .is_empty()
+            );
+            resumed_state.skills.request_constraints.allowed_tools = None;
+            assert!(!payload.preserves_model_only_scope(&resumed_state.skills.request_constraints));
             assert_eq!(
                 matches!(payload.tool_ledger, ToolLedgerContinuation::Bound { .. }),
                 accounting_available

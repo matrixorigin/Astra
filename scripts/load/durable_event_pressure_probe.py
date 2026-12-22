@@ -79,11 +79,17 @@ def profile_defaults(profile: str) -> dict[str, int]:
         raise ValueError(f"unknown profile: {profile}") from exc
 
 
-def build_command(args: argparse.Namespace) -> ProbeCommand:
+def requested_workload(args: argparse.Namespace) -> dict[str, int]:
     defaults = profile_defaults(args.profile)
-    runs = positive_int(args.runs, defaults["runs"])
-    text_deltas = positive_int(args.text_deltas, defaults["text_deltas"])
-    progress_rows = positive_int(args.progress_rows, defaults["progress_rows"])
+    return {
+        "runs": positive_int(args.runs, defaults["runs"]),
+        "text_deltas_per_run": positive_int(args.text_deltas, defaults["text_deltas"]),
+        "progress_rows_per_run": positive_int(args.progress_rows, defaults["progress_rows"]),
+    }
+
+
+def build_command(args: argparse.Namespace) -> ProbeCommand:
+    workload = requested_workload(args)
     database = safe_database_name(args.database)
 
     env = {
@@ -92,9 +98,9 @@ def build_command(args: argparse.Namespace) -> ProbeCommand:
         "ASTRA_DATABASE_PREFIX": os.environ.get("ASTRA_DATABASE_PREFIX", ""),
         "ASTRA_DATABASE": database,
         "ASTRA_DURABLE_EVENT_PRESSURE_PROBE": "1",
-        "ASTRA_DURABLE_EVENT_PRESSURE_RUNS": str(runs),
-        "ASTRA_DURABLE_EVENT_PRESSURE_TEXT_DELTAS": str(text_deltas),
-        "ASTRA_DURABLE_EVENT_PRESSURE_PROGRESS_ROWS": str(progress_rows),
+        "ASTRA_DURABLE_EVENT_PRESSURE_RUNS": str(workload["runs"]),
+        "ASTRA_DURABLE_EVENT_PRESSURE_TEXT_DELTAS": str(workload["text_deltas_per_run"]),
+        "ASTRA_DURABLE_EVENT_PRESSURE_PROGRESS_ROWS": str(workload["progress_rows_per_run"]),
     }
     command = [
         "cargo",
@@ -146,11 +152,27 @@ def run_command(probe: ProbeCommand, output_dir: Path) -> dict[str, Any]:
 
 
 def build_summary(args: argparse.Namespace, command_result: dict[str, Any]) -> dict[str, Any]:
+    expected = requested_workload(args)
+    results = command_result["results"]
+    result = results[0] if len(results) == 1 and isinstance(results[0], dict) else {}
+    observed = {key: result.get(key) for key in expected}
+    failures = []
+    if command_result["returncode"] != 0:
+        failures.append("probe command failed")
+    if result.get("path") != "agent_run_events.durable_event_budget":
+        failures.append("expected one durable event budget result")
+    else:
+        for key, value in observed.items():
+            if type(value) is not int or value != expected[key]:
+                failures.append(f"{key}: requested {expected[key]}, observed {value!r}")
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "profile": args.profile,
         "database": args.database,
-        "ok": command_result["returncode"] == 0 and len(command_result["results"]) == 1,
+        "expected_workload": expected,
+        "observed_workload": observed,
+        "failures": failures,
+        "ok": not failures,
         "command": command_result,
     }
 
@@ -191,6 +213,8 @@ def main(argv: list[str]) -> int:
     summary_path = output_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"wrote {summary_path}")
+    for failure in summary["failures"]:
+        print(failure, file=sys.stderr)
     return 0 if summary["ok"] else 1
 
 

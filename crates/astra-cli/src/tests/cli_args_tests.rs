@@ -460,9 +460,11 @@ fn cli_serve_subcommand() {
         _ => panic!("expected Serve command"),
     }
     // Stdio
-    let cli = Cli::try_parse_from(["astra", "serve", "stdio"]).unwrap();
+    assert!(Cli::try_parse_from(["astra", "serve", "stdio"]).is_err());
+    let cli =
+        Cli::try_parse_from(["astra", "serve", "stdio", "--caller-profile", "review"]).unwrap();
     match &cli.command {
-        Some(Command::Serve(args)) => assert!(matches!(&args.mode, Some(ServeMode::Stdio))),
+        Some(Command::Serve(args)) => assert!(matches!(&args.mode, Some(ServeMode::Stdio { .. }))),
         _ => panic!("expected Serve stdio"),
     }
 }

@@ -1,0 +1,2 @@
+a2a-sdk[http-server]==1.4.1
+uvicorn==0.57.0

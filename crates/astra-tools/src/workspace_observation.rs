@@ -3524,7 +3524,8 @@ fn hash_ignored_directory(
             if metadata.len() > remaining as u64 {
                 return false;
             }
-            let Ok(mut file) = fs::File::open(&path) else {
+            let Ok(mut file) = crate::fs_ops::open_regular_file_with_metadata(&path, &metadata)
+            else {
                 return false;
             };
             let mut buffer = [0u8; 8192];
@@ -3688,7 +3689,7 @@ fn hash_path_state(
         if metadata.len() > remaining as u64 {
             return None;
         }
-        let mut file = fs::File::open(path).ok()?;
+        let mut file = crate::fs_ops::open_regular_file_with_metadata(path, &metadata).ok()?;
         let mut buffer = [0u8; 8192];
         loop {
             let read = file.read(&mut buffer).ok()?;
@@ -3769,7 +3770,8 @@ fn walk_manifest(
             if metadata.len() > remaining as u64 {
                 return false;
             }
-            let Ok(mut file) = fs::File::open(&path) else {
+            let Ok(mut file) = crate::fs_ops::open_regular_file_with_metadata(&path, &metadata)
+            else {
                 return false;
             };
             let mut buffer = [0u8; 8192];
@@ -4704,9 +4706,9 @@ pub fn typed_workspace_observation_snapshot_receipt_for(
 
 fn stable_bounded_file_state_identity(path: &Path) -> Option<WorkspaceFileStateIdentity> {
     fn capture(path: &Path) -> Option<WorkspaceFileStateIdentity> {
-        let mut file = fs::File::open(path).ok()?;
+        let mut file = crate::fs_ops::open_regular_file(path).ok()?;
         let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_CONVERGENCE_SNAPSHOT_BYTES {
+        if metadata.len() > MAX_CONVERGENCE_SNAPSHOT_BYTES {
             return None;
         }
         let mut hasher = Sha256::new();

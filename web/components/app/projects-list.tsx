@@ -2,14 +2,14 @@
 
 import { FolderPlus, Plus } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageHeader } from '@/components/ui/page-header';
 import { SearchField } from '@/components/ui/search-field';
 import { ProjectCard } from '@/components/app/project-card';
 import { listProjects } from '@/lib/api/projects';
-import type { ProjectSummary } from '@/lib/api/types';
+import { usePagedList } from '@/hooks/use-paged-list';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 
 type SortMode = 'activity' | 'created' | 'name';
@@ -20,9 +20,9 @@ export function ProjectsList() {
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
   const [sort, setSort] = useState<SortMode>((searchParams.get('sort') as SortMode) || 'activity');
-  const [items, setItems] = useState<ProjectSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const read = useCallback((cursor?: string) =>
+    listProjects({ q: debounced, sort, cursor }), [debounced, sort]);
+  const { items, loading, error, reload, loadMore } = usePagedList(read);
 
   useEffect(() => {
     const params = new URLSearchParams(searchParams.toString());
@@ -31,31 +31,7 @@ export function ProjectsList() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sort]);
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    listProjects({ q: debounced, sort })
-      .then((result) => {
-        if (!cancelled) {
-          setItems(result.items);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load projects');
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [debounced, sort]);
-
+  const searching = query !== debounced;
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
       <div className="mx-auto w-full max-w-[1200px]">
@@ -85,25 +61,34 @@ export function ProjectsList() {
           </select>
         </div>
 
-        {error ? (
+        {!searching && error ? (
           <div className="mt-6 rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">
             {error}
+            {!loadMore && <Button size="sm" variant="ghost" onClick={reload}>Retry</Button>}
           </div>
         ) : null}
 
         <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {loading
+          {searching || loading === 'first'
             ? Array.from({ length: 6 }).map((_, index) => (
                 <div key={index} className="h-[140px] rounded-card border border-border bg-surface" />
               ))
             : items.map((project) => <ProjectCard key={project.id} project={project} />)}
         </div>
 
-        {!loading && items.length === 0 ? (
+        {!searching && loadMore ? (
+          <div className="mt-6 flex justify-center">
+            <Button variant="ghost" disabled={loading !== null} onClick={loadMore}>
+              Load more
+            </Button>
+          </div>
+        ) : null}
+
+        {!searching && !loading && !error && items.length === 0 ? (
           <div className="mt-8">
             <EmptyState
               icon={FolderPlus}
-              title="No projects yet"
+              title={query ? `No results for "${query}"` : "No projects yet"}
               description="Group chats and knowledge into projects."
               cta={<Button href="/projects/new">New project</Button>}
             />

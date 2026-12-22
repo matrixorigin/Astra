@@ -1,6 +1,5 @@
 """Offline checks for the capacity gates, including explicit negative controls."""
 
-import copy
 import unittest
 import json
 from pathlib import Path
@@ -11,8 +10,13 @@ import tempfile
 from ingestion_capacity_report import evaluate
 
 
+def foreground_workload(seconds, rate=20):
+    offered = rate * seconds
+    return {"rate": rate, "seconds": seconds, "offered": offered, "failed": 0, "skipped": 0,
+            "completion": {"samples": offered, "p95": 2_000}}
+
+
 def evidence():
-    foreground = {"failed": 0, "skipped": 0, "completion": {"p95": 2_000}}
     return {"source_unchanged_during_run": True, "result": {
         "schema_version": 1, "unresolved_at_declared_drain_deadline": 0,
         "late_terminal_resolutions": 0,
@@ -24,7 +28,8 @@ def evidence():
             "unknown_before_acceptance": 0, "unknown_after_acceptance": 0},
         "unresolved_observations": 0, "reconciled_unknown_durable": 0,
         "resident_events_after_shutdown": 0, "measured_arrivals": {"owner_committed": [1200] * 100},
-        "foreground_baseline": foreground, "foreground_contended": copy.deepcopy(foreground),
+        "foreground_baseline": foreground_workload(10),
+        "foreground_contended": foreground_workload(660),
         "warmup_seconds": 60, "measurement_seconds": 600, "rate": 200,
         "distribution": "Uniform", "samples": [{"elapsed_ms": seconds * 1000,
             "resident_events": 100, "oldest_accepted_ms": 1000} for seconds in range(60, 660)],
@@ -53,8 +58,22 @@ class CapacityGates(unittest.TestCase):
             modify(data["result"])
             self.assertFalse(evaluate(data)["eligible_single_process_ingestion_rate"])
 
+    def test_measured_owner_totals_allow_misses_in_either_phase(self):
+        for deficit, eligible in ((-1, False), (0, True), (1, True), (2, False)):
+            with self.subTest(deficit=deficit):
+                data = evidence()
+                result = data["result"]
+                result["generator_missed"] = 1
+                result["submitted"] -= 1
+                result["reconciled_durable"] -= 1
+                result["all"]["committed_inserted"] -= 1
+                result["measured_arrivals"]["owner_committed"][0] -= deficit
+                self.assertIs(evaluate(data)["eligible_single_process_ingestion_rate"], eligible)
+
     def test_cli_exit_status(self):
-        for data, expected in ((evidence(), 0), ({}, 1), ({"result": []}, 1)):
+        incomplete = evidence()
+        incomplete["result"]["measured_arrivals"]["owner_committed"] = [1] * 100
+        for data, expected in ((evidence(), 0), (incomplete, 1), ({}, 1), ({"result": []}, 1)):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "evidence.json"
                 path.write_text(json.dumps(data))
@@ -91,6 +110,44 @@ class CapacityGates(unittest.TestCase):
 
     def test_clean_sustained_profile_is_eligible(self):
         self.assertTrue(evaluate(evidence())["eligible_single_process_ingestion_rate"])
+
+    def test_foreground_completions_must_cover_both_workloads(self):
+        for phase in ("baseline", "contended"):
+            for samples in (0, 1, 13_201):
+                with self.subTest(phase=phase, samples=samples):
+                    data = evidence()
+                    data["result"][f"foreground_{phase}"]["completion"]["samples"] = samples
+                    report = evaluate(data)
+                    self.assertFalse(report["eligible_single_process_ingestion_rate"])
+                    self.assertIn(f"foreground {phase} workload incomplete", report["failures"])
+
+    def test_foreground_schedule_must_match_the_probe(self):
+        for baseline, contended in (
+            (foreground_workload(0), foreground_workload(660)),
+            (foreground_workload(10, 0), foreground_workload(660, 0)),
+            (foreground_workload(10), foreground_workload(660, 19)),
+            (foreground_workload(10), foreground_workload(600)),
+            (foreground_workload(10), dict(foreground_workload(1), seconds=660)),
+        ):
+            with self.subTest(baseline=baseline, contended=contended):
+                data = evidence()
+                data["result"].update(foreground_baseline=baseline, foreground_contended=contended)
+                self.assertFalse(evaluate(data)["eligible_single_process_ingestion_rate"])
+
+        data = evidence()
+        data["result"].update(foreground_baseline=foreground_workload(17, 7),
+                              foreground_contended=foreground_workload(660, 7))
+        self.assertTrue(evaluate(data)["eligible_single_process_ingestion_rate"])
+
+    def test_foreground_counts_are_required_and_typed(self):
+        data = evidence()
+        del data["result"]["foreground_baseline"]["offered"]
+        with self.assertRaises(KeyError):
+            evaluate(data)
+        data = evidence()
+        data["result"]["foreground_contended"]["completion"]["samples"] = 13_200.0
+        with self.assertRaises(ValueError):
+            evaluate(data)
 
     def test_smoke_cannot_be_promoted_to_sustained_capacity(self):
         data = evidence()

@@ -1,0 +1,103 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { ProjectsList } from '@/components/app/projects-list';
+import { listProjects } from '@/lib/api/projects';
+import type { ProjectListResponse } from '@/lib/api/types';
+import { createProject, listProjects as readProjects } from '@/lib/api/web-store';
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: vi.fn() }),
+  useSearchParams: () => new URLSearchParams('sort=name'),
+}));
+vi.mock('@/lib/api/projects', () => ({ listProjects: vi.fn() }));
+
+const owner = 'projects-list-test';
+const list = vi.mocked(listProjects);
+
+beforeEach(() => {
+  globalThis.__astraWebStores = undefined;
+  list.mockReset().mockImplementation(async params => readProjects(owner, params));
+});
+
+it('lets the user reach projects past the default first page in the selected order', async () => {
+  for (let n = 25; n > 0; n--) {
+    createProject(owner, { name: 'Project ' + String(n).padStart(2, '0') });
+  }
+  render(<ProjectsList />);
+  await screen.findByText('Project 24');
+  expect(screen.queryByText('Project 25')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText('Project 25')).toBeVisible();
+  expect(screen.getByText('Project 01')).toBeVisible();
+  expect(screen.queryByText('Load more')).toBeNull();
+});
+
+it('retains the first page and retries the same filtered cursor after a failure', async () => {
+  const first = createProject(owner, { name: 'Lake north' });
+  const second = createProject(owner, { name: 'Lake south' });
+  const more = Promise.withResolvers<ProjectListResponse>();
+  list.mockResolvedValueOnce({ items: [], nextCursor: null })
+    .mockResolvedValueOnce({ items: [first], nextCursor: 'next' })
+    .mockReturnValueOnce(more.promise)
+    .mockResolvedValueOnce({ items: [first, second], nextCursor: null });
+  render(<ProjectsList />);
+  await screen.findByText('No projects yet');
+  fireEvent.change(screen.getByPlaceholderText('Search projects...'), { target: { value: 'Lake' } });
+  await screen.findByText(first.name);
+  const button = screen.getByRole('button', { name: 'Load more' });
+  act(() => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
+  expect(button).toBeDisabled();
+  expect(list).toHaveBeenCalledTimes(3);
+  await act(async () => more.reject(new Error('page unavailable')));
+  expect(screen.getByText('page unavailable')).toBeVisible();
+  expect(screen.getByText(first.name)).toBeVisible();
+  fireEvent.click(button);
+  expect(await screen.findByText(second.name)).toBeVisible();
+  expect(screen.getByText(first.name)).toBeVisible();
+  expect(screen.queryByText('page unavailable')).toBeNull();
+  expect(list).toHaveBeenLastCalledWith({ q: 'Lake', sort: 'name', cursor: 'next' });
+});
+
+it('does not append results from a previous sort after a reload', async () => {
+  const old = createProject(owner, { name: 'Old' });
+  const fresh = createProject(owner, { name: 'Fresh' });
+  const more = Promise.withResolvers<ProjectListResponse>();
+  list.mockResolvedValueOnce({ items: [old], nextCursor: 'next' })
+    .mockReturnValueOnce(more.promise)
+    .mockResolvedValueOnce({ items: [fresh], nextCursor: null });
+  render(<ProjectsList />);
+  fireEvent.click(await screen.findByText('Load more'));
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'created' } });
+  await screen.findByText(fresh.name);
+  await act(async () => more.resolve({ items: [old], nextCursor: 'stale' }));
+  expect(screen.queryByText(old.name)).toBeNull();
+  expect(screen.queryByText('Load more')).toBeNull();
+  expect(screen.getByText(fresh.name)).toBeVisible();
+});
+
+it('does not present stale cards or a false empty state when a new search fails', async () => {
+  const old = createProject(owner, { name: 'Old' });
+  list.mockResolvedValueOnce({ items: [old], nextCursor: 'next' })
+    .mockRejectedValueOnce(new Error('search failed'));
+  render(<ProjectsList />);
+  await screen.findByText(old.name);
+  fireEvent.change(screen.getByPlaceholderText('Search projects...'), { target: { value: 'Lake' } });
+  await screen.findByText('search failed');
+  expect(screen.queryByText(old.name)).toBeNull();
+  expect(screen.queryByText('Load more')).toBeNull();
+  expect(screen.queryByText('No projects yet')).toBeNull();
+});
+
+it('applies the whole newer row when an overlapping page updates a project', async () => {
+  const first = createProject(owner, { name: 'Before' });
+  const updated = { ...first, name: 'After', starred: true };
+  list.mockResolvedValueOnce({ items: [first], nextCursor: '1' })
+    .mockResolvedValueOnce({ items: [updated], nextCursor: null });
+  render(<ProjectsList />);
+  fireEvent.click(await screen.findByText('Load more'));
+  expect(await screen.findByText('After')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Unstar project' })).toBeEnabled();
+  expect(screen.queryByText('Before')).not.toBeInTheDocument();
+});

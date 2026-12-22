@@ -1,14 +1,16 @@
 'use client';
 
 import { Folder, Plus } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { ListItem } from '@/components/ui/list-item';
 import { Modal } from '@/components/ui/modal';
 import { SearchField } from '@/components/ui/search-field';
 import { listProjects } from '@/lib/api/projects';
 import { updateChatProject } from '@/lib/api/chats';
-import type { ProjectSummary } from '@/lib/api/types';
+import type { ChatDetail } from '@/lib/api/types';
+import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
+import { usePagedList } from '@/hooks/use-paged-list';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 
 export function MoveChatModal({
@@ -22,31 +24,49 @@ export function MoveChatModal({
   chatId: string;
   currentProjectId: string | null;
   onOpenChange: (open: boolean) => void;
-  onMoved: () => void;
+  onMoved: (chat: ChatDetail) => void;
 }) {
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const read = useCallback((cursor?: string) =>
+    listProjects({ q: debounced, limit: 20, ...(cursor && { cursor }) }), [debounced]);
+  const searching = query !== debounced;
+  const { items: projects, loading, error, loadMore, reload } = usePagedList(read, open && !searching);
+  const pending = useRef(false);
+  const [moveState, setMoveState] = useState<'idle' | 'moving' | 'failed'>('idle');
+
+  useEffect(() => () => { pending.current = false; }, []);
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
-    listProjects({ q: debounced, limit: 20 }).then((result) => setProjects(result.items)).catch(() => setProjects([]));
-  }, [debounced, open]);
+    if (open && !pending.current) setMoveState('idle');
+  }, [open]);
 
   async function move(projectId: string | null) {
-    await updateChatProject(chatId, projectId);
-    onMoved();
+    if (pending.current) return;
+    pending.current = true;
+    setMoveState('moving');
+    const sourcePath = window.location.pathname;
+    const updated = await updateChatProject(chatId, projectId).catch(() => null);
+    // Recents still needs the new link if the user left while the move was pending.
+    if (updated) emitChatLifecycleChange({ action: 'move', chatId: updated.chat.id });
+    if (!pending.current) return;
+    pending.current = false;
+    if (!updated) {
+      setMoveState('failed');
+      return;
+    }
+    setMoveState('idle');
+    if (window.location.pathname === sourcePath) onMoved(updated);
     onOpenChange(false);
   }
 
   return (
     <Modal open={open} onOpenChange={onOpenChange} title="Move chat" width={480}>
-      <div className="p-4">
+      <fieldset className="min-w-0 p-4" disabled={moveState === 'moving'} aria-busy={moveState === 'moving'}>
+        {moveState === 'failed' ? <p role="alert" className="mb-3 text-sm text-danger">Could not move this chat. Try again.</p> : null}
         <SearchField value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search projects..." />
         <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
-          {projects.map((project) => (
+          {searching || loading === 'first' ? <p role="status">Searching…</p> : projects.map((project) => (
             <ListItem
               key={project.id}
               icon={Folder}
@@ -56,6 +76,9 @@ export function MoveChatModal({
               active={currentProjectId === project.id}
             />
           ))}
+          {!searching && error && <p role="alert">Could not load projects. <Button variant="ghost" onClick={loadMore ?? reload}>Retry</Button></p>}
+          {!searching && !error && loadMore && <Button variant="ghost" onClick={loadMore} disabled={loading !== null}>Load more</Button>}
+          {!searching && !loading && !error && !projects.length && <p role="status">No projects found</p>}
         </div>
         <div className="mt-4 flex flex-col gap-2 border-t border-border pt-4">
           <Button href="/projects/new" variant="ghost" leadingIcon={Plus}>Create new project</Button>
@@ -63,7 +86,7 @@ export function MoveChatModal({
             <Button variant="ghost" onClick={() => move(null)}>Remove from current project</Button>
           ) : null}
         </div>
-      </div>
+      </fieldset>
     </Modal>
   );
 }
