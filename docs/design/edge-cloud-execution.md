@@ -163,7 +163,7 @@ space after accounting for the task reader notice. With task controls,
 `task_output` reads the original capture even after handoff or cancellation.
 Immediate background requests, open stdin and managed services skip filtering.
 The task publishes its original terminal result before foreground filtering.
-The first version probe and filter share the remaining foreground wait budget. A slow filter cannot
+The first version probe and filter share the remaining foreground wait budget. Releasing the foreground during filtering returns the original result immediately. A slow filter cannot
 promote a completed command to the background. Incomplete output and
 child-process cleanup warnings always keep the original preview.
 

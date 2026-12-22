@@ -462,6 +462,22 @@ impl ToolExecutor {
             .map(|wait_ms| {
                 tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(30_000))
             });
+        // The command and optional presentation share one foreground wait.
+        let release = async {
+            if let Some(wait) = foreground.as_mut() {
+                wait.released().await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        let timeout = async {
+            if let Some(t) = deadline {
+                tokio::time::sleep_until(t).await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::pin!(release, timeout);
         let result = tokio::select! {
             biased;
             outcome = task.wait() => Some(outcome),
@@ -469,8 +485,8 @@ impl ToolExecutor {
                 task.cancel.cancel();
                 Some(task.wait().await)
             }
-            _ = async { match foreground.as_mut() { Some(wait) => wait.released().await, None => std::future::pending().await } } => None,
-            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => None,
+            _ = &mut release => None,
+            _ = &mut timeout => None,
         };
         if let Some(result) = result {
             // The terminal is already published. Optional presentation must
@@ -494,7 +510,8 @@ impl ToolExecutor {
                     let compact = tokio::select! {
                         biased;
                         _ = task.cancel.cancelled() => None,
-                        _ = async { if let Some(t) = deadline {tokio::time::sleep_until(t).await} else {std::future::pending().await} } => None,
+                        _ = &mut release => None,
+                        _ = &mut timeout => None,
                         output = filter.compact(&raw.output) => output,
                     };
                     if let Some(output) = compact.filter(|v| v.len() + reserve < raw.output.len()) {

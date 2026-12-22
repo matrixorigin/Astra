@@ -254,6 +254,27 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
         let fields = timed.tool_result_fields.unwrap();
         assert_eq!(fields["exit_code"], 0);
         assert!(!fields.contains_key("background_task_id"));
+        // Release after Cargo exits but before the filter can report success.
+        std::fs::write(dir.join("filter-mode"), "release").unwrap();
+        let marker = dir.parent().unwrap().join(".local/bin/filtering");
+        let release = async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(control.release());
+            std::fs::remove_file(marker).unwrap();
+        };
+        let args = serde_json::json!({"command":"cargo test"});
+        let (completed, released) = tokio::join!(
+            release_executor.execute_with_metadata("bash", &args),
+            tokio::time::timeout(Duration::from_secs(5), release)
+        );
+        released.expect("filter started");
+        assert!(completed.output.contains("fallback original release"));
+        let fields = completed.tool_result_fields.unwrap();
+        assert_eq!(fields["exit_code"], 0);
+        assert!(!fields.contains_key("rtk_filtered"));
+        assert!(!fields.contains_key("background_task_id"));
         std::fs::remove_file(dir.join("filter-mode")).unwrap();
         #[cfg(target_os = "linux")]
         {
@@ -323,6 +344,9 @@ pipe) case "$3" in cargo-test|log) ;; *) exit 1 ;; esac
       case "$input" in
         *failed*) echo bad; exit 17 ;;
         *timeout*) exec sleep 5 ;;
+        *release*) marker="${0%/*}/filtering"; touch "$marker"
+                   while [ -f "$marker" ]; do sleep 0.01; done
+                   echo compact ;;
         *marginal*) printf "%0500d" 0 ;;
         *"raw diagnostics"*) echo compact ;;
         *) exit 1 ;;
