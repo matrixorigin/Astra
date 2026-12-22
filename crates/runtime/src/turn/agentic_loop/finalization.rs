@@ -750,6 +750,24 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
     };
     let mut message = std::mem::take(&mut state.messages[index]);
     if message[OVERSIZED_TERMINAL_MARKER] != true && !terminal_message_fits(state, &message) {
+        // Optional replay loss is not an execution interruption. Keep any
+        // independent interruption and required continuation evidence intact.
+        if let Some(object) = message.as_object_mut()
+            && object
+                .remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                .is_some()
+        {
+            object.remove("reasoning_signature");
+            object.remove("reasoning_content");
+            state.pending_anthropic_replay_blocks = None;
+            if terminal_message_fits(state, &message) {
+                tracing::warn!(
+                    "Omitted oversized Anthropic terminal replay; retained complete answer"
+                );
+                state.messages[index] = message;
+                return;
+            }
+        }
         note_oversized_terminal(state);
         state.pending_provider_continuation = None;
         state.pending_anthropic_replay_blocks = None;
@@ -767,16 +785,9 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
                         astra_core::model_wire::responses::HISTORY_INCOMPLETE:true
                     })
                 });
-        let had_anthropic_replay = message
-            .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
-            .is_some();
         if let Some(object) = message.as_object_mut() {
             object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
-            object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
             object.remove("reasoning_signature");
-            if had_anthropic_replay {
-                object.remove("reasoning_content");
-            }
         }
         if let Some(saved) = lost_reasoning {
             message[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
@@ -1113,7 +1124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_anthropic_replay_blocks_preserve_fittable_answer_and_record_loss() {
+    async fn oversized_anthropic_replay_preserves_complete_answer_and_success() {
         use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
 
         let answer = "a".repeat(5 * 1024 * 1024);
@@ -1169,17 +1180,7 @@ mod tests {
 
             assert_eq!(state.final_text, answer);
             assert!(state.pending_anthropic_replay_blocks.is_none());
-            let interruption = state
-                .interruption
-                .as_ref()
-                .expect("oversized replay loss must be recorded in interruption state");
-            assert!(
-                interruption
-                    .user_message
-                    .contains(OVERSIZED_TERMINAL_DETAIL),
-                "{}",
-                interruption.user_message
-            );
+            assert!(state.interruption.is_none());
             let assistant = state.messages.last().expect("assistant message");
             assert_eq!(
                 assistant["content"].as_str(),
@@ -1189,7 +1190,7 @@ mod tests {
             assert!(assistant.get(REPLAY_BLOCKS_KEY).is_none());
             assert!(assistant.get("reasoning_signature").is_none());
             assert!(assistant.get("reasoning_content").is_none());
-            assert_eq!(assistant[OVERSIZED_TERMINAL_MARKER], true);
+            assert!(!terminal_context_omitted(assistant));
 
             let (_, segments) = crate::turn::canonical_commit::canonical_commit_delta(
                 &[],
