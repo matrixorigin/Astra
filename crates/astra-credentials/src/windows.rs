@@ -602,6 +602,7 @@ mod tests {
         let unsafe_acl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FR;;;WD)");
         set_acl_from_sddl(&path, &unsafe_acl).unwrap();
         assert!(store.load().is_err());
+        assert!(store.try_load_leased().is_err());
         assert!(
             store
                 .mutate(|_| panic!("must not mutate an insecure store"))

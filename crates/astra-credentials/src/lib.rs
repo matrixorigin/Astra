@@ -647,6 +647,32 @@ mod tests {
     }
 
     #[test]
+    fn profile_read_lease_keeps_the_selected_profile_stable_until_drop() {
+        let dir = TempDir::new().unwrap();
+        let store = store_in(&dir);
+        assert!(store.try_load_leased().unwrap().1.is_none());
+        store
+            .mutate(|data| data.current_profile = Some("first".into()))
+            .unwrap();
+        let (data, lease) = store.try_load_leased().unwrap();
+        assert_eq!(data.current_profile.as_deref(), Some("first"));
+        let lease = lease.expect("reading a populated profile must retain the lock");
+        assert!(matches!(
+            store.try_mutate_durable(|_| panic!("a writer acquired the leased profile")),
+            Err(CredentialError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        drop(lease);
+        store
+            .try_mutate_durable(|data| data.current_profile = Some("second".into()))
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().current_profile.as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
     fn nonblocking_operations_report_real_file_lock_contention() {
         let dir = TempDir::new().unwrap();
         let store = store_in(&dir);
