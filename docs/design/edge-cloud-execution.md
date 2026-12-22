@@ -155,17 +155,18 @@ required. Set `RTK_DISABLED=1` when starting that process to keep raw output.
 Restart after installing or upgrading RTK. Shared server executors, file
 tools and search tools are unchanged.
 
-Only exact foreground `cargo check` and `cargo test` commands without
-background task handoff controls qualify. Commands that can promote to
-background tasks (via `yield_time_ms`, Ctrl+B foreground wait release, managed
-services, or open stdin) keep raw Cargo diagnostics, including build-script
-failures and interrupted test output. The CLI never reruns a command on handoff. The local label `[RTK attempted]` means the CLI started
-a shell configured to invoke RTK. The shell may exit before the wrapper runs.
-The command submitted
-for approval and the output returned to the model do not include this label.
-In Ctrl+O the CLI can also label recent root calls from this session while
-it still has local execution evidence. Historical results alone do not
-identify the wrapper.
+Only exact `cargo check` and `cargo test` qualify. The CLI runs Cargo once,
+including when a positive foreground wait is requested. It captures the raw
+streams before optionally passing a complete, successful preview to
+`rtk pipe` on stdin. The CLI uses the shorter result only if it also saves
+space after accounting for the task reader notice. With task controls,
+`task_output` reads the original capture even after handoff or cancellation.
+Immediate background requests, open stdin and managed services skip filtering.
+A failed or timed-out filter leaves the preview unchanged.
+
+The local `[RTK]` label means a smaller preview was delivered. Approval and
+model-facing text do not include the label. Ctrl+O matches recent local
+receipts by run and tool call ID. History without local evidence is unmarked.
 
 Astra runs `git status` directly because RTK can invoke Git twice and lose
 the first failure. It runs `go test ./...` directly because RTK adds `-json`, which
@@ -176,8 +177,8 @@ their existing behavior.
 
 Astra checks the first `rtk` on PATH against system, Homebrew and user
 installation directories (`$HOME/.local/bin` and `$HOME/.cargo/bin`).
-It skips workspace binaries. Version and exact rewrite probes check
-compatibility with the locally trusted install. They do not authenticate
+It skips workspace binaries. Both paths check the local version. Standalone Edge also checks
+the exact rewrite before using its command wrapper. They do not authenticate
 the publisher. Missing, incompatible or unresponsive tools leave the
 original command intact. Debug logs from `astra_tools::rtk` describe
 discovery and filtering decisions without recording the command output.
@@ -186,8 +187,8 @@ The original request remains the approval and audit input. The proposed
 launch must pass Bash preflight too. Astra constructs it from the resolved
 executable and a fixed command, never from the text printed by a probe.
 RTK runs under the existing shell owner with output archiving and telemetry
-disabled for this invocation. Once launched, its exit status and diagnostics
-are final. A failure never triggers a second execution.
+disabled for this invocation. Standalone Edge retains the wrapper exit status and diagnostics.
+The CLI retains the original Cargo exit status. A failure never triggers a second execution.
 
 ## Offline and degraded behavior
 

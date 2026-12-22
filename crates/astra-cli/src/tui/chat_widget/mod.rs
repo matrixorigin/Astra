@@ -127,6 +127,7 @@ pub(crate) enum WireEvent {
     /// Tool finished. `status` mirrors the canonical string we receive on
     /// the wire (`"completed"`, `"failed"`, or `"skipped"`).
     ToolCompleted {
+        run_id: Option<String>,
         name: String,
         description: String,
         status: String,
@@ -3297,6 +3298,7 @@ impl ChatWidget {
                 fanout_title,
             ),
             WireEvent::ToolCompleted {
+                run_id,
                 name,
                 description,
                 status,
@@ -3306,6 +3308,7 @@ impl ChatWidget {
                 tool_use_id,
                 parent_tool_use_id,
             } => self.on_tool_completed(
+                run_id,
                 name,
                 description,
                 status,
@@ -4504,6 +4507,7 @@ impl ChatWidget {
     #[allow(clippy::too_many_arguments)]
     fn on_tool_completed(
         &mut self,
+        run_id: Option<String>,
         name: String,
         description: String,
         status: String,
@@ -4516,6 +4520,27 @@ impl ChatWidget {
         // Match the start boundary: nested lifecycle events are rendered only
         // by their owning child transcript, never as root-level tool rows.
         if parent_tool_use_id.is_some() {
+            return;
+        }
+        // A previous run may finish after a new run has reused the call ID.
+        // Only its own settled row can accept that receipt.
+        if let Some(owner) = &run_id {
+            if self.active_root_run_id.as_ref() != Some(owner) {
+                self.reconcile_settled_tool_terminal(
+                    (run_id, tool_use_id),
+                    &status,
+                    duration_ms,
+                    &description,
+                    output_summary.as_deref(),
+                    output.as_deref(),
+                );
+                return;
+            }
+        } else if self.settled_tool_use_order.iter().any(|key| {
+            key.0 != self.active_root_run_id
+                && key.1 == tool_use_id
+                && self.is_uncertain_settled_tool(key)
+        }) {
             return;
         }
         if name == "agent_fanout"
@@ -4670,7 +4695,7 @@ impl ChatWidget {
         }
 
         if self.reconcile_settled_tool_terminal(
-            &tool_use_id,
+            (self.active_root_run_id.clone(), tool_use_id.clone()),
             &status,
             duration_ms,
             &description,
@@ -5029,29 +5054,17 @@ impl ChatWidget {
     /// terminal success/failure is not rewritten by a conflicting replay.
     fn reconcile_settled_tool_terminal(
         &mut self,
-        tool_use_id: &str,
+        key: RootToolCallKey,
         status: &str,
         duration_ms: u64,
         description: &str,
         output_summary: Option<&str>,
         output: Option<&str>,
     ) -> bool {
-        let current_key = (self.active_root_run_id.clone(), tool_use_id.to_owned());
-        let matched_key = if self.settled_tool_use_ids.contains(&current_key) {
-            Some(current_key)
-        } else {
-            // A late receipt from an earlier run can arrive after RunBound for
-            // a newer run. Reconcile only a prior run's still-Uncertain cell so
-            // a reused call_id in the newer run is never deduplicated away.
-            self.settled_tool_use_order
-                .iter()
-                .rev()
-                .find(|key| key.1 == tool_use_id && self.is_uncertain_settled_tool(key))
-                .cloned()
-        };
-        let Some(key) = matched_key else {
+        if !self.settled_tool_use_ids.contains(&key) {
             return false;
-        };
+        }
+        let tool_use_id = key.1.as_str();
         let Some(cell_id) = self.settled_tool_cell_ids.get(&key).copied() else {
             return true;
         };
@@ -6186,6 +6199,7 @@ mod tests {
         summary: Option<&str>,
     ) -> WireEvent {
         WireEvent::ToolCompleted {
+            run_id: None,
             name: name.into(),
             description: description.into(),
             status: status.into(),
@@ -6473,6 +6487,7 @@ mod tests {
         assert!(w.has_live_tool_projection());
         assert!(w.history.is_empty(), "transport close is not tool failure");
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "three reviews".into(),
             status: "completed".into(),
@@ -6521,6 +6536,7 @@ mod tests {
 
         for (id, name) in [("call-a", "bash"), ("call-b", "read_file")] {
             w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+                run_id: None,
                 name: name.into(),
                 description: format!("running {name}"),
                 status: "completed".into(),
@@ -6557,6 +6573,7 @@ mod tests {
         assert!(w.history.is_empty());
 
         let completion = WireEvent::ToolCompleted {
+            run_id: None,
             name: "skill".into(),
             description: "Running skill: review".into(),
             status: "completed".into(),
@@ -6593,6 +6610,7 @@ mod tests {
         }
         for id in ["first", "second"] {
             let failure = WireEvent::ToolCompleted {
+                run_id: None,
                 name: "tool_search".into(),
                 description: "Load tools".into(),
                 status: "failed".into(),
@@ -6631,7 +6649,14 @@ mod tests {
         w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
         w.begin_root_stream();
         w.handle_event(AppEvent::wire(WireEvent::RunBound("second".into())));
+        w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+            name: "bash".into(),
+            description: "$ cargo test".into(),
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: Some("first".into()),
             name: "bash".into(),
             description: format!(
                 "{}$ cargo check",
@@ -6644,6 +6669,7 @@ mod tests {
             tool_use_id: "late-bash".into(),
             parent_tool_use_id: None,
         }));
+        assert_eq!(w.active_tool_use_id.as_deref(), Some("late-bash"));
         assert!(
             w.local_rtk_runs()
                 .contains(&("first".to_string(), "late-bash".to_string()))
@@ -6652,6 +6678,19 @@ mod tests {
             !w.local_rtk_runs()
                 .contains(&("second".to_string(), "late-bash".to_string()))
         );
+        w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: Some("second".into()),
+            name: "bash".into(),
+            description: "$ cargo test".into(),
+            status: "failed".into(),
+            duration_ms: 55,
+            output_summary: None,
+            output: None,
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        assert!(w.active_tool_use_id.is_none());
+        assert_eq!(w.local_rtk_runs().len(), 1);
     }
 
     #[test]
@@ -6667,6 +6706,7 @@ mod tests {
                 parent_tool_use_id: None,
             }));
             w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+                run_id: Some(run.into()),
                 name: "bash".into(),
                 description: format!(
                     "{}$ cargo test",
@@ -6729,6 +6769,7 @@ mod tests {
         ));
 
         let late_completion = WireEvent::ToolCompleted {
+            run_id: None,
             name: "skill".into(),
             description: "Running skill: review".into(),
             status: "completed".into(),
@@ -6839,6 +6880,7 @@ mod tests {
             Some(TurnEvent::System { .. })
         ));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "three reviews".into(),
             status: "completed".into(),
@@ -7175,6 +7217,7 @@ mod tests {
 
     fn task_completed(tool_use_id: &str, status: &str, duration_ms: u64) -> WireEvent {
         WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: String::new(),
             status: status.into(),
@@ -7197,6 +7240,7 @@ mod tests {
 
     fn child_completed(parent: &str, id: &str, status: &str, duration_ms: u64) -> WireEvent {
         WireEvent::ToolCompleted {
+            run_id: None,
             name: "bash".into(),
             description: String::new(),
             status: status.into(),
@@ -7404,6 +7448,7 @@ mod tests {
         let live = w.live_task_cell("spawn-1").unwrap();
         assert_eq!(live.description, "Spawn agent: research");
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "Spawn agent: research".into(),
             status: "launched".into(),
@@ -7446,6 +7491,7 @@ mod tests {
         })
         .to_string();
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "Launch agents".into(),
             status: "completed".into(),
@@ -7995,6 +8041,7 @@ mod tests {
             parent_tool_use_id: Some("fanout-call".into()),
         }));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "slot 1".into(),
             status: "completed".into(),
@@ -8020,6 +8067,7 @@ mod tests {
         assert!(w.has_live_tool_projection());
 
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "three reviews".into(),
             status: "completed".into(),
@@ -8044,6 +8092,7 @@ mod tests {
             }));
         }
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "late slot 1".into(),
             status: "completed".into(),
@@ -8095,6 +8144,7 @@ mod tests {
         assert_eq!(answer.source(), "parent answer is immediately visible");
 
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "read_file".into(),
             description: "child.rs".into(),
             status: "completed".into(),
@@ -8129,6 +8179,7 @@ mod tests {
         }));
         // Complete A
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "A".into(),
             status: "completed".into(),
@@ -8170,6 +8221,7 @@ mod tests {
         for id in ["agent-B", "agent-A", "agent-C"] {
             // out-of-order completions
             w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+                run_id: None,
                 name: "agent".into(),
                 description: id.into(),
                 status: "completed".into(),
@@ -8411,6 +8463,7 @@ mod tests {
         // Late ToolCompleted for agent-A — must be a no-op, not
         // synthesize a new cell.
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "agent-A".into(),
             status: "completed".into(),
@@ -8731,6 +8784,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "find me".into(),
             status: "completed".into(),
@@ -9275,6 +9329,7 @@ mod tests {
             },
         })));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "failed".into(),
@@ -9359,6 +9414,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "completed".into(),
@@ -9779,6 +9835,7 @@ mod tests {
             .expect("the CLI/UI boundary must preserve valid terminal JSON");
 
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "review from three angles".into(),
             status: "completed".into(),
@@ -10012,6 +10069,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "failed".into(),
@@ -10049,6 +10107,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "failed".into(),
@@ -10354,6 +10413,7 @@ mod tests {
             None,
         )));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "broken-reviewer".into(),
             status: "rejected".into(),

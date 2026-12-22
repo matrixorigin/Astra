@@ -3102,6 +3102,11 @@ impl CliSseObserver<'_> {
         let visible_output =
             (state.name != "memory").then(|| tool_output_event_text(&state.name, &output));
         self.emit_stream_event(chat_stream::StreamEvent::ToolCompleted {
+            run_id: event
+                .get("run_id")
+                .and_then(Value::as_str)
+                .or(self.last_bound_run_id.as_deref())
+                .map(str::to_owned),
             name: state.name,
             description,
             status,
@@ -4013,6 +4018,7 @@ impl CliSseEdgeHost<'_> {
             }
             if tool_completion_is_authoritative_with_fields(&req.tool, output, fields) {
                 events.push(chat_stream::StreamEvent::ToolCompleted {
+                    run_id: Some(req.run_id.clone()),
                     name: req.tool.clone(),
                     description,
                     status: status.to_string(),
@@ -8330,7 +8336,7 @@ impl StreamRenderState {
             self.format_tool_description_with_output(&req.tool, &req.args, Some((status, output)));
         if req.tool == "bash"
             && fields
-                .and_then(|f| f.get("rtk_attempted"))
+                .and_then(|f| f.get("rtk_filtered"))
                 .and_then(Value::as_bool)
                 == Some(true)
         {
@@ -14738,8 +14744,8 @@ mod tests {
         let output = "cargo test: 40 passed (2 suites, 0.00s)";
         for (fields, expected) in [
             (
-                serde_json::json!({"rtk_attempted":true}),
-                "[RTK attempted] $ cargo test",
+                serde_json::json!({"rtk_filtered":true}),
+                "[RTK] $ cargo test",
             ),
             (serde_json::json!({}), "$ cargo test"),
         ] {

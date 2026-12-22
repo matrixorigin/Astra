@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 
 // RTK can run git status twice and mask the first failure, omit changes
@@ -57,20 +57,27 @@ fn identity(binary: &Path) -> Option<BinaryIdentity> {
     Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
 }
 
-// Probes receive fixed literals, no request credentials, no project config,
-// and bounded stdout. Only the existing Bash owner runs the real command.
+// No project config, credentials or secondary archive for probes or stdin filters.
+fn isolated_rtk(binary: &Path) -> tokio::process::Command {
+    let mut child = tokio::process::Command::new(binary);
+    child
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RTK_TELEMETRY_DISABLED", "1")
+        .env("RTK_TEE", "0")
+        .env("RTK_RECALL", "0")
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    child
+}
+
 async fn probe(binary: &Path, args: &[&str]) -> Option<(i32, String)> {
     tokio::time::timeout(Duration::from_millis(500), async {
-        let mut child = tokio::process::Command::new(binary)
+        let mut child = isolated_rtk(binary)
             .args(args)
-            .current_dir("/")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("RTK_TELEMETRY_DISABLED", "1")
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
             .ok()?;
         let mut output = String::new();
@@ -100,13 +107,7 @@ fn valid_version(output: &str) -> bool {
         && parts.next().is_none()
 }
 
-/// Called after original admission. The host must also admit the exact
-/// proposed launch before any RTK probe. Never execute rewrite output.
-pub async fn local_bash_command(
-    command: &str,
-    roots: &[PathBuf],
-    admit: impl FnOnce(&str) -> bool,
-) -> Option<String> {
+fn candidate(command: &str, roots: &[PathBuf]) -> Option<(&'static Path, usize)> {
     let index = COMMANDS.iter().position(|&allowed| allowed == command)?;
     if std::env::var_os("RTK_DISABLED").is_some_and(|value| value == "1") {
         tracing::debug!("RTK disabled by RTK_DISABLED");
@@ -122,15 +123,10 @@ pub async fn local_bash_command(
             return None;
         }
     }
-    // Don't opt the caller into a second archive of raw tool output.
-    let launch = format!(
-        "RTK_TEE=0 RTK_RECALL=0 RTK_TELEMETRY_DISABLED=1 {} {command}",
-        binary.display()
-    );
-    if !admit(&launch) {
-        tracing::debug!("RTK launch declined by Bash policy");
-        return None;
-    }
+    Some((binary, index))
+}
+
+async fn verified_identity(binary: &Path) -> Option<BinaryIdentity> {
     let current = identity(binary)?;
     static VERSION: OnceCell<Option<BinaryIdentity>> = OnceCell::const_new();
     let verified = VERSION
@@ -145,6 +141,89 @@ pub async fn local_bash_command(
         tracing::debug!("RTK executable changed or version check failed");
         return None;
     }
+    Some(current)
+}
+
+/// Fixed stdin-only operation. Never give RTK the original command or run Cargo twice.
+pub struct OutputFilter {
+    binary: &'static Path,
+    identity: BinaryIdentity,
+    filter: &'static str,
+}
+
+pub async fn output_filter(
+    command: &str,
+    roots: &[PathBuf],
+    admit: impl FnOnce(&str) -> bool,
+) -> Option<OutputFilter> {
+    let (binary, _) = candidate(command, roots)?;
+    let filter = match command {
+        "cargo test" => "cargo-test",
+        "cargo check" => "log",
+        _ => return None,
+    };
+    if !admit(&format!("{} pipe --filter {filter}", binary.display())) {
+        return None;
+    }
+    Some(OutputFilter {
+        binary,
+        identity: verified_identity(binary).await?,
+        filter,
+    })
+}
+
+impl OutputFilter {
+    /// Only replace a complete, successful preview with a smaller one. Bound
+    /// both pipes and the entire child lifetime, including an unsupported CLI.
+    pub async fn compact(self, input: &str) -> Option<String> {
+        if input.is_empty() || identity(self.binary)? != self.identity {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_millis(500), async {
+            let mut child = isolated_rtk(self.binary)
+                .args(["pipe", "--filter", self.filter])
+                .stdin(Stdio::piped())
+                .spawn()
+                .ok()?;
+            let mut stdin = child.stdin.take()?;
+            let mut stdout = child.stdout.take()?.take(input.len() as u64);
+            let mut output = String::new();
+            tokio::try_join!(
+                async move { stdin.write_all(input.as_bytes()).await },
+                stdout.read_to_string(&mut output)
+            )
+            .ok()?;
+            if output.len() >= input.len()
+                || output.trim().is_empty()
+                || !child.wait().await.ok()?.success()
+            {
+                return None;
+            }
+            Some(output)
+        })
+        .await
+        .ok()?
+    }
+}
+
+/// Called after original admission. The host must also admit the exact
+/// proposed launch before any RTK probe. Never execute rewrite output.
+pub async fn local_bash_command(
+    command: &str,
+    roots: &[PathBuf],
+    admit: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    let (binary, index) = candidate(command, roots)?;
+    // Don't opt the caller into a second archive of raw tool output.
+    let launch = format!(
+        "RTK_TEE=0 RTK_RECALL=0 RTK_TELEMETRY_DISABLED=1 {} {command}",
+        binary.display()
+    );
+    if !admit(&launch) {
+        tracing::debug!("RTK launch declined by Bash policy");
+        return None;
+    }
+    let current = verified_identity(binary).await?;
     static SUPPORTED: [OnceCell<bool>; COMMANDS.len()] =
         [const { OnceCell::const_new() }; COMMANDS.len()];
     let supported = SUPPORTED[index]

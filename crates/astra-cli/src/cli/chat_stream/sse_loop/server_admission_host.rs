@@ -2057,6 +2057,7 @@ mod tests {
                 parent_tool_use_id: None,
             },
             StreamEvent::ToolCompleted {
+                run_id: None,
                 name: "agent_fanout".into(),
                 description: "Review".into(),
                 status: "completed".into(),

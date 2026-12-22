@@ -20645,6 +20645,7 @@ mod tests {
         ));
         assert!(!event_may_have_committed_work_graph(
             &TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "start_work".into(),
                 description: "Start work".into(),
                 status: "completed".into(),
@@ -30992,6 +30993,7 @@ mod tests {
                 parent_tool_use_id: None,
             },
             TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "bash".into(),
                 description: "inspect files".into(),
                 status: "completed".into(),
@@ -31095,6 +31097,7 @@ mod tests {
                 parent_tool_use_id: None,
             },
             TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "agent".into(),
                 description: "Run child task".into(),
                 status: "completed".into(),
@@ -36505,6 +36508,7 @@ mod tests {
         );
         widget.handle_event(chat_widget::AppEvent::wire(
             chat_widget::WireEvent::ToolCompleted {
+                run_id: None,
                 name: "bash".into(),
                 description: "long command".into(),
                 status: "completed".into(),

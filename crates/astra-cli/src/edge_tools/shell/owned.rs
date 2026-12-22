@@ -31,7 +31,8 @@ fn terminal_facts(outcome: &super::super::ToolExecutionOutcome) -> String {
 
 pub(super) struct OwnedShellInvocation {
     pub(super) config: ShellRunConfig,
-    pub(super) rtk_attempted: bool,
+    #[cfg(unix)]
+    pub(super) output_filter: Option<astra_tools::rtk::OutputFilter>,
     pub(super) workspace: Arc<Option<tokio::sync::OwnedRwLockReadGuard<()>>>,
     pub(super) capture: Option<(
         BashOutputCapture,
@@ -317,10 +318,6 @@ impl OwnedShellInvocation {
                     (outcome, false)
                 };
                 let fields = outcome.tool_result_fields.get_or_insert_default();
-                if self.rtk_attempted && fields.get("execution_started") == Some(&Value::Bool(true))
-                {
-                    fields.insert("rtk_attempted".into(), json!(true));
-                }
                 if cancelled {
                     fields.insert("cancelled".into(), json!(true));
                 }
@@ -430,6 +427,26 @@ impl OwnedShellInvocation {
                 inline_limit.saturating_sub(reserve),
             );
         }
+        #[cfg(unix)]
+        if !needs_more_output
+            && !outcome.is_error
+            && !cancel.is_cancelled()
+            && outcome
+                .tool_result_fields
+                .as_ref()
+                .is_some_and(|f| f.get("exit_code").and_then(Value::as_i64) == Some(0))
+            && outcome.output.len() > self.renderer.reader_reserve()
+            && let Some(filter) = self.output_filter
+            && let Some(compact) = filter.compact(&outcome.output).await
+            && compact.len() + self.renderer.reader_reserve() < outcome.output.len()
+        {
+            outcome.output = compact;
+            let fields = outcome.tool_result_fields.get_or_insert_default();
+            fields.insert("rtk_filtered".into(), json!(true));
+            if self.retain_for_task {
+                fields.insert("task_output_retained".into(), json!(true));
+            }
+        }
         if self.retain_for_task
             && let Some(capture) = capture
         {
@@ -446,7 +463,6 @@ impl ToolExecutor {
         args: &Value,
         cancellation: Option<&tokio_util::sync::CancellationToken>,
         can_release: bool,
-        rtk_attempted: bool,
         foreground_wait_epoch: Option<astra_tools::detach::ForegroundWaitEpoch>,
     ) -> super::super::ToolExecutionOutcome {
         let mut cancel_on_drop = CancelShellOnDrop {
@@ -494,9 +510,6 @@ impl ToolExecutor {
                 fields.insert("bash_detached".into(), json!(true));
                 fields.insert("background_task_id".into(), json!(&task.id));
                 fields.insert("task_id".into(), json!(&task.id));
-                if rtk_attempted {
-                    fields.insert("rtk_attempted".into(), json!(true));
-                }
                 if let Some(context) = registry.model_context(&task.id) {
                     fields.insert("task".into(), context);
                 }

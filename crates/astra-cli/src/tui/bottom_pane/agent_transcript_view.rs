@@ -2886,10 +2886,7 @@ mod tests {
                 item.run_id = Some(run.into());
             }
             assert_eq!(description(&items[..1]), args);
-            assert_eq!(
-                description(&items).starts_with("[RTK attempted] "),
-                run != "other"
-            );
+            assert_eq!(description(&items).starts_with("[RTK] "), run != "other");
             assert_eq!(items[0].tool_calls[0].arguments, args);
         }
     }
