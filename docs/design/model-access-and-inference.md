@@ -1683,7 +1683,10 @@ Anthropic tool continuations preserve ordered signed and redacted thinking
 blocks on the same model route. The collector discards the entire optional replay sequence
 on duplicate or decreasing block starts, conflicting text or thinking deltas,
 or overflow. It logs a warning for index and size violations.
-The next request uses the complete canonical text and tool calls. A partial
+The next request uses the complete canonical text and tool calls.
+A conflicting tool index, an argument delta outside its tool block or a
+batch over the call limit stops the response before execution. Already
+observed calls remain diagnostic evidence only. A partial
 block sequence must never replace the assistant message. If durable redaction
 changes signed reasoning, discard the entire signed sequence and flat fallback
 together. Keep the sanitized public text, tool calls and their results.

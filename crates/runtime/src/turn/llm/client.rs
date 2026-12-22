@@ -8485,6 +8485,9 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
     // and never merge across distinct blocks, while preserving `redacted_thinking`
     // and empty signed `thinking` blocks in original order.
     use astra_core::model_wire::anthropic::AnthropicReplayBlock;
+    // Tool identity must survive even when optional thinking replay is discarded.
+    let mut highest_block = None;
+    let mut open_tool = None;
     let mut stream_blocks = Some(AnthropicStreamBlocks::new());
     let reasoning_signature = String::new();
     let mut tool_calls_map: HashMap<usize, Map<String, Value>> = HashMap::new();
@@ -8684,7 +8687,81 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
         }
-        match event.get("type").and_then(Value::as_str) {
+        let event_type = event.get("type").and_then(Value::as_str);
+        let block_index = event
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok());
+        let index = block_index.unwrap_or_default();
+        let tool_error = match event_type {
+            Some("content_block_start")
+                if event.pointer("/content_block/type").and_then(Value::as_str)
+                    == Some("tool_use") =>
+            {
+                // A repeated empty header for the same open call carries no
+                // progress. Never reset arguments or refresh the deadline.
+                let block = &event["content_block"];
+                if block_index.is_some()
+                    && open_tool == block_index
+                    && let Some(call) = tool_calls_map.get(&index)
+                    && call["id"] == block["id"]
+                    && call["function"]["name"] == block["name"]
+                    && call["function"]["arguments"] == ""
+                    && block["input"].as_object().is_some_and(Map::is_empty)
+                {
+                    continue;
+                }
+                if block_index.is_none() || highest_block.is_some_and(|last| index <= last) {
+                    Some("Anthropic tool block has a missing, repeated or out-of-order index")
+                } else if tool_calls_map.len() >= MAX_STREAM_TOOL_CALLS {
+                    Some("Anthropic tool batch exceeds the call limit")
+                } else {
+                    open_tool = block_index;
+                    None
+                }
+            }
+            Some("content_block_start") if tool_calls_map.contains_key(&index) => {
+                Some("Anthropic content block reused a tool index")
+            }
+            Some("content_block_start" | "content_block_stop") => {
+                open_tool = None;
+                None
+            }
+            Some("content_block_delta") => {
+                let input = event.pointer("/delta/type").and_then(Value::as_str)
+                    == Some("input_json_delta");
+                let tool = tool_calls_map.contains_key(&index);
+                (input != tool
+                    || (tool && (open_tool != Some(index) || block_index != highest_block)))
+                    .then_some("Anthropic tool arguments do not match the active tool block")
+            }
+            _ => None,
+        };
+        if let Some(message) = tool_error {
+            return Err(StreamCollectError::Provider {
+                error: astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ProviderFailure,
+                    message,
+                ),
+                rejected: false,
+                partial: partial_result(
+                    &response_id,
+                    &full_text,
+                    &reasoning,
+                    &reasoning_signature,
+                    &tool_calls_map,
+                    &usage_tokens,
+                    &finish_reason,
+                ),
+            });
+        }
+        if matches!(
+            event_type,
+            Some("content_block_start" | "content_block_delta")
+        ) {
+            highest_block = Some(highest_block.map_or(index, |last: usize| last.max(index)));
+        }
+        match event_type {
             Some("message_start") => {
                 if let Some(u) = event
                     .get("message")
@@ -8719,18 +8796,8 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
             }
             Some("content_block_start") => {
                 if let Some(block) = event.get("content_block").and_then(Value::as_object) {
-                    let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     match block.get("type").and_then(Value::as_str) {
                         Some("tool_use") => {
-                            if tool_calls_map.len() >= MAX_STREAM_TOOL_CALLS
-                                && !tool_calls_map.contains_key(&index)
-                            {
-                                astra_core::agent_warn!(
-                                    "llm",
-                                    "stream tool_calls exceeded {MAX_STREAM_TOOL_CALLS} — ignoring extra"
-                                );
-                                continue;
-                            }
                             let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
                             let name = block
                                 .get("name")
@@ -8915,7 +8982,6 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 let Some(delta) = event.get("delta").and_then(Value::as_object) else {
                     continue;
                 };
-                let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
@@ -9037,8 +9103,6 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                         }
                     }
                     Some("input_json_delta") => {
-                        let index =
-                            event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                         let args = delta
                             .get("partial_json")
                             .and_then(Value::as_str)
@@ -20618,6 +20682,45 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_conflicting_tool_blocks_stop_before_overwriting_a_call() {
+        let start = json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"lookup","input":{"q":"original"}}});
+        for conflict in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"next","name":"other","input":{}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"unexpected"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"wrong block"}}),
+        ] {
+            let wire = anthropic_sse(&[
+                start.clone(),
+                json!({"type":"content_block_stop","index":0}),
+                conflict,
+                json!({"type":"message_stop"}),
+            ]);
+            let result = collect_anthropic_llm_stream(
+                stream::iter([Ok(Bytes::from(wire))]),
+                "claude-test",
+                Instant::now(),
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                None,
+            )
+            .await;
+            let Err(StreamCollectError::Provider { error, partial, .. }) = result else {
+                panic!("conflicting tool identity must stop the response")
+            };
+            assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
+            assert_eq!(partial.tool_calls.len(), 1);
+            assert_eq!(partial.tool_calls[0]["id"], "first");
+            assert_eq!(
+                partial.tool_calls[0]["function"]["arguments"],
+                r#"{"q":"original"}"#
+            );
+        }
     }
 
     async fn finish_anthropic_replay_fixture(
