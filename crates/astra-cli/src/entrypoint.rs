@@ -49,9 +49,7 @@ pub(crate) use cli::session::session_state::SessionState;
 // ---------------------------------------------------------------------------
 
 // Session cleanup moved to session_cleanup.rs
-use cli::project_instructions::{
-    discover_project_instructions, format_project_instructions, resolve_system_prompt,
-};
+use cli::project_instructions::{resolve_system_prompt, workspace_prompt};
 
 // ════════════════════════════════════════════════════════════════ main ════
 
@@ -410,17 +408,16 @@ async fn run_async() -> i32 {
         None => None,
     };
 
-    // Merge project instructions into system_prompt for inline/print modes.
-    // TUI mode handles this separately via the typed input preparation path.
-    let system_prompt = if no_instructions {
-        system_prompt
+    // Local Work selects its workspace in the router. Only inline and
+    // print need their project instructions here.
+    let system_prompt = if print_mode
+        || matches!(
+            &command,
+            Some(cli::cli_config::cli_args::Command::Message(_))
+        ) {
+        workspace_prompt(system_prompt, no_instructions, None)
     } else {
-        match (system_prompt, discover_project_instructions()) {
-            (Some(sp), Some(pi)) => Some(format!("{sp}\n\n{}", format_project_instructions(&pi))),
-            (Some(sp), None) => Some(sp),
-            (None, Some(pi)) => Some(format_project_instructions(&pi)),
-            (None, None) => None,
-        }
+        system_prompt
     };
 
     let _ = verbose;
@@ -558,8 +555,7 @@ mod tests {
     use crate::tests::{spawn_mock, spawn_mock_app};
 
     use super::{
-        Cli, SessionState, cli, execute_cli_command, format_project_instructions,
-        resolve_system_prompt, session_journal,
+        Cli, SessionState, cli, execute_cli_command, resolve_system_prompt, session_journal,
     };
     use axum::{
         Router,
@@ -574,6 +570,7 @@ mod tests {
     };
     use cli::permission_manager;
     use cli::project_instructions::discover_instructions_from_paths;
+    use cli::project_instructions::format_project_instructions;
     use cli::session::session_runtime::initialize_session_state;
 
     // ── auth_flow ─────────────────────────────────────────────────────────

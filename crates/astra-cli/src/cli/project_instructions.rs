@@ -110,6 +110,28 @@ pub(crate) fn discover_instructions_from_paths(
     Some(combined)
 }
 
+/// Resolve project context only after the caller has selected its workspace.
+pub(crate) fn workspace_prompt(
+    explicit: Option<String>,
+    no_instructions: bool,
+    append: Option<String>,
+) -> Option<String> {
+    let project = if no_instructions {
+        None
+    } else {
+        discover_project_instructions().map(|text| format_project_instructions(&text))
+    };
+    [explicit, project, append]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .reduce(|mut prompt, part| {
+            prompt.push_str("\n\n");
+            prompt.push_str(&part);
+            prompt
+        })
+}
+
 /// Format project instructions for injection into the effective message.
 pub(crate) fn format_project_instructions(instructions: &str) -> String {
     format!(

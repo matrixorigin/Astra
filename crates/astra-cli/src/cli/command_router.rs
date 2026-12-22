@@ -2695,6 +2695,11 @@ async fn execute_cli_command_impl(
                 return Ok(ExitCode::Success);
             };
 
+            let append_system_prompt = crate::cli::project_instructions::workspace_prompt(
+                system_prompt,
+                no_instructions,
+                args.append_system_prompt,
+            );
             let token = if let Some(deadline) = one_shot_terminal_deadline {
                 setup_await!(tokio::time::timeout_at(
                     deadline,
@@ -2932,7 +2937,7 @@ async fn execute_cli_command_impl(
             let turn_options = crate::cli::turn::turn_facade::BasicCliTurnOptions {
                 pre_loaded_messages: continuation_messages.take(),
                 deferred_tool_activations,
-                append_system_prompt: args.append_system_prompt.clone(),
+                append_system_prompt,
                 execution_time_budget: one_shot_execution_time_budget,
                 turn_index: Some(session_routing.next_server_turn_index()),
                 cancel_token: wall_deadline_cancel_token.clone(),

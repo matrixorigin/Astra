@@ -456,6 +456,10 @@ even when no Controller writer lease exists.
   requires an explicit non-interactive permission mode. Omitting both flags
   retains Server execution. Local Work never resumes an earlier conversation. Options can precede or
   follow the goal. Use `--` before literal goal text containing option names.
+  Local Work and one-shot Chat resolve project instructions from the selected
+  workspace. The runtime prompt contains the explicit system prompt, project
+  instructions and any appended prompt in that order. `--no-instructions`
+  skips automatic discovery only. These instructions never change the Work goal.
   The combined goal and completion criteria must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
   the same Session and request ID. If binding remains unconfirmed, the CLI

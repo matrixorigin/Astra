@@ -2291,16 +2291,24 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
     const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
     let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("selected");
+    for (dir, rule) in [
+        (home.path().join("launch"), "launch-only"),
+        (workspace.clone(), "selected-only"),
+    ] {
+        std::fs::create_dir_all(dir.join(".astra")).unwrap();
+        std::fs::write(dir.join(".astra/instructions.md"), rule).unwrap();
+    }
     let run = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
         command
             .env_clear()
-            .current_dir(home.path())
+            .current_dir(home.path().join("launch"))
             .env("HOME", home.path())
             .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
             .env("ASTRA_API_URL", server.uri())
             .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
-            .args(["--model", "mock-model", "--no-instructions"])
+            .args(["--model", "mock-model", "--system-prompt", "explicit-rule"])
             .args(args)
             .kill_on_drop(true);
         async move {
@@ -2391,7 +2399,7 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         "start",
         "goal",
         "--workspace",
-        ".",
+        "../selected",
         "--permission-mode",
         "deny",
     ])
@@ -2408,6 +2416,21 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             .iter()
             .any(|r| r.method.as_str() == "GET" && r.url.path().starts_with("/sessions"))
     );
+    let chat = requests
+        .iter()
+        .find(|r| r.url.path() == "/chat/stream")
+        .unwrap()
+        .body_json::<serde_json::Value>()
+        .unwrap();
+    assert_eq!(chat["message"], "goal");
+    assert_eq!(
+        chat["workspace_binding"]["root"],
+        workspace.canonicalize().unwrap().to_str().unwrap()
+    );
+    let prompt = chat["runtime_system_prompt"].as_str().unwrap();
+    assert_eq!(prompt.matches("selected-only").count(), 1);
+    assert_eq!(prompt.matches("explicit-rule").count(), 1);
+    assert!(!prompt.contains("launch-only"));
     server.verify().await;
 }
 
@@ -4067,10 +4090,16 @@ async fn one_shot_commands_restore_once_after_selecting_the_session() {
             "mock-model",
             "--no-instructions",
         ]);
+        std::fs::create_dir_all(home.path().join(".astra")).unwrap();
+        std::fs::write(home.path().join(".astra/instructions.md"), "disabled-rule").unwrap();
         match mode {
             "inline" => command.args(["--session-id", SESSION, "resume one-shot route"]),
             "chat" => command.args([
+                "--system-prompt",
+                "explicit-rule",
                 "chat",
+                "--append-system-prompt",
+                "extra-rule",
                 "--session-id",
                 SESSION,
                 "--message",
@@ -4108,6 +4137,13 @@ async fn one_shot_commands_restore_once_after_selecting_the_session() {
         let requests = stream_requests.lock().unwrap();
         assert_eq!(requests.len(), index + 1, "{mode}");
         assert_eq!(requests[index]["session_id"], SESSION, "{mode}");
+        if mode == "chat" {
+            assert_eq!(
+                requests[index]["runtime_system_prompt"],
+                "explicit-rule\n\nextra-rule"
+            );
+            assert_eq!(requests[index]["message"], "resume one-shot route");
+        }
     }
 
     server.abort();
