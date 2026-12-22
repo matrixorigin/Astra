@@ -7,6 +7,8 @@ from collections import deque
 from copy import deepcopy
 
 LIMIT = 8 * 1024 * 1024
+# The CLI drains credential refreshes for up to 20s after stdin EOF.
+_SHUTDOWN_GRACE_SECONDS = 22
 
 
 async def _finish_owned(future):
@@ -89,7 +91,7 @@ class Client:
         self.space.set()
         self.proc.stdin.close()
         try:
-            await asyncio.wait_for(self.proc.wait(), 2)
+            await asyncio.wait_for(self.proc.wait(), _SHUTDOWN_GRACE_SECONDS)
         except TimeoutError:
             if self.proc.returncode is None:
                 self.proc.kill()
@@ -257,7 +259,7 @@ class Client:
                 if not reply.done():
                     reply.set_exception(_PipeLoss("stdio closed"))
             self.replies.clear()
-            if self.proc.returncode is None:
+            if not self.closing and self.proc.returncode is None:
                 self.proc.kill()
             self.available.set()
 
@@ -390,6 +392,15 @@ class Client:
         record = deepcopy(pending)
         self.current = {}
         reason = "pipe_lost"
+
+        async def capture_stop():
+            if (
+                stop_requested is not None
+                and stop_requested.is_set()
+                and not record["stopPending"]
+            ):
+                await self._save(record, stopPending=True)
+
         try:
             for attempt in range(retries + 1):
                 try:
@@ -429,18 +440,13 @@ class Client:
                             raise
                         except (ConnectionError, TimeoutError) as exc:
                             raise _PipeLoss("reattachment interrupted") from exc
+                        finally:
+                            await capture_stop()
                         if (
                             scope != key["actionScope"]
                             or self.revision != record["revision"]
                         ):
                             raise ValueError("authority changed")
-                        # A signal can request Stop, never revoke a saved one.
-                        if (
-                            stop_requested is not None
-                            and stop_requested.is_set()
-                            and not record["stopPending"]
-                        ):
-                            await self._save(record, stopPending=True)
                         async with self._saving:
                             # The bridge reconciles rejected Stops in its outbox.
                             if _stop_decision is not None:
@@ -502,20 +508,25 @@ class Client:
                                 reason = "observation_unavailable"
                             break
                 except Rejected as exc:
-                    code = exc.error.get("data", {}).get("code")
-                    if (
-                        record
-                        and exc.method == "approval/respond"
-                        and code in ("credentials_busy", "credentials_unavailable")
-                    ):
-                        return {"pending": record, "reason": code}
-                    if not (
-                        record
-                        and exc.method in ("turn/observe", "turn/interrupt")
-                        and code == "credentials_busy"
-                        and exc.error["data"].get("retryable") is True
+                    data = exc.error.get("data", {})
+                    code = data.get("code")
+                    if not record or code not in (
+                        "credentials_busy",
+                        "credentials_unavailable",
                     ):
                         raise
+                    if exc.method == "approval/respond":
+                        reason = code
+                        break
+                    if exc.method not in (
+                        "initialize",
+                        "turn/observe",
+                        "turn/interrupt",
+                    ):
+                        raise
+                    if code != "credentials_busy" or data.get("retryable") is not True:
+                        reason = code
+                        break
                     reason = code
                 except _PipeLoss as exc:
                     reason = (
@@ -532,6 +543,9 @@ class Client:
                     await self.close()
                 if attempt < retries:
                     await asyncio.sleep(0.1 * 2**attempt)
+            # Closing the child can itself take seconds. Commit any signal
+            # received during teardown before handing the pending record back.
+            await capture_stop()
             return {"pending": record, "reason": reason}
         finally:
             self.current = None

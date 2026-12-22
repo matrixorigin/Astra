@@ -87,6 +87,8 @@ struct MarkdownLayoutCache {
     source_ptr: usize,
     source_len: usize,
     rows: Vec<MarkdownRow>,
+    // Only needed when the logical suffix contains overwide code.
+    preview: Option<Vec<MarkdownRow>>,
 }
 
 /// Bounded live Markdown projection. It intentionally lags a burst by a
@@ -457,6 +459,44 @@ impl AssistantCell {
             && cache.source_len == source.len()
     }
 
+    pub(crate) const PREVIEW_ROWS: usize = 48;
+
+    // Build the physical code suffix once alongside the full scrollback layout.
+    // One extra row records omission without retaining the discarded prefix.
+    fn prepared_code_tail(rows: &[MarkdownRow], width: usize) -> Option<Vec<MarkdownRow>> {
+        let limit = Self::PREVIEW_ROWS + 1;
+        let suffix = &rows[rows.len().saturating_sub(limit)..];
+        if !suffix
+            .iter()
+            .any(|r| r.verbatim && r.line.width() + 2 > width)
+        {
+            return None;
+        }
+        let mut tail = Vec::new();
+        for row in suffix.iter().rev() {
+            if row.verbatim && row.line.width() + 2 > width {
+                let mut line =
+                    crate::tui::render::line_utils::sanitize_line_for_buffer_with_links(&row.line);
+                line.spans.insert(0, Span::raw("  "));
+                let wrapped =
+                    crate::tui::wrapping::wrap_code_tail(&line, width, limit - tail.len());
+                tail.extend(
+                    wrapped
+                        .into_iter()
+                        .rev()
+                        .map(|line| MarkdownRow::new(line, true)),
+                );
+            } else {
+                tail.push(prefix_settled_row(row.clone()));
+            }
+            if tail.len() == limit {
+                break;
+            }
+        }
+        tail.reverse();
+        Some(tail)
+    }
+
     /// Prepare the full semantic Markdown layout exactly once. This is called
     /// by the background scrollback worker for completed replies; live display
     /// deliberately uses a bounded plain-text tail instead.
@@ -470,7 +510,9 @@ impl AssistantCell {
         }
 
         let rows = render_markdown_rows_with_width(source, Some(width));
+        let preview = Self::prepared_code_tail(&rows, width + 2);
         *cache = Some(MarkdownLayoutCache {
+            preview,
             revision: self.render_revision,
             width,
             source_ptr: source.as_ptr() as usize,
@@ -540,11 +582,11 @@ impl AssistantCell {
             return true;
         }
         let inner_width = (width as usize).saturating_sub(2).max(20);
-        astra_core::sync_poison::recover_mutex_lock(&self.render_cache)
-            .as_ref()
-            .is_some_and(|cache| {
+        self.render_cache.try_lock().is_ok_and(|cache| {
+            cache.as_ref().is_some_and(|cache| {
                 Self::layout_matches(cache, source, inner_width, self.render_revision)
             })
+        })
     }
 
     /// Perform the expensive final Markdown layout. `TerminalGuard` invokes
@@ -705,16 +747,24 @@ impl AssistantCell {
         if omitted {
             use unicode_width::UnicodeWidthStr;
 
-            let notice = [
-                // Say both why the row exists and what the user is looking
-                // at. The live renderer is intentionally bounded, so this
-                // must never read like a completed transcript.
-                "… live preview · earlier text hidden",
-                "… live preview · earlier hidden",
-                "… live · text hidden",
-                "… live preview",
-                "…",
-            ]
+            let notice = if self.live {
+                [
+                    // A mutable preview must not read like a completed transcript.
+                    "… live preview · earlier text hidden",
+                    "… live preview · earlier hidden",
+                    "… live · text hidden",
+                    "… live preview",
+                    "…",
+                ]
+            } else {
+                [
+                    "… earlier text hidden",
+                    "… earlier hidden",
+                    "… text hidden",
+                    "… earlier",
+                    "…",
+                ]
+            }
             .into_iter()
             .find(|notice| notice.width() <= notice_width)
             .unwrap_or("");
@@ -728,6 +778,76 @@ impl AssistantCell {
             out.push(MarkdownRow::from(Line::default()));
         }
         out
+    }
+
+    /// Bounded settled-history preview for the compact alternate viewport.
+    /// A prepared scrollback layout is read in place and only its tail is
+    /// copied. Otherwise use the independent bounded live-layout cache rather
+    /// than preparing or replacing the full scrollback layout on the UI thread.
+    /// Returns the visible lines and whether prepared rows were omitted.
+    pub(crate) fn compact_history_rows(
+        &self,
+        width: u16,
+        maximum: usize,
+    ) -> (Vec<MarkdownRow>, bool) {
+        debug_assert!(!self.live, "settled history previews are immutable");
+        if maximum == 0 {
+            return (Vec::new(), false);
+        }
+
+        let (think_inner, think_closed, body) = self.split_think();
+        let body_source = if think_inner.is_some() && think_closed {
+            body.trim_start_matches('\n')
+        } else {
+            self.source.as_str()
+        };
+        let mut lines = match (think_inner, think_closed) {
+            (Some(think), true) => thought_header_lines(
+                think.trim().lines().count().max(1),
+                approx_tokens(think.chars().count() as u64),
+            ),
+            _ => Vec::new(),
+        };
+        if !body_source.trim().is_empty() {
+            lines.push(self.settled_speaker_line(width));
+        }
+        // Probe and copy under the same nonblocking guard. The layout worker
+        // can be rendering a different width while a resize is in progress.
+        let inner_width = usize::from(width).saturating_sub(2).max(20);
+        if let Ok(cache) = self.render_cache.try_lock()
+            && let Some(layout) = cache.as_ref().filter(|layout| {
+                Self::layout_matches(layout, body_source, inner_width, self.render_revision)
+            })
+        {
+            let body = layout.preview.as_deref().unwrap_or(&layout.rows);
+            let total = lines.len() + body.len();
+            let start = total.saturating_sub(maximum);
+            let body_start = start.saturating_sub(lines.len());
+            let mut rows: Vec<_> = lines
+                .into_iter()
+                .skip(start)
+                .map(MarkdownRow::from)
+                .collect();
+            if layout.preview.is_some() {
+                rows.extend_from_slice(&body[body_start..]);
+            } else {
+                rows.extend(body[body_start..].iter().cloned().map(prefix_settled_row));
+            }
+            return (rows, total > maximum);
+        }
+
+        // A cold or busy full layout must not stall input.
+        let mut lines: Vec<_> = lines.into_iter().map(MarkdownRow::from).collect();
+        let remaining = maximum.saturating_sub(lines.len());
+        let rows = self.live_markdown_tail_rows(
+            body_source,
+            usize::from(width.saturating_sub(2)),
+            remaining,
+        );
+        lines.extend(rows.into_iter().map(prefix_settled_row));
+        lines.truncate(maximum);
+        // The lightweight renderer already includes its own omission notice.
+        (lines, false)
     }
 
     /// Materialize only a bounded portion of a final reply for native
@@ -2060,6 +2180,334 @@ mod tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_opens_while_layout_is_busy() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("busy layout"));
+        let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            cell.clone(),
+            0,
+        )]);
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            let view = TranscriptView::local_scrollback(
+                snapshot,
+                24,
+                80,
+                "session".into(),
+                1,
+                crate::tui::frame_requester::FrameRequester::test_dummy(),
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            );
+            let _ = tx.send(view);
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(3));
+        let dismissed = opened.is_ok_and(|mut view| {
+            use crate::tui::bottom_pane::view::BottomPaneView;
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            view.is_complete()
+        });
+        drop(cache);
+        worker.join().unwrap();
+        assert!(dismissed, "opening or closing L waited for the layout lock");
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_resize_does_not_wait_for_committed_layout() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crate::tui::frame_requester::FrameRequester;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::{Duration, Instant};
+
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("busy layout"));
+        let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            cell.clone(),
+            0,
+        )]);
+        let (draw, mut drawn) = tokio::sync::mpsc::channel(1);
+        let frames = FrameRequester::new(draw);
+        let mut view = TranscriptView::local_scrollback(
+            snapshot,
+            24,
+            80,
+            "session".into(),
+            1,
+            frames.clone(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), drawn.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        view.pre_draw_tick(Instant::now());
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            view.fit_workspace(24, 40);
+            view.fit_workspace(18, 34);
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let _ = tx.send(view.is_complete());
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        assert_eq!(
+            result,
+            Ok(true),
+            "resizing L blocked input on the layout lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_filter_and_expand_do_not_wait_for_committed_layout() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crate::tui::frame_requester::FrameRequester;
+        use crate::tui::history_cell::{system::SystemCell, user::UserCell};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use std::time::{Duration, Instant};
+
+        let render = |view: &TranscriptView| {
+            let area = Rect::new(0, 0, 80, 24);
+            let mut buffer = Buffer::empty(area);
+            view.render(area, &mut buffer);
+            crate::tui::testing::render::buffer_to_string(&buffer)
+        };
+
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("busy assistant reply"));
+        let snapshot = TranscriptSnapshot::new(vec![
+            TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(1),
+                std::sync::Arc::new(SystemCell::info("system-only-marker")),
+                0,
+            ),
+            TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(2),
+                std::sync::Arc::new(UserCell::new("user-prompt-marker")),
+                0,
+            ),
+            TranscriptItem::committed(TranscriptItemId::from_widget_id(3), cell.clone(), 0),
+        ]);
+        let (draw, mut drawn) = tokio::sync::mpsc::channel(4);
+        let frames = FrameRequester::new(draw);
+        let mut view = TranscriptView::local_scrollback(
+            snapshot,
+            24,
+            80,
+            "session".into(),
+            1,
+            frames.clone(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                drawn.recv().await.unwrap();
+                view.pre_draw_tick(Instant::now());
+                if render(&view).contains("busy assistant reply") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial local history did not load");
+
+        // Hold the committed Markdown layout mutex while pressing F (filter)
+        // and Enter (expand). Neither input may block the UI thread.
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            // All -> Conversation includes both UserCell and AssistantCell.
+            view.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+            let _ = tx.send(view);
+        });
+        let view_after_filter = rx.recv_timeout(Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        let mut view = view_after_filter.expect("pressing F blocked on the layout lock");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                drawn.recv().await.unwrap();
+                view.pre_draw_tick(Instant::now());
+                let screen = render(&view);
+                if screen.contains("Showing conversation")
+                    && screen.contains("user-prompt-marker")
+                    && screen.contains("busy assistant reply")
+                    && !screen.contains("system-only-marker")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("filtered local history did not finish after layout lock released");
+
+        // Pressing F and then Esc while the lock is held again must dismiss
+        // immediately without waiting for the background rebuild.
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            view.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let _ = tx.send(view.is_complete());
+        });
+        let dismissed = rx.recv_timeout(Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        assert_eq!(
+            dismissed,
+            Ok(true),
+            "filter/expand + Esc blocked on the layout lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_dismissal_drops_waiting_snapshots() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crate::tui::frame_requester::FrameRequester;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let frames = FrameRequester::test_dummy();
+        let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let open = |cell| {
+            let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(1),
+                cell,
+                0,
+            )]);
+            TranscriptView::local_scrollback(
+                snapshot,
+                24,
+                80,
+                "session".into(),
+                1,
+                frames.clone(),
+                slot.clone(),
+            )
+        };
+        let dismiss = |mut view: TranscriptView| {
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(view.is_complete());
+        };
+        let held = std::sync::Arc::new(AssistantCell::from_markdown("first"));
+        let cache = held.render_cache.lock().unwrap();
+        dismiss(open(held.clone()));
+        for text in ["second", "third", "fourth"] {
+            let next = std::sync::Arc::new(AssistantCell::from_markdown(text));
+            let released = std::sync::Arc::downgrade(&next);
+            dismiss(open(next));
+            assert!(
+                released.upgrade().is_none(),
+                "dismissed view retained {text}"
+            );
+        }
+        drop(cache);
+    }
+
+    #[test]
+    fn compact_history_remains_available_during_scrollback_layout() {
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("ready tail"));
+        let cache = cell.render_cache.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let preview = std::sync::Arc::clone(&cell);
+        let worker = std::thread::spawn(move || {
+            let (lines, _) = preview.compact_history_rows(80, 4);
+            let _ = send.send(line_text(
+                &lines.into_iter().map(|r| r.line).collect::<Vec<_>>(),
+            ));
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        assert!(
+            result
+                .expect("preview waited for layout")
+                .contains("ready tail")
+        );
+    }
+
+    #[test]
+    fn compact_history_bounds_one_long_fence_before_copying_prepared_rows() {
+        let code = format!("{}  newest  value", "x".repeat(1_000_000));
+        let cell = AssistantCell::from_markdown(format!("```\n{code}\n```"));
+        cell.prepare_scrollback_layout(80);
+        for budget in [4, 48] {
+            let (rows, omitted) = cell.compact_history_rows(80, budget);
+            assert!(omitted);
+            assert!(rows.len() <= budget);
+            assert!(rows.iter().all(|row| row.line.width() <= 80));
+            let tail = rows
+                .iter()
+                .map(|row| row.line.to_string())
+                .collect::<String>();
+            assert!(tail.ends_with("  newest  value"));
+            assert!(code.ends_with(&tail));
+        }
+        let (rows, _, complete) = cell.scrollback_rows_chunk(80, 0, usize::MAX);
+        assert!(complete);
+        assert!(rows.iter().any(|row| row.line.to_string().ends_with(&code)));
+    }
+
+    #[test]
+    fn compact_history_preview_is_bounded_and_preserves_scrollback_layout() {
+        let source = (0..1_200)
+            .map(|index| format!("line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let cell = AssistantCell::from_markdown(source);
+
+        let (lines, _) = cell.compact_history_rows(80, 4);
+        assert!(lines.len() <= 4);
+        assert!(
+            line_text(&lines.into_iter().map(|r| r.line).collect::<Vec<_>>()).contains("line-1199")
+        );
+        assert!(
+            !cell.has_scrollback_layout(80),
+            "an unprepared preview synchronously built the full layout"
+        );
+
+        cell.prepare_scrollback_layout(80);
+        let (lines, omitted) = cell.compact_history_rows(80, 4);
+        assert!(omitted);
+        assert!(lines.len() <= 4);
+        assert!(
+            line_text(&lines.into_iter().map(|r| r.line).collect::<Vec<_>>()).contains("line-1199")
+        );
+
+        let _ = cell.compact_history_rows(40, 4);
+        assert!(
+            cell.has_scrollback_layout(80),
+            "the lightweight preview replaced the prepared width-80 layout"
+        );
+        assert!(
+            !cell.has_scrollback_layout(40),
+            "the lightweight preview synchronously prepared a width-40 layout"
+        );
     }
 
     // ── Snapshots ────────────────────────────────────────────────

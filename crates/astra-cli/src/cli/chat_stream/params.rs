@@ -208,6 +208,7 @@ pub enum StreamEvent {
     /// execution began; a server pre-dispatch rejection has no start.
     /// `server_terminal` carries same-call evidence for that exception.
     ToolCompleted {
+        run_id: Option<String>,
         name: String,
         description: String,
         status: String,

@@ -269,6 +269,7 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
             })
         }
         StreamEvent::ToolCompleted {
+            run_id: _,
             name,
             description,
             status,
@@ -811,6 +812,7 @@ mod tests {
     #[test]
     fn tool_completed_event_serializes() {
         let json = event_to_json(&StreamEvent::ToolCompleted {
+            run_id: None,
             name: "read_file".into(),
             description: "src/main.rs".into(),
             status: "completed".into(),
@@ -837,6 +839,7 @@ mod tests {
             "terminal_event_type": "tool_call_rejected",
         });
         let json = event_to_json(&StreamEvent::ToolCompleted {
+            run_id: None,
             name: "git".into(),
             description: "invalid arguments".into(),
             status: "rejected".into(),
@@ -909,6 +912,7 @@ mod tests {
                 fanout_title: None,
             },
             StreamEvent::ToolCompleted {
+                run_id: None,
                 name: "t".into(),
                 description: "d".into(),
                 status: "completed".into(),
@@ -993,6 +997,7 @@ mod tests {
         .await
         .unwrap();
         tx.send(StreamEvent::ToolCompleted {
+            run_id: None,
             name: "bash".into(),
             description: "dangerous command was allowed by permissive mode".into(),
             status: "completed".into(),
@@ -1113,6 +1118,7 @@ mod tests {
     #[test]
     fn tool_completed_null_summary() {
         let json = event_to_json(&StreamEvent::ToolCompleted {
+            run_id: None,
             name: "bash".into(),
             description: "ls".into(),
             status: "completed".into(),

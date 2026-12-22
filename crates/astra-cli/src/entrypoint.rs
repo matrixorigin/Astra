@@ -93,44 +93,11 @@ fn workspace_dotenv_cannot_select_trusted_state_roots() {
     }
 }
 
-/// Bind a caller's native login before the app server captures its owner.
-/// Other names continue through the explicit legacy-profile path. Native
-/// profile names contain the environment key, so a changed or logged-out MOI
-/// selection must never silently fall back to a similarly named legacy login.
-pub(crate) fn bind_stdio_caller_auth(
-    api_url: &str,
-    login: &str,
-    account_id: &str,
-) -> Result<(), String> {
-    let is_native = login.strip_prefix("moi-").is_some_and(|rest| {
-        let bytes = rest.as_bytes();
-        bytes.len() > 65
-            && bytes[..64]
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-            && bytes[64] == b'-'
-    });
-    if !is_native {
-        return Ok(());
-    }
-
-    // bind_process enforces the selected environment, exact endpoint, and the
-    // prohibition on mixing native credentials with an environment bearer.
-    let mut base = api_url.to_owned();
-    let binding = cli::native_auth::bind_process(&mut base, true, None, false)?
-        .ok_or("The selected MOI login is unavailable")?;
-    if binding.profile_name() != login || binding.account_id()? != account_id {
-        return Err("Caller profile does not match the selected MOI login".into());
-    }
-    Ok(())
-}
-
 pub fn run() -> i32 {
     match astra_core::process_runtime::build_process_runtime() {
         Ok(runtime) => runtime.block_on(async {
             let result = run_async().await;
-            astra_credentials::native::drain_native_refresh(std::time::Duration::from_secs(20))
-                .await;
+            astra_credentials::shutdown_refreshes(std::time::Duration::from_secs(20)).await;
             result
         }),
         Err(error) => {

@@ -78,6 +78,7 @@ pub(crate) enum TuiAppEvent {
         fanout_title: Option<String>,
     },
     ToolCompleted {
+        run_id: Option<String>,
         name: String,
         description: String,
         status: String,

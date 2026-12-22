@@ -383,6 +383,20 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             ][..],
             astra_tools::schemas::BASH_COMMAND_GUIDANCE,
         ),
+        "task_output" => (
+            &[
+                "task_id",
+                "block",
+                "wake_on_output",
+                "after_output_revision",
+                "timeout_ms",
+                "offset",
+                "max_bytes",
+                "pattern",
+                "context_lines",
+            ][..],
+            "Check status. block=true waits for exit, wake_on_output for interaction. Page after exit or search by literal.",
+        ),
         "str_replace" => (
             &[
                 "path",
@@ -589,7 +603,8 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         // constraints. Keep them in the full catalog for explicit discovery.
         if matches!(
             (name, field.as_str()),
-            ("agent", "description" | "prompt" | "execution" | "agent_id")
+            ("task_output", _)
+                | ("agent", "description" | "prompt" | "execution" | "agent_id")
                 | ("memory", "memory_type")
         ) && let Some(obj) = property.as_object_mut()
         {

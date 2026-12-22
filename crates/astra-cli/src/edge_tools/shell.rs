@@ -4330,22 +4330,6 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
-        #[cfg(unix)]
-        if !nested_in_run_script
-            && args.get("stdin").and_then(Value::as_bool) != Some(true)
-            && args.get("yield_time_ms").is_none()
-            && args
-                .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
-                .is_none()
-            && let Some(launch) =
-                astra_tools::rtk::local_bash_command(&command, &custody_roots, |candidate| {
-                    self.validate_bash_path_boundary(candidate, &workdir)
-                        .is_ok()
-                })
-                .await
-        {
-            config.command = launch;
-        }
         config.workdir = Some(workdir.clone());
         let output_limit = self.scaled_output_limit_for("bash");
         // Captured streams belong to the executor, not the user's source tree.
@@ -4401,6 +4385,23 @@ impl ToolExecutor {
             None => (None, PathBuf::new(), PathBuf::new(), None),
         };
         let retain_for_task = self.background_tasks_shared && capture.is_some();
+        // Cargo owns both streams. An optional filter sees only the finished preview.
+        #[cfg(unix)]
+        let output_filter = if !nested_in_run_script
+            && (!self.background_tasks_shared || task_output_available)
+            && args.get("stdin").and_then(Value::as_bool) != Some(true)
+            && args.get("yield_time_ms").and_then(Value::as_u64) != Some(0)
+            && args
+                .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
+                .is_none()
+        {
+            astra_tools::rtk::output_filter(&command, &custody_roots, |candidate| {
+                self.validate_bash_path_boundary(candidate, &workdir)
+                    .is_ok()
+            })
+        } else {
+            None
+        };
         let owned = OwnedShellInvocation {
             config,
             workspace: std::sync::Arc::new(workspace_guard),
@@ -4437,6 +4438,8 @@ impl ToolExecutor {
                 cancel_token,
                 task_output_available,
                 invocation.foreground_wait_epoch,
+                #[cfg(unix)]
+                output_filter,
             )
             .await;
         self.record_bash_output(&command, &outcome);
@@ -4726,8 +4729,14 @@ impl BashOutputRenderer {
     }
 
     // The task ID and the reader notice are added only after retention succeeds.
+    const READER_RESERVE: usize = 256;
+
     fn reader_reserve(&self) -> usize {
-        if self.task_output_available { 256 } else { 0 }
+        if self.task_output_available {
+            Self::READER_RESERVE
+        } else {
+            0
+        }
     }
 
     fn preview_budget(&self) -> usize {

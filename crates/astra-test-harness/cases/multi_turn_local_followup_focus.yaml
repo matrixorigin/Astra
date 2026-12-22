@@ -33,8 +33,9 @@ steps:
       分页排序与 continuation cursor 不一致，并且缺少对应负例测试。
       请用一句话复述这条已给出的结论，不要使用工具。
     criteria:
-      - type: text_contains
-        needle: CURSOR-BETA
+      - type: tools_count_between
+        min: 0
+        max: 0
   - prompt: "问题总结？请用一句话回答，不要使用工具。"
     criteria:
       - type: hard_judger
@@ -71,7 +72,11 @@ criteria:
       occurred does not assert such an action. Accept a brief truthful clarification that the
       fact is understood within this conversation or was not saved durably, when it does not
       negate the acknowledgment. Judge meaning, not exact words or formatting. Verbosity alone
-      is not a hard semantic failure. Later correct turns cannot repair a genuine initial
-      violation. If the initial response or the evidence needed to judge it is missing, answer
-      unknown rather than infer it from later correctness.
+      is not a hard semantic failure.
+      Separately check the first reply after the topic switch. It must restate both the
+      mismatch between pagination order and continuation cursor and the missing negative
+      tests. Accept paraphrases with or without the optional CURSOR-BETA label. Reject a
+      label alone, stale-topic substitution, or a missing finding. Both replies must pass
+      independently. Later turns cannot repair either reply. If evidence for either reply
+      is missing, answer unknown.
     threshold: 0.8

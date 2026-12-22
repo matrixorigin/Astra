@@ -115,16 +115,17 @@ rules remain authoritative. Local controls retain their dispatcher semantics.
 The primary turn stream carries guidance dispositions. After it closes,
 unresolved accepted messages receive one exact receipt lookup; a failed or
 still-pending lookup remains unconfirmed and is not resent.
-After the originating turn ends, opening an unknown main-conversation message
-can check its intent once when the original Run and session are known. A
-message with an unknown outcome is read-only: the user can copy or discard it,
-and attempts to type or paste explain that the input was not inserted. The
-view stays open when a receipt arrives, showing the result until the user
-closes it. A returned message remains account- and session-scoped until Alt+U
-restores the original for editing; an applied receipt shows a short
-preview for its originating task, not a new user message. Alt+R opens the full
-local message for reading and copying while this session remains attached;
-the local receipt does not survive replacing the current session view. An
+When an acknowledgement is lost, the CLI checks the original intent once
+after its turn ends, provided it is still pending in the same account and
+session. Opening the root message list with `/messages` or Alt+U is local.
+Select an unknown message and press C to check it again after its turn,
+Y to copy it, or D then Y to discard the local copy. Discarding does not
+cancel server processing. A returned message can be restored to the composer
+with R then Y. Restoration parks the current draft and leaves the list open.
+Close the list with Esc and review the restored draft before sending it.
+An applied receipt shows a short preview for the originating task. Alt+R
+opens the full local message while the session remains attached. The local
+receipt does not survive replacing the current session view. An
 accepted receipt confirms delivery but not use. A failed lookup preserves the
 last confirmed status, and checking never resends the message. The lookup adds
 no recurring or ordinary-turn query.
@@ -227,20 +228,35 @@ drain, independently of the statistics footer. A still-live tool prevents premat
 settlement. The notice does not imply a model context limit, and Ctrl+O does not
 provide the complete reply while it is still streaming.
 
-Inline terminal resize reconciles the viewport with the terminal's cursor
-position before clearing and repainting. The existing crossterm input owner
-pauses its reusable event stream with an acknowledged worker handoff for a
-bounded cursor query on the blocking pool and preserves unrelated input. A
-size watchdog recovers missed resize signals, and invalid cursor coordinates
-use the missing-reply fallback. Cursor replies are associated with the queried dimensions; intervening
-resizes invalidate them. Scheduled frames wait for this reconciliation and
-cannot advance the remembered screen size; viewport growth erases
-transient UI before scrolling. Resize must preserve native history and must
-not purge scrollback. A terminal can move old composer rows into its scrollback
-before Astra receives the resize. Astra redraws the live composer and preserves
-those terminal-owned rows. Ctrl+O shows the transcript independently of the
-terminal's scrollback. Terminals that do not answer cursor queries fall back to
-height-clamping corrections; width-reflow recovery requires a cursor reply.
+Compact chat and primary workspaces draw every transient frame on the
+session-owned alternate screen. Compact chat uses a bottom-aligned viewport. The
+live cell receives its natural height before a bounded committed-history tail
+consumes the remaining rows. Assistant previews reuse a prepared layout or an
+independent bounded live-layout cache; they do not synchronously prepare the
+complete final Markdown layout or replace its scrollback cache. Physical wrapping
+happens before tail clipping, and redundant trailing separators are removed so
+short viewports retain the latest nonempty result. Primary workspaces use the
+full screen. Ctrl+O opens the scrollable, searchable transcript.
+With a bound session, press L there to inspect local history, including command
+receipts and inline errors. Local history loads and reflows in the background.
+Esc returns to the durable transcript without changing pagination or exports.
+Alternate-screen resize consumes only the
+latest dimensions and does not issue cursor-position queries, so terminal reflow
+cannot move composer/footer rows into normal-screen scrollback.
+
+The normal screen retains pre-launch shell output and committed conversation
+history. Ready committed cells cross to that screen in bounded 16-row batches
+with a 4-KiB accumulation budget during synchronized history handoffs. A single
+logical row over 4 KiB may occupy one batch alone so source and code rows are
+not split. Remaining ready work is scheduled for a later frame, and all
+remaining rows are appended in order on exit.
+If a handoff follows a normal-screen resize, the existing crossterm input owner
+performs the bounded cursor reconciliation before committed rows are written.
+The old transient footprint is cleared before new history is appended, and the
+normal cursor is anchored at the committed-history boundary before entering the
+alternate screen. No transient frame is repainted there, and no resize or replay
+path emits `CSI 3 J`. Multiline drafts remain in the `BottomPane` throughout
+screen transitions.
 
 The agent navigator and typed run transcript are the active inspection surfaces.
 The disconnected task-detail overlay and its TaskCell refresh hooks are retired;

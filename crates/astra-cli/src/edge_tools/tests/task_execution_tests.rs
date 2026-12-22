@@ -189,6 +189,11 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
             WorkUnitObservation::from_fields(waited.tool_result_fields.as_ref().unwrap())
                 .expect("the terminal observation must reach the remote registry");
         assert_eq!(terminal.status, expected);
+        if expected == WorkUnitStatus::Completed {
+            let execution = &waited.tool_result_fields.as_ref().unwrap()["task"]["execution"];
+            assert_eq!(execution["exit_code"], 0);
+            assert_eq!(execution["result_class"], "inconclusive");
+        }
         assert!(terminal.revision > running.revision);
         server.observe(&terminal);
         server.observe(&running);
@@ -3938,4 +3943,28 @@ async fn task_execution_thousand_public_waiters_share_one_capture_projection() {
         "1000 public tool waiters, 1 physical process, 1 MiB capture, bounded 128-byte reads: {:?}; no database/provider operations",
         started.elapsed()
     );
+}
+#[tokio::test]
+async fn full_background_history_keeps_new_foreground_output_recoverable() {
+    let (_workspace, executor) = fixture();
+    let mut registry = executor.background_tasks.clone();
+    for _ in 0..super::super::background_tasks::MAX_RETAINED_COMPLETED_TASKS {
+        let id = launch(&executor, "printf old", false, 5.0).await;
+        terminal(&executor, &id).await;
+    }
+    let result = call(
+        &executor,
+        "bash",
+        json!({"command":"printf 'start%100000send'"}),
+    )
+    .await;
+    assert!(!result.is_error);
+    let id = result.tool_result_fields.as_ref().unwrap()["task_id"]
+        .as_str()
+        .unwrap();
+    registry.prune_retained_terminal_tasks();
+    let page = call(&executor, "task_output", json!({"task_id":id,"offset":0})).await;
+    assert!(!page.is_error, "{}", page.output);
+    assert!(output_chunk(&page).starts_with("start"));
+    assert!(!registry.all_tasks().any(|task| task.id == id));
 }

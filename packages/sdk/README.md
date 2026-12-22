@@ -485,12 +485,21 @@ Listen for the AbortSignal to dismiss closed prompts. The SDK continues
 processing events while a decision is pending and ignores late answers.
 If the approval has already closed, the client keeps observing the task.
 
-The CLI keeps the prompt open during native token refresh. An explicit
+The CLI checks the original login before granting a local action. If guidance
+replaces the prompt during token refresh, the old decision is discarded
+without waiting for the issuer. An explicit
 retryable `credentials_busy` rejection allows at most two retries of the same
 approval or live Stop on that connection. An unresolved approval returns a
 pending action and credential reason. A failed Stop leaves the saved Stop
 intent intact. Reattachment retries observation or Stop with the original key
-and configured retry budget. After disconnect, resume the action without
+and configured retry budget. If reconnect initialization reports unavailable
+credentials, `run` returns the saved action, Stop intent and reason after cleanup.
+An initial login failure still raises an error. Resume the action without
 replaying an approval decision. Other approval errors propagate.
+
+On shutdown the client waits for the CLI to finish any in-flight credential
+rotation. It returns as soon as the child exits and forces termination after
+22 seconds. A turn timeout bounds admission separately from this cleanup.
+
 Use independent clients for concurrent sessions. The request, frame and
 profile schemas are exported as `@astra/sdk/stdio-v1.schema.json`.

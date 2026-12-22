@@ -155,6 +155,11 @@ never inferred from selection history, even when only one tool is selected.
 Rejected calls do not dispatch tools or change capability authority; corrected
 calls still pass the same current-schema and provider-binding admission.
 
+When background tasks are authorized, `task_output` is visible by default for
+snapshots, bounded waits, paging and literal searches. Observation does not
+grant permission to send input or stop a task. The compact schema shares the
+same execution checks and output limits as the full contract.
+
 Ordinary `agent` spawn, status (`list`), result collection (`get_result`), wait (`wait`), and
 communication (`send_message`) share a compact resident contract when the
 delegation capability is admitted. Its fields and per-action requirements and
@@ -545,6 +550,19 @@ group results were delivered. Paging and interrupted-result recovery keep their
 existing identities and limits.
 
 ### Shell output and tool-result recovery
+
+Adjacent foreground Bash reads can share the existing bounded tool batch when
+the command classifier proves the entire invocation read-only. Task controls,
+unknown commands, writes and approvals retain serial ordering.
+
+A zero exit reports the status of the shell. When a script can hide an earlier
+failure, the journal keeps that exit and records an inconclusive result for the
+whole script. The model receives a separate advisory to verify uncertain effects.
+Typed domain results keep their own meaning. A confirmed process timeout carries
+partial-effect guidance. Unknown delivery and pre-dispatch rejection do not
+establish that a command timed out. For long operations, the model can use
+`yield_time_ms` when available and observe the retained task via `task_output`.
+Yielding does not change the process timeout.
 
 The model receives up to 16 KiB of Bash or PowerShell output, measured in
 UTF-8 bytes including truncation and recovery notices. Bash budgets redacted

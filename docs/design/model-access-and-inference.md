@@ -93,6 +93,10 @@ clean EOF. When a transport, idle, deadline or server failure stops the run,
 the interruption reason and the failed terminal's `recovery_block` report why recovery stopped.
 The original error kind stays authoritative on both live and replayed terminals.
 A deadline before response headers carries no provider response evidence.
+An earlier transport timeout is not evidence that the provider budget expired.
+The streaming client records `timeout_before_headers` if delivery is uncertain.
+That observation alone never authorizes replay. Connection failures that prove
+the request was not sent retain the existing bounded retry policy.
 The CLI explains the recovery decision for all four failures. Without a complete
 run ledger it labels tool counts as observations and request counts as lower
 bounds. Partial tool arguments never grant execution authority.

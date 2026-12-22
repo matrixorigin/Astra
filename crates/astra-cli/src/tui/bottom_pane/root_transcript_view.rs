@@ -18,6 +18,10 @@ use super::view::{
 
 #[derive(Debug, Clone)]
 pub(crate) enum RootTranscriptUpdate {
+    LocalRtk {
+        session_id: String,
+        runs: std::collections::HashSet<(String, String)>,
+    },
     Loaded {
         session_id: String,
         page: astra_thin_client::SessionTranscriptPage,
@@ -70,6 +74,7 @@ pub(crate) struct RootTranscriptView {
     /// local provenance rather than pretending to be a durable item or trying
     /// to reconcile equivalent text across process boundaries.
     local_live: Option<LocalLiveItem>,
+    local_rtk_runs: std::collections::HashSet<(String, String)>,
     /// Pending runtime facts such as tool approvals. They are typed local
     /// evidence, not canonical history, and are replaced from authoritative
     /// in-memory state on every refresh.
@@ -140,6 +145,7 @@ impl RootTranscriptView {
             error: None,
             source: None,
             local_live: None,
+            local_rtk_runs: std::collections::HashSet::new(),
             local_context: Vec::new(),
             terminal_refresh_requested: false,
             durable_refresh_pending: false,
@@ -363,7 +369,7 @@ impl RootTranscriptView {
                 message,
             )]
         } else {
-            durable_transcript_items(&self.items)
+            durable_transcript_items(&self.items, &self.local_rtk_runs)
         };
         if let Some(local_live) = &self.local_live {
             let state = if local_live.settled {
@@ -471,6 +477,17 @@ impl BottomPaneView for RootTranscriptView {
             KeyCode::Right => {
                 self.transcript.expand_current_item();
             }
+            KeyCode::Char('l' | 'L')
+                if key.modifiers.is_empty()
+                    || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+            {
+                self.pending_action = Some(ViewActionRequest {
+                    action: BottomPaneViewAction::OpenLocalScrollback {
+                        session_id: self.session_id.clone(),
+                    },
+                    disposition: ViewActionDisposition::KeepOpen,
+                });
+            }
             KeyCode::Char('r' | 'R') => self.request_load(None),
             KeyCode::Char('o' | 'O') if self.has_more => self.request_load(self.next_before_seq),
             KeyCode::Char('s' | 'S') => self.request_export(),
@@ -510,6 +527,11 @@ impl BottomPaneView for RootTranscriptView {
 
     fn refresh_root_transcript(&mut self, update: RootTranscriptUpdate) -> bool {
         match update {
+            RootTranscriptUpdate::LocalRtk { session_id, runs }
+                if session_id == self.session_id =>
+            {
+                self.local_rtk_runs = runs;
+            }
             RootTranscriptUpdate::Loaded {
                 session_id,
                 page,
@@ -601,7 +623,11 @@ impl BottomPaneView for RootTranscriptView {
     }
 
     fn hint_keys(&self) -> Option<String> {
-        let mut hints = vec![self.transcript.hint_keys()?, "R refresh".into()];
+        let mut hints = vec![
+            "L local history".into(),
+            self.transcript.hint_keys()?,
+            "R refresh".into(),
+        ];
         if self.has_more {
             hints.push("O older".into());
         }

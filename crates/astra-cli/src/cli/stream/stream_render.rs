@@ -3044,12 +3044,17 @@ impl CliSseObserver<'_> {
             },
         );
         self.server_tool_completed_ids.insert(id.clone());
+        let description = self.render().format_tool_description_with_output(
+            &state.name,
+            &state.args,
+            Some((&status, &output)),
+        );
         if !self.render_policy.suppress_tool_ui() {
             if let Some(index) = state.render_index {
                 self.render().tool_done(
                     index,
                     &state.name,
-                    &state.args,
+                    &description,
                     &status,
                     duration_ms,
                     &output,
@@ -3057,18 +3062,13 @@ impl CliSseObserver<'_> {
             } else {
                 self.render().tool_done_inline(
                     &state.name,
-                    &state.args,
+                    &description,
                     &status,
                     duration_ms,
                     &output,
                 );
             }
         }
-        let description = self.render().format_tool_description_with_output(
-            &state.name,
-            &state.args,
-            Some((&status, &output)),
-        );
         let output_summary = self
             .render()
             .format_output_summary(&state.name, &output, &status)
@@ -3102,6 +3102,11 @@ impl CliSseObserver<'_> {
         let visible_output =
             (state.name != "memory").then(|| tool_output_event_text(&state.name, &output));
         self.emit_stream_event(chat_stream::StreamEvent::ToolCompleted {
+            run_id: event
+                .get("run_id")
+                .and_then(Value::as_str)
+                .or(self.last_bound_run_id.as_deref())
+                .map(str::to_owned),
             name: state.name,
             description,
             status,
@@ -3994,11 +3999,9 @@ impl CliSseEdgeHost<'_> {
                 .format_output_summary(&req.tool, output, status)
                 .map(|summary| summary.text)
                 .unwrap_or_default();
-            let description = self.render().format_tool_description_with_output(
-                &req.tool,
-                &req.args,
-                Some((status, output)),
-            );
+            let description = self
+                .render()
+                .edge_completion_description(req, status, output, fields);
             if req.tool == "agent"
                 && let Some(action) = agent_control_action(&req.args)
             {
@@ -4015,6 +4018,7 @@ impl CliSseEdgeHost<'_> {
             }
             if tool_completion_is_authoritative_with_fields(&req.tool, output, fields) {
                 events.push(chat_stream::StreamEvent::ToolCompleted {
+                    run_id: Some(req.run_id.clone()),
                     name: req.tool.clone(),
                     description,
                     status: status.to_string(),
@@ -6435,8 +6439,14 @@ impl CliSseEdgeHost<'_> {
         if self.callback_failure.is_none()
             && let Some(idx) = tool_idx
         {
-            self.render()
-                .tool_done(idx, tool, args, &result.status, duration_ms, &result.output);
+            self.render().render_edge_completion(
+                Some(idx),
+                request,
+                &result.status,
+                duration_ms,
+                &result.output,
+                result.tool_result_fields.as_ref(),
+            );
         }
         result
     }
@@ -7059,7 +7069,8 @@ impl CliSseEdgeHost<'_> {
                         run_id: Some(&run_id),
                         turn_chain_id: Some(&turn_chain_id),
                         tool_call_id: Some(&request_id),
-                        foreground_wait_epoch: (tool == "task_output").then_some(wait_epoch),
+                        foreground_wait_epoch: matches!(tool.as_str(), "bash" | "task_output")
+                            .then_some(wait_epoch),
                         command_timeout_cap_ms,
                         executor_permission_mode: Some(executor_permission_mode),
                         admission_source: Some(
@@ -7602,22 +7613,24 @@ impl CliSseEdgeHost<'_> {
             if !callback_failure.is_empty() {
                 continue;
             }
-            // Tool-done UI.
-            if use_grouped_tool_ui {
-                // Grouped mode: print the completion line directly.
-                if !self.shared.render_policy.suppress_tool_ui() {
-                    self.render().tool_done_inline(
-                        &req.tool,
-                        &req.args,
-                        status,
-                        duration_ms,
-                        &output,
-                    );
+            let index = if use_grouped_tool_ui {
+                if self.shared.render_policy.suppress_tool_ui() {
+                    continue;
                 }
+                None
             } else if let Some(idx) = ui_indices[pos] {
-                self.render()
-                    .tool_done(idx, &req.tool, &req.args, status, duration_ms, &output);
-            }
+                Some(idx)
+            } else {
+                continue;
+            };
+            self.render().render_edge_completion(
+                index,
+                req,
+                status,
+                duration_ms,
+                output,
+                outcome.tool_result_fields.as_ref(),
+            );
         }
 
         // Publish completed facts before an internal failure cancels their
@@ -8311,12 +8324,52 @@ impl StreamRenderState {
         )
     }
 
-    /// Update a tool line to show completion status with Cursor-style summary.
+    /// Keep stream events and terminal descriptions aligned without changing tool arguments.
+    fn edge_completion_description(
+        &self,
+        req: &ToolBatchRequest,
+        status: &str,
+        output: &str,
+        fields: Option<&Map<String, Value>>,
+    ) -> String {
+        let mut description =
+            self.format_tool_description_with_output(&req.tool, &req.args, Some((status, output)));
+        if req.tool == "bash"
+            && fields
+                .and_then(|f| f.get("rtk_filtered"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            description.insert_str(
+                0,
+                crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX,
+            );
+        }
+        description
+    }
+
+    fn render_edge_completion(
+        &mut self,
+        index: Option<usize>,
+        req: &ToolBatchRequest,
+        status: &str,
+        duration_ms: u64,
+        output: &str,
+        fields: Option<&Map<String, Value>>,
+    ) {
+        let description = self.edge_completion_description(req, status, output, fields);
+        if let Some(idx) = index {
+            self.tool_done(idx, &req.tool, &description, status, duration_ms, output);
+        } else {
+            self.tool_done_inline(&req.tool, &description, status, duration_ms, output);
+        }
+    }
+
     fn tool_done(
         &mut self,
         idx: usize,
         tool: &str,
-        args: &Value,
+        description: &str,
         status: &str,
         duration_ms: u64,
         output: &str,
@@ -8351,9 +8404,7 @@ impl StreamRenderState {
         };
         if self.tool_ui_on_stderr() {
             self.stop_tool_stderr_running();
-            let description =
-                self.format_tool_description_with_output(tool, args, Some((status, output)));
-            let styled_desc = style_tool_description(tool, &description);
+            let styled_desc = style_tool_description(tool, description);
             let dur_display = format!("{}", duration_suffix.dim());
             let mut out_lines = usize::from(Self::write_tool_stderr_line(format!(
                 "  {} {}{}",
@@ -8374,9 +8425,7 @@ impl StreamRenderState {
             return;
         }
         self.stop_tool_stdout_anim();
-        let description =
-            self.format_tool_description_with_output(tool, args, Some((status, output)));
-        let styled_desc = style_tool_description(tool, &description);
+        let styled_desc = style_tool_description(tool, description);
         let dur_display = format!("{}", duration_suffix.dim());
         let mut g = astra_core::sync_poison::recover_mutex_lock(&self.tool_ui);
         if idx < g.lines.len() {
@@ -8402,16 +8451,14 @@ impl StreamRenderState {
     fn tool_done_inline(
         &mut self,
         tool: &str,
-        args: &Value,
+        description: &str,
         status: &str,
         duration_ms: u64,
         output: &str,
     ) {
         let output_summary = self.format_output_summary(tool, output, status);
         let duration_suffix = format_duration_suffix(duration_ms);
-        let description =
-            self.format_tool_description_with_output(tool, args, Some((status, output)));
-        let styled_desc = style_tool_description(tool, &description);
+        let styled_desc = style_tool_description(tool, description);
         let dur_display = format!("{}", duration_suffix.dim());
 
         // Get smart icon based on status and output analysis.
@@ -14650,7 +14697,12 @@ mod tests {
         }
     }
 
-    fn parallel_batch_request(owner: &str, id: &str, tool: &str, args: Value) -> ToolBatchRequest {
+    pub(super) fn parallel_batch_request(
+        owner: &str,
+        id: &str,
+        tool: &str,
+        args: Value,
+    ) -> ToolBatchRequest {
         ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
@@ -14668,6 +14720,49 @@ mod tests {
                 + std::time::Duration::from_millis(30_000),
             tool: tool.to_owned(),
             args,
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_rtk_indicator_uses_execution_metadata_only() {
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let req = parallel_batch_request(
+            "rtk",
+            "call",
+            "bash",
+            serde_json::json!({"command":"cargo test"}),
+        );
+        host.last_bound_run_id = Some(req.run_id.clone());
+        host.tool_result_identities.insert(
+            req.request_id.clone(),
+            super::ToolResultIdentity::from_batch_request(&req),
+        );
+        let (tx, _rx) = chat_stream::stream_event_channel();
+        host.stream_event_tx = Some(tx);
+        let output = "cargo test: 40 passed (2 suites, 0.00s)";
+        for (fields, expected) in [
+            (
+                serde_json::json!({"rtk_filtered":true}),
+                "[RTK] $ cargo test",
+            ),
+            (serde_json::json!({}), "$ cargo test"),
+        ] {
+            let events =
+                host.tool_completion_events(&req, output, "completed", 42, fields.as_object());
+            let [
+                chat_stream::StreamEvent::ToolCompleted {
+                    description,
+                    output: Some(text),
+                    ..
+                },
+            ] = events.as_slice()
+            else {
+                panic!("expected the foreground Bash completion");
+            };
+            assert_eq!(description, expected);
+            assert_eq!(text, output);
         }
     }
 
@@ -15154,6 +15249,12 @@ mod tests {
             ),
             parallel_batch_request(
                 "order",
+                "shell-before",
+                "bash",
+                json!({"command":"cat evidence.txt"}),
+            ),
+            parallel_batch_request(
+                "order",
                 "write",
                 "write_file",
                 json!({"path":"evidence.txt", "content":"after\n"}),
@@ -15164,28 +15265,35 @@ mod tests {
                 "read_file",
                 json!({"path":"evidence.txt"}),
             ),
+            parallel_batch_request(
+                "order",
+                "shell-after",
+                "bash",
+                json!({"command":"cat evidence.txt"}),
+            ),
         ];
         for request in &requests {
             host.on_server_tool_surface_admission(request).unwrap();
         }
         let results = host.execute_tools_batch(requests).await;
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].status, "completed", "{}", results[0].output);
-        assert_eq!(results[1].status, "completed", "{}", results[1].output);
-        assert_eq!(results[2].status, "completed", "{}", results[2].output);
-        assert!(
-            results[0].output.contains("before"),
-            "{}",
-            results[0].output
-        );
-        assert!(results[2].output.contains("after"), "{}", results[2].output);
+        assert_eq!(results.len(), 5);
+        for result in &results {
+            assert_eq!(result.status, "completed", "{}", result.output);
+        }
+        for (index, expected) in [(0, "before"), (1, "before"), (3, "after"), (4, "after")] {
+            assert!(
+                results[index].output.contains(expected),
+                "{}",
+                results[index].output
+            );
+        }
         let events = read_journal("batch-session-order").unwrap();
         assert_eq!(
             events
                 .iter()
                 .filter(|event| event.event_type == JournalEventType::PermissionAudit)
                 .count(),
-            3,
+            results.len(),
             "each permission evaluation must be recorded exactly once"
         );
     }
@@ -21702,7 +21810,7 @@ mod tests {
         let mut s = StreamRenderState::with_term_width(80, false, false);
         s.track_output("Draft review text\n");
         assert_eq!(s.lines_written, 1);
-        s.tool_done_inline("bash", &serde_json::json!({}), "completed", 100, "done");
+        s.tool_done_inline("bash", "$ echo done", "completed", 100, "done");
         assert!(
             s.lines_written >= 2,
             "lines_written should account for stderr"
@@ -21713,7 +21821,7 @@ mod tests {
         let mut s2 = StreamRenderState::with_term_width(80, true, false);
         s2.track_output("Intermediate draft\n");
         assert_eq!(s2.lines_written, 1);
-        s2.tool_done(0, "bash", &serde_json::json!({}), "completed", 100, "done");
+        s2.tool_done(0, "bash", "$ echo done", "completed", 100, "done");
         assert!(
             s2.lines_written >= 2,
             "md mode should still track lines_written"

@@ -13,6 +13,7 @@ pub(crate) mod info_view;
 pub(crate) mod list_selection_view;
 pub(crate) mod local_output_view;
 pub(crate) mod login_view;
+pub(crate) mod message_recovery_view;
 pub(crate) mod paste_burst;
 pub(crate) mod plan_review_view;
 pub(crate) mod root_transcript_view;
@@ -155,6 +156,9 @@ pub(crate) struct BottomPane {
     file_provider: Option<Arc<dyn FileProvider>>,
     approval_queue: ApprovalQueue,
     pending_user_intents: std::collections::VecDeque<PendingUserIntent>,
+    /// Last read-only reconciliation outcome shown for a root intent. Delivery
+    /// status remains owned by `pending_user_intents`; this is only recovery copy.
+    root_guidance_check_notices: std::collections::HashMap<String, String>,
     /// Presentation scope supplied by the session owner; never authorizes a send.
     session_attachment: Option<(Option<String>, u64)>,
     active_root_scope: Option<Arc<RootIntentScope>>,
@@ -223,17 +227,19 @@ pub(crate) struct RootIntentScope {
     attachment_epoch: u64,
     session_binding: Arc<std::sync::Mutex<Option<String>>>,
     remote_run: Option<tokio::sync::watch::Receiver<Option<String>>>,
-    recheck_in_flight: std::sync::atomic::AtomicBool,
+    rechecks_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
     started_unbound: bool,
 }
 
-pub(crate) struct RootIntentRecheck(Arc<RootIntentScope>);
+pub(crate) struct RootIntentRecheck {
+    scope: Arc<RootIntentScope>,
+    intent_id: String,
+}
 
 impl Drop for RootIntentRecheck {
     fn drop(&mut self) {
-        self.0
-            .recheck_in_flight
-            .store(false, std::sync::atomic::Ordering::Release);
+        astra_core::sync_poison::recover_mutex_lock(&self.scope.rechecks_in_flight)
+            .remove(&self.intent_id);
     }
 }
 
@@ -250,7 +256,7 @@ impl RootIntentScope {
             attachment_epoch,
             session_binding,
             remote_run: None,
-            recheck_in_flight: std::sync::atomic::AtomicBool::new(false),
+            rechecks_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
             started_unbound,
         }
     }
@@ -286,16 +292,39 @@ impl RootIntentScope {
         (!run.trim().is_empty()).then_some((owner, session, run))
     }
 
-    pub(crate) fn begin_recheck(self: &Arc<Self>) -> Option<RootIntentRecheck> {
-        self.recheck_in_flight
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .ok()
-            .map(|_| RootIntentRecheck(self.clone()))
+    /// Wait for the originating stream owner to release its Run binding before
+    /// reconciling an acknowledgement that never arrived. The watch channel is
+    /// event-driven: no polling task or status request runs during the turn.
+    pub(crate) async fn recovery_context_after_turn(
+        &self,
+    ) -> Option<(
+        crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+        String,
+        String,
+    )> {
+        let mut remote_run = self.remote_run.clone()?;
+        while remote_run.changed().await.is_ok() {}
+        self.recovery_context()
+    }
+
+    pub(crate) fn originating_turn_is_active(&self) -> bool {
+        self.remote_run
+            .as_ref()
+            .is_some_and(|remote_run| remote_run.has_changed().is_ok())
+    }
+
+    /// Serialize repeated checks for one intent without blocking other
+    /// messages that share the same originating turn scope.
+    pub(crate) fn begin_recheck(self: &Arc<Self>, intent_id: &str) -> Option<RootIntentRecheck> {
+        let mut in_flight = astra_core::sync_poison::recover_mutex_lock(&self.rechecks_in_flight);
+        if !in_flight.insert(intent_id.to_owned()) {
+            return None;
+        }
+        drop(in_flight);
+        Some(RootIntentRecheck {
+            scope: self.clone(),
+            intent_id: intent_id.to_owned(),
+        })
     }
 
     pub(crate) fn visible_in(&self, session_id: Option<&str>, epoch: u64) -> bool {
@@ -509,7 +538,7 @@ fn pending_user_intent_title(intent: &PendingUserIntent, task_status: &TaskStatu
             "Message added to the conversation".to_string()
         }
         (PendingUserIntentTarget::ActiveRun, astra_turn_types::UserIntentStatus::Returned) => {
-            "Unsent message · Alt+U to restore".to_string()
+            "Unsent message · Alt+U to review".to_string()
         }
     }
 }
@@ -533,6 +562,7 @@ impl BottomPane {
             file_provider: None,
             approval_queue: ApprovalQueue::new(),
             pending_user_intents: std::collections::VecDeque::new(),
+            root_guidance_check_notices: std::collections::HashMap::new(),
             session_attachment: None,
             active_root_scope: None,
             queued_next_turn_submissions: std::collections::VecDeque::new(),
@@ -603,6 +633,7 @@ impl BottomPane {
         });
         self.detached_editor_limit_notice |= lost_edits;
         self.session_attachment = Some((session_id.map(str::to_owned), epoch));
+        self.refresh_message_recovery_views();
         if self.composer.is_empty() {
             self.restore_next_draft();
         }
@@ -695,17 +726,80 @@ impl BottomPane {
             .filter(|intent| self.intent_is_visible(intent))
     }
 
+    pub(crate) fn has_root_message_recovery(&self) -> bool {
+        self.visible_pending_intents().any(|intent| {
+            matches!(intent.target, PendingUserIntentTarget::ActiveRun)
+                && (intent.status == astra_turn_types::UserIntentStatus::Returned
+                    || intent.custody == PendingUserIntentCustody::Unconfirmed)
+        })
+    }
+
+    pub(crate) fn open_message_recovery(&mut self) {
+        let rows = self
+            .visible_pending_intents()
+            .filter(|intent| matches!(intent.target, PendingUserIntentTarget::ActiveRun))
+            .cloned()
+            .collect();
+        let mut view = message_recovery_view::MessageRecoveryView::new(rows);
+        for (intent_id, notice) in &self.root_guidance_check_notices {
+            view.root_guidance_check_notice(intent_id, Some(notice));
+        }
+        self.push_view(Box::new(view));
+    }
+
+    pub(crate) fn select_message_recovery(&mut self, intent_id: &str) -> bool {
+        self.refresh_message_recovery_views();
+        let mut selected = None;
+        for (index, view) in self.view_stack.iter_mut().enumerate().rev() {
+            if view.select_message_recovery(intent_id) {
+                selected = Some(index);
+                break;
+            }
+        }
+        let Some(index) = selected else {
+            return false;
+        };
+        let view = self.view_stack.remove(index);
+        self.view_stack.push(view);
+        true
+    }
+
+    fn refresh_message_recovery_views(&mut self) -> bool {
+        let (session_id, epoch) = self
+            .session_attachment
+            .as_ref()
+            .map(|(session_id, epoch)| (session_id.as_deref(), *epoch))
+            .unwrap_or((None, 0));
+        let intents: Vec<_> = self
+            .pending_user_intents
+            .iter()
+            .filter(|intent| match &intent.target {
+                PendingUserIntentTarget::ActiveRun => {
+                    intent.root_scope.as_ref().is_none_or(|scope| {
+                        scope.visible_in(session_id, epoch)
+                            || (intent.status == astra_turn_types::UserIntentStatus::Returned
+                                && scope.returned_unbound_visible_in(session_id))
+                    })
+                }
+                PendingUserIntentTarget::AgentRun { .. } => false,
+            })
+            .collect();
+        let mut changed = false;
+        for view in &mut self.view_stack {
+            changed |= view.refresh_message_recovery_rows(&intents, session_id, epoch);
+            for (intent_id, notice) in &self.root_guidance_check_notices {
+                view.root_guidance_check_notice(intent_id, Some(notice));
+            }
+        }
+        changed
+    }
+
     pub(crate) fn next_recoverable_guidance(&self, after: &str) -> Option<PendingUserIntent> {
         let candidates: Vec<_> = self
             .visible_pending_intents()
-            .filter(|intent| match &intent.target {
-                PendingUserIntentTarget::ActiveRun => {
-                    intent.custody == PendingUserIntentCustody::Unconfirmed
-                }
-                PendingUserIntentTarget::AgentRun { .. } => {
-                    intent.custody == PendingUserIntentCustody::Unconfirmed
-                        || intent.status == astra_turn_types::UserIntentStatus::Returned
-                }
+            .filter(|intent| {
+                intent.custody == PendingUserIntentCustody::Unconfirmed
+                    || intent.status == astra_turn_types::UserIntentStatus::Returned
             })
             .collect();
         if candidates.is_empty() {
@@ -736,6 +830,7 @@ impl BottomPane {
         intent: &PendingUserIntent,
         status: astra_turn_types::UserIntentStatus,
     ) {
+        self.root_guidance_check_notices.remove(&intent.intent_id);
         let terminal = matches!(
             status,
             astra_turn_types::UserIntentStatus::Applied
@@ -751,9 +846,12 @@ impl BottomPane {
                     return false;
                 }
                 view.update_root_guidance_status(&intent.intent_id, status);
+            } else {
+                view.update_root_guidance_status(&intent.intent_id, status);
             }
             true
         });
+        self.refresh_message_recovery_views();
     }
 
     fn visible_next_turn_submissions(&self) -> impl Iterator<Item = &NextTurnSubmission> {
@@ -1217,6 +1315,7 @@ impl BottomPane {
             return;
         };
         intent.status = astra_turn_types::UserIntentStatus::AcceptedRemote;
+        self.root_guidance_check_notices.remove(intent_id);
         for view in &mut self.view_stack {
             view.update_root_guidance_status(
                 intent_id,
@@ -1226,6 +1325,12 @@ impl BottomPane {
     }
 
     pub(crate) fn root_guidance_check_notice(&mut self, intent_id: &str, message: Option<&str>) {
+        if let Some(message) = message {
+            self.root_guidance_check_notices
+                .insert(intent_id.to_owned(), message.to_owned());
+        } else {
+            self.root_guidance_check_notices.remove(intent_id);
+        }
         for view in &mut self.view_stack {
             view.root_guidance_check_notice(intent_id, message);
         }
@@ -1631,11 +1736,27 @@ impl BottomPane {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn recover_returned_root_guidance(&mut self) -> bool {
+        let Some(intent_id) = self
+            .visible_pending_intents()
+            .find(|intent| {
+                matches!(intent.target, PendingUserIntentTarget::ActiveRun)
+                    && intent.status == astra_turn_types::UserIntentStatus::Returned
+            })
+            .map(|intent| intent.intent_id.clone())
+        else {
+            return false;
+        };
+        self.recover_returned_root_guidance_by_id(&intent_id)
+    }
+
+    pub(crate) fn recover_returned_root_guidance_by_id(&mut self, intent_id: &str) -> bool {
         let Some(index) = self.pending_user_intents.iter().position(|intent| {
             self.intent_is_visible(intent)
                 && matches!(intent.target, PendingUserIntentTarget::ActiveRun)
                 && intent.status == astra_turn_types::UserIntentStatus::Returned
+                && intent.intent_id == intent_id
         }) else {
             return false;
         };
@@ -1643,6 +1764,7 @@ impl BottomPane {
             return false;
         };
         self.start_composer_draft(&intent.composer_text());
+        self.refresh_message_recovery_views();
         true
     }
 
@@ -1687,6 +1809,8 @@ impl BottomPane {
             return false;
         };
         self.pending_user_intents.remove(index);
+        self.root_guidance_check_notices.remove(intent_id);
+        self.refresh_message_recovery_views();
         true
     }
 
@@ -3343,18 +3467,8 @@ impl BottomPane {
             });
         }
         if key.code == KeyCode::Char('u') && key.modifiers == KeyModifiers::ALT {
-            if self.visible_pending_intents().any(|intent| {
-                intent.status == astra_turn_types::UserIntentStatus::Returned
-                    && matches!(intent.target, PendingUserIntentTarget::ActiveRun)
-            }) {
-                return BottomPaneAction::ViewAction(
-                    BottomPaneViewAction::RecoverReturnedRootGuidance,
-                );
-            }
-            if self.unconfirmed_root_guidance(None).is_some() {
-                return BottomPaneAction::ViewAction(
-                    BottomPaneViewAction::OpenUnconfirmedRootGuidance,
-                );
+            if self.has_root_message_recovery() {
+                return BottomPaneAction::ViewAction(BottomPaneViewAction::OpenMessages);
             }
             if self.visible_pending_intents().any(|intent| {
                 (intent.status == astra_turn_types::UserIntentStatus::Returned
@@ -3585,6 +3699,15 @@ impl BottomPane {
         if let Some(request) = view.take_action_request() {
             if request.disposition == ViewActionDisposition::Close {
                 self.pop_active_view_at(now);
+            } else if matches!(
+                request.action,
+                BottomPaneViewAction::NextRecoverableGuidance { .. }
+            ) && super::event::is_text_key(&key)
+                && let Some(tail) = view.pending_paste_tail_at(now)
+            {
+                // Navigation keeps the source panel on the stack. Transfer the
+                // tail to the shared input guard before the child gains focus.
+                self.composer.discard_paste_tail_at(now, tail);
             }
             return Some(BottomPaneAction::ViewAction(request.action));
         }
@@ -3978,7 +4101,8 @@ impl BottomPane {
         now: std::time::Instant,
         history: &[Arc<dyn crate::tui::history_cell::HistoryCell>],
     ) -> bool {
-        let mut changed = self.approval_queue.prune_closed() > 0;
+        let mut changed = self.refresh_message_recovery_views();
+        changed |= self.approval_queue.prune_closed() > 0;
         if let Some((started_at, index)) = &mut self.tip_rotation {
             let current = now.saturating_duration_since(*started_at).as_secs() / 24;
             if current != *index {

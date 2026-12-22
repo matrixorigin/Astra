@@ -3843,11 +3843,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
+    async fn compound_shell_success_preserves_exit_and_qualifies_journal_and_model() {
         for (command, masked) in [
             ("bash -lc 'false; echo done'", true),
             ("set -e; build; check", false),
             ("false; echo done", true),
+            (
+                "python3 - <<'PY'\nraise RuntimeError()\nPY\nprintf done",
+                true,
+            ),
             (r#"echo "$(cargo test)""#, true),
             ("result=$(cargo test)", false),
             ("false || echo done", true),
@@ -3862,6 +3866,9 @@ mod tests {
             let edge = &mut harness.edge_tool_round[0];
             edge.tool = "bash".into();
             edge.args = args;
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("exit_semantics".into(), json!("success"));
+            fields.insert("result_class".into(), json!("success"));
             edge.output = "done".into();
             let mut pipeline = harness.pipeline();
             let HeadlessPipelineStage::Continue(validated) = pipeline.validate_slot(0) else {
@@ -3877,6 +3884,19 @@ mod tests {
             pipeline.record_execution(executed).await;
             let record = pipeline.ctx.tool_call_records.last().unwrap();
             assert!(record.ok);
+            assert_eq!(record.exit_semantics.as_deref(), Some("success"));
+            assert_eq!(
+                record.result_class.as_deref(),
+                Some(if masked { "inconclusive" } else { "success" }),
+                "{command}"
+            );
+            let structured = pipeline.ctx.tool_results.last().unwrap();
+            assert_eq!(structured["exit_semantics"], "success");
+            assert_eq!(
+                structured["result_class"].as_str(),
+                record.result_class.as_deref(),
+                "{command}"
+            );
             assert_eq!(record.result_full.as_deref(), Some("done"));
             let mut wire = pipeline.ctx.messages.last().unwrap().clone();
             let hints = astra_turn_core::tool::result::advisory::advisories(wire.as_object());
@@ -5331,6 +5351,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_work_precondition_rejection_preserves_typed_receipt_and_keeps_pre_dispatch_distinct()
+     {
+        use astra_services::session_journal::{
+            RuntimeWorkEstablishmentReceipt, ToolCallDisposition, ToolPreDispatchRejection,
+        };
+
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut harness = PipelineHarness::new();
+        harness.session_id = format!("work-precondition-{}", uuid::Uuid::new_v4());
+        let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+
+        // 1. Real `work_precondition_error` metadata shape: `execution_started: false`,
+        // `result_class: "execution_error"`, `status: "rejected"`, `retryable: false`.
+        let precondition_output = json!({
+            "status": "rejected",
+            "error_kind": "work_establishment_binding_changed",
+            "error": "pending Work establishment conflicts with the canonical session binding",
+            "retryable": false,
+            "next_action": "refresh_work_state",
+        })
+        .to_string();
+        let precondition_metadata = serde_json::Map::from_iter([
+            ("status".to_string(), Value::String("rejected".to_string())),
+            (
+                "error_kind".to_string(),
+                Value::String("work_establishment_binding_changed".to_string()),
+            ),
+            ("retryable".to_string(), Value::Bool(false)),
+            ("blocked".to_string(), Value::Bool(true)),
+            ("execution_started".to_string(), Value::Bool(false)),
+            ("side_effects_maybe".to_string(), Value::Bool(false)),
+            (
+                "next_action".to_string(),
+                Value::String("refresh_work_state".to_string()),
+            ),
+            (
+                "result_class".to_string(),
+                Value::String("execution_error".to_string()),
+            ),
+        ]);
+        pipeline
+            .record_execution(ExecutedExecution {
+                execution: HeadlessResolvedExecution {
+                    confirmed_invocation: None,
+                    accepted_send: None,
+                    id: "call-precondition-rejected".to_string(),
+                    name: "start_work".to_string(),
+                    args: json!({"activation": "start", "goal": "Terminal"}),
+                    result_str: precondition_output.clone(),
+                    tool_result_fields: Some(precondition_metadata),
+                    authoritative_is_error: Some(true),
+                    pending_runtime_completion: None,
+                    edge_duration_ms: 0,
+                    is_edge_tool: false,
+                    edge_result_missing: false,
+                    edge_terminal_authority: false,
+                    early_exit_ms: 0,
+                },
+                idem_key: None,
+                pre_tool_context: None,
+                is_err: true,
+                error_kind: None,
+                executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
+            })
+            .await;
+
+        let precondition_record = pipeline
+            .ctx
+            .tool_call_records
+            .last()
+            .expect("precondition record");
+        assert!(!precondition_record.ok);
+        assert_eq!(
+            precondition_record.effective_disposition(),
+            ToolCallDisposition::Rejected
+        );
+        assert!(!precondition_record.was_executed());
+        assert!(precondition_record.pre_dispatch_rejection.is_none());
+        assert_eq!(
+            precondition_record.runtime_work_establishment_receipt,
+            Some(RuntimeWorkEstablishmentReceipt::Rejected {
+                error_kind: "work_establishment_binding_changed".to_string(),
+                error: "pending Work establishment conflicts with the canonical session binding"
+                    .to_string(),
+                next_action: Some("refresh_work_state".to_string()),
+            })
+        );
+
+        // 2. Pre-dispatch schema validation rejection with the same JSON body must
+        // NOT record a handler-originated Work establishment rejection receipt.
+        let pre_dispatch_schema_metadata = serde_json::Map::from_iter([
+            ("execution_started".to_string(), Value::Bool(false)),
+            ("side_effects_maybe".to_string(), Value::Bool(false)),
+            (
+                "result_class".to_string(),
+                Value::String("execution_error".to_string()),
+            ),
+            (
+                crate::server::runtime_tool_executor::PRE_DISPATCH_REJECTION_FIELD.to_string(),
+                Value::String("provider_schema_validation".to_string()),
+            ),
+        ]);
+        pipeline
+            .record_execution(ExecutedExecution {
+                execution: HeadlessResolvedExecution {
+                    confirmed_invocation: None,
+                    accepted_send: None,
+                    id: "call-pre-dispatch-schema".to_string(),
+                    name: "start_work".to_string(),
+                    args: json!({"activation": "start"}),
+                    result_str: precondition_output.clone(),
+                    tool_result_fields: Some(pre_dispatch_schema_metadata),
+                    authoritative_is_error: Some(true),
+                    pending_runtime_completion: None,
+                    edge_duration_ms: 0,
+                    is_edge_tool: false,
+                    edge_result_missing: false,
+                    edge_terminal_authority: false,
+                    early_exit_ms: 0,
+                },
+                idem_key: None,
+                pre_tool_context: None,
+                is_err: true,
+                error_kind: Some(astra_core::ErrorKind::ToolInvalidArgs),
+                executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
+            })
+            .await;
+
+        let schema_record = pipeline
+            .ctx
+            .tool_call_records
+            .last()
+            .expect("schema rejection record");
+        assert_eq!(
+            schema_record.pre_dispatch_rejection,
+            Some(ToolPreDispatchRejection::ProviderSchemaValidation)
+        );
+        assert!(schema_record.runtime_work_establishment_receipt.is_none());
+
+        // 3. Admission/policy `blocked_tool` rejection must also stay distinct.
+        let blocked_metadata = serde_json::Map::from_iter([
+            ("execution_started".to_string(), Value::Bool(false)),
+            (
+                "result_class".to_string(),
+                Value::String(
+                    astra_services::session_journal::BLOCKED_TOOL_RESULT_CLASS.to_string(),
+                ),
+            ),
+        ]);
+        pipeline
+            .record_execution(ExecutedExecution {
+                execution: HeadlessResolvedExecution {
+                    confirmed_invocation: None,
+                    accepted_send: None,
+                    id: "call-pre-dispatch-blocked".to_string(),
+                    name: "start_work".to_string(),
+                    args: json!({"activation": "start", "goal": "Blocked"}),
+                    result_str: precondition_output,
+                    tool_result_fields: Some(blocked_metadata),
+                    authoritative_is_error: Some(true),
+                    pending_runtime_completion: None,
+                    edge_duration_ms: 0,
+                    is_edge_tool: false,
+                    edge_result_missing: false,
+                    edge_terminal_authority: false,
+                    early_exit_ms: 0,
+                },
+                idem_key: None,
+                pre_tool_context: None,
+                is_err: true,
+                error_kind: None,
+                executed_ms: 1,
+                start_offset_ms: None,
+                batch_id: None,
+                parallel: None,
+            })
+            .await;
+
+        let blocked_record = pipeline
+            .ctx
+            .tool_call_records
+            .last()
+            .expect("blocked rejection record");
+        assert!(blocked_record.runtime_work_establishment_receipt.is_none());
+    }
+
+    #[tokio::test]
     async fn source_bounded_introspect_recording_keeps_journal_and_model_inline() {
         use astra_services::SessionArtifactStore;
         use astra_turn_core::tool_result_storage;
@@ -5536,6 +5752,33 @@ mod tests {
         let receipt: Value = serde_json::from_str(content).unwrap();
         assert_eq!(receipt["provider_outcome_acknowledged"], false);
         assert!(!tool_result_storage::tool_results_dir(&session_dir).exists());
+    }
+
+    #[tokio::test]
+    async fn task_output_delivers_requested_window_and_cursor_together() {
+        for max_bytes in [8192, 65536] {
+            let mut harness = PipelineHarness::new();
+            let mut args = json!({"task_id":"build","offset":0});
+            if max_bytes > 8192 {
+                args["max_bytes"] = json!(max_bytes);
+            }
+            harness.valid_tool_names.insert("task_output".into());
+            harness.tool_calls[0]["function"] =
+                json!({"name":"task_output","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "task_output".into();
+            edge.args = args;
+            let page = json!({"task_id":"build","kind":"shell","status":"completed","terminal":true,
+                "output":"line of output. ".repeat(max_bytes / 16),"next_offset":max_bytes});
+            edge.output = page.to_string();
+            let mut pipeline = harness.pipeline();
+            assert!(pipeline.run_slot_with_control(0).await);
+            let shown = pipeline.ctx.messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(shown).unwrap(), page);
+            assert!(pipeline.ctx.tool_call_records[0].result_artifact.is_none());
+        }
     }
 
     #[tokio::test]
@@ -6342,6 +6585,57 @@ mod tests {
             })
             .collect();
         assert_eq!(emitted, identities);
+    }
+
+    #[tokio::test]
+    async fn shell_timeout_recovery_requires_a_confirmed_process_timeout() {
+        use astra_services::session_journal::{JournalDirGuard, JournalEventType, read_journal};
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(dir.path());
+        for (fact, timed_out, confirmed) in [
+            ("executed", true, true),
+            ("unknown", true, false),
+            ("not_executed", false, false),
+        ] {
+            let mut harness = PipelineHarness::new();
+            let sid = uuid::Uuid::new_v4().to_string();
+            let args = json!({"command":"slow-operation"});
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            harness.valid_tool_names.insert("bash".into());
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.status = "failed".into();
+            edge.output = "status=failed".into();
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("execution_fact".into(), json!(fact));
+            fields.insert("execution_started".into(), json!(fact != "not_executed"));
+            fields.insert("error_kind".into(), json!("tool_timeout"));
+            fields.insert("timed_out".into(), json!(timed_out));
+            let mut pipeline = harness.pipeline();
+            pipeline.ctx.current_session_id = Some(&sid);
+            pipeline.run_slot_with_control(0).await;
+            let event = read_journal(&sid)
+                .unwrap()
+                .into_iter()
+                .find(|event| event.event_type == JournalEventType::ToolCallError)
+                .unwrap();
+            let record = &event.tool_calls.as_ref().unwrap()[0];
+            assert!(!record.ok);
+            assert_eq!(
+                event.error.unwrap().contains("ms elapsed"),
+                confirmed,
+                "{fact}"
+            );
+            assert_eq!(
+                record
+                    .runtime_advisories
+                    .iter()
+                    .any(|hint| hint.contains("partial effects")),
+                confirmed,
+                "{fact}"
+            );
+        }
     }
 
     #[tokio::test]

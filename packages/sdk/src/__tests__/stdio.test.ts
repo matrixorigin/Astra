@@ -16,6 +16,12 @@ beforeEach(() => {
   };
 });
 
+it('waits for settlement after stdout closes during shutdown', async () => {
+  const client = new StdioClient({ profile: 'settle', executable, async save() {} });
+  await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } }, 0);
+  expect(readFileSync(join(process.env.ASTRA_STDIO_FIXTURE_DIR!, 'settled'), 'utf8')).toBe('done');
+});
+
 it.each(['31', '32', '33', '80', '80-mixed', '24-mixed-tools5', '0-mixed-tools65', '0-mixed-after-tools65', '24-mixed-after-tools1024', '25-mixed-after-snapshot-tools4', '23-mixed-after-queued-snapshot-tools5', '22-mixed-after-queued-snapshot-gap-tools5'])('keeps approvals and completion after %s deltas', async count => {
   const deltas: string[] = [];
   const tools: string[] = [];
@@ -102,6 +108,21 @@ it.each([['busy', 'credentials_busy'], ['replaced', 'credentials_unavailable']])
     expect(approve).toHaveBeenCalledOnce();
   },
 );
+
+it('keeps the admitted action and Stop on a non-retryable reconnect login failure', async () => {
+  const saved: Pending[] = [];
+  const client = new StdioClient({ profile: 'init-lost', executable, async save(record) { saved.push(record); } });
+  const first = await client.run({ request: { input: [{ type: 'text', text: 'hello' }] } });
+  const record = saved.at(-1)!;
+  expect(record.admitted).toBe(true);
+  expect(first).toEqual({ pending: record, reason: 'credentials_unavailable' });
+  const pending = { ...record, stopPending: true };
+  expect(await client.run({ pending })).toEqual({ pending, reason: 'credentials_unavailable' });
+  const log = readFileSync(join(process.env.ASTRA_STDIO_FIXTURE_DIR!, 'initializations'), 'utf8');
+  expect(log.trim().split('\n')).toEqual([record.key.threadId, record.key.threadId]);
+  await expect(client.run({ request: record.request, thread: record.key.threadId }))
+    .rejects.toMatchObject({ method: 'initialize' });
+});
 
 it.each([false, true])('keeps the original action on busy reattachment (Stop: %s)', async stopPending => {
   const client = new StdioClient({ profile: 'reattach-busy', executable, async save() {} });

@@ -1873,6 +1873,7 @@ mod tests {
 
         accum.run_terminal = Some(
             astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal {
+                llm_rounds: None,
                 tool_ledger: None,
                 canonical_context_cursor: None,
                 last_request_context: None,
@@ -2056,6 +2057,7 @@ mod tests {
                 parent_tool_use_id: None,
             },
             StreamEvent::ToolCompleted {
+                run_id: None,
                 name: "agent_fanout".into(),
                 description: "Review".into(),
                 status: "completed".into(),

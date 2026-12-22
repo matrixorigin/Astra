@@ -85,7 +85,8 @@ impl ReconnectProjection<'_> {
             return self.send(StreamEvent::WorkTaskBoardUpdate(update)).await;
         }
         if event["type"] == "tool_call_end" {
-            for completion in recovered_tool_completion_events(event) {
+            for completion in recovered_tool_completion_events(event, self.accum.run_id.as_deref())
+            {
                 self.send(completion).await?;
             }
             return Ok(());
@@ -732,7 +733,10 @@ fn commit_root_cursor(cursor: &mut u32, delay: &mut Duration, index: u32) -> Res
     Ok(())
 }
 
-fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEvent> {
+fn recovered_tool_completion_events(
+    event: &serde_json::Value,
+    bound_run: Option<&str>,
+) -> Vec<StreamEvent> {
     let Some((Some(tool_use_id), name, args)) = server_tool_start_fields(event) else {
         return Vec::new();
     };
@@ -769,6 +773,7 @@ fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEven
     }
 
     recovered.push(StreamEvent::ToolCompleted {
+        run_id: event["run_id"].as_str().or(bound_run).map(str::to_owned),
         output: (name != "memory").then_some(output),
         name,
         description,
@@ -1301,6 +1306,7 @@ pub(super) async fn recover_interactive_attempt(
     let partial = &mut failure.partial;
     partial.remote_cancel_required = false;
     partial.observed_run_terminal = Some(terminal.clone());
+    partial.apply_terminal_rounds();
     if let Some(usage) = recovered.usage {
         partial.qualified_usage = usage.qualified;
         partial.prompt_tokens = usage.counts.input_tokens().unwrap_or(0);

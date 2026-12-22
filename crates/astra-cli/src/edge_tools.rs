@@ -3664,11 +3664,7 @@ impl ToolExecutor {
         } else {
             BgTaskOutputReadMode::Current
         };
-        let max_bytes = args
-            .get("max_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(8_192)
-            .clamp(1, 65_536) as usize;
+        let max_bytes = astra_tools::tool_engine::task_output_window_bytes(args);
         let timeout_ms = astra_tools::tool_engine::task_output_timeout_ms(args);
         let context_lines = args
             .get("context_lines")

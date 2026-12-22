@@ -288,6 +288,7 @@ pub(crate) struct BackgroundTaskHandle {
     output_probe_in_flight: bool,
     last_activity: Instant,
     work_revision: u64,
+    retain_foreground_capture: bool,
     completion: Option<watch::Receiver<Option<Arc<TaskCompletion>>>>,
     restored_terminal_facts:
         Option<astra_services::session_workspace::BackgroundShellTerminalFacts>,
@@ -323,23 +324,12 @@ impl ShellTaskSubscription {
 impl BackgroundTaskHandle {
     /// A completed foreground command can retain its capture for task_output
     /// without becoming a background task or producing a second notification.
-    fn has_retained_output(&self) -> bool {
-        self.capture.is_some()
-            && self.completion.as_ref().is_some_and(|receiver| {
-                receiver.borrow().as_ref().is_some_and(|terminal| {
-                    terminal
-                        .outcome
-                        .tool_result_fields
-                        .as_ref()
-                        .and_then(|fields| fields.get("task_output_retained"))
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                })
-            })
+    fn retention_key(&self) -> (u64, &str) {
+        (self.ended_at_ms.unwrap_or(self.started_at_ms), &self.id)
     }
 
     fn retain_terminal(&self) -> bool {
-        self.background || self.has_retained_output()
+        self.background || self.retain_foreground_capture
     }
 
     pub(crate) fn dismissed(&self) -> bool {
@@ -678,7 +668,7 @@ const MAX_RETAINED_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 // Tests run with a small retention budget so accumulation and eviction-retry
 // paths are exercised without creating dozens of processes.
 #[cfg(test)]
-const MAX_RETAINED_COMPLETED_TASKS: usize = 3;
+pub(super) const MAX_RETAINED_COMPLETED_TASKS: usize = 3;
 #[cfg(not(test))]
 const MAX_RETAINED_COMPLETED_TASKS: usize = 32;
 #[cfg(test)]
@@ -1103,7 +1093,7 @@ impl BackgroundTaskRegistry {
                 last_output_size: 0, output_tail: None, output_error: None, output_sampled_at: None,
                 output_probe_in_flight: false,
                 last_activity: Instant::now(), work_revision: 1,
-                completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
+                retain_foreground_capture: false, completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
                 reads: Arc::default(), dismissed: false,
             });
             if background {
@@ -1124,9 +1114,13 @@ impl BackgroundTaskRegistry {
                 }
                 fields.insert("task_id".into(), serde_json::json!(&task_id));
                 let exit_code = fields.get("exit_code").and_then(serde_json::Value::as_i64).and_then(|n| i32::try_from(n).ok());
-                // Tool transport success is not a successful command result:
-                // builds can return a valid, typed negative result.
-                let successful = !outcome.is_error && fields.get("result_class").is_none_or(|class| matches!(class.as_str(), Some("success" | "empty_result" | "domain_negative")));
+                // A zero exit completes the process even when the script
+                // cannot certify each step. Keep that distinction in execution.
+                let successful = !outcome.is_error && fields.get("result_class").is_none_or(|class| match class.as_str() {
+                    Some("success" | "empty_result" | "domain_negative") => true,
+                    Some("inconclusive") => exit_code == Some(0),
+                    _ => false,
+                });
                 let task_status = if successful { BgTaskStatus::Completed }
                     else if fields.get("error_kind").and_then(serde_json::Value::as_str) == Some("cancelled")
                         && fields.get("execution_fact").and_then(serde_json::Value::as_str) != Some("unknown") { BgTaskStatus::Killed }
@@ -1186,10 +1180,14 @@ impl BackgroundTaskRegistry {
     /// when its inline result cannot contain all of its output.
     pub(crate) fn retain_completed_output(&self, id: &str) -> bool {
         self.with_state(|state| {
-            let Some(task) = state.tasks.get(id) else {
+            let Some(task) = state.tasks.get_mut(id) else {
                 return false;
             };
-            task.status().is_terminal() && task.has_retained_output()
+            if !task.status().is_terminal() || task.capture.is_none() {
+                return false;
+            }
+            task.retain_foreground_capture = true;
+            true
         })
     }
 
@@ -2021,6 +2019,7 @@ impl TaskRegistryState {
             output_probe_in_flight: false,
             last_activity: Instant::now(),
             work_revision,
+            retain_foreground_capture: false,
             completion: None,
             restored_terminal_facts: Some(
                 trust_projection_details
@@ -2231,20 +2230,11 @@ impl TaskRegistryState {
                 handle.live_control == BgTaskLiveControl::StaleHandle
                     || (handle.status().is_terminal() && handle.ended_at_ms.is_some())
             })
-            // Foreground results are not part of the visible background
-            // history and should be reclaimed before spending that budget.
-            .map(|handle| {
-                let priority = if handle.background {
-                    2
-                } else if handle.retain_terminal() {
-                    1
-                } else {
-                    0
-                };
-                (priority, handle.started_at, handle.id.clone())
-            })
+            // Inline-only results go first. All advertised captures share
+            // one age order, even when background history is already full.
+            .map(|h| (h.retain_terminal(), h.retention_key().0, h.id.clone()))
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|(background, started, _)| (*background, *started));
+        candidates.sort_unstable();
         for (_, _, id) in candidates {
             let handle = &self.tasks[&id];
             // An observer holding the existing capture owner must finish its
@@ -2289,7 +2279,16 @@ impl TaskRegistryState {
                     reclaimed += 1;
                 }
                 remove_cached_output(&handle.stdout_path, &handle.stderr_path);
-                tracing::debug!(task_id = %id, "terminal command output evicted by retention budget");
+                if handle.retain_terminal() {
+                    let reason = if force_reclaim {
+                        "descriptor_pressure"
+                    } else if !retain {
+                        "history_limit"
+                    } else {
+                        "byte_limit"
+                    };
+                    tracing::debug!(task_id = %id, background = handle.background, reason, "terminal command output evicted");
+                }
             }
         }
         // Keep startup and the latest boundary per retained task. Slow/absent views
@@ -2306,34 +2305,36 @@ impl TaskRegistryState {
         matches_status: impl Fn(BgTaskStatus) -> bool,
         max_retained: usize,
     ) -> std::collections::HashSet<String> {
-        let mut terminal: Vec<_> = self
+        let (mut background, mut foreground): (Vec<_>, Vec<_>) = self
             .tasks
             .values()
             .filter(|h| {
+                let status = h.status();
+                let stale =
+                    h.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal();
                 h.retain_terminal()
-                    && matches_status(
-                        if h.live_control == BgTaskLiveControl::StaleHandle
-                            && !h.status().is_terminal()
-                        {
-                            BgTaskStatus::Failed
-                        } else {
-                            h.status()
-                        },
-                    )
+                    && matches_status(if stale { BgTaskStatus::Failed } else { status })
             })
-            .map(|h| {
-                (
-                    h.id.clone(),
-                    h.ended_at_ms.unwrap_or(h.started_at_ms),
-                    h.background,
-                )
-            })
-            .collect();
-        terminal.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
-        terminal
+            .partition(|h| h.background);
+        // Share each status budget. Either class may borrow unused slots,
+        // but neither can crowd the other out on a long-running session.
+        let background_slots = (max_retained / 2)
+            .max(max_retained.saturating_sub(foreground.len()))
+            .min(background.len());
+        let newest = |tasks: &mut Vec<&BackgroundTaskHandle>, limit: usize| {
+            if tasks.len() > limit {
+                tasks.select_nth_unstable_by(limit, |a, b| {
+                    b.retention_key().cmp(&a.retention_key())
+                });
+                tasks.truncate(limit);
+            }
+        };
+        newest(&mut background, background_slots);
+        newest(&mut foreground, max_retained - background_slots);
+        background
             .into_iter()
-            .take(max_retained)
-            .map(|(id, _, _)| id)
+            .chain(foreground)
+            .map(|h| h.id.clone())
             .collect()
     }
 
@@ -3562,6 +3563,7 @@ mod tests {
             output_probe_in_flight: false,
             last_activity: Instant::now(),
             work_revision: 1,
+            retain_foreground_capture: false,
             completion: None,
             restored_terminal_facts: None,
             input: None,
