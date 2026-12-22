@@ -149,6 +149,35 @@ fn response_call_bindings(
     calls
 }
 
+const SIGNED_FIELDS: [&str; 3] = [
+    astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY,
+    "reasoning_signature",
+    "reasoning_content",
+];
+
+/// Never pair modified thinking with the original signature. If any component
+/// changes, discard both replay forms, including the single-block fallback.
+fn sanitize_signed_replay(values: &mut serde_json::Map<String, Value>) {
+    if SIGNED_FIELDS.iter().any(|key| {
+        values.get_mut(*key).is_some_and(|v| {
+            astra_text_utils::credential_redaction::redact_credentials_in_json_field(v, key) > 0
+        })
+    }) {
+        for key in SIGNED_FIELDS {
+            values.remove(key);
+        }
+        if values
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            // Bind an explicit empty projection in the durable origin digest.
+            // Missing evidence must still fail verification.
+            values.insert("reasoning_content".into(), Value::String(String::new()));
+        }
+    }
+}
+
 fn sanitize_json_except_assistant_tool_arguments(
     value: &mut Value,
     assistant_frame: bool,
@@ -231,7 +260,17 @@ fn sanitize_json_except_assistant_tool_arguments(
                 // unauthorised recovery hint in the durable journal.
                 values.remove(crate::tool_result_storage::TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD);
             }
+            let signed = at_message_root
+                && assistant_frame
+                && (values.contains_key(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                    || values.contains_key("reasoning_signature"));
+            if signed {
+                sanitize_signed_replay(values);
+            }
             for (key, child) in values {
+                if signed && SIGNED_FIELDS.contains(&key.as_str()) {
+                    continue;
+                }
                 let protocol_id = (tool_result_frame && key == "tool_call_id")
                     || (assistant_frame
                         && path == AssistantToolPath::ToolCallObject

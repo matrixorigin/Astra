@@ -721,6 +721,42 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_durable_redaction_invalidates_all_signed_replay_but_preserves_calls() {
+        use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
+        let key = FernetTokenEncryptor::new("model-origin-test").unwrap();
+        let route = scope(&key, "anthropic/claude-sonnet-4", None);
+        let thought = "example: api_key=synthetic_placeholder_0123456789abcdef";
+        for structured in [false, true] {
+            let mut group = tool_group("call", thought);
+            group[0]["reasoning_signature"] = json!("sig");
+            if structured {
+                group[0][REPLAY_BLOCKS_KEY] = json!([
+                    {"type":"thinking","thinking":thought,"signature":"sig"},
+                    {"type":"redacted_thinking","data":"opaque"},
+                    {"type":"tool_use_ref","id":"call"}
+                ]);
+            }
+            attest(&route, &mut group[0]);
+            group.insert(0, json!({"role":"user","content":"work"}));
+            let durable =
+                astra_turn_core::runtime_scaffolding::sanitize_durable_message_values(group);
+            let projected = project(&route, &durable).unwrap();
+            verify_projected(&route, &projected).unwrap();
+            assert!(projected[1].get(REPLAY_BLOCKS_KEY).is_none());
+            assert!(projected[1].get("reasoning_signature").is_none());
+            assert_eq!(projected[1]["reasoning_content"], "");
+            assert_eq!(projected[1]["tool_calls"][0]["id"], "call");
+            assert_eq!(projected[2]["content"], "found");
+            let mut missing = durable;
+            missing[1]
+                .as_object_mut()
+                .unwrap()
+                .remove("reasoning_content");
+            assert!(project(&route, &missing).is_err());
+        }
+    }
+
+    #[test]
     fn anthropic_replay_blocks_stay_on_same_route_and_strip_on_foreign_or_summary() {
         use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
 
