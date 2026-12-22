@@ -8467,6 +8467,25 @@ fn anthropic_tool_arguments(input: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
+// A closed block proves argument completeness, not permission to deliver
+// the batch. Preserve output-limit handling for the lifecycle owner.
+fn validate_anthropic_tool_stop(
+    has_calls: bool,
+    reason: Option<&str>,
+) -> Result<(), astra_core::ClassifiedError> {
+    if !has_calls || matches!(reason, Some("tool_use" | "max_tokens")) {
+        return Ok(());
+    }
+    Err(astra_core::ClassifiedError::new(
+        astra_core::ErrorKind::ProviderFailure,
+        if reason == Some("refusal") {
+            "Anthropic refused the response. No tool calls were dispatched."
+        } else {
+            "Anthropic returned tool calls without a compatible stop reason. No tool calls were dispatched."
+        },
+    ))
+}
+
 fn anthropic_tool_limit_error(block: &Value, count: usize) -> Option<&'static str> {
     if count >= MAX_STREAM_TOOL_CALLS {
         Some("Anthropic tool batch exceeds the call limit")
@@ -8857,12 +8876,6 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                             call["function"]["arguments"] = json!("{}");
                         }
                     }
-                    if let Some(callback) = stream_callback.as_deref_mut() {
-                        callback(LlmStreamUpdate::ToolCall {
-                            index: active,
-                            tool_call: Value::Object(tool_calls_map[&active].clone()),
-                        });
-                    }
                 }
                 None
             }
@@ -9032,10 +9045,12 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                             made_progress = true;
                         }
                         Some("thinking") => {
-                            let initial_thinking = block
-                                .get("thinking")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
+                            let Some(initial_thinking) =
+                                block.get("thinking").and_then(Value::as_str)
+                            else {
+                                stream_blocks = None;
+                                continue;
+                            };
                             let initial_signature = block
                                 .get("signature")
                                 .and_then(Value::as_str)
@@ -9269,11 +9284,37 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
         });
     }
 
+    if let Err(error) =
+        validate_anthropic_tool_stop(!tool_calls_map.is_empty(), finish_reason.as_deref())
+    {
+        return Err(StreamCollectError::Provider {
+            error,
+            rejected: finish_reason.as_deref() == Some("refusal"),
+            partial: partial_result(
+                &response_id,
+                &full_text,
+                &reasoning,
+                &reasoning_signature,
+                &tool_calls_map,
+                &usage_tokens,
+                &finish_reason,
+            ),
+        });
+    }
     let mut sorted_tcs: Vec<_> = tool_calls_map.into_iter().collect();
     sorted_tcs.sort_by_key(|(idx, _)| *idx);
     let tool_calls: Vec<_> = sorted_tcs
         .into_iter()
-        .map(|(_, v)| Value::Object(v))
+        .map(|(index, fields)| {
+            let call = Value::Object(fields);
+            if let Some(callback) = stream_callback.as_deref_mut() {
+                callback(LlmStreamUpdate::ToolCall {
+                    index,
+                    tool_call: call.clone(),
+                });
+            }
+            call
+        })
         .collect();
     let raw_replay_blocks = stream_blocks.map(|blocks| blocks.into_values().collect());
     let (anthropic_replay_blocks, reasoning_signature) =
@@ -10119,10 +10160,9 @@ fn parse_anthropic_nonstream_response(
                     }
                 }
                 Some("thinking") => {
-                    let thinking = block
-                        .get("thinking")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let Some(thinking) = block.get("thinking").and_then(Value::as_str) else {
+                        continue;
+                    };
                     reasoning.push_str(thinking);
                     if let Some(sig) = block.get("signature").and_then(Value::as_str)
                         && !sig.is_empty()
@@ -10171,6 +10211,8 @@ fn parse_anthropic_nonstream_response(
             }
         }
     }
+    let stop_reason = v.get("stop_reason").and_then(Value::as_str);
+    validate_anthropic_tool_stop(!tool_calls.is_empty(), stop_reason)?;
     let (anthropic_replay_blocks, reasoning_signature) = finalize_anthropic_replay_blocks(
         Some(raw_replay_blocks),
         &mut reasoning,
@@ -10203,10 +10245,7 @@ fn parse_anthropic_nonstream_response(
         usage_presence,
         model_used: model_name.to_string(),
 
-        finish_reason: v
-            .get("stop_reason")
-            .and_then(Value::as_str)
-            .map(String::from),
+        finish_reason: stop_reason.map(String::from),
         effective_finish_reason: None,
     })
 }
@@ -20902,8 +20941,11 @@ mod tests {
                 block["input"] = input;
             }
             if delta.is_none() {
-                let reply = parse_anthropic_nonstream_response(&json!({"content":[block]}), "test")
-                    .unwrap();
+                let reply = parse_anthropic_nonstream_response(
+                    &json!({"content":[block],"stop_reason":"tool_use"}),
+                    "test",
+                )
+                .unwrap();
                 assert_eq!(
                     parse_tool_call_arguments(&reply.tool_calls[0]).ok(),
                     valid.then(|| json!({}))
@@ -20915,6 +20957,7 @@ mod tests {
                 events.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}}));
             }
             events.push(json!({"type":"content_block_stop","index":0}));
+            events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
             events.push(json!({"type":"message_stop"}));
             let result = collect_anthropic_llm_stream(
                 stream::iter([Ok(Bytes::from(anthropic_sse(&events)))]),
@@ -20958,11 +21001,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_closed_calls_require_a_compatible_message_stop_on_both_transports() {
+        let tool = json!({"type":"tool_use","id":"call","name":"lookup","input":{}});
+        for reason in [
+            json!("refusal"),
+            json!("end_turn"),
+            json!("stop_sequence"),
+            Value::Null,
+            json!("tool_use"),
+            json!("max_tokens"),
+        ] {
+            let valid = reason == "tool_use" || reason == "max_tokens";
+            let events = [
+                json!({"type":"content_block_start","index":0,"content_block":tool}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":reason}}),
+                json!({"type":"message_stop"}),
+            ];
+            let mut delivered = 0;
+            let streamed = collect_anthropic_llm_stream(
+                stream::iter([Ok(Bytes::from(anthropic_sse(&events)))]),
+                "test",
+                Instant::now(),
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                Some(&mut |update| {
+                    if matches!(update, LlmStreamUpdate::ToolCall { .. }) {
+                        delivered += 1;
+                    }
+                }),
+            )
+            .await;
+            let direct = parse_anthropic_nonstream_response(
+                &json!({"content":[tool],"stop_reason":reason}),
+                "test",
+            );
+            assert_eq!(direct.is_ok(), valid, "{reason}");
+            assert_eq!(streamed.is_ok(), valid, "{reason}");
+            assert_eq!(delivered, usize::from(valid), "{reason}");
+            if !valid {
+                let Err(StreamCollectError::Provider { partial, .. }) = streamed else {
+                    panic!("expected protocol failure")
+                };
+                assert_eq!(partial.tool_calls[0]["id"], "call");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_signed_thinking_requires_string_content_on_both_transports() {
+        for value in [None, Some(Value::Null), Some(json!(42)), Some(json!(""))] {
+            let mut block = json!({"type":"thinking","signature":"sig"});
+            if let Some(text) = value {
+                block["thinking"] = text;
+            }
+            let streamed = finish_anthropic_replay_fixture(
+                vec![
+                    json!({"type":"content_block_start","index":0,"content_block":block}),
+                    json!({"type":"content_block_stop","index":0}),
+                ],
+                1,
+            )
+            .await;
+            let direct = parse_anthropic_nonstream_response(&json!({"content":[block,{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}],"stop_reason":"tool_use"}),"test").unwrap();
+            for result in [streamed, direct] {
+                let wire = next_anthropic_tool_continuation_assistant_content(
+                    assistant_history_from_anthropic_result(&result),
+                );
+                assert_eq!(wire.last().unwrap()["id"], "toolu_1");
+                assert_eq!(wire[0]["signature"] == "sig", block["thinking"].is_string());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn anthropic_missing_name_is_never_an_executable_tool() {
         let block = json!({"type":"tool_use","id":"call","input":{}});
         let events = [
             json!({"type":"content_block_start","index":0,"content_block":block}),
             json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
             json!({"type":"message_stop"}),
         ];
         let streamed = collect_anthropic_llm_stream(
@@ -20976,8 +21095,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let direct =
-            parse_anthropic_nonstream_response(&json!({"content":[block]}), "test").unwrap();
+        let direct = parse_anthropic_nonstream_response(
+            &json!({"content":[block],"stop_reason":"tool_use"}),
+            "test",
+        )
+        .unwrap();
         for result in [streamed, direct] {
             assert!(
                 crate::turn::agentic::tool_interception::admit_tool_calls(
@@ -21040,7 +21162,11 @@ mod tests {
             .map(|i| json!({"type":"tool_use","id":format!("call{i}"),"name":"lookup","input":{}}))
             .collect();
         let parse = |calls: &[Value]| {
-            parse_nonstream_response_for_provider(&json!({"content":calls}), "anthropic", "test")
+            parse_nonstream_response_for_provider(
+                &json!({"content":calls,"stop_reason":"tool_use"}),
+                "anthropic",
+                "test",
+            )
         };
         assert_eq!(
             parse(&calls).unwrap().tool_calls.len(),
@@ -21501,7 +21627,7 @@ mod tests {
     #[test]
     fn anthropic_mixed_thinking_never_signs_flattened_text() {
         let result = parse_anthropic_nonstream_response(
-            &json!({"content":[
+            &json!({"stop_reason":"tool_use","content":[
                 {"type":"thinking","thinking":"unsigned"},
                 {"type":"thinking","thinking":"signed","signature":"sig"},
                 {"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}

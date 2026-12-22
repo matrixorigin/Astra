@@ -1680,8 +1680,8 @@ missing metadata at the deadline remains a partial transport failure.
 Anthropic completes immediately on `message_stop` and does not enter a tail wait.
 A stop reason closes content delivery. Usage-only updates may follow, but
 new content, another message start or contradictory reasons fail the stream.
-Private replay requires closed blocks and well-formed signature fragments
-after thinking text. Invalid replay does not discard valid public output.
+Private replay requires closed blocks, string thinking content (including
+an explicit empty string) and well-formed signature fragments after the text. Invalid replay does not discard valid public output.
 A missing tool name stays invalid in both streaming and non-streaming responses.
 
 Anthropic stream collection applies one 16 MiB response budget to text,
@@ -1690,7 +1690,10 @@ names and arguments. Both transports allow at most 128 calls per response
 and limit each tool ID and name to 512 bytes.
 Initial arguments and JSON deltas consume the same budget before delivery.
 Fragments update progress without copying the argument prefix. The stream
-callback receives the assembled input once at the matching block stop.
+callback receives each assembled call once, in order, after `message_stop`.
+On both transports, a tool batch requires `tool_use` or the existing
+`max_tokens` truncation path. Missing or conflicting stop reasons, including
+`refusal` and `end_turn` with tools, fail before tool delivery.
 An unclosed tool, including one with complete initial arguments, stops
 collection before batch admission. A late delta on a closed thinking
 block invalidates optional replay. A flat signature is retained only
