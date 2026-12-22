@@ -880,7 +880,7 @@ impl AgentTranscriptView {
             older.append(&mut self.items);
             self.items = older;
         }
-        self.canonical = project_durable_transcript(&self.items, true);
+        self.canonical = project_durable_transcript(&self.items, true, None);
         self.next_before_seq = page.next_before_seq;
         self.has_more = page.has_more;
         if self
@@ -1682,13 +1682,15 @@ fn tool_display_content(item: &astra_thin_client::SessionTranscriptItem, compact
 /// this projection never compares visible text to reconcile records.
 pub(crate) fn durable_transcript_items(
     items: &[astra_thin_client::SessionTranscriptItem],
+    local_rtk_runs: &std::collections::HashSet<(String, String)>,
 ) -> Vec<TranscriptItem> {
-    project_durable_transcript(items, false).items
+    project_durable_transcript(items, false, Some(local_rtk_runs)).items
 }
 
 fn project_durable_transcript(
     items: &[astra_thin_client::SessionTranscriptItem],
     collect_coverage: bool,
+    local_rtk_runs: Option<&std::collections::HashSet<(String, String)>>,
 ) -> CanonicalProjection {
     let mut canonical = CanonicalProjection::default();
     if collect_coverage {
@@ -1799,6 +1801,21 @@ fn project_durable_transcript(
                     } else {
                         call.arguments.clone()
                     };
+                    // Only decorate the rendered copy of a paired call. Never
+                    // mutate the durable request arguments or infer from output.
+                    if call.name == "bash"
+                        && !conflict
+                        && result_item.is_some()
+                        && let Some(run_id) = item.run_id.as_ref()
+                        && local_rtk_runs.is_some_and(|runs| {
+                            runs.contains(&(run_id.clone(), call.tool_use_id.clone()))
+                        })
+                    {
+                        description.insert_str(
+                            0,
+                            crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX,
+                        );
+                    }
                     if item.role != "assistant" {
                         description = format!("Observed locally · {description}");
                     }
@@ -2847,6 +2864,34 @@ mod tests {
     }
 
     #[test]
+    fn bash_rtk_hint_requires_a_paired_call_in_the_same_run() {
+        let (mut items, _) = delegation_history(1);
+        let args = r#"{"command":"cargo test","yield_time_ms":30000}"#;
+        let call = &mut items[0].tool_calls[0];
+        call.name = "bash".into();
+        call.arguments = args.into();
+        let runs = std::collections::HashSet::from([
+            ("local".to_string(), call.tool_use_id.clone()),
+            ("second".to_string(), call.tool_use_id.clone()),
+        ]);
+        items[1].tool_result.as_mut().unwrap().name = Some("bash".into());
+        let description = |items: &[astra_thin_client::SessionTranscriptItem]| {
+            durable_transcript_items(items, &runs)
+                .iter()
+                .find_map(|row| row.tool_cell().map(|cell| cell.description.clone()))
+                .unwrap()
+        };
+        for run in ["other", "local", "second"] {
+            for item in &mut items {
+                item.run_id = Some(run.into());
+            }
+            assert_eq!(description(&items[..1]), args);
+            assert_eq!(description(&items).starts_with("[RTK] "), run != "other");
+            assert_eq!(items[0].tool_calls[0].arguments, args);
+        }
+    }
+
+    #[test]
     fn recorded_and_observed_requests_expand_without_inventing_running() {
         let argument = format!("{}\nTAIL-MARKER", "中".repeat(180));
         let (mut items, _) = delegation_history(1);
@@ -3713,8 +3758,8 @@ mod tests {
     #[test]
     fn projection_coverage_is_optional_without_changing_display() {
         let (items, _) = delegation_history(2);
-        let render_only = project_durable_transcript(&items, false);
-        let indexed = project_durable_transcript(&items, true);
+        let render_only = project_durable_transcript(&items, false, None);
+        let indexed = project_durable_transcript(&items, true, None);
         assert!(
             render_only.tools.is_empty()
                 && render_only.outputs.is_empty()
@@ -4920,7 +4965,10 @@ mod tests {
         let display = tool_display_content(&item, false);
         assert_eq!(display, tool_display_content(&item, false));
         let view = TranscriptView::from_snapshot(
-            TranscriptSnapshot::new(durable_transcript_items(std::slice::from_ref(&item))),
+            TranscriptSnapshot::new(durable_transcript_items(
+                std::slice::from_ref(&item),
+                &Default::default(),
+            )),
             24,
             100,
         );
@@ -4977,7 +5025,7 @@ mod tests {
         call.tool_result = None;
         call.tool_calls = observed.tool_calls.clone();
         call.tool_calls[0].arguments = r#"{"path":"b.txt"}"#.into();
-        let projected = durable_transcript_items(&[observed, result, call]);
+        let projected = durable_transcript_items(&[observed, result, call], &Default::default());
         assert_eq!(
             projected.len(),
             3,
@@ -6209,7 +6257,7 @@ mod tests {
             ),
         ];
         let mut transcript = TranscriptView::from_snapshot(
-            TranscriptSnapshot::new(durable_transcript_items(&items)),
+            TranscriptSnapshot::new(durable_transcript_items(&items, &Default::default())),
             24,
             80,
         );
@@ -6266,7 +6314,7 @@ mod tests {
             created_at: "2026-07-13T00:00:00Z".into(),
         }];
 
-        let projected = durable_transcript_items(&items);
+        let projected = durable_transcript_items(&items, &Default::default());
         let ids = projected
             .iter()
             .map(TranscriptItem::id)

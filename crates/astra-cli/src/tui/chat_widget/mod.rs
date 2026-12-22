@@ -127,6 +127,7 @@ pub(crate) enum WireEvent {
     /// Tool finished. `status` mirrors the canonical string we receive on
     /// the wire (`"completed"`, `"failed"`, or `"skipped"`).
     ToolCompleted {
+        run_id: Option<String>,
         name: String,
         description: String,
         status: String,
@@ -1865,7 +1866,10 @@ fn apply_local_agent_status(
 struct ParkedToolCell {
     cell: Box<dyn HistoryCell>,
     cell_id: u64,
+    run_id: Option<String>,
 }
+
+type RootToolCallKey = (Option<String>, String);
 
 /// A reconnect can replay lifecycle boundaries from an earlier turn. Keep a
 /// bounded identity tombstone so a late end (or a replayed start) cannot
@@ -1910,6 +1914,7 @@ pub(crate) struct ChatWidget {
     /// must match this id; a late completion for some other tool must never
     /// finalize the currently visible command by name or position alone.
     active_tool_use_id: Option<String>,
+    active_tool_run_id: Option<String>,
     /// Earlier siblings in a parallel non-agent tool batch. A new start must
     /// never finalize the preceding call: only a matching terminal event owns
     /// that transition. The newest sibling remains in `active_cell` so the
@@ -1917,16 +1922,19 @@ pub(crate) struct ChatWidget {
     parked_tools: std::collections::HashMap<String, ParkedToolCell>,
     /// Tool-start order for deterministic restoration and abnormal-turn drain.
     parked_tool_order: Vec<String>,
-    /// Recently settled non-agent tool identities. This spans turn boundaries:
-    /// reconnect/replay can deliver a terminal event after `TurnComplete`, and
-    /// that must not manufacture a duplicate row. The companion queue bounds
-    /// retention for arbitrarily long sessions.
-    settled_tool_use_ids: std::collections::HashSet<String>,
-    settled_tool_use_order: VecDeque<String>,
+    /// Recently settled non-agent tool identities paired with their owning run.
+    /// Reconnect/replay can deliver a terminal event after `TurnComplete`, and
+    /// that must not manufacture a duplicate row; pairing with the run id also
+    /// keeps a reused call id in a later run distinct.
+    settled_tool_use_ids: std::collections::HashSet<RootToolCallKey>,
+    settled_tool_use_order: VecDeque<RootToolCallKey>,
     /// History row owned by a settled top-level tool call. Boundary-finalized
     /// uncertain rows remain reconcilable when their authoritative terminal
     /// receipt arrives late; successful/failed terminals stay idempotent.
-    settled_tool_cell_ids: std::collections::HashMap<String, u64>,
+    settled_tool_cell_ids: std::collections::HashMap<RootToolCallKey, u64>,
+    // Display hints `(run_id, tool_use_id)` for the current session, evicted
+    // with the same settled calls.
+    local_rtk_runs: std::collections::HashSet<(String, String)>,
     next_cell_id: u64,
     /// Live parallel TaskCells, keyed by their `tool_use_id`.
     /// Mutating directly (no `Arc`) so each parent can finalize independently.
@@ -1993,11 +2001,13 @@ impl ChatWidget {
             explain_analyze_report_format:
                 astra_config::runtime_config::ExplainReportFormat::default(),
             active_tool_use_id: None,
+            active_tool_run_id: None,
             parked_tools: std::collections::HashMap::new(),
             parked_tool_order: Vec::new(),
             settled_tool_use_ids: std::collections::HashSet::new(),
             settled_tool_use_order: VecDeque::new(),
             settled_tool_cell_ids: std::collections::HashMap::new(),
+            local_rtk_runs: std::collections::HashSet::new(),
             next_cell_id: 1,
             live_tasks: std::collections::HashMap::new(),
             live_task_order: Vec::new(),
@@ -3070,8 +3080,13 @@ impl ChatWidget {
         let sid = sid.into();
         if self.session_id != sid {
             self.active_root_run_id = None;
+            self.local_rtk_runs.clear();
             self.session_id = sid;
         }
+    }
+
+    pub(crate) fn local_rtk_runs(&self) -> &std::collections::HashSet<(String, String)> {
+        &self.local_rtk_runs
     }
 
     pub(crate) fn active_root_binding(&self) -> Option<(&str, &str)> {
@@ -3118,7 +3133,7 @@ impl ChatWidget {
         let call_id = self
             .settled_tool_cell_ids
             .iter()
-            .find_map(|(call_id, cell_id)| (*cell_id == id).then_some(call_id.as_str()))
+            .find_map(|((_, call_id), cell_id)| (*cell_id == id).then_some(call_id.as_str()))
             .or_else(|| {
                 cell.as_any_ref()
                     .downcast_ref::<TaskCell>()
@@ -3287,6 +3302,7 @@ impl ChatWidget {
                 fanout_title,
             ),
             WireEvent::ToolCompleted {
+                run_id,
                 name,
                 description,
                 status,
@@ -3296,6 +3312,7 @@ impl ChatWidget {
                 tool_use_id,
                 parent_tool_use_id,
             } => self.on_tool_completed(
+                run_id,
                 name,
                 description,
                 status,
@@ -3425,7 +3442,7 @@ impl ChatWidget {
             if let Some(mut parked) = self.parked_tools.remove(&id) {
                 parked.cell.finalize();
                 self.commit_cell_with_id(parked.cell, parked.cell_id);
-                self.remember_settled_tool_use_id(id, Some(parked.cell_id));
+                self.remember_settled_tool_use_id(parked.run_id, id, Some(parked.cell_id));
             }
         }
         debug_assert!(self.parked_tools.is_empty());
@@ -3603,7 +3620,8 @@ impl ChatWidget {
         tool_use_id: String,
         parent_tool_use_id: Option<String>,
     ) {
-        if !is_agent_tool(&name) && self.settled_tool_use_ids.contains(&tool_use_id) {
+        let current_key = (self.active_root_run_id.clone(), tool_use_id.clone());
+        if !is_agent_tool(&name) && self.settled_tool_use_ids.contains(&current_key) {
             return;
         }
         // Nested calls belong to the execution that emitted them. Child
@@ -3686,6 +3704,7 @@ impl ChatWidget {
             }
             self.install_active_cell(Box::new(cell));
             self.active_tool_use_id = Some(tool_use_id);
+            self.active_tool_run_id = self.active_root_run_id.clone();
         }
     }
 
@@ -4492,6 +4511,7 @@ impl ChatWidget {
     #[allow(clippy::too_many_arguments)]
     fn on_tool_completed(
         &mut self,
+        run_id: Option<String>,
         name: String,
         description: String,
         status: String,
@@ -4504,6 +4524,27 @@ impl ChatWidget {
         // Match the start boundary: nested lifecycle events are rendered only
         // by their owning child transcript, never as root-level tool rows.
         if parent_tool_use_id.is_some() {
+            return;
+        }
+        // A previous run may finish after a new run has reused the call ID.
+        // Only its own settled row can accept that receipt.
+        if let Some(owner) = &run_id {
+            if self.active_root_run_id.as_ref() != Some(owner) {
+                self.reconcile_settled_tool_terminal(
+                    (run_id, tool_use_id),
+                    &status,
+                    duration_ms,
+                    &description,
+                    output_summary.as_deref(),
+                    output.as_deref(),
+                );
+                return;
+            }
+        } else if self.settled_tool_use_order.iter().any(|key| {
+            key.0 != self.active_root_run_id
+                && key.1 == tool_use_id
+                && self.is_uncertain_settled_tool(key)
+        }) {
             return;
         }
         if name == "agent_fanout"
@@ -4622,7 +4663,21 @@ impl ChatWidget {
             && let Some(cell) = self.active_cell.as_mut()
             && let Some(tc) = cell.as_any_mut().downcast_mut::<ToolCell>()
         {
+            let run_id = self
+                .active_tool_run_id
+                .clone()
+                .or_else(|| self.active_root_run_id.clone());
+            let rtk_marked = description
+                .starts_with(crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX);
             tc.complete(&status, duration_ms, description, output_summary, output);
+            if rtk_marked {
+                self.record_local_rtk_run(
+                    &name,
+                    crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX,
+                    &tool_use_id,
+                    run_id.as_deref(),
+                );
+            }
             self.commit_active();
             self.restore_latest_parked_tool();
             return;
@@ -4630,16 +4685,21 @@ impl ChatWidget {
 
         if let Some(mut parked) = self.parked_tools.remove(&tool_use_id) {
             self.parked_tool_order.retain(|id| id != &tool_use_id);
+            let run_id = parked
+                .run_id
+                .clone()
+                .or_else(|| self.active_root_run_id.clone());
+            self.record_local_rtk_run(&name, &description, &tool_use_id, run_id.as_deref());
             if let Some(tc) = parked.cell.as_any_mut().downcast_mut::<ToolCell>() {
                 tc.complete(&status, duration_ms, description, output_summary, output);
             }
             self.commit_cell_with_id(parked.cell, parked.cell_id);
-            self.remember_settled_tool_use_id(tool_use_id, Some(parked.cell_id));
+            self.remember_settled_tool_use_id(run_id, tool_use_id, Some(parked.cell_id));
             return;
         }
 
         if self.reconcile_settled_tool_terminal(
-            &tool_use_id,
+            (self.active_root_run_id.clone(), tool_use_id.clone()),
             &status,
             duration_ms,
             &description,
@@ -4649,11 +4709,13 @@ impl ChatWidget {
             return;
         }
 
+        let run_id = self.active_root_run_id.clone();
+        self.record_local_rtk_run(&name, &description, &tool_use_id, run_id.as_deref());
         let mut synth = ToolCell::new_running(name, description);
         synth.complete(&status, duration_ms, String::new(), output_summary, output);
         let cell_id = self.allocate_cell_id();
         self.commit_cell_with_id(Box::new(synth), cell_id);
-        self.remember_settled_tool_use_id(tool_use_id, Some(cell_id));
+        self.remember_settled_tool_use_id(run_id, tool_use_id, Some(cell_id));
     }
 
     fn on_turn_complete(&mut self, stats: TurnStats) {
@@ -4854,9 +4916,16 @@ impl ChatWidget {
             .active_cell_id
             .take()
             .unwrap_or_else(|| self.allocate_cell_id());
+        let run_id = self.active_tool_run_id.take();
         self.parked_tool_order.push(tool_use_id.clone());
-        self.parked_tools
-            .insert(tool_use_id, ParkedToolCell { cell, cell_id });
+        self.parked_tools.insert(
+            tool_use_id,
+            ParkedToolCell {
+                cell,
+                cell_id,
+                run_id,
+            },
+        );
         true
     }
 
@@ -4874,6 +4943,7 @@ impl ChatWidget {
             self.active_cell = Some(parked.cell);
             self.active_cell_id = Some(parked.cell_id);
             self.active_tool_use_id = Some(tool_use_id);
+            self.active_tool_run_id = parked.run_id;
             return;
         }
     }
@@ -4902,6 +4972,7 @@ impl ChatWidget {
             return;
         };
         let settled_tool_use_id = self.active_tool_use_id.take();
+        let settled_tool_run_id = self.active_tool_run_id.take();
         let is_tool = matches!(cell_kind(cell.as_ref()), CellKind::Tool);
         let id = self
             .active_cell_id
@@ -4914,29 +4985,72 @@ impl ChatWidget {
         self.history.push(box_into_arc(cell));
         self.history_cell_ids.push(id);
         if is_tool && let Some(tool_use_id) = settled_tool_use_id {
-            self.remember_settled_tool_use_id(tool_use_id, Some(id));
+            self.remember_settled_tool_use_id(settled_tool_run_id, tool_use_id, Some(id));
         }
     }
 
-    fn remember_settled_tool_use_id(&mut self, tool_use_id: String, cell_id: Option<u64>) {
+    fn record_local_rtk_run(
+        &mut self,
+        name: &str,
+        description: &str,
+        tool_use_id: &str,
+        run_id: Option<&str>,
+    ) {
+        if name == "bash"
+            && !tool_use_id.is_empty()
+            && description
+                .starts_with(crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX)
+            && let Some(run_id) = run_id
+        {
+            self.local_rtk_runs
+                .insert((run_id.to_owned(), tool_use_id.to_owned()));
+        }
+    }
+
+    fn remember_settled_tool_use_id(
+        &mut self,
+        run_id: Option<String>,
+        tool_use_id: String,
+        cell_id: Option<u64>,
+    ) {
         if tool_use_id.is_empty() {
             return;
         }
+        let key = (run_id, tool_use_id);
         if let Some(cell_id) = cell_id {
             self.settled_tool_cell_ids
-                .entry(tool_use_id.clone())
+                .entry(key.clone())
                 .or_insert(cell_id);
         }
-        if !self.settled_tool_use_ids.insert(tool_use_id.clone()) {
+        if !self.settled_tool_use_ids.insert(key.clone()) {
             return;
         }
-        self.settled_tool_use_order.push_back(tool_use_id);
+        self.settled_tool_use_order.push_back(key);
         while self.settled_tool_use_order.len() > RECENT_SETTLED_TOOL_USE_ID_LIMIT {
             if let Some(expired) = self.settled_tool_use_order.pop_front() {
                 self.settled_tool_use_ids.remove(&expired);
                 self.settled_tool_cell_ids.remove(&expired);
+                if let (Some(run_id), tool_use_id) = expired {
+                    self.local_rtk_runs.remove(&(run_id, tool_use_id));
+                }
             }
         }
+    }
+
+    fn is_uncertain_settled_tool(&self, key: &RootToolCallKey) -> bool {
+        let Some(cell_id) = self.settled_tool_cell_ids.get(key).copied() else {
+            return false;
+        };
+        let Some(index) = self.history_cell_ids.iter().position(|id| *id == cell_id) else {
+            return false;
+        };
+        matches!(
+            self.history[index].to_persist(),
+            Some(TurnEvent::Tool {
+                status: crate::tui::turn_event::ToolStatus::Uncertain,
+                ..
+            })
+        )
     }
 
     /// Reconcile a boundary-finalized uncertain row with a late authoritative
@@ -4944,17 +5058,18 @@ impl ChatWidget {
     /// terminal success/failure is not rewritten by a conflicting replay.
     fn reconcile_settled_tool_terminal(
         &mut self,
-        tool_use_id: &str,
+        key: RootToolCallKey,
         status: &str,
         duration_ms: u64,
         description: &str,
         output_summary: Option<&str>,
         output: Option<&str>,
     ) -> bool {
-        if !self.settled_tool_use_ids.contains(tool_use_id) {
+        if !self.settled_tool_use_ids.contains(&key) {
             return false;
         }
-        let Some(cell_id) = self.settled_tool_cell_ids.get(tool_use_id).copied() else {
+        let tool_use_id = key.1.as_str();
+        let Some(cell_id) = self.settled_tool_cell_ids.get(&key).copied() else {
             return true;
         };
         let Some(index) = self.history_cell_ids.iter().position(|id| *id == cell_id) else {
@@ -4962,6 +5077,7 @@ impl ChatWidget {
         };
         let Some(TurnEvent::Tool {
             status: crate::tui::turn_event::ToolStatus::Uncertain,
+            name,
             ..
         }) = self.history[index].to_persist()
         else {
@@ -4973,6 +5089,7 @@ impl ChatWidget {
         else {
             return true;
         };
+        self.record_local_rtk_run(&name, description, tool_use_id, key.0.as_deref());
         tool.complete(
             status,
             duration_ms,
@@ -6086,6 +6203,7 @@ mod tests {
         summary: Option<&str>,
     ) -> WireEvent {
         WireEvent::ToolCompleted {
+            run_id: None,
             name: name.into(),
             description: description.into(),
             status: status.into(),
@@ -6373,6 +6491,7 @@ mod tests {
         assert!(w.has_live_tool_projection());
         assert!(w.history.is_empty(), "transport close is not tool failure");
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "three reviews".into(),
             status: "completed".into(),
@@ -6421,6 +6540,7 @@ mod tests {
 
         for (id, name) in [("call-a", "bash"), ("call-b", "read_file")] {
             w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+                run_id: None,
                 name: name.into(),
                 description: format!("running {name}"),
                 status: "completed".into(),
@@ -6457,6 +6577,7 @@ mod tests {
         assert!(w.history.is_empty());
 
         let completion = WireEvent::ToolCompleted {
+            run_id: None,
             name: "skill".into(),
             description: "Running skill: review".into(),
             status: "completed".into(),
@@ -6493,6 +6614,7 @@ mod tests {
         }
         for id in ["first", "second"] {
             let failure = WireEvent::ToolCompleted {
+                run_id: None,
                 name: "tool_search".into(),
                 description: "Load tools".into(),
                 status: "failed".into(),
@@ -6519,6 +6641,118 @@ mod tests {
     }
 
     #[test]
+    fn late_bash_rtk_receipt_belongs_to_original_run() {
+        let mut w = fresh();
+        w.handle_event(AppEvent::wire(WireEvent::RunBound("first".into())));
+        w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+            name: "bash".into(),
+            description: "$ cargo check".into(),
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        w.begin_root_stream();
+        w.handle_event(AppEvent::wire(WireEvent::RunBound("second".into())));
+        w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+            name: "bash".into(),
+            description: "$ cargo test".into(),
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: Some("first".into()),
+            name: "bash".into(),
+            description: format!(
+                "{}$ cargo check",
+                crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX
+            ),
+            status: "completed".into(),
+            duration_ms: 42,
+            output_summary: None,
+            output: None,
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        assert_eq!(w.active_tool_use_id.as_deref(), Some("late-bash"));
+        assert!(
+            w.local_rtk_runs()
+                .contains(&("first".to_string(), "late-bash".to_string()))
+        );
+        assert!(
+            !w.local_rtk_runs()
+                .contains(&("second".to_string(), "late-bash".to_string()))
+        );
+        w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: Some("second".into()),
+            name: "bash".into(),
+            description: "$ cargo test".into(),
+            status: "failed".into(),
+            duration_ms: 55,
+            output_summary: None,
+            output: None,
+            tool_use_id: "late-bash".into(),
+            parent_tool_use_id: None,
+        }));
+        assert!(w.active_tool_use_id.is_none());
+        assert_eq!(w.local_rtk_runs().len(), 1);
+    }
+
+    #[test]
+    fn reused_tool_call_id_across_runs_preserves_rtk_for_both_runs() {
+        let mut w = fresh();
+        for run in ["first", "second"] {
+            w.begin_root_stream();
+            w.handle_event(AppEvent::wire(WireEvent::RunBound(run.into())));
+            w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+                name: "bash".into(),
+                description: "$ cargo test".into(),
+                tool_use_id: "call_0".into(),
+                parent_tool_use_id: None,
+            }));
+            w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+                run_id: Some(run.into()),
+                name: "bash".into(),
+                description: format!(
+                    "{}$ cargo test",
+                    crate::cli::cli_config::cli_formatting::RTK_DESCRIPTION_PREFIX
+                ),
+                status: "completed".into(),
+                duration_ms: 12,
+                output_summary: None,
+                output: None,
+                tool_use_id: "call_0".into(),
+                parent_tool_use_id: None,
+            }));
+            w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        }
+        assert!(
+            w.local_rtk_runs()
+                .contains(&("first".to_string(), "call_0".to_string())),
+            "{:?}",
+            w.local_rtk_runs()
+        );
+        assert!(
+            w.local_rtk_runs()
+                .contains(&("second".to_string(), "call_0".to_string())),
+            "{:?}",
+            w.local_rtk_runs()
+        );
+        // Both runs produced distinct committed Bash rows (the second run's
+        // reused call_0 was not dropped by the first run's tombstone).
+        let bash_rows = w
+            .history
+            .iter()
+            .filter(|cell| {
+                matches!(
+                    cell.to_persist(),
+                    Some(TurnEvent::Tool { ref name, .. }) if name == "bash"
+                )
+            })
+            .count();
+        assert_eq!(bash_rows, 2);
+    }
+
+    #[test]
     fn late_non_agent_terminal_reconciles_without_duplicating_the_row() {
         let mut w = fresh();
         w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
@@ -6539,6 +6773,7 @@ mod tests {
         ));
 
         let late_completion = WireEvent::ToolCompleted {
+            run_id: None,
             name: "skill".into(),
             description: "Running skill: review".into(),
             status: "completed".into(),
@@ -6649,6 +6884,7 @@ mod tests {
             Some(TurnEvent::System { .. })
         ));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "three reviews".into(),
             status: "completed".into(),
@@ -6985,6 +7221,7 @@ mod tests {
 
     fn task_completed(tool_use_id: &str, status: &str, duration_ms: u64) -> WireEvent {
         WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: String::new(),
             status: status.into(),
@@ -7007,6 +7244,7 @@ mod tests {
 
     fn child_completed(parent: &str, id: &str, status: &str, duration_ms: u64) -> WireEvent {
         WireEvent::ToolCompleted {
+            run_id: None,
             name: "bash".into(),
             description: String::new(),
             status: status.into(),
@@ -7214,6 +7452,7 @@ mod tests {
         let live = w.live_task_cell("spawn-1").unwrap();
         assert_eq!(live.description, "Spawn agent: research");
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "Spawn agent: research".into(),
             status: "launched".into(),
@@ -7256,6 +7495,7 @@ mod tests {
         })
         .to_string();
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "Launch agents".into(),
             status: "completed".into(),
@@ -7805,6 +8045,7 @@ mod tests {
             parent_tool_use_id: Some("fanout-call".into()),
         }));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "slot 1".into(),
             status: "completed".into(),
@@ -7830,6 +8071,7 @@ mod tests {
         assert!(w.has_live_tool_projection());
 
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "three reviews".into(),
             status: "completed".into(),
@@ -7854,6 +8096,7 @@ mod tests {
             }));
         }
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "late slot 1".into(),
             status: "completed".into(),
@@ -7905,6 +8148,7 @@ mod tests {
         assert_eq!(answer.source(), "parent answer is immediately visible");
 
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "read_file".into(),
             description: "child.rs".into(),
             status: "completed".into(),
@@ -7939,6 +8183,7 @@ mod tests {
         }));
         // Complete A
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "A".into(),
             status: "completed".into(),
@@ -7980,6 +8225,7 @@ mod tests {
         for id in ["agent-B", "agent-A", "agent-C"] {
             // out-of-order completions
             w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+                run_id: None,
                 name: "agent".into(),
                 description: id.into(),
                 status: "completed".into(),
@@ -8221,6 +8467,7 @@ mod tests {
         // Late ToolCompleted for agent-A — must be a no-op, not
         // synthesize a new cell.
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "agent-A".into(),
             status: "completed".into(),
@@ -8541,6 +8788,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "find me".into(),
             status: "completed".into(),
@@ -9085,6 +9333,7 @@ mod tests {
             },
         })));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "failed".into(),
@@ -9169,6 +9418,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "completed".into(),
@@ -9589,6 +9839,7 @@ mod tests {
             .expect("the CLI/UI boundary must preserve valid terminal JSON");
 
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "review from three angles".into(),
             status: "completed".into(),
@@ -9822,6 +10073,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "failed".into(),
@@ -9859,6 +10111,7 @@ mod tests {
             parent_tool_use_id: None,
         }));
         widget.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent_fanout".into(),
             description: "start parallel review".into(),
             status: "failed".into(),
@@ -10164,6 +10417,7 @@ mod tests {
             None,
         )));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: "agent".into(),
             description: "broken-reviewer".into(),
             status: "rejected".into(),

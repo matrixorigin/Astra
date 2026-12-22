@@ -2748,6 +2748,7 @@ fn stream_event_notification(event: &StreamEvent) -> Option<(&'static str, Value
             }),
         )),
         StreamEvent::ToolCompleted {
+            run_id: _,
             name,
             status,
             duration_ms,

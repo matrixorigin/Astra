@@ -109,6 +109,7 @@ pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
             fanout_title,
         })),
         TuiAppEvent::ToolCompleted {
+            run_id,
             name,
             description,
             status,
@@ -118,6 +119,7 @@ pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
             tool_use_id,
             parent_tool_use_id,
         } => Some(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id,
             name,
             description,
             status,
@@ -277,6 +279,7 @@ mod tests {
 
         let completed = translate(
             TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "bash".into(),
                 description: String::new(),
                 status: "completed".into(),

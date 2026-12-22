@@ -7404,6 +7404,15 @@ fn drain_agent_workbench_outcomes(
                 }
             }
             AgentWorkbenchOutcome::RootTranscriptUpdate(update) => {
+                use bottom_pane::root_transcript_view::RootTranscriptUpdate;
+                if let RootTranscriptUpdate::Loaded { session_id, .. } = &update
+                    && session_id == chat_widget.session_id()
+                {
+                    bottom_pane.refresh_root_transcript(RootTranscriptUpdate::LocalRtk {
+                        session_id: session_id.clone(),
+                        runs: chat_widget.local_rtk_runs().clone(),
+                    });
+                }
                 if !bottom_pane.refresh_root_transcript(update) {
                     tracing::debug!("root transcript update arrived after its view closed");
                 }
@@ -20652,6 +20661,7 @@ mod tests {
         ));
         assert!(!event_may_have_committed_work_graph(
             &TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "start_work".into(),
                 description: "Start work".into(),
                 status: "completed".into(),
@@ -30999,6 +31009,7 @@ mod tests {
                 parent_tool_use_id: None,
             },
             TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "bash".into(),
                 description: "inspect files".into(),
                 status: "completed".into(),
@@ -31102,6 +31113,7 @@ mod tests {
                 parent_tool_use_id: None,
             },
             TuiAppEvent::ToolCompleted {
+                run_id: None,
                 name: "agent".into(),
                 description: "Run child task".into(),
                 status: "completed".into(),
@@ -36578,6 +36590,7 @@ mod tests {
         );
         widget.handle_event(chat_widget::AppEvent::wire(
             chat_widget::WireEvent::ToolCompleted {
+                run_id: None,
                 name: "bash".into(),
                 description: "long command".into(),
                 status: "completed".into(),
