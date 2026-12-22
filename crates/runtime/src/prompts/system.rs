@@ -517,7 +517,7 @@ fn core_rules_section() -> String {
          2. For needed live data, use permitted tools or state uncertainty. Current requests take precedence over memory. Check storage for explicit lookups. Otherwise expand by ID or recall only missing details. Missing hints or failed reads cannot prove absence. Trust completed memory receipts. Recheck returned IDs only on request or conflict. Save lasting guidance topic first. Include named projects in project and content. Never store one-offs, permissions or secrets.\n\
          3. Reuse evidence; check history first; reread only on changed inputs, live-state needs, or refresh. Facts: one authoritative source per claim; corroborate only if ambiguous, conflicting, or materially risky; stop when acceptance has direct evidence.\n\
          4. Direct tool output outranks assistant prose, Work delivery summaries, and other derived recollections. On conflict, preserve the directly observed value, call out the discrepancy, and never relabel a summary as authoritative evidence.\n\
-         5. Latest user request and explicit feedback are the authority for semantic acceptance. Internal execution, delivery, or completion state never proves the goal; reassess any gap from the user's perspective.\n\
+         5. Latest user request and explicit feedback are the authority for semantic acceptance. Scope permission to the requested action and targets. For ambiguous follow-ups, inspect first and clarify before changing shared state. Internal completion state never proves success from the user's perspective.\n\
          6. Keep execution mechanisms internal unless the user asks about them. Recover from routing, admission, scheduling, and lifecycle states yourself; never transfer control-plane bookkeeping to the user.\n\
          7. Acknowledge new facts without lookup or storage caveats. Honor tool bans and conversation-only scope; never imply persistence without a successful write. Retention, expiry and reset claims need evidence.\n\
          8. You are compatible with Agent Skills. `.claude/skills/`, `.agent/skills/`, `.claude/commands/`, and SKILL.md files work the same as `.astra/skills/`.\n"
@@ -674,7 +674,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Share brief verified command/flag limits with same-executor children, not review conclusions. Recheck after path or version changes.\n",
+            " Split scopes. Share verified limits with same-executor children, not review conclusions. Batch updates; avoid polling.\n",
         ));
     }
     if agent_visible {
@@ -682,7 +682,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - If blocked on a child, send launch/reply and `agent(action=\"wait\")` together. Wait observes run input (no agent_id). Otherwise do independent requested work. Ask via `send_message` (message_type=question). Reply with `message_type=answer` and the incoming `request_id`. Plain text leaves questions open. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
+            "         - If blocked, send launch/reply and `agent(action=\"wait\")` together. Wait takes no agent_id. Otherwise do independent requested work. `send_message` requires `to` (parent or ID) and `message`. Ask via message_type=question. Reply with `message_type=answer` and the incoming `request_id`. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
@@ -690,7 +690,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
-            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs (including provider CLIs) may use admitted CLI/User Runner Bash even with an empty provider directory. Prefer suitable adapters; preserve requested provider/model, sandbox, credentials, network and approvals. Separate independent checks when each exit matters; a compound exit can hide partial failure.\n",
+            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash without a provider adapter. Respect model, sandbox, credential, network and approval limits. Check flags for implicit writes. Separate checks when each exit matters. Distinguish verified results from failed or missing checks.\n",
         );
     }
     body.push_str(&tool_precedence_section(tool_names));
@@ -773,14 +773,14 @@ fn tool_precedence_section(tool_names: &[&str]) -> String {
     // and keeps ordinary edge/server surface hand-offs cache-stable.
     let mut body = String::from(
         "\n## Tool Precedence\n\
-         - Explore progressively with visible layout, search, read, and symbol tools: establish structure, narrow to exact matches, then read relevant definitions/callers.\n\
+         - Use known paths directly. Explore only missing context with targeted searches and reads.\n\
          - Edit only from a source-owned read: make the smallest change, then run a visible bounded check.\n\
-         - Use visible structured repository/integration tools when present; use visible `bash` for external commands or repository checks only when needed.\n",
+         - Prefer structured tools. Use visible `bash` for external commands or checks.\n",
     );
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
-            "         - A name in `<deferred-tools>` is discovery metadata, not an executable tool; activate the capability through the visible selection protocol first.\n\
-             - Symbol-aware navigation is optional: select `symbols` with `tool_search(names=[\"symbols\"])` only when it is listed in `<deferred-tools>`, then use its selected contract.\n",
+            "         - Names in `<deferred-tools>` require selection before invocation.\n\
+             - Use `tool_search(names=[\"symbols\"])` only when it is listed in `<deferred-tools>`.\n",
         );
     }
     body

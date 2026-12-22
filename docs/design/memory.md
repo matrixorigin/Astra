@@ -236,6 +236,9 @@ no upstream response bodies. A pending read can supply a later model request
 in the same turn, without starting another check.
 `/memory context` reads the completed turn’s local trace. The view describes
 assembly only. It cannot establish that a note influenced the answer.
+The session telemetry summary counts turns with visible saved excerpts separately
+from retrieval results. Turns without admission evidence are reported as
+unobserved and excluded from the visibility denominator.
 Both `/memory context` and `/context` hide prompt excerpts when memory is off
 or the current session and turn cannot be verified. Historical traces can
 still supply usage and compaction diagnostics. Reading the current note

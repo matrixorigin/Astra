@@ -3898,7 +3898,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_chat_turn_payload_does_not_equate_bash_with_background_task_state() {
+    async fn prepare_chat_turn_payload_exposes_task_output_only_with_a_session_owner() {
+        for bound in [false, true] {
+            check_background_tool_visibility(bound).await;
+        }
+    }
+
+    async fn check_background_tool_visibility(bound: bool) {
         use crate::edge_tools::ToolExecutor;
         use astra_pipeline::step_recorder::StepRecorder;
         use astra_runtime::{
@@ -3914,16 +3920,21 @@ mod tests {
         let all_schemas = vec![
             schema("bash"),
             schema("task_output"),
+            schema("task_input"),
             schema("task_list"),
             schema("task_stop"),
             schema("read_file"),
         ];
         let registry = ToolRegistry::new(all_schemas.clone()).with_schema_budget(1);
-        let executor = Arc::new(ToolExecutor::new(temp_dir.path()).with_background_tasks(
-            crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
-                temp_dir.path().join("tasks"),
-            ),
-        ));
+        let mut executor = ToolExecutor::new(temp_dir.path());
+        if bound {
+            executor = executor.with_background_tasks(
+                crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+                    temp_dir.path().join("tasks"),
+                ),
+            );
+        }
+        let executor = Arc::new(executor);
         let messages = vec![json!({"role": "user", "content": "run make check"})];
         let history: Vec<(String, String)> = Vec::new();
         let recent_tools: Vec<String> = Vec::new();
@@ -3999,7 +4010,9 @@ mod tests {
             edge_tool_names.contains(&"bash"),
             "test requires bash to be selected: {edge_tool_names:?}"
         );
-        for name in ["task_output", "task_list", "task_stop"] {
+        assert_eq!(edge_tool_names.contains(&"task_output"), bound);
+        assert_eq!(valid_tool_names.contains("task_output"), bound);
+        for name in ["task_input", "task_list", "task_stop"] {
             assert!(
                 !edge_tool_names.contains(&name),
                 "Selecting bash must not advertise inactive background control {name}: {edge_tool_names:?}"

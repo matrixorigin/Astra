@@ -353,6 +353,9 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
                 "The provider stopped the response."
             }
         }),
+        ErrorKind::StreamTransport if partial.error_metadata.as_ref().is_some_and(|m| m["stream_failure_reason"] == "timeout_before_headers") => {
+            "The connection timed out before response headers arrived. The provider may have received the request."
+        }
         ErrorKind::StreamTransport if partial.error_metadata.as_ref().is_some_and(|m| m["stream_failure_reason"] == "eof_before_headers") => {
             "The connection closed before response headers arrived. The provider may have received the request."
         }
@@ -733,6 +736,12 @@ mod tests {
         assert!(message.contains("before response headers"));
         assert!(message.contains("may have received"));
         assert!(message.contains("already tried to recover once"));
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "source":"provider_recovery","stream_failure_reason":"timeout_before_headers"
+        }));
+        let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("timed out before response headers"));
+        assert!(message.contains("may have received"));
         failure.partial.error_metadata = None;
         let message = super::stopped_model_request(&failure).unwrap();
         assert!(message.contains("run stopped"));

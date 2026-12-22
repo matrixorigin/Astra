@@ -1180,7 +1180,7 @@ impl ModelErrorMetadata {
             stream_failure_reason: details
                 .get("stream_failure_reason")
                 .and_then(serde_json::Value::as_str)
-                .filter(|reason| *reason == "eof_before_headers")
+                .filter(|reason| astra_core::error_kind::is_pre_header_failure(reason))
                 .map(str::to_owned),
             stream_delivery: None,
             provider_diagnostic: None,
@@ -1247,7 +1247,7 @@ impl ModelErrorMetadata {
                 .get("stream_failure_reason")
                 .and_then(Value::as_str)
                 .and_then(astra_core::error_kind::validated_stream_failure_reason)
-                .filter(|reason| *reason != "eof_before_headers")
+                .filter(|reason| !astra_core::error_kind::is_pre_header_failure(reason))
                 .map(str::to_owned),
         })
     }
@@ -1264,7 +1264,7 @@ impl ModelErrorMetadata {
                 || self
                     .stream_failure_reason
                     .as_deref()
-                    .is_some_and(|reason| reason != "eof_before_headers")
+                    .is_some_and(|reason| !astra_core::error_kind::is_pre_header_failure(reason))
                 || self.stream_delivery.is_some()
                 || self.provider_diagnostic.is_some()))
             || self
@@ -1289,7 +1289,10 @@ impl ModelErrorMetadata {
                 astra_core::validated_llm_provider_request_id(id).as_deref() != Some(id)
             })
             || (self.source != Self::RECOVERY_SOURCE
-                && self.stream_failure_reason.as_deref() == Some("eof_before_headers"))
+                && self
+                    .stream_failure_reason
+                    .as_deref()
+                    .is_some_and(astra_core::error_kind::is_pre_header_failure))
             || self.stream_failure_reason.as_deref().is_some_and(|reason| {
                 astra_core::error_kind::validated_stream_failure_reason(reason).is_none()
             })

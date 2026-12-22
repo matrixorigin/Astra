@@ -2149,33 +2149,6 @@ pub(crate) fn provider_attempt_terminal_from_delivery_unknown_error_with_partial
     terminal
 }
 
-/// Classify a request-builder `send` failure by whether provider delivery is
-/// still knowably impossible.
-///
-/// A connect failure occurs before an HTTP request can reach the provider and
-/// is therefore safe to retry. Every other `send` failure (including a timeout
-/// while uploading or waiting for response headers) may have happened after
-/// delivery and must remain `delivery_unknown` instead of triggering another
-/// inference request.
-pub(crate) fn classify_provider_send_error(
-    context: &str,
-    error: &reqwest::Error,
-) -> (astra_core::ClassifiedError, bool) {
-    let retry_safe = error.is_connect();
-    let kind = if retry_safe {
-        astra_core::ErrorKind::Network
-    } else {
-        astra_core::ErrorKind::StreamTransport
-    };
-    (
-        astra_core::ClassifiedError::new(
-            kind,
-            format!("{context}: {}", llm_transport_error_reason(error)),
-        ),
-        retry_safe,
-    )
-}
-
 /// A settlement error cannot erase the physical terminal already supplied by
 /// the adapter. Preserve only typed terminal facts, never provider error prose.
 fn attach_provider_terminal_evidence(
@@ -2353,15 +2326,36 @@ fn attach_stream_result_details(
     error.with_details_json(details.to_string())
 }
 
-/// Build the user-facing error for a provider-work deadline that races with a
-/// response-body/stream decoder failure.
-///
-/// The deadline owns the classification and headline: once the hard provider
-/// work budget has expired, reporting the decoder's incidental error as a
-/// transport failure makes a healthy-but-too-slow inference look like a
-/// network outage. Keep the incidental cause in structured diagnostics so
-/// operators still have the evidence needed to distinguish a real reset from
-/// a deadline race.
+// A transport can time out before either configured timer fires. A timeout
+// alone proves neither budget exhaustion nor that replay is safe.
+fn provider_transport_failure(
+    error: &reqwest::Error,
+    phase: &'static str,
+    elapsed: Duration,
+    budget: Duration,
+    request_timeout: Option<Duration>,
+) -> astra_core::ClassifiedError {
+    use astra_core::ErrorKind;
+    let reason = llm_transport_error_reason(error);
+    let kind = if error.is_connect() {
+        ErrorKind::Network
+    } else if elapsed >= budget {
+        return provider_deadline_from_transport(phase, reason, elapsed, None);
+    } else if error.is_timeout() && request_timeout.is_some_and(|limit| elapsed >= limit) {
+        ErrorKind::StreamIdle
+    } else {
+        ErrorKind::StreamTransport
+    };
+    astra_core::ClassifiedError::new(
+        kind,
+        format!(
+            "LLM transport failed while {phase} after {}ms: {reason}",
+            elapsed.as_millis()
+        ),
+    )
+}
+
+// Preserve the underlying cause when a verified deadline owns the headline.
 fn provider_deadline_from_transport(
     phase: &'static str,
     cause: &str,
@@ -3888,7 +3882,7 @@ fn build_bedrock_tools(tools: &[Value]) -> Vec<Value> {
 /// annotations. Providers should ignore vendor keys, but some strict
 /// validators reject them.
 fn strip_unsupported_schema_fields(value: &mut Value) {
-    strip_internal_schema_extensions(value);
+    project_schema_extensions(value, false);
     strip_unsupported_schema_fields_inner(value, /* is_top_level */ true);
 }
 
@@ -3897,14 +3891,18 @@ fn strip_unsupported_schema_fields(value: &mut Value) {
 /// generically so adding a new internal annotation cannot break a strict
 /// provider or require another provider-specific exception.
 fn strip_internal_schema_extensions(value: &mut Value) {
+    project_schema_extensions(value, true);
+}
+
+fn project_schema_extensions(value: &mut Value, supports_union: bool) {
     match value {
         Value::Object(object) => {
-            // Providers reject Astra's vendor extensions, but deleting them
-            // used to delete the only precise per-action argument contract as
-            // well. Materialize one compact, deterministic description before
-            // stripping so the provider sees the same contract the executor
-            // enforces without relying on unsupported schema composition.
-            if let Some(contract) = astra_tools::schemas::action_contract_description(object) {
+            // Emit the action contract once. Providers without composition
+            // support (and schemas without a discriminator) need the text form.
+            if supports_union && let Some(union) = standard_action_union_schema(object) {
+                object.insert("oneOf".to_string(), Value::Array(union));
+            } else if let Some(contract) = astra_tools::schemas::action_contract_description(object)
+            {
                 let description = object
                     .get("description")
                     .and_then(Value::as_str)
@@ -3914,17 +3912,14 @@ fn strip_internal_schema_extensions(value: &mut Value) {
                     .unwrap_or(contract);
                 object.insert("description".to_string(), Value::String(description));
             }
-            if let Some(action_union) = standard_action_union_schema(object) {
-                object.insert("oneOf".to_string(), Value::Array(action_union));
-            }
             object.retain(|key, _| !key.starts_with("x-astra-"));
             for child in object.values_mut() {
-                strip_internal_schema_extensions(child);
+                project_schema_extensions(child, supports_union);
             }
         }
         Value::Array(values) => {
             for child in values {
-                strip_internal_schema_extensions(child);
+                project_schema_extensions(child, supports_union);
             }
         }
         _ => {}
@@ -3936,9 +3931,7 @@ fn strip_internal_schema_extensions(value: &mut Value) {
 ///
 /// OpenAI-compatible providers receive a structural discriminated union
 /// instead of having to infer conditional required/allowed fields from prose.
-/// Providers that reject composition keywords run this same conversion and
-/// then remove `oneOf` in `strip_unsupported_schema_fields_inner`, retaining
-/// the deterministic compact description fallback above.
+/// Providers that reject composition keywords receive the text form instead.
 fn standard_action_union_schema(object: &Map<String, Value>) -> Option<Vec<Value>> {
     let properties = object.get("properties")?.as_object()?;
     let actions = properties
@@ -4000,12 +3993,15 @@ fn standard_action_union_schema(object: &Map<String, Value>) -> Option<Vec<Value
                     required.push(field);
                 }
             }
+            // The parent already constrains the instance to an object.
             let mut branch = json!({
-                "type": "object",
                 "properties": branch_properties,
                 "required": required,
                 "additionalProperties": false,
             });
+            if object.get("type").and_then(Value::as_str) != Some("object") {
+                branch["type"] = json!("object");
+            }
             if let Some(alternatives) = per_action_any_of
                 .and_then(|per_action| per_action.get(action))
                 .and_then(Value::as_array)
@@ -6710,30 +6706,29 @@ async fn call_prepared_llm_attempts(
                 r
             }
             Ok(Err(e)) => {
+                let elapsed = started.elapsed();
                 llm_attempt.transport_error(&e);
                 tracing::warn!(
                     target: "astra_runtime::llm_client",
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    budget_ms = total_budget.as_millis() as u64,
+                    response_start_timeout_ms = request_deadline.as_millis() as u64,
                     error = llm_transport_error_reason(&e),
                     "LLM send failed"
                 );
-                let (mut error, retry_safe) =
-                    classify_provider_send_error("LLM request failed", &e);
-                if e.is_timeout() && total_budget_owns_deadline {
-                    error = astra_core::ClassifiedError::new(
-                        astra_core::ErrorKind::ProviderDeadline,
-                        format!(
-                            "LLM provider work deadline reached ({:.0}s) during provider request",
-                            total_budget.as_secs_f64()
-                        ),
-                    );
-                } else if e.is_timeout() {
-                    error = astra_core::ClassifiedError::new(
-                        astra_core::ErrorKind::StreamIdle,
-                        format!(
-                            "LLM provider did not start a response within {}ms",
-                            request_deadline.as_millis()
-                        ),
-                    );
+                // Only a failed connection proves the POST was never delivered.
+                let retry_safe = e.is_connect();
+                let mut error = provider_transport_failure(
+                    &e,
+                    "sending the provider request",
+                    elapsed,
+                    total_budget,
+                    None,
+                );
+                if error.kind == astra_core::ErrorKind::StreamTransport && e.is_timeout() {
+                    error = error.with_details_json(json!({
+                        "source":"provider_send", "stream_failure_reason":"timeout_before_headers"
+                    }).to_string());
                 } else if !retry_safe && llm_transport_error_reason(&e) == "unexpected_eof" {
                     // The POST may have arrived. Never replay it here. Direct Responses
                     // preparation permits only local functions and no body overrides.
@@ -7185,19 +7180,12 @@ async fn call_prepared_llm_attempts(
                     ),
                     ProviderErrorBody::Transport(error) => {
                         llm_attempt.transport_error(&error);
-                        if started.elapsed() >= total_budget {
-                            return provider_deadline_from_transport(
-                                "reading the provider error response body", llm_transport_error_reason(&error),
-                                started.elapsed(), None,
-                            );
-                        }
-                        let kind = if error.is_timeout() {
-                            astra_core::ErrorKind::StreamIdle
-                        } else {
-                            astra_core::ErrorKind::StreamTransport
-                        };
-                        astra_core::ClassifiedError::new(
-                            kind, format!("LLM error response body could not be read: {}", llm_transport_error_reason(&error)),
+                        provider_transport_failure(
+                            &error,
+                            "reading the provider error response body",
+                            started.elapsed(),
+                            total_budget,
+                            None,
                         )
                     }
                 }),
@@ -9197,7 +9185,8 @@ async fn call_llm_nonstream_attempts(
     let effective_timeout = request_timeout
         .map(|value| value.min(remaining))
         .unwrap_or(remaining);
-    let total_budget_owns_deadline = request_timeout.is_none_or(|value| remaining <= value);
+    // Compare request and total timers against the same invocation clock.
+    let request_limit = request_timeout.map(|limit| (timeout - remaining).saturating_add(limit));
     tracing::debug!(
         target: "astra_runtime::llm_client",
         purpose = purpose.as_str(),
@@ -9229,35 +9218,19 @@ async fn call_llm_nonstream_attempts(
             tracing::warn!(
                 target: "astra_runtime::llm_client",
                 elapsed_ms = elapsed.as_millis() as u64,
-                configured_timeout_s = effective_timeout.as_secs(),
+                budget_ms = timeout.as_millis() as u64,
+                request_timeout_ms = effective_timeout.as_millis() as u64,
                 error = llm_transport_error_reason(&e),
                 "LLM non-stream request send failed"
             );
             let retry_safe = e.is_connect();
-            let kind = if retry_safe {
-                astra_core::ErrorKind::Network
-            } else if e.is_timeout() {
-                if total_budget_owns_deadline {
-                    astra_core::ErrorKind::ProviderDeadline
-                } else {
-                    astra_core::ErrorKind::StreamIdle
-                }
-            } else {
-                astra_core::ErrorKind::StreamTransport
-            };
-            let error = if kind == astra_core::ErrorKind::ProviderDeadline {
-                provider_deadline_from_transport(
-                    "sending the non-stream provider request",
-                    llm_transport_error_reason(&e),
-                    elapsed,
-                    None,
-                )
-            } else {
-                astra_core::ClassifiedError::new(
-                    kind,
-                    nonstream_send_error_message(&e, effective_timeout, elapsed),
-                )
-            };
+            let error = provider_transport_failure(
+                &e,
+                "sending the non-stream provider request",
+                elapsed,
+                timeout,
+                request_limit,
+            );
             if retry_safe {
                 finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
             } else {
@@ -9285,29 +9258,13 @@ async fn call_llm_nonstream_attempts(
             Ok(text) => text,
             Err(body_error) => {
                 llm_attempt.transport_error(&body_error);
-                let kind = if body_error.is_timeout() && total_budget_owns_deadline {
-                    astra_core::ErrorKind::ProviderDeadline
-                } else if body_error.is_timeout() {
-                    astra_core::ErrorKind::StreamIdle
-                } else {
-                    astra_core::ErrorKind::StreamTransport
-                };
-                let error = if kind == astra_core::ErrorKind::ProviderDeadline {
-                    provider_deadline_from_transport(
-                        "reading the non-stream provider error response body",
-                        llm_transport_error_reason(&body_error),
-                        started.elapsed(),
-                        None,
-                    )
-                } else {
-                    astra_core::ClassifiedError::new(
-                        kind,
-                        format!(
-                            "LLM non-stream error response body failed: {}",
-                            llm_transport_error_reason(&body_error)
-                        ),
-                    )
-                };
+                let error = provider_transport_failure(
+                    &body_error,
+                    "reading the non-stream provider error response body",
+                    started.elapsed(),
+                    timeout,
+                    request_limit,
+                );
                 let error =
                     finish_observed_provider_error(attempt_observer, observed_attempt, &error)
                         .await
@@ -9406,23 +9363,13 @@ async fn call_llm_nonstream_attempts(
         .await
         .map_err(|error| {
             llm_attempt.transport_error(&error);
-            let kind = if error.is_timeout() && total_budget_owns_deadline {
-                astra_core::ErrorKind::ProviderDeadline
-            } else if error.is_timeout() {
-                astra_core::ErrorKind::StreamIdle
-            } else {
-                astra_core::ErrorKind::StreamTransport
-            };
-            if kind == astra_core::ErrorKind::ProviderDeadline {
-                provider_deadline_from_transport(
-                    "reading the non-stream provider response",
-                    llm_transport_error_reason(&error),
-                    started.elapsed(),
-                    None,
-                )
-            } else {
-                astra_core::ClassifiedError::new(kind, llm_transport_error_reason(&error))
-            }
+            provider_transport_failure(
+                &error,
+                "reading the non-stream provider response",
+                started.elapsed(),
+                timeout,
+                request_limit,
+            )
         })
         .and_then(|bytes| {
             llm_attempt.phase = "response_decode";
@@ -9516,24 +9463,6 @@ async fn call_llm_nonstream_attempts(
     .map_err(|error| attach_llm_result_details(with_response_evidence(error), &result))?;
     llm_attempt.succeed();
     Ok(result)
-}
-
-fn nonstream_send_error_message(
-    error: &reqwest::Error,
-    effective_timeout: std::time::Duration,
-    elapsed: std::time::Duration,
-) -> String {
-    let action = if error.is_timeout() {
-        "timed out"
-    } else {
-        "failed"
-    };
-    format!(
-        "LLM non-stream request {action} after {}ms (configured timeout {}s): {}",
-        elapsed.as_millis(),
-        effective_timeout.as_secs(),
-        llm_transport_error_reason(error)
-    )
 }
 
 fn map_bedrock_finish_reason(stop_reason: &str) -> String {
@@ -14883,11 +14812,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_timeout_requires_evidence_of_the_expired_timer() {
+        use astra_core::ErrorKind;
+        let error = sample_reqwest_response_timeout_error().await;
+        let budget = Duration::from_secs(30);
+        let request = Duration::from_secs(5);
+        for (elapsed, limit, expected) in [
+            (Duration::from_millis(300), None, ErrorKind::StreamTransport),
+            (
+                Duration::from_millis(300),
+                Some(request),
+                ErrorKind::StreamTransport,
+            ),
+            (request, Some(request), ErrorKind::StreamIdle),
+            (budget, None, ErrorKind::ProviderDeadline),
+        ] {
+            let classified = provider_transport_failure(&error, "sending", elapsed, budget, limit);
+            assert_eq!(classified.kind, expected);
+            assert_eq!(
+                classified.message.contains("deadline"),
+                expected == ErrorKind::ProviderDeadline
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn provider_send_error_retries_only_connect_before_delivery() {
         let connect_error = sample_reqwest_stream_error().await;
-        let (classified, retry_safe) =
-            classify_provider_send_error("provider send failed", &connect_error);
-        assert!(retry_safe);
+        let classified = provider_transport_failure(
+            &connect_error,
+            "sending",
+            Duration::ZERO,
+            Duration::from_secs(30),
+            None,
+        );
+        assert!(connect_error.is_connect());
         assert_eq!(classified.kind, astra_core::ErrorKind::Network);
         assert_eq!(
             provider_attempt_terminal_from_error(&classified).status,
@@ -14896,9 +14855,14 @@ mod tests {
 
         let response_timeout = sample_reqwest_response_timeout_error().await;
         assert!(response_timeout.is_timeout());
-        let (classified, retry_safe) =
-            classify_provider_send_error("provider send failed", &response_timeout);
-        assert!(!retry_safe);
+        let classified = provider_transport_failure(
+            &response_timeout,
+            "sending",
+            Duration::from_millis(300),
+            Duration::from_secs(30),
+            None,
+        );
+        assert!(!response_timeout.is_connect());
         assert_eq!(classified.kind, astra_core::ErrorKind::StreamTransport);
         assert_eq!(
             provider_attempt_terminal_from_error(&classified).status,
@@ -27497,19 +27461,25 @@ mod tests {
             &[],
         );
         let mut tools = surface.always_load_schemas();
-        for work in ["start_work", "run_next_work_item", "settle_work_item"] {
-            assert!(tools.iter().any(|tool| tool["function"]["name"] == work));
+        for name in [
+            "start_work",
+            "run_next_work_item",
+            "settle_work_item",
+            "task_output",
+        ] {
+            assert!(tools.iter().any(|tool| tool["function"]["name"] == name));
         }
+        let mut fallback_tools = tools.clone();
         // Measure the actual schemas, including the action branches generated
         // from internal metadata. The fallback receives their text equivalent.
         for tool in &mut tools {
             strip_internal_schema_extensions(tool);
         }
         let native = serde_json::to_vec(&tools).unwrap().len();
-        for tool in &mut tools {
+        for tool in &mut fallback_tools {
             strip_unsupported_schema_fields(&mut tool["function"]["parameters"]);
         }
-        let fallback = serde_json::to_vec(&tools).unwrap().len();
+        let fallback = serde_json::to_vec(&fallback_tools).unwrap().len();
         eprintln!("resident bytes: native {native}, fallback {fallback}");
         assert!(native <= 12 * 1024 + 256, "native tools use {native} bytes");
         assert!(fallback <= 10 * 1024, "fallback tools use {fallback} bytes");
@@ -27527,6 +27497,7 @@ mod tests {
             .into_iter()
             .find(|tool| tool["function"]["name"] == "memory")
             .unwrap();
+        let mut fallback = wire["function"]["parameters"].clone();
         strip_internal_schema_extensions(&mut wire);
         let parameters = &wire["function"]["parameters"];
         assert_eq!(parameters["additionalProperties"], false);
@@ -27578,7 +27549,7 @@ mod tests {
         ));
         assert!(!valid(json!({"action":"forget","memory_id":"entry"})));
 
-        let mut fallback = parameters.clone();
+        assert!(parameters.get("description").is_none());
         strip_unsupported_schema_fields(&mut fallback);
         assert!(fallback.get("oneOf").is_none());
         assert!(

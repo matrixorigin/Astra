@@ -155,6 +155,11 @@ never inferred from selection history, even when only one tool is selected.
 Rejected calls do not dispatch tools or change capability authority; corrected
 calls still pass the same current-schema and provider-binding admission.
 
+When background tasks are authorized, `task_output` is visible by default for
+snapshots, bounded waits, paging and literal searches. Observation does not
+grant permission to send input or stop a task. The compact schema shares the
+same execution checks and output limits as the full contract.
+
 Ordinary `agent` spawn, status (`list`), result collection (`get_result`), wait (`wait`), and
 communication (`send_message`) share a compact resident contract when the
 delegation capability is admitted. Its fields and per-action requirements and

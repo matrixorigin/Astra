@@ -291,10 +291,10 @@ impl DeferredToolInvocationError {
             Self::Malformed => "invoke_tool arguments do not match the carrier contract",
             Self::InvalidArguments(reason) => reason,
             Self::NotActivated => {
-                "invoke_tool target is not selected. If it is listed in <deferred-tools>, select it with tool_search(names=[\"NAME\"]), then call invoke_tool with its selected schema."
+                "invoke_tool target is not selected. Call visible tools directly. For a deferred tool or extra fields, use tool_search(names=[\"NAME\"]) first, then invoke_tool with the returned schema. If unavailable, choose an alternative."
             }
             Self::ActivationStale => {
-                "invoke_tool target schema changed or is no longer available; select it again"
+                "Selection expired. Check the current tools. Reselect only if available."
             }
         }
     }
