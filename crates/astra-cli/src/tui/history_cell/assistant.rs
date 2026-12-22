@@ -2274,6 +2274,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_scrollback_filter_and_expand_do_not_wait_for_committed_layout() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crate::tui::frame_requester::FrameRequester;
+        use crate::tui::history_cell::{system::SystemCell, user::UserCell};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{buffer::Buffer, layout::Rect};
+        use std::time::{Duration, Instant};
+
+        let render = |view: &TranscriptView| {
+            let area = Rect::new(0, 0, 80, 24);
+            let mut buffer = Buffer::empty(area);
+            view.render(area, &mut buffer);
+            crate::tui::testing::render::buffer_to_string(&buffer)
+        };
+
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("busy assistant reply"));
+        let snapshot = TranscriptSnapshot::new(vec![
+            TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(1),
+                std::sync::Arc::new(SystemCell::info("system-only-marker")),
+                0,
+            ),
+            TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(2),
+                std::sync::Arc::new(UserCell::new("user-prompt-marker")),
+                0,
+            ),
+            TranscriptItem::committed(TranscriptItemId::from_widget_id(3), cell.clone(), 0),
+        ]);
+        let (draw, mut drawn) = tokio::sync::mpsc::channel(4);
+        let frames = FrameRequester::new(draw);
+        let mut view = TranscriptView::local_scrollback(
+            snapshot,
+            24,
+            80,
+            "session".into(),
+            1,
+            frames.clone(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                drawn.recv().await.unwrap();
+                view.pre_draw_tick(Instant::now());
+                if render(&view).contains("busy assistant reply") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial local history did not load");
+
+        // Hold the committed Markdown layout mutex while pressing F (filter)
+        // and Enter (expand). Neither input may block the UI thread.
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            // All -> Conversation includes both UserCell and AssistantCell.
+            view.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+            let _ = tx.send(view);
+        });
+        let view_after_filter = rx.recv_timeout(Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        let mut view = view_after_filter.expect("pressing F blocked on the layout lock");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                drawn.recv().await.unwrap();
+                view.pre_draw_tick(Instant::now());
+                let screen = render(&view);
+                if screen.contains("Showing conversation")
+                    && screen.contains("user-prompt-marker")
+                    && screen.contains("busy assistant reply")
+                    && !screen.contains("system-only-marker")
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("filtered local history did not finish after layout lock released");
+
+        // Pressing F and then Esc while the lock is held again must dismiss
+        // immediately without waiting for the background rebuild.
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            view.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let _ = tx.send(view.is_complete());
+        });
+        let dismissed = rx.recv_timeout(Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        assert_eq!(
+            dismissed,
+            Ok(true),
+            "filter/expand + Esc blocked on the layout lock"
+        );
+    }
+
+    #[tokio::test]
     async fn local_scrollback_dismissal_drops_waiting_snapshots() {
         use crate::tui::bottom_pane::transcript_view::{
             TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,

@@ -477,12 +477,45 @@ struct PreviewEntry {
 #[derive(Default)]
 pub(super) struct CompactHistoryCache(std::collections::VecDeque<PreviewEntry>);
 
+fn project_history_cell_preview(
+    cell: &dyn super::history_cell::HistoryCell,
+    width: u16,
+) -> (Vec<Line<'static>>, bool) {
+    let limit = AssistantCell::PREVIEW_ROWS + 1;
+    let rows = if let Some(user) = cell
+        .as_any_ref()
+        .downcast_ref::<super::history_cell::user::UserCell>()
+    {
+        super::render::line_utils::sanitize_lines_for_buffer(user.compact_lines(width, limit))
+    } else {
+        history_cell_lines_for_buffer(cell, width)
+    };
+    let omitted = rows.len() > limit;
+    let mut lines = wrap_history_lines(
+        rows.into_iter()
+            .rev()
+            .take(limit)
+            .rev()
+            .map(Into::into)
+            .collect(),
+        width,
+    );
+    let omitted = omitted || lines.len() > limit;
+    if lines.len() > limit {
+        lines = lines.split_off(lines.len() - limit);
+    }
+    (lines, omitted)
+}
+
 impl CompactHistoryCache {
     fn project(
         &mut self,
         cell: &std::sync::Arc<dyn super::history_cell::HistoryCell>,
         width: u16,
     ) -> (Vec<Line<'static>>, bool) {
+        if !cell.cacheable_preview() {
+            return project_history_cell_preview(cell.as_ref(), width);
+        }
         let identity = std::sync::Arc::downgrade(cell);
         let theme = super::theme::current();
         let glyphs = super::glyphs::current();
@@ -497,29 +530,7 @@ impl CompactHistoryCache {
             self.0.push_front(entry);
             return lines;
         }
-        let limit = AssistantCell::PREVIEW_ROWS + 1;
-        let rows = if let Some(user) = cell
-            .as_any_ref()
-            .downcast_ref::<super::history_cell::user::UserCell>()
-        {
-            super::render::line_utils::sanitize_lines_for_buffer(user.compact_lines(width, limit))
-        } else {
-            history_cell_lines_for_buffer(cell.as_ref(), width)
-        };
-        let omitted = rows.len() > limit;
-        let mut lines = wrap_history_lines(
-            rows.into_iter()
-                .rev()
-                .take(limit)
-                .rev()
-                .map(Into::into)
-                .collect(),
-            width,
-        );
-        let omitted = omitted || lines.len() > limit;
-        if lines.len() > limit {
-            lines = lines.split_off(lines.len() - limit);
-        }
+        let (lines, omitted) = project_history_cell_preview(cell.as_ref(), width);
         self.0.push_front(PreviewEntry {
             cell: identity,
             width,
@@ -558,6 +569,8 @@ fn committed_history_preview(
             if let Some(assistant) = cell.as_any_ref().downcast_ref::<AssistantCell>() {
                 let (rows, omitted) = assistant.compact_history_rows(width, max_rows);
                 (wrap_history_lines(rows, width), omitted)
+            } else if !cell.cacheable_preview() {
+                project_history_cell_preview(cell.as_ref(), width)
             } else {
                 astra_core::sync_poison::recover_mutex_lock(&chat_widget.compact_history_cache)
                     .project(cell, width)
@@ -1557,6 +1570,66 @@ mod compact_surface_tests {
             let text = buffer_to_string(&buffer);
             assert!(text.contains("  a     b"), "{prepared}: {text}");
         }
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn recovered_guidance_preview_revalidates_owner_on_account_switch() {
+        let _credentials = crate::tests::isolate_credentials();
+        let owner_a = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("preview-owner-a"),
+        )
+        .unwrap();
+        let snapshot = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let scope = std::sync::Arc::new(crate::tui::bottom_pane::RootIntentScope::new(
+            snapshot,
+            1,
+            std::sync::Arc::new(std::sync::Mutex::new(Some("session-a".into()))),
+        ));
+        let mut widget = super::chat_widget::ChatWidget::new("session-a");
+        widget.commit_recovered_guidance(
+            crate::tui::history_cell::recovered_guidance::RecoveredGuidanceCell::new(
+                scope,
+                "owner-a private guidance payload".into(),
+            ),
+        );
+
+        let render_preview = |widget: &super::chat_widget::ChatWidget| {
+            super::committed_history_preview(widget, 100, 24)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let first = render_preview(&widget);
+        assert!(
+            first.contains("owner-a private guidance payload"),
+            "{first}"
+        );
+        let second = render_preview(&widget);
+        assert!(
+            second.contains("owner-a private guidance payload"),
+            "{second}"
+        );
+
+        drop(owner_a);
+        let _owner_b = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("preview-owner-b"),
+        )
+        .unwrap();
+
+        let after_switch = render_preview(&widget);
+        assert!(
+            !after_switch.contains("owner-a private guidance payload"),
+            "cached preview leaked old owner guidance after account switch: {after_switch}"
+        );
+        assert!(
+            after_switch.contains("Earlier message applied to its original task."),
+            "{after_switch}"
+        );
     }
 
     #[test]
