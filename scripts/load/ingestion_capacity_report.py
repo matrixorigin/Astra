@@ -76,15 +76,31 @@ def evaluate(artifact: dict) -> dict:
         raise ValueError("owner counts must be nonnegative integers")
     if len(owners) != 100 or not all(value > 0 for value in owners):
         failures.append("at least one owner made no measured progress")
+    # The generator reports misses across warmup and measurement together.
+    # Only misses during measurement can reduce the measured owner total.
+    measured_scheduled = result["rate"] * result["measurement_seconds"]
+    minimum_commits = measured_scheduled - result["generator_missed"]
+    if not minimum_commits <= sum(owners) <= min(measured_scheduled, committed):
+        failures.append("measured owner commits disagree with scheduled arrivals and generator misses")
     baseline = result["foreground_baseline"]
     foreground = result["foreground_contended"]
-    for workload in (baseline, foreground):
-        count(workload, "failed")
-        count(workload, "skipped")
+    for phase, workload in (("baseline", baseline), ("contended", foreground)):
+        rate = count(workload, "rate")
+        seconds = count(workload, "seconds")
+        offered = count(workload, "offered")
+        failed = count(workload, "failed")
+        skipped = count(workload, "skipped")
+        completed = count(workload["completion"], "samples")
         if workload["completion"]["p95"] is not None:
             count(workload["completion"], "p95")
-    if baseline["failed"] or baseline["skipped"] or foreground["failed"] or foreground["skipped"]:
-        failures.append("foreground baseline or contended workload incomplete")
+        if not rate or not seconds or offered != rate * seconds:
+            failures.append(f"foreground {phase} offers disagree with declared rate and duration")
+        if failed or skipped or completed != offered:
+            failures.append(f"foreground {phase} workload incomplete")
+    if baseline["rate"] != foreground["rate"]:
+        failures.append("foreground baseline and contended rates differ")
+    if foreground["seconds"] != result["warmup_seconds"] + result["measurement_seconds"]:
+        failures.append("contended foreground workload must cover warmup and measurement")
     baseline_p95 = baseline["completion"]["p95"]
     foreground_p95 = foreground["completion"]["p95"]
     # Declared probe budget, not a product-wide SLO. Quantized upper bounds

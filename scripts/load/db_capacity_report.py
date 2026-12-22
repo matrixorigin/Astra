@@ -10,6 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .extract_slow_sql import summarize_sql_shapes
+else:
+    from extract_slow_sql import summarize_sql_shapes
+
 
 NETWORK_HINTS = (
     "network",
@@ -53,6 +58,11 @@ def as_int(value: Any) -> int:
     return 0
 
 
+def request_count(value: Any) -> int | None:
+    # Missing or malformed request counts cannot stand in for a measured zero.
+    return value if type(value) is int and value >= 0 else None
+
+
 def as_float(value: Any) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -63,27 +73,6 @@ def dict_int(data: Any) -> dict[str, int]:
     if not isinstance(data, dict):
         return {}
     return {str(key): as_int(value) for key, value in data.items()}
-
-
-def list_str(data: Any) -> list[str]:
-    if not isinstance(data, list):
-        return []
-    return [str(item) for item in data]
-
-
-def sql_shape(summary: str) -> str:
-    first = summary.strip().split(" ", 1)[0].upper()
-    if first in {"SELECT", "INSERT", "UPDATE", "DELETE", "COMMIT", "BEGIN", "ROLLBACK"}:
-        return first
-    return "OTHER"
-
-
-def summarize_sql_shapes(slow_sql_by_summary: dict[str, int]) -> dict[str, int]:
-    shapes: dict[str, int] = {}
-    for summary, count in slow_sql_by_summary.items():
-        shape = sql_shape(summary)
-        shapes[shape] = shapes.get(shape, 0) + count
-    return dict(sorted(shapes.items()))
 
 
 def max_top_elapsed(slow_sql_summary: dict[str, Any]) -> float:
@@ -112,10 +101,15 @@ def build_report(
     slow_sql_summary: dict[str, Any] | None,
     thresholds: Thresholds,
 ) -> dict[str, Any]:
-    total = as_int(probe_summary.get("total"))
-    completed = as_int(probe_summary.get("completed"))
-    failed = as_int(probe_summary.get("failed"))
-    contract_violations = list_str(probe_summary.get("contract_violations"))
+    total = request_count(probe_summary.get("total"))
+    completed = request_count(probe_summary.get("completed"))
+    failed = request_count(probe_summary.get("failed"))
+    contract_violations = probe_summary.get("contract_violations")
+    invalid_contract = not isinstance(contract_violations, list) or any(
+        not isinstance(item, str) or not item.strip() for item in contract_violations
+    )
+    if invalid_contract:
+        contract_violations = ["invalid_contract_violations"]
     error_codes = dict_int(probe_summary.get("error_codes"))
     failure_reasons = dict_int(probe_summary.get("failure_reasons"))
 
@@ -125,10 +119,17 @@ def build_report(
     pool_wait_by_kind = dict_int(slow_sql_summary.get("pool_wait_by_kind"))
     pool_timeout_count = pool_wait_by_kind.get("pool_timeout", 0)
     slow_sql_by_summary = dict_int(slow_sql_summary.get("slow_sql_by_summary"))
-    sql_shapes = summarize_sql_shapes(slow_sql_by_summary)
-    distinct_slow_sql_summaries = len(slow_sql_by_summary)
+    # Older extractors only reported the displayed summaries and statements.
+    sql_shapes = dict_int(slow_sql_summary.get("sql_shape_counts"))
+    for shape, count in summarize_sql_shapes(slow_sql_by_summary).items():
+        sql_shapes[shape] = max(count, sql_shapes.get(shape, 0))
+    distinct_slow_sql_summaries = max(
+        len(slow_sql_by_summary), as_int(slow_sql_summary.get("distinct_slow_sql_summaries"))
+    )
     distinct_sql_shapes = len([count for count in sql_shapes.values() if count > 0])
-    top_elapsed_secs = max_top_elapsed(slow_sql_summary)
+    top_elapsed_secs = max(
+        max_top_elapsed(slow_sql_summary), as_float(slow_sql_summary.get("max_elapsed_secs"))
+    )
 
     broad_slowdown = (
         distinct_slow_sql_summaries >= thresholds.broad_slowdown_distinct_sql
@@ -150,8 +151,12 @@ def build_report(
     )
 
     admission_limited = error_codes.get("run_admission_timeout", 0) > 0
-    no_probe_requests = total <= 0
-    incomplete_requests = total > 0 and completed < total
+    no_probe_requests = total is None or total == 0
+    invalid_counts = (
+        total is None or completed is None or failed is None
+        or completed + failed > total
+    )
+    incomplete_requests = total is not None and completed is not None and completed < total
     contract_failed = bool(contract_violations)
     external_failure_suspected = has_external_failure_hint(probe_summary) and not db_saturated
 
@@ -163,9 +168,11 @@ def build_report(
     if admission_limited:
         failure_modes.append("admission_limited")
     if contract_failed:
-        failure_modes.append("contract_violations")
+        failure_modes.append("invalid_contract_violations" if invalid_contract else "contract_violations")
     if no_probe_requests:
         failure_modes.append("no_probe_requests")
+    if invalid_counts:
+        failure_modes.append("invalid_request_counts")
     if incomplete_requests:
         failure_modes.append("incomplete_requests")
     if external_failure_suspected:
@@ -177,7 +184,7 @@ def build_report(
         verdict = "external_or_harness_failure"
     elif admission_limited:
         verdict = "admission_limited"
-    elif contract_failed or incomplete_requests or no_probe_requests:
+    elif contract_failed or incomplete_requests or no_probe_requests or invalid_counts:
         verdict = "contract_or_request_failure"
     elif db_pressure:
         verdict = "db_pressure_watch"
@@ -208,8 +215,12 @@ def build_report(
         next_steps.append("validate run admission policy separately from DB latency")
     elif external_failure_suspected:
         next_steps.append("fix probe/provider/socket limits before interpreting DB results")
+    elif invalid_counts:
+        next_steps.append("repeat the probe with a positive total and valid completed and failed counts")
     elif no_probe_requests:
         next_steps.append("repeat the probe with at least one request before using it as a baseline")
+    elif contract_failed or incomplete_requests:
+        next_steps.append("resolve request or contract failures before testing the next scale tier")
     elif db_pressure:
         next_steps.append("watch DB latency dashboards and repeat at the next concurrency tier")
     else:
