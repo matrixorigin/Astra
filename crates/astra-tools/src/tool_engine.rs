@@ -85,6 +85,15 @@ pub struct ToolInvocationMetadata<'a> {
     pub delegation_model_admission: Option<&'a astra_turn_types::DelegationModelAdmission>,
 }
 
+/// Maximum raw bytes in a task observation, before JSON framing.
+#[must_use]
+pub fn task_output_window_bytes(args: &Value) -> usize {
+    args.get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(8_192)
+        .clamp(1, 65_536) as usize
+}
+
 /// Millisecond wait contract shared by task_output admission and execution.
 #[must_use]
 pub fn task_output_timeout_ms(args: &Value) -> u64 {

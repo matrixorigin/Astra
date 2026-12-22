@@ -757,6 +757,10 @@ already contains malformed data, preserve the original files for inspection.
 Session writers refuse to append onto an unterminated tail, and local resume
 still requires a complete privacy-boundary check.
 
+Journal content redaction omits context assembly events on both successful
+and failed turns. These diagnostics can include message and memory previews.
+An in-memory trace may still be available during the live session.
+
 ## One-shot local content privacy
 
 `astra --no-journal-content chat ...` (or `ASTRA_JOURNAL_CONTENT_REDACT=1`)

@@ -1301,6 +1301,7 @@ pub(super) async fn recover_interactive_attempt(
     let partial = &mut failure.partial;
     partial.remote_cancel_required = false;
     partial.observed_run_terminal = Some(terminal.clone());
+    partial.apply_terminal_rounds();
     if let Some(usage) = recovered.usage {
         partial.qualified_usage = usage.qualified;
         partial.prompt_tokens = usage.counts.input_tokens().unwrap_or(0);

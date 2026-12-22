@@ -101,7 +101,11 @@ still triggers a warning. A later conflicting identity cannot redirect writes.
 terminal flag, output and available execution facts. An observation can
 succeed even when the task fails. For a normal command exit, successful reads
 return the requested bytes and exit facts without replaying the notification
-preview in each window. A failed read can still report the owner's failure
+preview in each window. The model receives the sanitized page and its cursor
+together when they fit the requested window (8 KiB by default, up to 64 KiB)
+plus 8 KiB for framing, subject to the tool and round budgets. Larger encoded
+results retain the normal bounded preview and recovery path.
+A failed read can still report the owner's failure
 summary. A truncated preview is distinct from an incomplete capture.
 Literal searches preserve leading and trailing spaces in a nonblank,
 single-line pattern. They search the redacted output, reserve space for
@@ -169,7 +173,11 @@ removal. No automatic shell-effect attribution or source rollback is promised.
 Capture and queues are bounded. Each executor admits at most 32 simultaneous
 shell tasks, with a 50 MiB capture limit per task and 256 MiB retained terminal
 capture budget. The ordinary terminal history retains up to 32 completed and
-32 failed tasks. Unobserved unknown outcomes retain their output within the
+32 failed tasks. Background tasks and truncated foreground outputs share
+each status budget equally when full, borrowing unused slots and keeping the
+most recently completed results in each group. A foreground capture remains readable through
+`task_output` while retained without appearing as a background launch.
+Unobserved unknown outcomes retain their output within the
 shared capture budget; admission applies backpressure when that budget is full.
 Each retained private capture pins two reader handles. Restored
 references remain read-only and cannot authorize deleting user files. Slow consumers

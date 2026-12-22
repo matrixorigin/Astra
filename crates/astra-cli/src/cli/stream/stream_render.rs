@@ -7059,7 +7059,8 @@ impl CliSseEdgeHost<'_> {
                         run_id: Some(&run_id),
                         turn_chain_id: Some(&turn_chain_id),
                         tool_call_id: Some(&request_id),
-                        foreground_wait_epoch: (tool == "task_output").then_some(wait_epoch),
+                        foreground_wait_epoch: matches!(tool.as_str(), "bash" | "task_output")
+                            .then_some(wait_epoch),
                         command_timeout_cap_ms,
                         executor_permission_mode: Some(executor_permission_mode),
                         admission_source: Some(
@@ -15154,6 +15155,12 @@ mod tests {
             ),
             parallel_batch_request(
                 "order",
+                "shell-before",
+                "bash",
+                json!({"command":"cat evidence.txt"}),
+            ),
+            parallel_batch_request(
+                "order",
                 "write",
                 "write_file",
                 json!({"path":"evidence.txt", "content":"after\n"}),
@@ -15164,28 +15171,35 @@ mod tests {
                 "read_file",
                 json!({"path":"evidence.txt"}),
             ),
+            parallel_batch_request(
+                "order",
+                "shell-after",
+                "bash",
+                json!({"command":"cat evidence.txt"}),
+            ),
         ];
         for request in &requests {
             host.on_server_tool_surface_admission(request).unwrap();
         }
         let results = host.execute_tools_batch(requests).await;
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].status, "completed", "{}", results[0].output);
-        assert_eq!(results[1].status, "completed", "{}", results[1].output);
-        assert_eq!(results[2].status, "completed", "{}", results[2].output);
-        assert!(
-            results[0].output.contains("before"),
-            "{}",
-            results[0].output
-        );
-        assert!(results[2].output.contains("after"), "{}", results[2].output);
+        assert_eq!(results.len(), 5);
+        for result in &results {
+            assert_eq!(result.status, "completed", "{}", result.output);
+        }
+        for (index, expected) in [(0, "before"), (1, "before"), (3, "after"), (4, "after")] {
+            assert!(
+                results[index].output.contains(expected),
+                "{}",
+                results[index].output
+            );
+        }
         let events = read_journal("batch-session-order").unwrap();
         assert_eq!(
             events
                 .iter()
                 .filter(|event| event.event_type == JournalEventType::PermissionAudit)
                 .count(),
-            3,
+            results.len(),
             "each permission evaluation must be recorded exactly once"
         );
     }

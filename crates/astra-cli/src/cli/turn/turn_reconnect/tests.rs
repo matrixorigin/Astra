@@ -1711,6 +1711,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     ]);
     if failed {
         let terminal = rest.last_mut().unwrap();
+        terminal["llm_rounds"] = json!(7);
         terminal["error_kind"] = json!("provider_failure");
         terminal["source"] = json!("provider_response");
         terminal["provider_http_status"] = json!(200);
@@ -1963,6 +1964,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             .expect("the failed run was journaled");
         assert!(error.error.as_deref().unwrap().contains(expected_error));
         if failed {
+            assert_eq!(error.llm_rounds, Some(7));
             let metadata = error.metadata.as_ref().unwrap();
             assert_eq!(
                 metadata["provider"]["stream_failure_reason"],

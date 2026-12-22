@@ -690,7 +690,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
-            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash without a provider adapter. Respect model, sandbox, credential, network and approval limits. Check flags for implicit writes. Separate checks when each exit matters. Distinguish verified results from failed or missing checks.\n",
+            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash. Check for implicit writes. For deletion, act only on verified targets; skip uncertain ones. Separate independent reads and checks. Report only verified effects.\n",
         );
     }
     body.push_str(&tool_precedence_section(tool_names));
@@ -775,11 +775,11 @@ fn tool_precedence_section(tool_names: &[&str]) -> String {
         "\n## Tool Precedence\n\
          - Use known paths directly. Explore only missing context with targeted searches and reads.\n\
          - Edit only from a source-owned read: make the smallest change, then run a visible bounded check.\n\
-         - Prefer structured tools. Use visible `bash` for external commands or checks.\n",
+         - Prefer structured tools for supported operations.\n",
     );
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
-            "         - Names in `<deferred-tools>` require selection before invocation.\n\
+            "         - Select deferred tools first.\n\
              - Use `tool_search(names=[\"symbols\"])` only when it is listed in `<deferred-tools>`.\n",
         );
     }

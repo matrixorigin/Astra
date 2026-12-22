@@ -1938,6 +1938,26 @@ mod tests {
     }
 
     #[test]
+    fn foreground_shell_reads_batch_only_between_ordered_effects() {
+        let calls = [
+            json!({"command":"df -h /"}),
+            json!({"command":"du -sh . | sort -h", "timeout":5}),
+            json!({"command":"echo ok > result"}),
+            json!({"command":"cat result"}),
+            json!({"command":"cat result","stdin":true}),
+            json!({"command":"cat result","yield_time_ms":0}),
+            json!({"command":"cat result","run_in_background":true}),
+            json!({"command":"unknown-program"}),
+        ]
+        .map(|args| json!({"function":{"name":"bash","arguments":args.to_string()}}));
+        let batches = partition_tool_batches(&(0..calls.len()).collect::<Vec<_>>(), &calls);
+        assert!(matches!(&batches[..], [
+            ToolBatch::Concurrent(first), ToolBatch::Serial(2), ToolBatch::Concurrent(second),
+            ToolBatch::Serial(4), ToolBatch::Serial(5), ToolBatch::Serial(6), ToolBatch::Serial(7)
+        ] if first == &[0, 1] && second == &[3]),);
+    }
+
+    #[test]
     fn independent_observations_share_a_batch_but_task_control_is_ordered() {
         let calls = [
             ("task_output", "a"),

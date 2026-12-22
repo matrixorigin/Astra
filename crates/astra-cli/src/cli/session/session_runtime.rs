@@ -2580,11 +2580,16 @@ pub(crate) fn latest_context_assembly_trace_from_journal(
     if let Some(turns) = restore_compressed_turns {
         *turns = session_journal::compressed_turns(&events);
     }
+    // Older deferred sidecars can land after a failure was journaled.
+    // Prefer the newest turn, resolving ties by append order.
+    let mut latest = None;
     for event in events.into_iter().rev() {
         let Some(turn) = event.turn else {
             continue;
         };
-        if event.event_type != session_journal::JournalEventType::ContextAssemblyRecorded {
+        if event.event_type != session_journal::JournalEventType::ContextAssemblyRecorded
+            || latest.as_ref().is_some_and(|(seen, _)| *seen >= turn)
+        {
             continue;
         }
         let Some(trace_json) = event.context_assembly_trace else {
@@ -2593,7 +2598,7 @@ pub(crate) fn latest_context_assembly_trace_from_journal(
         match serde_json::from_value::<astra_turn_core::context_assembly_trace::ContextAssemblyTrace>(
             trace_json,
         ) {
-            Ok(trace) => return Ok(Some((turn, trace))),
+            Ok(trace) => latest = Some((turn, trace)),
             Err(error) => tracing::warn!(
                 session_id,
                 turn,
@@ -2602,7 +2607,7 @@ pub(crate) fn latest_context_assembly_trace_from_journal(
             ),
         }
     }
-    Ok(None)
+    Ok(latest)
 }
 
 pub(crate) fn restored_journal_state(session_id: &str) -> Result<RestoredJournalState, String> {

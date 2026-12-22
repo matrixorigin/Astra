@@ -480,7 +480,7 @@ async fn server_restore_real_turn_keeps_rollback_checkpoint_and_journal_on_local
         // results. Wiremock returns a single buffered body, so forward its
         // existing fixture through a streaming peer that enforces that order.
         let upstream = server.uri();
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let (callback_tx, callback_rx) = tokio::sync::watch::channel(0usize);
         let proxy =
             axum::Router::new().fallback(

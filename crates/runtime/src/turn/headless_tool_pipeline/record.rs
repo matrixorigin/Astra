@@ -989,26 +989,22 @@ fn model_tool_result_session_dir(
     }
 }
 
-// Only a nominal success needs a status qualification here. Failure
-// recovery already tells the model to check for partial effects.
-fn shell_status_caution(
-    args: &Value,
-    fields: Option<&serde_json::Map<String, Value>>,
-) -> Option<&'static str> {
-    if astra_tools::execution_outcome::outcome_is_unknown(fields)
-        || fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
-        || !astra_turn_core::evaluation::shell_status_may_mask_failure(
-            args.get("command")?.as_str()?,
-        )
-    {
-        return None;
-    }
-    Some(
-        "This script can hide individual command failures. Check uncertain results without repeating successful changes.",
-    )
+fn confirmed_shell_timeout(
+    execution: &HeadlessResolvedExecution,
+    kind: Option<astra_core::ErrorKind>,
+) -> bool {
+    let fields = execution.tool_result_fields.as_ref();
+    execution.name == "bash"
+        && kind == Some(astra_core::ErrorKind::ToolTimeout)
+        && fields.is_some_and(|f| f.get("timed_out") == Some(&Value::Bool(true)))
+        && !astra_tools::execution_outcome::outcome_is_unknown(fields)
+        && !astra_tools::execution_outcome::execution_was_not_started(fields)
 }
 
 fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
+    if confirmed_shell_timeout(execution, record.error_kind) && record.was_executed() {
+        return format!("command timed out ({} ms elapsed)", record.ms);
+    }
     // An edge wrapper can put a generic status line ahead of the diagnostic.
     // Only the process owner can attest the exit, never the command's text.
     if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
@@ -1205,6 +1201,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 is_err = true;
             }
         }
+        let ambiguous_exit = !is_err
+            && execution.name == "bash"
+            && astra_turn_core::evaluation::qualify_shell_success(
+                &execution.args,
+                &mut execution.tool_result_fields,
+            );
         let exit_semantics = execution
             .tool_result_fields
             .as_ref()
@@ -1382,9 +1384,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        let mut journal_result_inline = if journal_result_source.len()
-            <= TOOL_RESULT_ARTIFACT_MAX_BYTES
+        // A requested page already has a cursor. Keep it intact when its
+        // sanitized envelope fits, without trusting Edge presentation flags.
+        let mut journal_result_inline = if execution.name == "task_output"
+            && !is_err
+            && journal_result_source.len()
+                <= (astra_tools::tool_engine::task_output_window_bytes(&execution.args) + 8 * 1024)
+                    .min(astra_tools::per_tool_output_limit("task_output"))
         {
+            journal_result_source.clone()
+        } else if journal_result_source.len() <= TOOL_RESULT_ARTIFACT_MAX_BYTES {
             mcp_inline_model_projection(
                 &journal_result_source,
                 execution.tool_result_fields.as_ref(),
@@ -1406,12 +1415,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        if !is_err
-            && execution.name == "bash"
-            && let Some(caution) =
-                shell_status_caution(&execution.args, execution.tool_result_fields.as_ref())
-        {
-            runtime_advisories.push(caution.into());
+        if !is_err && ambiguous_exit {
+            runtime_advisories.push("The final exit can hide earlier failures. Inspect stderr and verify uncertain effects without repeating completed changes.".into());
+        } else if is_err && confirmed_shell_timeout(&execution, error_kind) {
+            runtime_advisories.push("Command timed out. Check partial effects before retrying. Narrow the operation or use yield_time_ms if available to observe long work. Yielding does not extend the timeout.".into());
         }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
@@ -2041,15 +2048,22 @@ mod tests {
     #[test]
     fn shell_status_caution_requires_a_terminal_observation() {
         let args = json!({"command":"printf evidence; grep absent input"});
-        assert!(shell_status_caution(&args, None).is_some());
+        let mut fields = None;
+        assert!(astra_turn_core::evaluation::qualify_shell_success(
+            &args,
+            &mut fields
+        ));
+        assert_eq!(fields.unwrap()["result_class"], "inconclusive");
         for fields in [
             json!({"bash_detached":true}),
             json!({"bash_detached":true,"exit_code":0}),
             json!({"exit_code":1,"execution_fact":"unknown"}),
         ] {
-            assert_eq!(
-                shell_status_caution(&args, fields.as_object()),
-                None,
+            assert!(
+                !astra_turn_core::evaluation::qualify_shell_success(
+                    &args,
+                    &mut fields.as_object().cloned()
+                ),
                 "{fields}"
             );
         }
