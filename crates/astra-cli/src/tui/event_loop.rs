@@ -28553,6 +28553,78 @@ mod tests {
         assert!(render_bottom_pane_text(&pane, 100, 20).contains("first draft edited"));
     }
 
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn recovery_navigation_paste_tail_cannot_retry_a_returned_child() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _credentials = crate::tests::isolate_credentials();
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("recovery-owner"),
+        )
+        .unwrap();
+        let (backends, _rx) = root_recovery_backends("http://127.0.0.1:1");
+        let observer = crate::tui::server_agent_observer::ServerAgentObserver::new(
+            backends.api.clone(),
+            None,
+            Some("session"),
+        );
+        let output = tempfile::tempdir().unwrap();
+        let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            output.path().to_path_buf(),
+        );
+        let mut widget = chat_widget::ChatWidget::new("session");
+        let mut pane = BottomPane::new();
+        pane.set_session_attachment(Some("session"), 3);
+        pane.set_root_intent_scope(root_recovery_scope(None));
+        pane.try_accept_user_intent(
+            "root",
+            astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+            astra_turn_types::UserIntentStatus::AcceptedLocal,
+            "root draft",
+        )
+        .unwrap();
+        assert!(pane.mark_user_intent_unconfirmed("root"));
+        let target = test_member_guide_target(Some("session".into()), 3).for_delivery();
+        assert!(pane.accept_agent_guide("child".into(), target.clone(), "child draft".into()));
+        assert!(pane.mark_agent_guide_returned("child", &target));
+        pane.open_message_recovery();
+        let now = std::time::Instant::now();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let BottomPaneAction::ViewAction(
+            action @ BottomPaneViewAction::NextRecoverableGuidance { .. },
+        ) = pane.handle_key_at(key(KeyCode::Char('n')), now)
+        else {
+            panic!("expected navigation")
+        };
+        dispatch_bottom_pane_view_action(
+            action,
+            &mut registry,
+            &observer,
+            &mut None,
+            backends,
+            &[],
+            &mut widget,
+            &mut pane,
+            &FrameRequester::test_dummy(),
+            100,
+            24,
+        )
+        .await;
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("child draft"));
+        assert!(matches!(
+            pane.handle_key_at(
+                key(KeyCode::Enter),
+                now + std::time::Duration::from_millis(1)
+            ),
+            BottomPaneAction::Consumed
+        ));
+        assert!(
+            matches!(pane.handle_key_at(key(KeyCode::Enter), now + std::time::Duration::from_secs(1)),
+            BottomPaneAction::ViewAction(BottomPaneViewAction::RetryReturnedAgentGuide { content, intent_id, .. }) if content == "child draft" && intent_id == "child")
+        );
+    }
+
     fn root_recovery_backends(
         url: &str,
     ) -> (

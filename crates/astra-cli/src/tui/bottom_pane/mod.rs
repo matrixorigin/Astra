@@ -3699,6 +3699,15 @@ impl BottomPane {
         if let Some(request) = view.take_action_request() {
             if request.disposition == ViewActionDisposition::Close {
                 self.pop_active_view_at(now);
+            } else if matches!(
+                request.action,
+                BottomPaneViewAction::NextRecoverableGuidance { .. }
+            ) && super::event::is_text_key(&key)
+                && let Some(tail) = view.pending_paste_tail_at(now)
+            {
+                // Navigation keeps the source panel on the stack. Transfer the
+                // tail to the shared input guard before the child gains focus.
+                self.composer.discard_paste_tail_at(now, tail);
             }
             return Some(BottomPaneAction::ViewAction(request.action));
         }

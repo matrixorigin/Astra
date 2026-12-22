@@ -652,6 +652,18 @@ impl BottomPaneView for MessageRecoveryView {
         true
     }
 
+    fn pending_paste_tail_at(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<super::paste_burst::PasteTail> {
+        // Esc/Left explicitly returns focus to the composer. In particular
+        // the Y that restored a plan must not consume its next submit key.
+        if self.completed {
+            return None;
+        }
+        self.paste_burst.pending_tail(now)
+    }
+
     fn is_in_paste_burst(&self) -> bool {
         self.paste_burst.is_active()
     }
