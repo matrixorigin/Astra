@@ -2728,7 +2728,7 @@ mod tests {
             };
             let budget = fit_tool_group(&mut accum, None, &[]);
             assert_eq!(accum.full_text, text);
-            assert_eq!(accum.tool_calls, [call.clone()]);
+            assert_eq!(accum.tool_calls, std::slice::from_ref(&call));
             if mib == 9 {
                 assert!(budget.is_err());
                 continue;

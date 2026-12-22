@@ -1679,6 +1679,11 @@ Bedrock returns as soon as both `messageStop` and usage metadata are present;
 missing metadata at the deadline remains a partial transport failure.
 Anthropic completes immediately on `message_stop` and does not enter a tail wait.
 
+Anthropic stream collection applies one 16 MiB response budget to text,
+thinking, signatures, redacted blocks and tool arguments. Nonempty initial
+inputs and JSON deltas consume the same budget before delivery. Empty input
+placeholders do not consume argument bytes.
+
 Anthropic tool continuations preserve ordered signed and redacted thinking
 blocks on the same model route. The collector discards the entire optional replay sequence
 on duplicate or decreasing block starts, conflicting text or thinking deltas,

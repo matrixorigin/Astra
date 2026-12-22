@@ -8533,6 +8533,35 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
         }
     };
 
+    // Charge each logical payload before retaining or publishing it.
+    // Empty tool inputs are placeholders for subsequent argument deltas.
+    macro_rules! charge {
+        ($bytes:expr) => {
+            accumulated_bytes = accumulated_bytes.saturating_add($bytes);
+            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
+                crate::server::run_trace::note_attempt_reason("stream_size_limit");
+                return Err(StreamCollectError::Provider {
+                    error: astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::ResourceLimit,
+                        format!(
+                            "Anthropic response exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes"
+                        ),
+                    ),
+                    rejected: false,
+                    partial: partial_result(
+                        &response_id,
+                        &full_text,
+                        &reasoning,
+                        &reasoning_signature,
+                        &tool_calls_map,
+                        &usage_tokens,
+                        &finish_reason,
+                    ),
+                });
+            }
+        };
+    }
+
     let sse = parse_openai_sse_json_stream(stream);
     tokio::pin!(sse);
     let provider_work_deadline =
@@ -8812,10 +8841,8 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 })
                                 .map(Value::to_string)
                                 .unwrap_or_default();
-                            let initial_arguments_advanced = block
-                                .get("input")
-                                .and_then(Value::as_object)
-                                .is_some_and(|input| !input.is_empty());
+                            charge!(arguments.len());
+                            let initial_arguments_advanced = !arguments.is_empty();
                             tool_calls_map.insert(
                                 index,
                                 Map::from_iter([
@@ -8823,7 +8850,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                     ("type".to_string(), Value::String("function".to_string())),
                                     (
                                         "function".to_string(),
-                                        json!({"name": name, "arguments": arguments.clone()}),
+                                        json!({"name": name, "arguments": arguments}),
                                     ),
                                 ]),
                             );
@@ -8859,23 +8886,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 .get("signature")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            accumulated_bytes += initial_thinking.len() + initial_signature.len();
-                            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                                return Err(StreamCollectError::Transport {
-                                    error: format!(
-                                        "LLM stream exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes — aborting"
-                                    ),
-                                    partial: partial_result(
-                                        &response_id,
-                                        &full_text,
-                                        &reasoning,
-                                        &reasoning_signature,
-                                        &tool_calls_map,
-                                        &usage_tokens,
-                                        &finish_reason,
-                                    ),
-                                });
-                            }
+                            charge!(initial_thinking.len() + initial_signature.len());
                             if !initial_thinking.is_empty() {
                                 reasoning.push_str(initial_thinking);
                                 yield_state.observe_reasoning_activity(
@@ -8905,23 +8916,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 .get("data")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            accumulated_bytes += data.len();
-                            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                                return Err(StreamCollectError::Transport {
-                                    error: format!(
-                                        "LLM stream exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes — aborting"
-                                    ),
-                                    partial: partial_result(
-                                        &response_id,
-                                        &full_text,
-                                        &reasoning,
-                                        &reasoning_signature,
-                                        &tool_calls_map,
-                                        &usage_tokens,
-                                        &finish_reason,
-                                    ),
-                                });
-                            }
+                            charge!(data.len());
                             if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index, true)
                             {
                                 blocks.insert(
@@ -8939,23 +8934,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 .get("text")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default();
-                            accumulated_bytes += initial_text.len();
-                            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                                return Err(StreamCollectError::Transport {
-                                    error: format!(
-                                        "LLM stream exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes — aborting"
-                                    ),
-                                    partial: partial_result(
-                                        &response_id,
-                                        &full_text,
-                                        &reasoning,
-                                        &reasoning_signature,
-                                        &tool_calls_map,
-                                        &usage_tokens,
-                                        &finish_reason,
-                                    ),
-                                });
-                            }
+                            charge!(initial_text.len());
                             if !initial_text.is_empty() {
                                 full_text.push_str(initial_text);
                                 yield_state.observe_text(initial_text, TokioInstant::now());
@@ -8985,23 +8964,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                            accumulated_bytes += text.len();
-                            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                                return Err(StreamCollectError::Transport {
-                                    error: format!(
-                                        "LLM stream exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes — aborting"
-                                    ),
-                                    partial: partial_result(
-                                        &response_id,
-                                        &full_text,
-                                        &reasoning,
-                                        &reasoning_signature,
-                                        &tool_calls_map,
-                                        &usage_tokens,
-                                        &finish_reason,
-                                    ),
-                                });
-                            }
+                            charge!(text.len());
                             full_text.push_str(text);
                             if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index, false)
                                 && let AnthropicReplayBlock::Text { text: target, .. } = blocks
@@ -9023,23 +8986,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                     }
                     Some("thinking_delta") => {
                         if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                            accumulated_bytes += text.len();
-                            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                                return Err(StreamCollectError::Transport {
-                                    error: format!(
-                                        "LLM stream exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes — aborting"
-                                    ),
-                                    partial: partial_result(
-                                        &response_id,
-                                        &full_text,
-                                        &reasoning,
-                                        &reasoning_signature,
-                                        &tool_calls_map,
-                                        &usage_tokens,
-                                        &finish_reason,
-                                    ),
-                                });
-                            }
+                            charge!(text.len());
                             reasoning.push_str(text);
                             if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index, false)
                                 && let AnthropicReplayBlock::Thinking {
@@ -9068,23 +9015,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                         if let Some(sig) = delta.get("signature").and_then(Value::as_str)
                             && !sig.is_empty()
                         {
-                            accumulated_bytes += sig.len();
-                            if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                                return Err(StreamCollectError::Transport {
-                                    error: format!(
-                                        "LLM stream exceeded {MAX_STREAM_ACCUMULATION_BYTES} bytes — aborting"
-                                    ),
-                                    partial: partial_result(
-                                        &response_id,
-                                        &full_text,
-                                        &reasoning,
-                                        &reasoning_signature,
-                                        &tool_calls_map,
-                                        &usage_tokens,
-                                        &finish_reason,
-                                    ),
-                                });
-                            }
+                            charge!(sig.len());
                             if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index, false)
                                 && let AnthropicReplayBlock::Thinking {
                                     signature: target, ..
@@ -9107,23 +9038,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                             .get("partial_json")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        accumulated_bytes += args.len();
-                        if accumulated_bytes > MAX_STREAM_ACCUMULATION_BYTES {
-                            return Err(StreamCollectError::Transport {
-                                error: format!(
-                                    "stream tool-call arguments exceeded {MAX_STREAM_ACCUMULATION_BYTES} byte limit"
-                                ),
-                                partial: partial_result(
-                                    &response_id,
-                                    &full_text,
-                                    &reasoning,
-                                    &reasoning_signature,
-                                    &tool_calls_map,
-                                    &usage_tokens,
-                                    &finish_reason,
-                                ),
-                            });
-                        }
+                        charge!(args.len());
                         if let Some(entry) = tool_calls_map.get_mut(&index)
                             && let Some(function) =
                                 entry.get_mut("function").and_then(Value::as_object_mut)
@@ -20682,6 +20597,53 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_initial_and_streamed_arguments_share_one_response_budget() {
+        // Two individually valid frames reach the exact limit. The final
+        // byte must not enter the partial result or a delivery callback.
+        for via_delta in [false, true] {
+            let input = json!({"q":"x".repeat(MAX_STREAM_ACCUMULATION_BYTES / 2 - 8)});
+            assert_eq!(input.to_string().len(), MAX_STREAM_ACCUMULATION_BYTES / 2);
+            let mut frames = Vec::new();
+            for index in 0..2 {
+                let initial = if via_delta { json!({}) } else { input.clone() };
+                frames.push(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("call{index}"),"name":"lookup","input":initial}}));
+                if via_delta {
+                    frames.push(json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}));
+                }
+                frames.push(json!({"type":"content_block_stop","index":index}));
+            }
+            frames.push(json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"x"}}));
+            frames.push(json!({"type":"message_stop"}));
+            let wire = frames
+                .into_iter()
+                .map(|event| Ok(Bytes::from(anthropic_sse(&[event]))));
+            let mut published_text = false;
+            let result = collect_anthropic_llm_stream(
+                stream::iter(wire),
+                "test",
+                Instant::now(),
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                Some(&mut |update| published_text |= matches!(update, LlmStreamUpdate::Text(_))),
+            )
+            .await;
+            let Err(StreamCollectError::Provider { error, partial, .. }) = result else {
+                panic!("expected cumulative limit, via_delta={via_delta}");
+            };
+            assert_eq!(error.kind, astra_core::ErrorKind::ResourceLimit);
+            assert_eq!(partial.tool_calls.len(), 2);
+            let bytes: usize = partial
+                .tool_calls
+                .iter()
+                .map(|call| call["function"]["arguments"].as_str().unwrap().len())
+                .sum();
+            assert_eq!(bytes, MAX_STREAM_ACCUMULATION_BYTES);
+            assert!(partial.full_text.is_empty() && !published_text);
+        }
     }
 
     #[tokio::test]
