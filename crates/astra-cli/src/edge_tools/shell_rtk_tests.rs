@@ -8,7 +8,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
         let tasks = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
             dir.parent().unwrap().join("captures"),
         );
-        let executor = test_executor_in(&dir).with_background_tasks(tasks);
+        let executor = test_executor_in(&dir).with_background_tasks(tasks.clone());
         // Drive a real handoff. The wrapper withholds individual failures,
         // whereas Cargo publishes them before the suite finishes.
         std::fs::write(dir.join("hold-suite"), "").unwrap();
@@ -55,23 +55,115 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             std::fs::read_to_string(dir.join("launches")).unwrap(),
             "cargo\n"
         );
+        std::fs::remove_file(dir.join("launches")).unwrap();
+
+        // Active foreground release (Ctrl+B) on an un-yielded `cargo test`
+        // can also enter promote; select raw Cargo before launch so live and
+        // post-stop task_output keep early failures without rerunning.
+        let control = astra_tools::detach::ForegroundWaitControl::default();
+        let release_executor = test_executor_in(&dir)
+            .with_background_tasks(tasks)
+            .with_foreground_wait_control(control.clone());
+        let releaser = tokio::spawn({
+            let control = control.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !control.is_active() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("foreground wait became active");
+                control.release();
+            }
+        });
+        let released = release_executor
+            .execute_with_metadata("bash", &serde_json::json!({"command":"cargo test"}))
+            .await;
+        releaser.await.unwrap();
+        let released_fields = released.tool_result_fields.as_ref().unwrap();
+        assert_eq!(released_fields["bash_detached"], true);
+        assert!(!released_fields.contains_key("rtk_attempted"));
+        let released_id = released_fields["background_task_id"]
+            .as_str()
+            .expect("promoted running suite");
+        let mut released_activity = release_executor
+            .background_tasks
+            .output_activity(released_id)
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            released_activity.wait_for(|revision| *revision > 0),
+        )
+        .await
+        .expect("released suite published progress")
+        .unwrap();
+        let released_task = serde_json::json!({"task_id": released_id});
+        let released_live = release_executor
+            .execute_with_metadata("task_output", &released_task)
+            .await;
+        let released_stopped = release_executor
+            .execute_with_metadata("task_stop", &released_task)
+            .await;
+        assert!(!released_stopped.is_error, "{released_stopped:?}");
+        let released_terminal = tokio::time::timeout(
+            Duration::from_secs(10),
+            release_executor
+                .background_tasks
+                .subscription(released_id)
+                .unwrap()
+                .wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !released_terminal
+                .tool_result_fields
+                .as_ref()
+                .unwrap()
+                .contains_key("rtk_attempted")
+        );
+        let released_final = release_executor
+            .execute_with_metadata("task_output", &released_task)
+            .await;
+        for output in [released_live, released_final] {
+            assert!(
+                output.output.contains("test first ... FAILED"),
+                "{output:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("launches")).unwrap(),
+            "cargo\n"
+        );
         std::fs::remove_file(dir.join("hold-suite")).unwrap();
 
         // The filtered stream omits the build script diagnostic even on
-        // natural exit. A timed command must keep the original stderr.
+        // natural exit. Commands that can hand off keep the original stderr.
         std::fs::write(dir.join("build-error"), "").unwrap();
-        let failed = executor.execute_with_metadata("bash",
-            &serde_json::json!({"command":"cargo check","yield_time_ms":30_000})).await;
-        assert!(failed.is_error && failed.output.contains("native dependency DEMO_LIB not found"), "{failed:?}");
-        assert_eq!(failed.tool_result_fields.unwrap()["exit_code"], 101);
+        for args in [
+            serde_json::json!({"command":"cargo check","yield_time_ms":30_000}),
+            serde_json::json!({"command":"cargo check"}),
+        ] {
+            let failed = executor.execute_with_metadata("bash", &args).await;
+            assert!(
+                failed.is_error && failed.output.contains("native dependency DEMO_LIB not found"),
+                "{args}: {failed:?}"
+            );
+            assert_eq!(failed.tool_result_fields.unwrap()["exit_code"], 101);
+        }
         std::fs::remove_file(dir.join("build-error")).unwrap();
 
+        // Background-capable executors keep raw Cargo; foreground-only
+        // executors without handoff controls use local RTK.
+        let foreground_only = test_executor_in(&dir);
         for args in [
             serde_json::json!({"command":"cargo check"}),
             serde_json::json!({"command":"cargo test"}),
         ] {
             let command = args["command"].as_str().unwrap();
-            let result = executor.execute_with_metadata("bash", &args).await;
+            let result = foreground_only.execute_with_metadata("bash", &args).await;
             assert!(
                 !result.is_error && result.output.contains(&format!("filtered {command}")),
                 "{result:?}"
@@ -80,16 +172,18 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             assert_eq!(fields["rtk_attempted"], true);
             assert_eq!(fields["exit_code"], 0);
         }
-        let foreground_only = test_executor_in(&dir);
-        let result = foreground_only
-            .execute_with_metadata("bash", &serde_json::json!({"command":"cargo test"}))
-            .await;
-        assert!(result.output.contains("filtered cargo test"), "{result:?}");
-        assert_eq!(result.tool_result_fields.unwrap()["rtk_attempted"], true);
 
         // A short wait can either finish inline or hand off to the task owner.
         // A failed wrapper must never fall back to running Cargo again.
         std::fs::write(dir.join("fail-rtk"), "").unwrap();
+        let fg_fail = foreground_only
+            .execute_with_metadata("bash", &serde_json::json!({"command":"cargo check"}))
+            .await;
+        assert!(fg_fail.output.contains("filtered failure"), "{fg_fail:?}");
+        let fg_fail_fields = fg_fail.tool_result_fields.as_ref().unwrap();
+        assert_eq!(fg_fail_fields["exit_code"], 17);
+        assert_eq!(fg_fail_fields["rtk_attempted"], true);
+
         for (args, expected, code) in [
             (
                 serde_json::json!({"command":"cargo test","yield_time_ms":30_000}),
@@ -103,8 +197,8 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             ),
             (
                 serde_json::json!({"command":"cargo check"}),
-                "filtered failure",
-                17,
+                "raw check",
+                0,
             ),
             (
                 serde_json::json!({"command":"cargo test","yield_time_ms":0}),
@@ -137,10 +231,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             assert!(terminal.output.contains(expected), "{terminal:?}");
             let fields = terminal.tool_result_fields.as_ref().unwrap();
             assert_eq!(fields["exit_code"], code);
-            assert_eq!(
-                fields.get("rtk_attempted"),
-                (code == 17).then_some(&serde_json::Value::Bool(true))
-            );
+            assert!(!fields.contains_key("rtk_attempted"));
         }
         std::fs::remove_file(dir.join("fail-rtk")).unwrap();
         for (command, expected) in [
@@ -150,7 +241,7 @@ async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
             ("cargo test --lib", "raw test --lib"),
             ("cargo check | cat", "raw check"),
         ] {
-            let result = executor
+            let result = foreground_only
                 .execute_with_metadata("bash", &serde_json::json!({"command":command}))
                 .await;
             assert!(result.output.contains(expected), "{command}: {result:?}");
@@ -220,4 +311,62 @@ esac"#,
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promoted_shell_handoff_preserves_rtk_attempted_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tasks = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+        tmp.path().join("captures"),
+    );
+    let control = astra_tools::detach::ForegroundWaitControl::default();
+    let executor = test_executor_in(tmp.path())
+        .with_background_tasks(tasks)
+        .with_foreground_wait_control(control.clone());
+    let task = executor
+        .background_tasks
+        .start_shell(
+            "filtered command",
+            (std::path::PathBuf::new(), std::path::PathBuf::new(), None),
+            false,
+            false,
+            None,
+            move |cancel, _input| async move {
+                cancel.cancelled().await;
+                crate::edge_tools::ToolExecutionOutcome::ok("cancelled".into())
+            },
+        )
+        .unwrap();
+    let releaser = tokio::spawn({
+        let control = control.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !control.is_active() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("foreground wait became active");
+            control.release();
+        }
+    });
+    let outcome = executor
+        .wait_for_shell_task(
+            task,
+            &serde_json::json!({"command": "filtered command"}),
+            None,
+            true,
+            true,
+            None,
+        )
+        .await;
+    releaser.await.unwrap();
+    let fields = outcome.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["bash_detached"], true);
+    assert_eq!(fields["rtk_attempted"], true);
+    let id = fields["background_task_id"].as_str().unwrap();
+    let _ = executor
+        .execute_with_metadata("task_stop", &serde_json::json!({"task_id": id}))
+        .await;
 }

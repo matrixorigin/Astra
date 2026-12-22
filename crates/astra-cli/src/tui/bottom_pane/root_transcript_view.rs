@@ -20,7 +20,7 @@ use super::view::{
 pub(crate) enum RootTranscriptUpdate {
     LocalRtk {
         session_id: String,
-        runs: std::collections::HashMap<String, String>,
+        runs: std::collections::HashSet<(String, String)>,
     },
     Loaded {
         session_id: String,
@@ -74,7 +74,7 @@ pub(crate) struct RootTranscriptView {
     /// local provenance rather than pretending to be a durable item or trying
     /// to reconcile equivalent text across process boundaries.
     local_live: Option<LocalLiveItem>,
-    local_rtk_runs: std::collections::HashMap<String, String>,
+    local_rtk_runs: std::collections::HashSet<(String, String)>,
     /// Pending runtime facts such as tool approvals. They are typed local
     /// evidence, not canonical history, and are replaced from authoritative
     /// in-memory state on every refresh.
@@ -145,7 +145,7 @@ impl RootTranscriptView {
             error: None,
             source: None,
             local_live: None,
-            local_rtk_runs: std::collections::HashMap::new(),
+            local_rtk_runs: std::collections::HashSet::new(),
             local_context: Vec::new(),
             terminal_refresh_requested: false,
             durable_refresh_pending: false,

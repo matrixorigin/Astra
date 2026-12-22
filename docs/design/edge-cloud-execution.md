@@ -155,11 +155,11 @@ required. Set `RTK_DISABLED=1` when starting that process to keep raw output.
 Restart after installing or upgrading RTK. Shared server executors, file
 tools and search tools are unchanged.
 
-Only exact foreground `cargo check` and `cargo test` commands without an
-explicit `yield_time_ms` qualify. Timed and background commands keep raw Cargo
-diagnostics, including build-script failures and interrupted test output.
-Managed services and open stdin also keep raw output. The CLI never reruns
-a command on handoff. The local label `[RTK attempted]` means the CLI started
+Only exact foreground `cargo check` and `cargo test` commands without
+background task handoff controls qualify. Commands that can promote to
+background tasks (via `yield_time_ms`, Ctrl+B foreground wait release, managed
+services, or open stdin) keep raw Cargo diagnostics, including build-script
+failures and interrupted test output. The CLI never reruns a command on handoff. The local label `[RTK attempted]` means the CLI started
 a shell configured to invoke RTK. The shell may exit before the wrapper runs.
 The command submitted
 for approval and the output returned to the model do not include this label.

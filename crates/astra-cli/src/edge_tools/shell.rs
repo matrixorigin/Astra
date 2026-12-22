@@ -4330,13 +4330,16 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
-        // Timed calls can hand off to task_output. RTK can omit build-script
-        // diagnostics even at natural exit and buffer individual test failures.
-        // Select raw Cargo before launch, without ever rerunning a command.
+        // Any call with background task controls can hand off to task_output
+        // (via yield_time_ms, stdin, or Ctrl+B foreground wait release). RTK
+        // can omit build-script diagnostics even at natural exit and buffer
+        // individual test failures, so select raw Cargo before launch without
+        // ever rerunning a command.
         #[cfg(not(unix))]
         let rtk_attempted = false;
         #[cfg(unix)]
         let rtk_attempted = if !nested_in_run_script
+            && !task_output_available
             && args.get("stdin").and_then(Value::as_bool) != Some(true)
             && args.get("yield_time_ms").is_none()
             && args
@@ -4445,6 +4448,7 @@ impl ToolExecutor {
                 args,
                 cancel_token,
                 task_output_available,
+                rtk_attempted,
                 invocation.foreground_wait_epoch,
             )
             .await;

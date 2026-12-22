@@ -446,6 +446,7 @@ impl ToolExecutor {
         args: &Value,
         cancellation: Option<&tokio_util::sync::CancellationToken>,
         can_release: bool,
+        rtk_attempted: bool,
         foreground_wait_epoch: Option<astra_tools::detach::ForegroundWaitEpoch>,
     ) -> super::super::ToolExecutionOutcome {
         let mut cancel_on_drop = CancelShellOnDrop {
@@ -493,6 +494,9 @@ impl ToolExecutor {
                 fields.insert("bash_detached".into(), json!(true));
                 fields.insert("background_task_id".into(), json!(&task.id));
                 fields.insert("task_id".into(), json!(&task.id));
+                if rtk_attempted {
+                    fields.insert("rtk_attempted".into(), json!(true));
+                }
                 if let Some(context) = registry.model_context(&task.id) {
                     fields.insert("task".into(), context);
                 }

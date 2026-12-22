@@ -1682,7 +1682,7 @@ fn tool_display_content(item: &astra_thin_client::SessionTranscriptItem, compact
 /// this projection never compares visible text to reconcile records.
 pub(crate) fn durable_transcript_items(
     items: &[astra_thin_client::SessionTranscriptItem],
-    local_rtk_runs: &std::collections::HashMap<String, String>,
+    local_rtk_runs: &std::collections::HashSet<(String, String)>,
 ) -> Vec<TranscriptItem> {
     project_durable_transcript(items, false, Some(local_rtk_runs)).items
 }
@@ -1690,7 +1690,7 @@ pub(crate) fn durable_transcript_items(
 fn project_durable_transcript(
     items: &[astra_thin_client::SessionTranscriptItem],
     collect_coverage: bool,
-    local_rtk_runs: Option<&std::collections::HashMap<String, String>>,
+    local_rtk_runs: Option<&std::collections::HashSet<(String, String)>>,
 ) -> CanonicalProjection {
     let mut canonical = CanonicalProjection::default();
     if collect_coverage {
@@ -1806,9 +1806,10 @@ fn project_durable_transcript(
                     if call.name == "bash"
                         && !conflict
                         && result_item.is_some()
-                        && let Some(run) =
-                            local_rtk_runs.and_then(|runs| runs.get(&call.tool_use_id))
-                        && item.run_id.as_ref() == Some(run)
+                        && let Some(run_id) = item.run_id.as_ref()
+                        && local_rtk_runs.is_some_and(|runs| {
+                            runs.contains(&(run_id.clone(), call.tool_use_id.clone()))
+                        })
                     {
                         description.insert_str(
                             0,
@@ -2869,8 +2870,10 @@ mod tests {
         let call = &mut items[0].tool_calls[0];
         call.name = "bash".into();
         call.arguments = args.into();
-        let runs =
-            std::collections::HashMap::from([(call.tool_use_id.clone(), "local".to_string())]);
+        let runs = std::collections::HashSet::from([
+            ("local".to_string(), call.tool_use_id.clone()),
+            ("second".to_string(), call.tool_use_id.clone()),
+        ]);
         items[1].tool_result.as_mut().unwrap().name = Some("bash".into());
         let description = |items: &[astra_thin_client::SessionTranscriptItem]| {
             durable_transcript_items(items, &runs)
@@ -2878,14 +2881,14 @@ mod tests {
                 .find_map(|row| row.tool_cell().map(|cell| cell.description.clone()))
                 .unwrap()
         };
-        for run in ["other", "local"] {
+        for run in ["other", "local", "second"] {
             for item in &mut items {
                 item.run_id = Some(run.into());
             }
             assert_eq!(description(&items[..1]), args);
             assert_eq!(
                 description(&items).starts_with("[RTK attempted] "),
-                run == "local"
+                run != "other"
             );
             assert_eq!(items[0].tool_calls[0].arguments, args);
         }
