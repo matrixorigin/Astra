@@ -74,6 +74,7 @@ impl JsonWriter {
 struct ServerContext {
     api: astra_thin_client::ThinClient,
     auth_profile: Option<String>,
+    owner: Option<CliOwnerAuthSnapshot>,
     default_model: Option<String>,
     system_prompt: Option<String>,
     // Loaded before entering the caller-selected workspace.
@@ -81,23 +82,25 @@ struct ServerContext {
 }
 
 impl ServerContext {
-    async fn auth_snapshot(
-        &self,
-    ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
-        if let Some(binding) = crate::cli::native_auth::active() {
-            let owner = crate::cli::cli_config::cli_utils::try_presented_owner_auth_snapshot()
-                .map_err(AppServerFailure::credential_miss)?;
-            if !owner.is_current()
-                || !owner
-                    .native_binding
-                    .as_ref()
-                    .is_some_and(|bound| Arc::ptr_eq(bound, &binding))
-                || self
-                    .auth_profile
-                    .as_ref()
-                    .is_some_and(|name| Some(name) != owner.profile_name.as_ref())
-                || binding.endpoint().trim_end_matches('/')
-                    != self.api.api_origin().trim_end_matches('/')
+    async fn auth_snapshot(&self) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
+        // Reuse the login captured at initialize. A new login may have the
+        // same account scope but must never inherit a waiting attachment.
+        let owner = match &self.owner {
+            Some(owner) => owner.clone(),
+            None => crate::cli::cli_config::cli_utils::try_presented_owner_auth_snapshot()
+                .map_err(AppServerFailure::credential_miss)?,
+        };
+        if !owner.is_current()
+            || self
+                .auth_profile
+                .as_ref()
+                .is_some_and(|name| Some(name) != owner.profile_name.as_ref())
+        {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        }
+        let token = if let Some(binding) = &owner.native_binding {
+            if binding.endpoint().trim_end_matches('/')
+                != self.api.api_origin().trim_end_matches('/')
             {
                 return Err(AppServerFailure::action_credentials_unavailable());
             }
@@ -109,18 +112,22 @@ impl ServerContext {
                 .validate_grant(&token)
                 .await
                 .map_err(AppServerFailure::credential_miss)?;
-            if !owner.is_current() {
+            token
+        } else {
+            let token = owner
+                .legacy_binding
+                .as_ref()
+                .ok_or_else(AppServerFailure::action_credentials_unavailable)?
+                .try_bearer()
+                .map_err(AppServerFailure::credential_miss)?;
+            if session_runtime::uses_environment_access_token(&token) {
                 return Err(AppServerFailure::action_credentials_unavailable());
             }
-            return Ok((token, Some(owner)));
+            token
+        };
+        if !owner.is_current() {
+            return Err(AppServerFailure::action_credentials_unavailable());
         }
-        let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
-        let owner = session_runtime::capture_admitted_auth_owner(
-            &self.api,
-            self.auth_profile.as_deref(),
-            &token,
-        )
-        .await;
         Ok((token, owner))
     }
 
@@ -128,19 +135,15 @@ impl ServerContext {
         &self,
         scope: &str,
     ) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
-        match self.auth_snapshot().await {
-            Ok((token, Some(owner)))
-                if self.chat_action_scope(Some(&owner)).as_deref() == Some(scope) =>
-            {
-                Ok((token, owner))
-            }
-            Err(busy) if busy.code == "credentials_busy" => Err(busy),
-            _ => Err(AppServerFailure::action_credentials_unavailable()),
+        let (token, owner) = self.auth_snapshot().await?;
+        if self.chat_action_scope(&owner).as_deref() != Some(scope) {
+            return Err(AppServerFailure::action_credentials_unavailable());
         }
+        Ok((token, owner))
     }
 
-    // Only attachment workers wait. Never replay registration, chat or Stop,
-    // and never cancel an issuer request to enforce the contention budget.
+    // NativeStore owns durable rotation settlement independently of this
+    // waiter. Only credential acquisition can be retried, never admission.
     async fn attachment_auth(
         &self,
         scope: &str,
@@ -149,28 +152,29 @@ impl ServerContext {
         use tokio::time::Instant;
         let limit = Instant::now() + Duration::from_secs(20);
         let deadline = admission.map_or(limit, |end| end.min(limit));
-        let mut delay = Duration::from_millis(25);
-        loop {
-            match self.scoped_auth(scope).await {
-                Err(busy) if busy.code == "credentials_busy" => {
-                    if Instant::now() + delay >= deadline {
-                        return Err(busy);
+        let acquire = async {
+            let mut delay = Duration::from_millis(25);
+            loop {
+                match self.scoped_auth(scope).await {
+                    Err(busy) if busy.code == "credentials_busy" => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_millis(500));
                     }
-                    tokio::time::sleep(delay).await;
-                    if Instant::now() >= deadline {
-                        return Err(busy);
-                    }
-                    delay = (delay * 2).min(Duration::from_millis(500));
+                    result => return result,
                 }
-                result => return result,
             }
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err(AppServerFailure::credentials_busy()),
+            result = acquire => result,
         }
     }
 
-    fn chat_action_scope(&self, owner: Option<&CliOwnerAuthSnapshot>) -> Option<String> {
+    fn chat_action_scope(&self, owner: &CliOwnerAuthSnapshot) -> Option<String> {
         use sha2::{Digest, Sha256};
 
-        let account = owner?.server_account_id.as_deref()?;
+        let account = owner.server_account_id.as_deref()?;
         let route = self.api.base_url().join("./").ok()?;
         let scope = Sha256::new()
             .chain_update(b"astra.stdio-chat-action-scope.v1\0")
@@ -284,13 +288,17 @@ impl AppServerFailure {
             miss,
             AccessMiss::CredentialBusy | AccessMiss::RefreshInProgress
         ) {
-            Self {
-                code: "credentials_busy",
-                retryable: true,
-                ..Self::turn_failed("Credentials are busy. Retry shortly.")
-            }
+            Self::credentials_busy()
         } else {
             Self::action_credentials_unavailable()
+        }
+    }
+
+    fn credentials_busy() -> Self {
+        Self {
+            code: "credentials_busy",
+            retryable: true,
+            ..Self::turn_failed("Credentials are busy. Retry shortly.")
         }
     }
 
@@ -502,6 +510,7 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         api: astra_thin_client::ThinClient::new(&caller.api_url, None)
             .map_err(|_| "Invalid caller API")?,
         auth_profile: Some(caller.login.clone()),
+        owner: None,
         default_model: None,
         system_prompt: None,
         runtime_config,
@@ -554,7 +563,7 @@ async fn run_app_server_lines(
 
 async fn dispatch_lines(
     lines: &mut (impl tokio_stream::Stream<Item = std::io::Result<String>> + Unpin),
-    ctx: ServerContext,
+    mut ctx: ServerContext,
     state: Arc<Mutex<AppState>>,
     writer: JsonWriter,
     session_bind_timeout: Duration,
@@ -613,7 +622,7 @@ async fn dispatch_lines(
                 continue;
             }
             match handshake
-                .check(&ctx, connection, method, &mut params, &line)
+                .check(&mut ctx, connection, method, &mut params, &line)
                 .await
             {
                 Ok(wire::Dispatch::Reply(result)) => {
@@ -1351,8 +1360,19 @@ async fn prepare_turn_auth(
             return Ok((token, Some(owner)));
         }
         (token, Some(owner))
+    } else if crate::cli::native_auth::active().is_some() {
+        let (token, owner) = ctx.auth_snapshot().await?;
+        (token, Some(owner))
     } else {
-        ctx.auth_snapshot().await?
+        // Unscoped callers may have a static bearer without a bound login.
+        let (_, _, _, token) = get_profile_and_token(ctx.auth_profile.as_deref())?;
+        let owner = session_runtime::capture_admitted_auth_owner(
+            &ctx.api,
+            ctx.auth_profile.as_deref(),
+            &token,
+        )
+        .await;
+        (token, owner)
     };
     let unavailable = || {
         if action_scope.is_some() {
@@ -2991,6 +3011,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap(),
             auth_profile: None,
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3212,6 +3233,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&connection.caller.api_url, None).unwrap(),
             auth_profile: None,
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3431,6 +3453,7 @@ mod tests {
             ServerContext {
                 api: astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap(),
                 auth_profile: None,
+                owner: None,
                 default_model: None,
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3810,6 +3833,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
             auth_profile: Some("default".to_string()),
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3873,6 +3897,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
             auth_profile: Some("default".to_string()),
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -4013,6 +4038,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
             auth_profile: Some(login.clone()),
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -4304,6 +4330,7 @@ mod tests {
                     .unwrap()
                     .with_bearer_provider(binding),
                 auth_profile: None,
+                owner: None,
                 default_model: None,
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -4388,6 +4415,7 @@ mod tests {
             ServerContext {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth_profile: None,
+                owner: None,
                 default_model: None,
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),

@@ -228,116 +228,192 @@ fn assert_initialized(output: &std::process::Output, origin: &str, account: &str
 
 #[tokio::test]
 async fn scoped_attachments_wait_for_rotation_after_binding() {
-    for (operation, exhaust) in [
-        ("turn/start", false),
-        ("turn/observe", false),
-        ("turn/start", true),
-    ] {
-        let server = MockServer::start().await;
-        let fixture = Fixture::new(&server.uri());
+    exercise_rotation("turn/start", Rotation::Native).await;
+    exercise_rotation("turn/observe", Rotation::Native).await;
+    exercise_rotation("turn/start", Rotation::LockTimeout).await;
+}
+
+#[tokio::test]
+async fn attachment_deadline_includes_issuer_io() {
+    exercise_rotation("turn/start", Rotation::SlowIssuer).await;
+}
+
+#[tokio::test]
+async fn legacy_attachments_resume_only_under_the_original_login() {
+    exercise_rotation("turn/start", Rotation::Legacy).await;
+    exercise_rotation("turn/observe", Rotation::Legacy).await;
+    exercise_rotation("turn/interrupt", Rotation::Replaced).await;
+    exercise_rotation("turn/interrupt", Rotation::Legacy).await;
+}
+
+enum Rotation {
+    Native,
+    Legacy,
+    Replaced,
+    LockTimeout,
+    SlowIssuer,
+}
+
+async fn exercise_rotation(operation: &str, rotation: Rotation) {
+    let exhaust = matches!(rotation, Rotation::LockTimeout | Rotation::SlowIssuer);
+    let server = MockServer::start().await;
+    let fixture = Fixture::new(&server.uri());
+    let legacy = astra_credentials::CredentialStore::with_path(
+        fixture.home.path().join(".astra/credentials.json"),
+    );
+    if matches!(rotation, Rotation::Legacy | Rotation::Replaced) {
+        fixture.legacy("selected", LEGACY_ACCOUNT, LEGACY_TOKEN, true);
+        fixture.caller(&server.uri(), "selected", LEGACY_ACCOUNT);
+        let caller = fixture.home.path().join(".astra/callers/test.json");
+        let mut grant: Value = serde_json::from_slice(&std::fs::read(&caller).unwrap()).unwrap();
+        grant["interrupt"] = json!(true);
+        std::fs::write(caller, grant.to_string()).unwrap();
+        legacy
+            .mutate(|c| {
+                c.profiles.get_mut("selected").unwrap().auth_generation = Some("original".into())
+            })
+            .unwrap();
+        expect_initialized_requests(&server, LEGACY_TOKEN).await;
+    } else {
         fixture.caller(&server.uri(), &fixture.native_login, NATIVE_ACCOUNT);
         expect_initialized_requests(&server, NATIVE_TOKEN).await;
-        let thread = uuid::Uuid::new_v4().to_string();
-        let action = uuid::Uuid::new_v4();
-        Mock::given(method("GET"))
-            .and(path(format!("/sessions/{thread}")))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"session_id":thread,"status":"active"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-        let mut params = json!({"threadId":thread,"actionId":action});
-        let request = if operation == "turn/start" {
-            if exhaust {
-                params["budget"] = json!({"timeoutSeconds":2});
-            } else {
-                expect_models(&server, format!("Bearer {OTHER_TOKEN}")).await;
-            }
-            params["input"] = json!([{"type":"text","text":"hello"}]);
-            Mock::given(method("POST")).and(path("/chat/stream"))
-        } else {
-            Mock::given(method("GET")).and(path(format!("/chat/runs/{action}/stream")))
-        };
-        let reached = request
-            .and(header("authorization", format!("Bearer {OTHER_TOKEN}")))
-            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(10)))
-            .expect(if exhaust { 0 } else { 1 })
-            .mount_as_scoped(&server)
-            .await;
-        let mut child = fixture
-            .command()
-            .args(["--bound-thread", &thread])
-            .spawn()
-            .unwrap();
-        let mut input = child.stdin.take().unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut rpc = async |method: &str, params: Value| {
-            let request = json!({"jsonrpc":"2.0","id":method,"method":method,"params":params});
-            input
-                .write_all(format!("{request}\n").as_bytes())
-                .await
-                .unwrap();
-            let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let frame: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(frame["id"], method);
-            assert!(frame["result"].is_object(), "{frame}");
-            frame["result"].clone()
-        };
-        let init = rpc("initialize", json!({"protocolVersion":"1"})).await;
-        params["actionScope"] = init["actionScope"].clone();
-        rpc(
-            "thread/resume",
-            json!({"threadId":thread,"actionScope":params["actionScope"]}),
+    }
+    let thread = uuid::Uuid::new_v4().to_string();
+    let action = uuid::Uuid::new_v4();
+    Mock::given(method("GET"))
+        .and(path(format!("/sessions/{thread}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"session_id":thread,"status":"active"})),
         )
+        .expect(1)
+        .mount(&server)
         .await;
-
-        let directory = fixture.home.path().join(".moi");
-        let key = fixture.session.environment.key();
-        use std::os::unix::fs::OpenOptionsExt;
-        let lock = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join(format!("refresh-{key}.lock")))
-            .unwrap();
-        lock.lock().unwrap();
-        let auth = directory.join("auth.json");
-        let mut state: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
-        state["sessions"][&key]["refresh_pending"] = json!(true);
-        std::fs::write(&auth, state.to_string()).unwrap();
-        rpc(operation, params).await;
-        let settled = async {
-            loop {
-                let line = lines.next_line().await.unwrap().unwrap();
-                let frame: Value = serde_json::from_str(&line).unwrap();
-                if matches!(
-                    frame["method"].as_str(),
-                    Some("turn/deferred" | "turn/completed" | "turn/admitted")
-                ) {
-                    return frame;
-                }
-            }
-        };
+    let mut params = json!({"threadId":thread,"actionId":action});
+    let request = if operation == "turn/start" {
         if exhaust {
-            let frame = tokio::time::timeout(Duration::from_secs(3), settled)
-                .await
+            params["budget"] = json!({"timeoutSeconds":2});
+        } else {
+            expect_models(&server, format!("Bearer {OTHER_TOKEN}")).await;
+        }
+        params["input"] = json!([{"type":"text","text":"hello"}]);
+        Mock::given(method("POST")).and(path("/chat/stream"))
+    } else {
+        Mock::given(method("GET")).and(path(format!("/chat/runs/{action}/stream")))
+    };
+    let reached = request
+        .and(header("authorization", format!("Bearer {OTHER_TOKEN}")))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(10)))
+        .expect(if exhaust || matches!(rotation, Rotation::Replaced) {
+            0
+        } else {
+            1
+        })
+        .mount_as_scoped(&server)
+        .await;
+    let mut child = fixture
+        .command()
+        .args(["--bound-thread", &thread])
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut rpc = async |method: &str, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":method,"method":method,"params":params});
+        input
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["id"], method);
+        assert!(frame["result"].is_object(), "{frame}");
+        frame["result"].clone()
+    };
+    let init = rpc("initialize", json!({"protocolVersion":"1"})).await;
+    params["actionScope"] = init["actionScope"].clone();
+    rpc(
+        "thread/resume",
+        json!({"threadId":thread,"actionScope":params["actionScope"]}),
+    )
+    .await;
+
+    let directory = fixture.home.path().join(".moi");
+    let key = fixture.session.environment.key();
+    let auth = directory.join("auth.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+    let mut lock = None;
+    match rotation {
+        Rotation::SlowIssuer => {
+            Mock::given(method("GET"))
+                .and(path("/realms/moi/protocol/openid-connect/certs"))
+                .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(15)))
+                .expect(1)
+                .mount(&server)
+                .await;
+            state["sessions"][&key]["expires_at"] = json!(1);
+            std::fs::write(&auth, state.to_string()).unwrap();
+        }
+        Rotation::Legacy | Rotation::Replaced => legacy
+            .mutate(|c| c.profiles.get_mut("selected").unwrap().refresh_pending = true)
+            .unwrap(),
+        _ => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(directory.join(format!("refresh-{key}.lock")))
                 .unwrap();
-            assert_eq!(frame["method"], "turn/completed", "{frame}");
-            assert_eq!(frame["params"]["basis"], "attempt_rejected");
-            assert_eq!(frame["params"]["error"]["code"], "credentials_busy");
-            assert_eq!(frame["params"]["error"]["retryable"], true);
-            child.kill().await.unwrap();
-            continue;
+            file.lock().unwrap();
+            lock = Some(file);
+            state["sessions"][&key]["refresh_pending"] = json!(true);
+            std::fs::write(&auth, state.to_string()).unwrap();
         }
-        if let Ok(frame) = tokio::time::timeout(Duration::from_millis(150), settled).await {
-            panic!("{operation} settled during rotation: {frame}");
+    }
+    rpc(operation, params).await;
+    let mut settled = std::pin::pin!(async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if matches!(
+                frame["method"].as_str(),
+                Some("turn/deferred" | "turn/completed" | "turn/admitted")
+            ) {
+                return frame;
+            }
         }
+    });
+    if exhaust {
+        let frame = tokio::time::timeout(Duration::from_secs(2), &mut settled)
+            .await
+            .unwrap();
+        assert_eq!(frame["method"], "turn/completed", "{frame}");
+        assert_eq!(frame["params"]["basis"], "attempt_rejected");
+        assert_eq!(frame["params"]["error"]["code"], "credentials_busy");
+        assert_eq!(frame["params"]["error"]["retryable"], true);
+        child.kill().await.unwrap();
+        return;
+    }
+    if let Ok(frame) = tokio::time::timeout(Duration::from_millis(150), &mut settled).await {
+        panic!("{operation} settled during rotation: {frame}");
+    }
+    if matches!(rotation, Rotation::Legacy | Rotation::Replaced) {
+        legacy
+            .mutate(|c| {
+                let profile = c.profiles.get_mut("selected").unwrap();
+                profile.refresh_pending = false;
+                profile.access_token = Some(OTHER_TOKEN.into());
+                if matches!(rotation, Rotation::Replaced) {
+                    profile.auth_generation = Some("replaced".into());
+                }
+            })
+            .unwrap();
+    } else {
         let transaction = std::fs::File::open(directory.join("auth.lock")).unwrap();
         transaction.lock().unwrap();
         state["sessions"][&key]["refresh_pending"] = json!(false);
@@ -345,11 +421,20 @@ async fn scoped_attachments_wait_for_rotation_after_binding() {
         std::fs::write(auth, state.to_string()).unwrap();
         drop(transaction);
         drop(lock);
-        tokio::time::timeout(Duration::from_secs(3), reached.wait_until_satisfied())
-            .await
-            .unwrap_or_else(|_| panic!("{operation} did not resume with the rotated bearer"));
-        child.kill().await.unwrap();
     }
+    if matches!(rotation, Rotation::Replaced) {
+        let frame = tokio::time::timeout(Duration::from_secs(2), settled)
+            .await
+            .unwrap();
+        assert_eq!(frame["method"], "turn/deferred");
+        assert_eq!(frame["params"]["reason"], "credentials_unavailable");
+        child.kill().await.unwrap();
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(3), reached.wait_until_satisfied())
+        .await
+        .unwrap_or_else(|_| panic!("{operation} did not resume with the rotated bearer"));
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]

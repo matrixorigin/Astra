@@ -152,16 +152,38 @@ impl LegacyAuthBinding {
         token: Option<&str>,
     ) -> Result<astra_credentials::CredentialReadLease, astra_credentials::native::AccessMiss> {
         use astra_credentials::native::AccessMiss;
+        let (profile, lease) = self.read_login()?;
+        if !control_only {
+            let current = Self::bearer(&profile)?;
+            if token.is_some_and(|token| token != current) {
+                return Err(AccessMiss::CredentialBusy);
+            }
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn try_bearer(&self) -> Result<String, astra_credentials::native::AccessMiss> {
+        let (profile, _lease) = self.read_login()?;
+        Self::bearer(&profile).map(str::to_owned)
+    }
+
+    fn bearer(profile: &Profile) -> Result<&str, astra_credentials::native::AccessMiss> {
+        use astra_credentials::native::AccessMiss;
+        if profile.refresh_pending {
+            return Err(AccessMiss::RefreshInProgress);
+        }
+        bound_profile_access_token(profile).ok_or(AccessMiss::Unavailable)
+    }
+
+    fn read_login(
+        &self,
+    ) -> Result<
+        (Profile, astra_credentials::CredentialReadLease),
+        astra_credentials::native::AccessMiss,
+    > {
+        use astra_credentials::native::AccessMiss;
         match self.try_bound_profile() {
-            Ok(Some((_, lease))) if control_only => Ok(lease),
-            Ok(Some((profile, _))) if profile.refresh_pending => Err(AccessMiss::RefreshInProgress),
-            Ok(Some((profile, lease))) => match bound_profile_access_token(&profile) {
-                Some(current) if token.is_some_and(|t| t != current) => {
-                    Err(AccessMiss::CredentialBusy)
-                }
-                Some(_) => Ok(lease),
-                None => Err(AccessMiss::Unavailable),
-            },
+            Ok(Some(pair)) => Ok(pair),
             Err(astra_credentials::CredentialError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::WouldBlock =>
             {
