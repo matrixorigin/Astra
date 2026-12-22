@@ -345,7 +345,7 @@ pub static TOOL_CATALOG: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "tool_search",
-        description: "Load contracts for names listed in <deferred-tools>. Use invoke_tool for the selected calls.",
+        description: "Load full contracts for visible or deferred tools by name. Use invoke_tool for selected calls.",
         triggers: &[
             "tool_search",
             "find tool",

@@ -1506,7 +1506,7 @@ fn preserve_exhausted_output_cap_as_interruption(
 const MAX_OUTPUT_CAP_CONTINUATIONS: u8 = 1;
 
 fn output_cap_continuation_prompt() -> &'static str {
-    "The response reached its output limit. Continue from its last point using the available evidence. Choose the next concrete tool call or give a concise final result."
+    "The response reached its output limit. Continue from its last point without repeating text or completed actions. Choose the next concrete tool call or give a concise final result."
 }
 
 fn merge_output_cap_continuation(prefix: &str, continuation: &str) -> String {
@@ -22645,6 +22645,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if !output_cap_partial_text.is_empty() {
             result.full_text =
                 merge_output_cap_continuation(&output_cap_partial_text, &result.full_text);
+            if result.lifecycle_finish_reason() == Some("length")
+                && result.tool_calls.is_empty()
+                && result.full_text == output_cap_partial_text
+            {
+                tracing::warn!(
+                    partial_bytes = output_cap_partial_text.len(),
+                    "output cap continuation exhausted without new answer text"
+                );
+            }
             if !output_cap_partial_reasoning.is_empty() {
                 result.reasoning =
                     merge_output_cap_continuation(&output_cap_partial_reasoning, &result.reasoning);
