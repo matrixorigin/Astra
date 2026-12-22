@@ -451,6 +451,10 @@ even when no Controller writer lease exists.
   retry receipt. The Work goal includes the user's completion requirements.
   Explicit task attempt outcomes drive the task board and activity history.
 
+- CLI `astra work start --workspace <PATH> --permission-mode deny <goal>`
+  binds a new Session and starts turn one through local Chat. The workspace
+  requires an explicit non-interactive permission mode. Omitting both flags
+  retains Server execution. Local Work never resumes an earlier conversation.
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It
   reuses the Session on exact retry, and prints the Work id, the next action,

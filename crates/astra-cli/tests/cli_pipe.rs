@@ -2282,6 +2282,119 @@ fn pipe_model_catalog() -> axum::Json<serde_json::Value> {
     }))
 }
 
+#[tokio::test]
+async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_session() {
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        command
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+            .args(["--model", "mock-model", "--no-instructions"])
+            .args(args)
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(20), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for args in [
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "work",
+            "start",
+            "--workspace",
+            ".",
+            "--permission-mode",
+            "deny",
+            "goal",
+        ][..],
+        &["work", "start", "--permission-mode", "deny", "goal"],
+    ] {
+        let output = run(args).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--permission-mode"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    for (route, body) in [
+        ("/models", pipe_model_catalog().0),
+        (
+            "/skills",
+            json!({"skills":[],"total":0,"limit":100,"next_cursor":null}),
+        ),
+        ("/agents/edge", json!({"ok":true})),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/sessions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"session_id":SESSION})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path(format!("/v1/works/session-bindings/{SESSION}"))).and(body_partial_json(json!({"goal":"goal"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"overview":{"work_id":"work-1","goal":{"goal":"goal"},"delivery_branch":{"branch_id":"branch-1"},"delivery":{"status":"needs_verification"}}}))).expect(1).mount(&server).await;
+    let stream = [
+        json!({"type":"session_info","session_id":SESSION,"run_id":"work-run"}),
+        json!({"type":"text_delta","content":"ok"}),
+        json!({"type":"text_done","full_text":"ok"}),
+        json!({"type":"run_finished","run_id":"work-run","owner_generation":1,"status":"completed"}),
+        json!({"type":"turn_complete","continuation_owner":"server","has_tool_calls":false,"tool_calls_count":0,"observation_tool_calls_count":0,"tools_used":[],"llm_rounds":1,"tool_ledger_receipt":astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty("work-run",1)}),
+    ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/chat/stream"))
+        .and(body_partial_json(json!({"session_id":SESSION})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                    astra_server_types::AGENT_INTERACTION_API_MAJOR,
+                )
+                .set_body_raw(stream, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run(&[
+        "work",
+        "start",
+        "--workspace",
+        ".",
+        "--permission-mode",
+        "deny",
+        "goal",
+    ])
+    .await;
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{} {:?}",
+        String::from_utf8_lossy(&output.stderr),
+        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.method.as_str() == "GET" && r.url.path().starts_with("/sessions"))
+    );
+    server.verify().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_turn_reports_interruption_reason_and_observed_rounds() {
     use astra_turn_types::interruption::{

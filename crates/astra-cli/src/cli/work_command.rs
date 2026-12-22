@@ -35,13 +35,6 @@ pub(crate) struct LocalWorkStartOptions {
     pub permission_mode: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LocalWorkStart {
-    pub session_id: String,
-    pub goal: String,
-    pub permission_mode: String,
-}
-
 fn work_goal(args: &WorkStartArgs) -> String {
     let mut goal = args.goal.join(" ");
     if !args.done_when.is_empty() {
@@ -98,19 +91,12 @@ pub(crate) fn resolve_local_work_start(
     })
 }
 
-/// Create and promote one Session, then let the ordinary Chat entrypoint own
-/// local tool execution. No Work turn is admitted here: emitting the identity
-/// before the Chat handoff would detach the Server-owned loop from local tools.
-pub(crate) async fn start_local_work(
+/// Bind the new identity before Chat admits its first turn.
+pub(crate) async fn create_work_session(
     api: &ThinClient,
     token: &str,
-    options: LocalWorkStartOptions,
-) -> Result<LocalWorkStart, String> {
-    let LocalWorkStartOptions {
-        goal,
-        permission_mode,
-        ..
-    } = options;
+    goal: &str,
+) -> Result<String, String> {
     let request = astra_thin_client::SessionCreateRequest {
         title: Some("Work".into()),
         metadata: Some(serde_json::Map::from_iter([(
@@ -128,18 +114,14 @@ pub(crate) async fn start_local_work(
             &session_id,
             &WorkCreateRequestV1 {
                 request_id: request_id("start"),
-                goal: goal.clone(),
+                goal: goal.to_owned(),
             },
         )
         .await
         .map_err(|error| format!("Start Work failed: {error}"))?;
     let (work_id, branch_id) = work_identity(&observation, None)?;
     eprintln!("Work {work_id} · branch {branch_id}");
-    Ok(LocalWorkStart {
-        session_id,
-        goal,
-        permission_mode,
-    })
+    Ok(session_id)
 }
 
 async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
@@ -896,12 +878,15 @@ Done when:
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
-        let local = start_local_work(&api, "token", options)
+        let local = create_work_session(&api, "token", &options.goal)
             .await
             .expect("Session-backed Work start");
-        assert_eq!(local.session_id, "session-1");
-        assert_eq!(local.goal, "Run the tests\n\nDone when:\n- All tests pass");
-        assert_eq!(local.permission_mode, "deny");
+        assert_eq!(local, "session-1");
+        assert_eq!(
+            options.goal,
+            "Run the tests\n\nDone when:\n- All tests pass"
+        );
+        assert_eq!(options.permission_mode, "deny");
     }
 
     #[tokio::test]
@@ -931,7 +916,7 @@ Done when:
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
-        let error = start_local_work(&api, "token", options)
+        let error = create_work_session(&api, "token", &options.goal)
             .await
             .expect_err("binding failure must prevent Chat handoff");
         assert!(error.contains("Start Work failed"), "{error}");

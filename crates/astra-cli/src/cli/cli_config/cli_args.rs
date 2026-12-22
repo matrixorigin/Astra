@@ -347,6 +347,7 @@ impl Cli {
     pub(crate) fn validate_permission_options(&self) -> Result<(), String> {
         let explicit_mode = match self.command.as_ref() {
             Some(Command::Chat(args)) => args.permission_mode.as_deref(),
+            Some(Command::Work(WorkSubcommand::Start(args))) => args.permission_mode.as_deref(),
             _ => None,
         };
         Self::validate_permission_mode_combination(
@@ -594,7 +595,7 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, value_name = "PATH")]
     pub workspace: Option<PathBuf>,
     /// Explicit non-interactive permission policy required with --workspace
-    #[arg(long = "permission-mode", value_parser = parse_permission_mode_arg)]
+    #[arg(long = "permission-mode", requires = "workspace", value_parser = parse_permission_mode_arg)]
     pub permission_mode: Option<String>,
     /// Explicit user-authored Done-when criterion; may be repeated
     #[arg(long = "done-when")]

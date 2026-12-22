@@ -2074,6 +2074,28 @@ async fn execute_cli_command_impl(
     {
         return Err("Device ChatGPT requires Linux or macOS. Organizational models remain available; device operations cannot use Server credentials.".into());
     }
+    // Normalize local Work into a fresh one-shot request before resolving
+    // history. The new identity is created under the same lease as Chat.
+    let (command, local_work) = match command {
+        Some(Command::Work(crate::cli::cli_config::cli_args::WorkSubcommand::Start(args)))
+            if args.workspace.is_some() =>
+        {
+            let options = crate::cli::work_command::resolve_local_work_start(&args)?;
+            std::env::set_current_dir(&options.workspace).map_err(|error| {
+                format!(
+                    "Unable to enter Work workspace {}: {error}",
+                    options.workspace.display()
+                )
+            })?;
+            let mut chat =
+                crate::cli::cli_config::cli_args::ChatArgs::one_shot_message(options.goal);
+            chat.no_resume = true;
+            chat.model = global_model.clone();
+            chat.permission_mode = Some(options.permission_mode);
+            (Some(Command::Chat(chat)), true)
+        }
+        other => (other, false),
+    };
     match command {
         // No subcommand → interactive TUI (Codex-style default)
         None | Some(Command::Interactive) => {
@@ -2422,35 +2444,6 @@ async fn execute_cli_command_impl(
             )
         }
 
-        Some(Command::Work(crate::cli::cli_config::cli_args::WorkSubcommand::Start(args)))
-            if args.workspace.is_some() =>
-        {
-            let options = crate::cli::work_command::resolve_local_work_start(&args)?;
-            std::env::set_current_dir(&options.workspace).map_err(|error| {
-                format!(
-                    "Unable to enter Work workspace {}: {error}",
-                    options.workspace.display()
-                )
-            })?;
-            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
-            let local = crate::cli::work_command::start_local_work(api, &token, options).await?;
-            let mut chat_args =
-                crate::cli::cli_config::cli_args::ChatArgs::one_shot_message(local.goal);
-            chat_args.session_id = Some(local.session_id);
-            chat_args.model = global_model;
-            chat_args.permission_mode = Some(local.permission_mode);
-            execute_cli_command(
-                Some(Command::Chat(chat_args)),
-                profile,
-                None,
-                auto_approve,
-                system_prompt,
-                api,
-                no_instructions,
-                cli_context,
-            )
-            .await
-        }
         Some(Command::Work(command)) => {
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             crate::cli::work_command::execute_work_command(command, &token, api).await
@@ -2749,24 +2742,12 @@ async fn execute_cli_command_impl(
                     setup_await!(restore)?
                 };
 
-            // Only a fresh turn with native collaborators needs a Server
-            // identity before model admission. A new identity has no history.
-            let native_collaborators_requested =
-                crate::cli::edge_lifecycle::native_delivery::native_collaborators_requested()?;
-            let created_session_for_native =
-                session_routing.server_session_id.is_none() && native_collaborators_requested;
-            if created_session_for_native {
-                let session_id = setup_await!(create_native_server_session_identity(
-                    api,
-                    &token,
-                    one_shot_terminal_deadline,
-                ))?;
-                request_session_execution_lease
-                    .bind(&session_id)
-                    .map_err(|failure| failure.message)?;
-                session_routing.bind_fresh_server_session(session_id);
-            }
-            let session_id = session_routing.server_session_id.clone();
+            let effective_permission_mode = effective_one_shot_permission_mode(
+                args.permission_mode.as_deref(),
+                args.auto_approve || auto_approve,
+                session_routing.restored_permission_mode(),
+                cli_context.permission_mode,
+            )?;
             let model_future = resolve_one_shot_model(
                 api,
                 &token,
@@ -2790,22 +2771,34 @@ async fn execute_cli_command_impl(
             };
             let effective_model = resolved_model.model;
             let effective_offering_id = resolved_model.offering_id;
-            let effective_permission_mode = effective_one_shot_permission_mode(
-                args.permission_mode.as_deref(),
-                args.auto_approve || auto_approve,
-                session_routing.restored_permission_mode(),
-                cli_context.permission_mode,
-            )?;
-            let (mut continuation_messages, deferred_tool_activations) =
-                if created_session_for_native {
-                    // The session identity was created for this first turn so
-                    // the native Edge owner can bind before admission. It has
-                    // no durable history or ResumeBundle yet, so it is a new
-                    // session, not a resumable Server session.
-                    (None, Vec::new())
+            let native_collaborators_requested =
+                crate::cli::edge_lifecycle::native_delivery::native_collaborators_requested()?;
+            let fresh_session = local_work
+                || (session_routing.server_session_id.is_none() && native_collaborators_requested);
+            if fresh_session {
+                let session_id = if local_work {
+                    setup_await!(crate::cli::work_command::create_work_session(
+                        api, &token, &message
+                    ))?
                 } else {
-                    session_routing.continuation_turn_inputs()?
+                    setup_await!(create_native_server_session_identity(
+                        api,
+                        &token,
+                        one_shot_terminal_deadline
+                    ))?
                 };
+                request_session_execution_lease
+                    .bind(&session_id)
+                    .map_err(|failure| failure.message)?;
+                session_routing.bind_fresh_server_session(session_id);
+            }
+            let session_id = session_routing.server_session_id.clone();
+            let (mut continuation_messages, deferred_tool_activations) = if fresh_session {
+                // A new identity has no history or ResumeBundle.
+                (None, Vec::new())
+            } else {
+                session_routing.continuation_turn_inputs()?
+            };
             let _pipeline = setup_await!(create_pipeline_modules(api, profile.as_deref()));
             let mut pm = {
                 let project_root = std::env::current_dir().unwrap_or_default();
