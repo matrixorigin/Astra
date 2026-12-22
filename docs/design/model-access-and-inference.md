@@ -1681,10 +1681,15 @@ Anthropic completes immediately on `message_stop` and does not enter a tail wait
 
 Anthropic stream collection applies one 16 MiB response budget to text,
 thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
-names and arguments. Tool IDs and names are each limited to 512 bytes.
+names and arguments. Both transports allow at most 128 calls per response
+and limit each tool ID and name to 512 bytes.
 Initial arguments and JSON deltas consume the same budget before delivery.
 Fragments update progress without copying the argument prefix. The stream
 callback receives the assembled input once at the matching block stop.
+An unclosed tool, including one with complete initial arguments, stops
+collection before batch admission. A late delta on a closed thinking
+block invalidates optional replay. A flat signature is retained only
+when the entire flat reasoning matches its single signed block.
 The raw `max_tokens` reason remains available for diagnostics and drives
 the same lifecycle handling as `length`.
 Both transports require a JSON object for native tool input. In a stream,

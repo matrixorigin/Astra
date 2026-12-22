@@ -64,17 +64,23 @@ pub fn validate_replay_blocks(blocks: &[AnthropicReplayBlock]) -> bool {
 }
 
 /// Return the single thinking signature only when the reply contains exactly
-/// one signed `thinking` block and no `redacted_thinking` blocks.
+/// one signed `thinking` block matching the flat text and no redacted blocks.
 ///
 /// Multiple thinking blocks carry distinct per-block signatures that must never
 /// be concatenated into a flat string.
 #[must_use]
-pub fn single_thinking_signature(blocks: &[AnthropicReplayBlock]) -> Option<&str> {
+pub fn single_thinking_signature<'a>(
+    blocks: &'a [AnthropicReplayBlock],
+    reasoning: &str,
+) -> Option<&'a str> {
     let mut found: Option<&str> = None;
     for block in blocks {
         match block {
-            AnthropicReplayBlock::Thinking { signature, .. } => {
-                if signature.is_empty() || found.is_some() {
+            AnthropicReplayBlock::Thinking {
+                signature,
+                thinking,
+            } => {
+                if thinking != reasoning || signature.is_empty() || found.is_some() {
                     return None;
                 }
                 found = Some(signature.as_str());
@@ -159,7 +165,7 @@ mod tests {
         });
         let blocks = validated_replay_blocks(&msg).expect("valid blocks");
         assert_eq!(blocks.len(), 4);
-        assert!(single_thinking_signature(&blocks).is_none());
+        assert!(single_thinking_signature(&blocks, "").is_none());
     }
 
     #[test]
@@ -192,8 +198,9 @@ mod tests {
                 id: "toolu_1".into(),
             },
         ];
-        assert_eq!(single_thinking_signature(&single), Some("sig-only"));
+        assert_eq!(single_thinking_signature(&single, ""), Some("sig-only"));
 
+        assert_eq!(single_thinking_signature(&single, "extra"), None);
         let multi = vec![
             AnthropicReplayBlock::Thinking {
                 thinking: "a".into(),
@@ -204,6 +211,6 @@ mod tests {
                 signature: "sig-2".into(),
             },
         ];
-        assert_eq!(single_thinking_signature(&multi), None);
+        assert_eq!(single_thinking_signature(&multi, "a"), None);
     }
 }
