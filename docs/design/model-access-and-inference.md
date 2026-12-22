@@ -1679,6 +1679,13 @@ Bedrock returns as soon as both `messageStop` and usage metadata are present;
 missing metadata at the deadline remains a partial transport failure.
 Anthropic completes immediately on `message_stop` and does not enter a tail wait.
 
+Anthropic tool continuations preserve ordered signed and redacted thinking
+blocks on the same model route. If a stream exceeds the replay block limit,
+the collector discards the entire optional replay sequence and logs a warning.
+The next request uses the complete canonical text and tool calls. A partial
+block sequence must never replace the assistant message.
+
+
 The HTTP transport must not add a hidden total body timeout, including for
 user-owned compatible endpoints. An explicit caller budget or positive
 `ASTRA_LLM_TOTAL_BUDGET_S` override still limits the logical call across retries

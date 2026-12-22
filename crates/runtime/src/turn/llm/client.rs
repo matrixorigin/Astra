@@ -8410,11 +8410,25 @@ async fn collect_anthropic_llm_stream_with_semantic_progress_deadline_and_surfac
     .await
 }
 
-enum AnthropicStreamBlock {
-    Thinking { thinking: String, signature: String },
-    RedactedThinking { data: String },
-    Text { text: String },
-    ToolUse { id: String },
+type AnthropicStreamBlocks =
+    std::collections::BTreeMap<usize, astra_core::model_wire::anthropic::AnthropicReplayBlock>;
+
+/// A retained prefix would override the complete assistant text on replay.
+/// Drop only the optional projection, keeping text and calls in their own accumulators.
+fn replay_blocks_at(
+    blocks: &mut Option<AnthropicStreamBlocks>,
+    index: usize,
+) -> Option<&mut AnthropicStreamBlocks> {
+    let retained = blocks.as_ref()?;
+    if retained.len() >= astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS
+        && !retained.contains_key(&index)
+    {
+        *blocks = None;
+        tracing::warn!(
+            "Anthropic replay block limit exceeded; using canonical text and tool calls"
+        );
+    }
+    blocks.as_mut()
 }
 
 fn finalize_anthropic_replay_blocks(
@@ -8466,8 +8480,8 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
     // per-block `signature_delta` fragments concatenate within a block only
     // and never merge across distinct blocks, while preserving `redacted_thinking`
     // and empty signed `thinking` blocks in original order.
-    let mut stream_blocks: std::collections::BTreeMap<usize, AnthropicStreamBlock> =
-        std::collections::BTreeMap::new();
+    use astra_core::model_wire::anthropic::AnthropicReplayBlock;
+    let mut stream_blocks = Some(AnthropicStreamBlocks::new());
     let reasoning_signature = String::new();
     let mut tool_calls_map: HashMap<usize, Map<String, Value>> = HashMap::new();
     let mut usage_tokens = crate::turn::token_usage::TokenUsage::default();
@@ -8742,13 +8756,10 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                     ),
                                 ]),
                             );
-                            if stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS
-                                || stream_blocks.contains_key(&index)
-                            {
-                                stream_blocks.insert(
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index) {
+                                blocks.insert(
                                     index,
-                                    AnthropicStreamBlock::ToolUse { id: id.to_string() },
+                                    AnthropicReplayBlock::ToolUseRef { id: id.to_string() },
                                 );
                             }
                             yield_state.observe_tool_delivery(
@@ -8805,13 +8816,10 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                     ));
                                 }
                             }
-                            if stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS
-                                || stream_blocks.contains_key(&index)
-                            {
-                                stream_blocks.insert(
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index) {
+                                blocks.insert(
                                     index,
-                                    AnthropicStreamBlock::Thinking {
+                                    AnthropicReplayBlock::Thinking {
                                         thinking: initial_thinking.to_string(),
                                         signature: initial_signature.to_string(),
                                     },
@@ -8841,13 +8849,10 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                     ),
                                 });
                             }
-                            if stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS
-                                || stream_blocks.contains_key(&index)
-                            {
-                                stream_blocks.insert(
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index) {
+                                blocks.insert(
                                     index,
-                                    AnthropicStreamBlock::RedactedThinking {
+                                    AnthropicReplayBlock::RedactedThinking {
                                         data: data.to_string(),
                                     },
                                 );
@@ -8884,13 +8889,10 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                     callback(LlmStreamUpdate::Text(initial_text.to_string()));
                                 }
                             }
-                            if stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS
-                                || stream_blocks.contains_key(&index)
-                            {
-                                stream_blocks.insert(
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index) {
+                                blocks.insert(
                                     index,
-                                    AnthropicStreamBlock::Text {
+                                    AnthropicReplayBlock::Text {
                                         text: initial_text.to_string(),
                                     },
                                 );
@@ -8927,21 +8929,14 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 });
                             }
                             full_text.push_str(text);
-                            let can_insert = stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS;
-                            match stream_blocks.get_mut(&index) {
-                                Some(AnthropicStreamBlock::Text { text: block_text }) => {
-                                    block_text.push_str(text);
-                                }
-                                None if can_insert => {
-                                    stream_blocks.insert(
-                                        index,
-                                        AnthropicStreamBlock::Text {
-                                            text: text.to_string(),
-                                        },
-                                    );
-                                }
-                                _ => {}
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index)
+                                && let AnthropicReplayBlock::Text { text: target, .. } = blocks
+                                    .entry(index)
+                                    .or_insert_with(|| AnthropicReplayBlock::Text {
+                                        text: String::new(),
+                                    })
+                            {
+                                target.push_str(text);
                             }
                             yield_state.observe_text(text, TokioInstant::now());
                             if let Some(callback) = stream_callback.as_deref_mut() {
@@ -8970,22 +8965,17 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 });
                             }
                             reasoning.push_str(text);
-                            let can_insert = stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS;
-                            match stream_blocks.get_mut(&index) {
-                                Some(AnthropicStreamBlock::Thinking { thinking, .. }) => {
-                                    thinking.push_str(text);
-                                }
-                                None if can_insert => {
-                                    stream_blocks.insert(
-                                        index,
-                                        AnthropicStreamBlock::Thinking {
-                                            thinking: text.to_string(),
-                                            signature: String::new(),
-                                        },
-                                    );
-                                }
-                                _ => {}
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index)
+                                && let AnthropicReplayBlock::Thinking {
+                                    thinking: target, ..
+                                } = blocks.entry(index).or_insert_with(|| {
+                                    AnthropicReplayBlock::Thinking {
+                                        thinking: String::new(),
+                                        signature: String::new(),
+                                    }
+                                })
+                            {
+                                target.push_str(text);
                             }
                             yield_state.observe_reasoning_activity(text, TokioInstant::now());
                             if let Some(callback) = stream_callback.as_deref_mut() {
@@ -9017,22 +9007,17 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                     ),
                                 });
                             }
-                            let can_insert = stream_blocks.len()
-                                < astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS;
-                            match stream_blocks.get_mut(&index) {
-                                Some(AnthropicStreamBlock::Thinking { signature, .. }) => {
-                                    signature.push_str(sig);
-                                }
-                                None if can_insert => {
-                                    stream_blocks.insert(
-                                        index,
-                                        AnthropicStreamBlock::Thinking {
-                                            thinking: String::new(),
-                                            signature: sig.to_string(),
-                                        },
-                                    );
-                                }
-                                _ => {}
+                            if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index)
+                                && let AnthropicReplayBlock::Thinking {
+                                    signature: target, ..
+                                } = blocks.entry(index).or_insert_with(|| {
+                                    AnthropicReplayBlock::Thinking {
+                                        thinking: String::new(),
+                                        signature: String::new(),
+                                    }
+                                })
+                            {
+                                target.push_str(sig);
                             }
                             made_progress = true;
                         }
@@ -9188,27 +9173,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
         .into_iter()
         .map(|(_, v)| Value::Object(v))
         .collect();
-    let raw_replay_blocks = stream_blocks
-        .into_values()
-        .map(|block| match block {
-            AnthropicStreamBlock::Thinking {
-                thinking,
-                signature,
-            } => astra_core::model_wire::anthropic::AnthropicReplayBlock::Thinking {
-                thinking,
-                signature,
-            },
-            AnthropicStreamBlock::RedactedThinking { data } => {
-                astra_core::model_wire::anthropic::AnthropicReplayBlock::RedactedThinking { data }
-            }
-            AnthropicStreamBlock::Text { text } => {
-                astra_core::model_wire::anthropic::AnthropicReplayBlock::Text { text }
-            }
-            AnthropicStreamBlock::ToolUse { id } => {
-                astra_core::model_wire::anthropic::AnthropicReplayBlock::ToolUseRef { id }
-            }
-        })
-        .collect();
+    let raw_replay_blocks = stream_blocks.unwrap_or_default().into_values().collect();
     let (anthropic_replay_blocks, reasoning_signature) =
         finalize_anthropic_replay_blocks(raw_replay_blocks);
     let (usage_tokens, reported_presence) =
@@ -20639,6 +20604,56 @@ mod tests {
                 },
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn anthropic_replay_overflow_preserves_complete_text_and_tool_use() {
+        use astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS;
+        for limit in [MAX_REPLAY_BLOCKS - 2, MAX_REPLAY_BLOCKS] {
+            let mut ev = vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"think"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+                json!({"type":"content_block_stop","index":0}),
+            ];
+
+            for i in 1..=limit {
+                ev.push(json!({"type":"content_block_start","index":i,"content_block":{"type":"text","text":""}}));
+                ev.push(json!({"type":"content_block_delta","index":i,"delta":{"type":"text_delta","text":if i==limit {"SUFFIX"}else{"x"}}}));
+                ev.push(json!({"type":"content_block_stop","index":i}));
+            }
+            ev.push(json!({"type":"content_block_start","index":limit+1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}));
+            ev.push(json!({"type":"content_block_delta","index":limit+1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"ok\"}"}}));
+            ev.push(json!({"type":"content_block_stop","index":limit+1}));
+            ev.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5000}}));
+            ev.push(json!({"type":"message_stop"}));
+            let s = stream::iter(
+                ev.chunks(64)
+                    .map(|part| Ok(Bytes::from(anthropic_sse(part))))
+                    .collect::<Vec<_>>(),
+            );
+            let r = collect_anthropic_llm_stream(
+                s,
+                "claude-test",
+                Instant::now(),
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(r.full_text.ends_with("SUFFIX"));
+            let msg = assistant_history_from_anthropic_result(&r);
+            let next = next_anthropic_tool_continuation_assistant_content(msg);
+            let text: String = next.iter().filter_map(|v| v["text"].as_str()).collect();
+            assert_eq!(
+                r.anthropic_replay_blocks.is_some(),
+                limit + 2 <= MAX_REPLAY_BLOCKS
+            );
+            assert_eq!(text, r.full_text);
+            assert_eq!(next.last().unwrap()["input"]["q"], "ok");
+        }
     }
 
     fn assistant_history_from_anthropic_result(result: &LlmCallResult) -> Value {
