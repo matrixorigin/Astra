@@ -54,6 +54,7 @@ if pid == 0:
 
 pending_commands = bytearray()
 running = True
+requested_stop = False
 try:
     while running:
         ready, _, _ = select.select([fd, sys.stdin], [], [], 1)
@@ -82,6 +83,7 @@ try:
                 elif "input" in command:
                     os.write(fd, command["input"].encode())
                 elif "stop" in command:
+                    requested_stop = True
                     running = False
                     break
 
@@ -91,4 +93,9 @@ finally:
     except ProcessLookupError:
         pass
     os.close(fd)
-    os.waitpid(pid, 0)
+    child_status = os.waitpid(pid, 0)[1]
+
+# Deliberate SIGHUP cleanup is a successful harness stop. Natural child exit,
+# including /exit, must expose the real Astra status to the Node assertions.
+if not requested_stop:
+    sys.exit(os.waitstatus_to_exitcode(child_status))

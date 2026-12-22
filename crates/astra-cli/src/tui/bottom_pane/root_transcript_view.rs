@@ -471,6 +471,17 @@ impl BottomPaneView for RootTranscriptView {
             KeyCode::Right => {
                 self.transcript.expand_current_item();
             }
+            KeyCode::Char('l' | 'L')
+                if key.modifiers.is_empty()
+                    || key.modifiers == crossterm::event::KeyModifiers::SHIFT =>
+            {
+                self.pending_action = Some(ViewActionRequest {
+                    action: BottomPaneViewAction::OpenLocalScrollback {
+                        session_id: self.session_id.clone(),
+                    },
+                    disposition: ViewActionDisposition::KeepOpen,
+                });
+            }
             KeyCode::Char('r' | 'R') => self.request_load(None),
             KeyCode::Char('o' | 'O') if self.has_more => self.request_load(self.next_before_seq),
             KeyCode::Char('s' | 'S') => self.request_export(),
@@ -601,7 +612,11 @@ impl BottomPaneView for RootTranscriptView {
     }
 
     fn hint_keys(&self) -> Option<String> {
-        let mut hints = vec![self.transcript.hint_keys()?, "R refresh".into()];
+        let mut hints = vec![
+            "L local history".into(),
+            self.transcript.hint_keys()?,
+            "R refresh".into(),
+        ];
         if self.has_more {
             hints.push("O older".into());
         }

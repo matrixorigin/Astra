@@ -529,28 +529,20 @@ fn selected_task_slot(screen: &str) -> Option<usize> {
 
 fn select_task_slot(astra: &mut PtyAstra, target: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
+    let mut previous = None;
     loop {
-        let before = selected_task_slot(&astra.current_screen());
-        if before == Some(target) {
+        // A PTY read may end after clearing the old selection but before
+        // painting the new one. Only a visible slot acknowledges navigation.
+        astra.wait_for_screen(
+            &format!("selection moving toward slot {target}"),
+            deadline.saturating_duration_since(Instant::now()),
+            |screen| selected_task_slot(screen).is_some_and(|slot| Some(slot) != previous),
+        );
+        previous = selected_task_slot(&astra.current_screen());
+        if previous == Some(target) {
             return;
         }
         astra.write(b"\x1b[B");
-        loop {
-            astra.receive(Duration::from_millis(50));
-            if selected_task_slot(&astra.current_screen()) != before {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "task selection did not move toward {target}\n{}",
-                astra.current_screen()
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "could not select task slot {target}\n{}",
-            astra.current_screen()
-        );
     }
 }
 
@@ -5132,8 +5124,12 @@ exit 1
     assert!(mock.received_requests().is_empty());
     std::fs::write(root.join("release"), "").unwrap();
     mock.release_held_response();
-    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
-    assert!(astra.current_screen().contains("next draft"));
+    // The PTY can split a redraw between the usage receipt and the composer.
+    astra.wait_for_screen(
+        "completed turn with intact draft",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("total ·") && screen.contains("next draft"),
+    );
     assert_eq!(mock.received_requests()[0]["message"], "first request");
     astra.write(b"\x15");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);

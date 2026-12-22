@@ -9650,6 +9650,22 @@ async fn dispatch_bottom_pane_view_action(
             bottom_pane.sync_popups();
             frame_requester.schedule_frame();
         }
+        BottomPaneViewAction::OpenLocalScrollback { session_id } => {
+            if backends.session_id.as_deref() == Some(&session_id) {
+                bottom_pane.push_view(Box::new(
+                    bottom_pane::transcript_view::TranscriptView::local_scrollback(
+                        transcript_snapshot(chat_widget, viewport_width, Vec::new()),
+                        terminal_height,
+                        viewport_width,
+                        session_id,
+                        backends.session_attachment_epoch,
+                        frame_requester.clone(),
+                        chat_widget.local_history_slot.clone(),
+                    ),
+                ));
+                frame_requester.schedule_frame();
+            }
+        }
         BottomPaneViewAction::LoadRootTranscript {
             session_id,
             transcript_target,
@@ -31113,24 +31129,29 @@ mod tests {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
         let mut bottom_pane = BottomPane::new();
         let (agent_workbench_tx, _agent_workbench_rx) = tokio::sync::mpsc::channel(1);
+        chat_widget.commit_system(history_cell::system::SystemCell::response(
+            "local slash receipt",
+        ));
 
+        bottom_pane.set_session_attachment(Some("durable-root-session"), 0);
+        let backends = ViewActionBackends {
+            agent_spawner: None,
+            api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None)
+                .expect("test thin client"),
+            profile: None,
+            session_id: Some("durable-root-session".into()),
+            file_writer: None,
+            agent_workbench_tx,
+            native_delivery_refresh: Default::default(),
+            session_attachment_epoch: 0,
+            turn_auth: None,
+        };
         open_root_transcript_workspace(
             &chat_widget,
             &mut bottom_pane,
             80,
             24,
-            ViewActionBackends {
-                agent_spawner: None,
-                api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None)
-                    .expect("test thin client"),
-                profile: None,
-                session_id: Some("durable-root-session".into()),
-                file_writer: None,
-                agent_workbench_tx,
-                native_delivery_refresh: Default::default(),
-                session_attachment_epoch: 0,
-                turn_auth: None,
-            },
+            backends.clone(),
             &FrameRequester::test_dummy(),
         );
 
@@ -31146,6 +31167,67 @@ mod tests {
         assert!(
             rendered.contains("Loading durable conversation…"),
             "a bound session must not silently fall back to in-memory history: {rendered:?}"
+        );
+        assert!(!rendered.contains("local slash receipt"));
+        let action = bottom_pane.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('l'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let BottomPaneAction::ViewAction(action @ BottomPaneViewAction::OpenLocalScrollback { .. }) =
+            action
+        else {
+            panic!("L should open local history");
+        };
+        let observer = crate::tui::server_agent_observer::ServerAgentObserver::new(
+            backends.api.clone(),
+            None,
+            backends.session_id.as_deref(),
+        );
+        let output = tempfile::tempdir().unwrap();
+        let mut background = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            output.path().to_path_buf(),
+        );
+        let (tx, mut frames) = tokio::sync::mpsc::channel(1);
+        let requester = FrameRequester::new(tx);
+        dispatch_bottom_pane_view_action(
+            action,
+            &mut background,
+            &observer,
+            &mut None,
+            backends,
+            &[],
+            &mut chat_widget,
+            &mut bottom_pane,
+            &requester,
+            80,
+            24,
+        )
+        .await;
+        let local = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                frames.recv().await.expect("frame scheduler closed");
+                bottom_pane.pre_draw_tick(std::time::Instant::now());
+                let text = render_bottom_pane_text(&bottom_pane, 80, 24);
+                if text.contains("local slash receipt") {
+                    break text;
+                }
+            }
+        })
+        .await
+        .expect("local history did not finish");
+        assert!(
+            local.contains("Local history") && local.contains("local slash receipt"),
+            "{local}"
+        );
+        bottom_pane.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let durable = render_bottom_pane_text(&bottom_pane, 80, 24);
+        assert!(
+            durable.contains("Loading durable conversation")
+                && !durable.contains("local slash receipt"),
+            "{durable}"
         );
 
         chat_widget.handle_event(chat_widget::AppEvent::wire(
