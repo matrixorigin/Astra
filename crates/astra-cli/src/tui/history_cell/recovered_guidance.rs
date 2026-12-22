@@ -52,6 +52,10 @@ impl HistoryCell for RecoveredGuidanceCell {
         }
     }
 
+    fn cacheable_preview(&self) -> bool {
+        false
+    }
+
     fn as_any_ref(&self) -> &dyn Any {
         self
     }

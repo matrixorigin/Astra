@@ -230,6 +230,9 @@ pub(crate) enum BottomPaneViewAction {
         transcript_target: crate::tui::agent_run_projection::AgentTranscriptTarget,
         before_seq: Option<i64>,
     },
+    OpenLocalScrollback {
+        session_id: String,
+    },
     LoadRootTranscript {
         session_id: String,
         transcript_target: crate::tui::bottom_pane::root_transcript_view::RootTranscriptTarget,

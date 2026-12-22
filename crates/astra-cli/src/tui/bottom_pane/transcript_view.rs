@@ -795,11 +795,40 @@ type ExpandedActivityCache = (
     Vec<Arc<Line<'static>>>,
 );
 
+#[derive(Clone, Debug)]
+enum LocalRebuildGoal {
+    PreservePosition,
+    Filter {
+        follow_tail: bool,
+        status: String,
+    },
+    FocusItem {
+        id: TranscriptItemId,
+        offset: usize,
+        status: String,
+    },
+}
+
+struct LocalLayout {
+    session: String,
+    epoch: u64,
+    frames: crate::tui::frame_requester::FrameRequester,
+    slot: Arc<tokio::sync::Semaphore>,
+    target_width: u16,
+    revision: u64,
+    applied_revision: u64,
+    in_flight_revision: Option<u64>,
+    loaded: bool,
+    goal: LocalRebuildGoal,
+    pending: Option<tokio::sync::oneshot::Receiver<Box<TranscriptView>>>,
+}
+
 /// Full conversation transcript including thinking content and tool output.
 pub(crate) struct TranscriptView {
     title: String,
     report: bool,
-    snapshot: TranscriptSnapshot,
+    local_attachment: Option<LocalLayout>,
+    snapshot: Arc<TranscriptSnapshot>,
     lines: Vec<Arc<Line<'static>>>,
     row_items: Vec<Option<TranscriptItemId>>,
     expanded: HashSet<TranscriptItemId>,
@@ -843,7 +872,8 @@ impl TranscriptView {
         let mut view = Self {
             title: "Transcript".to_string(),
             report: false,
-            snapshot,
+            local_attachment: None,
+            snapshot: Arc::new(snapshot),
             lines: Vec::new(),
             row_items: Vec::new(),
             expanded: HashSet::new(),
@@ -865,6 +895,88 @@ impl TranscriptView {
         view.cursor = view.lines.len().saturating_sub(1);
         view.scroll = view.max_scroll();
         view
+    }
+
+    // Keep local-only commands out of the durable transcript and its exports.
+    pub(crate) fn local_scrollback(
+        snapshot: TranscriptSnapshot,
+        height: u16,
+        width: u16,
+        session: String,
+        epoch: u64,
+        frames: crate::tui::frame_requester::FrameRequester,
+        slot: Arc<tokio::sync::Semaphore>,
+    ) -> Self {
+        let mut view = Self::from_snapshot(TranscriptSnapshot::default(), height, width)
+            .with_title("Local history · loading…");
+        view.snapshot = Arc::new(snapshot);
+        view.local_attachment = Some(LocalLayout {
+            session,
+            epoch,
+            frames,
+            slot,
+            target_width: width,
+            revision: 1,
+            applied_revision: 0,
+            in_flight_revision: None,
+            loaded: false,
+            goal: LocalRebuildGoal::PreservePosition,
+            pending: None,
+        });
+        view.start_local_layout();
+        view
+    }
+
+    fn schedule_local_rebuild(&mut self, goal: LocalRebuildGoal) {
+        let Some(local) = &mut self.local_attachment else {
+            return;
+        };
+        local.revision = local.revision.wrapping_add(1);
+        local.goal = goal;
+        local.pending = None;
+        local.in_flight_revision = None;
+        if local.loaded {
+            self.title = "Local history · updating…".into();
+        }
+        self.start_local_layout();
+    }
+
+    fn start_local_layout(&mut self) {
+        let Some(local) = &mut self.local_attachment else {
+            return;
+        };
+        if self.completed
+            || local.pending.is_some()
+            || (local.loaded
+                && local.applied_revision == local.revision
+                && local.target_width == self.width)
+        {
+            return;
+        }
+        // Never enqueue snapshots behind a dismissed view. Its completion
+        // wakes the current view, which retries using only the latest revision.
+        let Ok(permit) = local.slot.clone().try_acquire_owned() else {
+            return;
+        };
+        let frames = local.frames.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        local.pending = Some(rx);
+        local.in_flight_revision = Some(local.revision);
+        let mut layout = Self::from_snapshot(TranscriptSnapshot::default(), 0, local.target_width);
+        layout.snapshot = self.snapshot.clone();
+        layout.expanded = self.expanded.clone();
+        layout.filter = self.filter;
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if !tx.is_closed() {
+                    layout.rebuild_lines_until(|| tx.is_closed());
+                    let _ = tx.send(Box::new(layout));
+                }
+            })
+            .await;
+            drop(permit);
+            frames.schedule_frame();
+        });
     }
 
     pub(crate) fn explain_report(item: TranscriptItem, terminal_height: u16, width: u16) -> Self {
@@ -897,7 +1009,25 @@ impl TranscriptView {
         } else {
             terminal_height.saturating_sub(CHROME_LINES).max(1)
         };
-        if self.max_visible == max_visible && self.width == width {
+        if let Some(local) = &mut self.local_attachment {
+            if local.target_width != width {
+                local.target_width = width;
+                local.revision = local.revision.wrapping_add(1);
+                local.pending = None;
+                local.in_flight_revision = None;
+                if local.loaded {
+                    self.title = "Local history · updating…".into();
+                }
+            }
+            self.start_local_layout();
+            self.fit_rows(max_visible, self.width, None);
+        } else {
+            self.fit_rows(max_visible, width, None);
+        }
+    }
+
+    fn fit_rows(&mut self, max_visible: u16, width: u16, layout: Option<Self>) {
+        if layout.is_none() && self.max_visible == max_visible && self.width == width {
             return;
         }
 
@@ -919,8 +1049,15 @@ impl TranscriptView {
             .selection_anchor
             .and_then(|anchor| self.row_locator(anchor));
         self.max_visible = max_visible;
-        self.width = width;
-        self.rebuild_lines();
+        if let Some(ready) = layout {
+            self.width = width;
+            self.lines = ready.lines;
+            self.row_items = ready.row_items;
+            self.activity_cache = ready.activity_cache;
+        } else if self.width != width {
+            self.width = width;
+            self.rebuild_lines();
+        }
 
         if self.lines.is_empty() {
             self.scroll = 0;
@@ -994,7 +1131,7 @@ impl TranscriptView {
         }
         self.lines.truncate(start);
         self.row_items.truncate(start);
-        self.snapshot.items.truncate(prefix_len);
+        Arc::make_mut(&mut self.snapshot).items.truncate(prefix_len);
         for item in suffix {
             let lines = item.render(width, false);
             self.row_items
@@ -1004,7 +1141,7 @@ impl TranscriptView {
                 self.lines.push(Arc::new(Line::default()));
                 self.row_items.push(None);
             }
-            self.snapshot.items.push(item);
+            Arc::make_mut(&mut self.snapshot).items.push(item);
         }
         while self.lines.last().is_some_and(|line| line.spans.is_empty()) {
             self.lines.pop();
@@ -1031,7 +1168,10 @@ impl TranscriptView {
             return false;
         }
         if !old.matches_filter(self.filter) {
-            *self.snapshot.items.last_mut().expect("checked tail") = item;
+            *Arc::make_mut(&mut self.snapshot)
+                .items
+                .last_mut()
+                .expect("checked tail") = item;
             return true;
         }
         if (self.expanded.contains(&item.id) || self.selection_anchor.is_some())
@@ -1040,7 +1180,10 @@ impl TranscriptView {
                 TranscriptContent::LiveAssistant(_) | TranscriptContent::LiveReasoning(_)
             )
         {
-            *self.snapshot.items.last_mut().expect("checked tail") = item;
+            *Arc::make_mut(&mut self.snapshot)
+                .items
+                .last_mut()
+                .expect("checked tail") = item;
             self.live_tail_dirty = true;
             self.status = Some("New live output · End follows the latest".into());
             return true;
@@ -1074,7 +1217,10 @@ impl TranscriptView {
         self.row_items
             .extend(std::iter::repeat_n(Some(item.id.clone()), lines.len()));
         self.lines.extend(lines.into_iter().map(Arc::new));
-        *self.snapshot.items.last_mut().expect("checked tail") = item;
+        *Arc::make_mut(&mut self.snapshot)
+            .items
+            .last_mut()
+            .expect("checked tail") = item;
         if follow_tail {
             self.cursor = self.lines.len() - 1;
             self.scroll = self.max_scroll();
@@ -1207,7 +1353,7 @@ impl TranscriptView {
                 }
             }
         }
-        self.snapshot = snapshot;
+        self.snapshot = Arc::new(snapshot);
         self.expanded = expanded;
         self.width = width;
         self.expanded.retain(|id| {
@@ -1246,6 +1392,10 @@ impl TranscriptView {
     }
 
     fn rebuild_lines(&mut self) {
+        self.rebuild_lines_until(|| false);
+    }
+
+    fn rebuild_lines_until(&mut self, cancelled: impl Fn() -> bool) {
         self.live_tail_dirty = false;
         self.lines.clear();
         self.row_items.clear();
@@ -1258,6 +1408,9 @@ impl TranscriptView {
             self.activity_cache = None;
         }
         for item in &self.snapshot.items {
+            if cancelled() {
+                return;
+            }
             if !item.matches_filter(self.filter) {
                 continue;
             }
@@ -1412,12 +1565,7 @@ impl TranscriptView {
             self.expand_item(&id);
             true
         };
-        self.rebuild_lines();
-        if let Some(row) = self.row_for_locator((id, 0)) {
-            self.cursor = row;
-        }
-        self.ensure_cursor_visible();
-        self.status = Some(format!(
+        let status = format!(
             "{} {label}{}",
             if expanded { "Expanded" } else { "Collapsed" },
             if ended_selection {
@@ -1425,7 +1573,22 @@ impl TranscriptView {
             } else {
                 ""
             }
-        ));
+        );
+        if self.local_attachment.is_some() {
+            self.status = Some("Updating local history…".into());
+            self.schedule_local_rebuild(LocalRebuildGoal::FocusItem {
+                id,
+                offset: 0,
+                status,
+            });
+            return;
+        }
+        self.rebuild_lines();
+        if let Some(row) = self.row_for_locator((id, 0)) {
+            self.cursor = row;
+        }
+        self.ensure_cursor_visible();
+        self.status = Some(status);
     }
 
     /// Expand the selected content object without turning Right into a toggle.
@@ -1456,19 +1619,29 @@ impl TranscriptView {
         }
         let label = item.label();
         self.expand_item(&id);
-        self.rebuild_lines();
-        if let Some(row) = self.row_for_locator((id, 0)) {
-            self.move_cursor_to(row);
-        }
-        self.ensure_cursor_visible();
-        self.status = Some(format!(
+        let status = format!(
             "Expanded {label}{}",
             if ended_selection {
                 " · selection ended"
             } else {
                 ""
             }
-        ));
+        );
+        if self.local_attachment.is_some() {
+            self.status = Some("Updating local history…".into());
+            self.schedule_local_rebuild(LocalRebuildGoal::FocusItem {
+                id,
+                offset: 0,
+                status,
+            });
+            return true;
+        }
+        self.rebuild_lines();
+        if let Some(row) = self.row_for_locator((id, 0)) {
+            self.move_cursor_to(row);
+        }
+        self.ensure_cursor_visible();
+        self.status = Some(status);
         true
     }
 
@@ -1499,19 +1672,29 @@ impl TranscriptView {
             .map(TranscriptItem::label)
             .unwrap_or("item");
         let ended_selection = self.selection_anchor.take().is_some();
-        self.rebuild_lines();
-        if let Some(row) = self.row_for_locator((id, 0)) {
-            self.move_cursor_to(row);
-        }
-        self.ensure_cursor_visible();
-        self.status = Some(format!(
+        let status = format!(
             "Collapsed {label}{}",
             if ended_selection {
                 " · selection ended"
             } else {
                 ""
             }
-        ));
+        );
+        if self.local_attachment.is_some() {
+            self.status = Some("Updating local history…".into());
+            self.schedule_local_rebuild(LocalRebuildGoal::FocusItem {
+                id,
+                offset: 0,
+                status,
+            });
+            return true;
+        }
+        self.rebuild_lines();
+        if let Some(row) = self.row_for_locator((id, 0)) {
+            self.move_cursor_to(row);
+        }
+        self.ensure_cursor_visible();
+        self.status = Some(status);
         true
     }
 
@@ -1526,9 +1709,24 @@ impl TranscriptView {
     }
 
     fn cycle_filter(&mut self) {
-        let follow_tail = self.is_following_tail();
+        let follow_tail = match &self.local_attachment {
+            Some(local) if local.applied_revision != local.revision => match local.goal {
+                LocalRebuildGoal::Filter { follow_tail, .. } => follow_tail,
+                _ => self.is_following_tail(),
+            },
+            _ => self.is_following_tail(),
+        };
         self.filter = self.filter.next();
         self.selection_anchor = None;
+        let status = format!("Showing {}", self.filter.label());
+        if self.local_attachment.is_some() {
+            self.status = Some(format!("Filtering {}…", self.filter.label()));
+            self.schedule_local_rebuild(LocalRebuildGoal::Filter {
+                follow_tail,
+                status,
+            });
+            return;
+        }
         self.rebuild_lines();
         if follow_tail {
             self.cursor = self.lines.len().saturating_sub(1);
@@ -1537,7 +1735,7 @@ impl TranscriptView {
             self.cursor = self.cursor.min(self.lines.len().saturating_sub(1));
             self.ensure_cursor_visible();
         }
-        self.status = Some(format!("Showing {}", self.filter.label()));
+        self.status = Some(status);
     }
 
     fn append_search_text(&mut self, text: &str) -> bool {
@@ -1741,14 +1939,20 @@ impl TranscriptView {
             return;
         };
         let id = self.snapshot.items[index].id.clone();
+        let status = format!("Match {ordinal}/{count} · /{query}");
         if self.snapshot.items[index].is_expandable(self.width) {
             self.expand_item(&id);
+            if self.local_attachment.is_some() {
+                self.status = Some("Updating local history…".into());
+                self.schedule_local_rebuild(LocalRebuildGoal::FocusItem { id, offset, status });
+                return;
+            }
             self.rebuild_lines();
         }
         if let Some(row) = self.row_for_locator((id, offset)) {
             self.move_cursor_to(row);
         }
-        self.status = Some(format!("Match {ordinal}/{count} · /{query}"));
+        self.status = Some(status);
     }
 
     fn selection_bounds(&self) -> Option<(usize, usize)> {
@@ -1835,6 +2039,10 @@ impl TranscriptView {
     }
 
     fn return_to_conversation_navigator(&mut self) {
+        if self.local_attachment.is_some() {
+            self.completed = true;
+            return;
+        }
         self.pending_action = Some(ViewActionRequest {
             action: BottomPaneViewAction::ReturnToConversationNavigator,
             disposition: ViewActionDisposition::KeepOpen,
@@ -1858,6 +2066,79 @@ fn line_plain_text(line: &Line<'_>) -> String {
 }
 
 impl BottomPaneView for TranscriptView {
+    fn pre_draw_tick(&mut self, _now: std::time::Instant) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.completed {
+            return;
+        }
+        let Some(local) = &mut self.local_attachment else {
+            return;
+        };
+        let Some(loader) = &mut local.pending else {
+            self.start_local_layout();
+            return;
+        };
+        match loader.try_recv() {
+            Ok(ready) => {
+                let completed_revision = local.in_flight_revision.take();
+                local.pending = None;
+                if completed_revision != Some(local.revision) || ready.width != local.target_width {
+                    self.start_local_layout();
+                    return;
+                }
+                local.loaded = true;
+                local.applied_revision = local.revision;
+                let goal = std::mem::replace(&mut local.goal, LocalRebuildGoal::PreservePosition);
+                self.title = "Local history · snapshot".into();
+                match goal {
+                    LocalRebuildGoal::PreservePosition => {
+                        self.fit_rows(self.max_visible, ready.width, Some(*ready));
+                    }
+                    LocalRebuildGoal::Filter {
+                        follow_tail,
+                        status,
+                    } => {
+                        self.width = ready.width;
+                        self.lines = ready.lines;
+                        self.row_items = ready.row_items;
+                        self.activity_cache = ready.activity_cache;
+                        if follow_tail {
+                            self.cursor = self.lines.len().saturating_sub(1);
+                            self.scroll = self.max_scroll();
+                        } else {
+                            self.cursor = self.cursor.min(self.lines.len().saturating_sub(1));
+                            self.ensure_cursor_visible();
+                        }
+                        self.status = Some(status);
+                    }
+                    LocalRebuildGoal::FocusItem { id, offset, status } => {
+                        self.width = ready.width;
+                        self.lines = ready.lines;
+                        self.row_items = ready.row_items;
+                        self.activity_cache = ready.activity_cache;
+                        if let Some(row) = self.row_for_locator((id, offset)) {
+                            self.move_cursor_to(row);
+                        } else {
+                            self.cursor = self.cursor.min(self.lines.len().saturating_sub(1));
+                            self.scroll = self.scroll.min(self.max_scroll());
+                            self.ensure_cursor_visible();
+                        }
+                        self.status = Some(status);
+                    }
+                }
+            }
+            Err(TryRecvError::Closed) => {
+                local.pending = None;
+                local.in_flight_revision = None;
+                local.loaded = true;
+                local.applied_revision = local.revision;
+                self.width = local.target_width;
+                self.title = "Local history · unavailable".into();
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -1917,7 +2198,13 @@ impl BottomPaneView for TranscriptView {
         };
         let visible_end = (render_scroll + max_visible).min(self.lines.len());
         if self.lines.is_empty() && y < bottom {
-            let message = if self.snapshot.items.is_empty() {
+            let message = if self
+                .local_attachment
+                .as_ref()
+                .is_some_and(|local| !local.loaded)
+            {
+                "  Preparing local history…"
+            } else if self.snapshot.items.is_empty() {
                 "  No conversation yet."
             } else if self.filter != TranscriptFilter::All {
                 "  No matching items · F changes the filter"
@@ -2002,6 +2289,25 @@ impl BottomPaneView for TranscriptView {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        if let Some(local) = &mut self.local_attachment
+            && (!local.loaded
+                || local.pending.is_some()
+                || local.revision != local.applied_revision
+                || local.target_width != self.width)
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    local.pending = None;
+                    local.in_flight_revision = None;
+                    self.completed = true;
+                }
+                KeyCode::Char('f' | 'F') if local.loaded => {
+                    self.cycle_filter();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.search_input.is_some() {
             match key.code {
                 KeyCode::Esc => {
@@ -2152,6 +2458,10 @@ impl BottomPaneView for TranscriptView {
             self.status = Some("Search cancelled".to_string());
             return CancellationEvent::Consumed;
         }
+        if let Some(local) = &mut self.local_attachment {
+            local.pending = None;
+            local.in_flight_revision = None;
+        }
         self.completed = true;
         CancellationEvent::Consumed
     }
@@ -2176,12 +2486,21 @@ impl BottomPaneView for TranscriptView {
     }
 
     fn refresh_transcript_snapshot(&mut self, snapshot: TranscriptSnapshot, width: u16) -> bool {
+        if self.local_attachment.is_some() {
+            return false;
+        }
         self.replace_snapshot(snapshot, width);
         true
     }
 
+    fn visible_in_attachment(&self, session_id: Option<&str>, epoch: u64) -> bool {
+        self.local_attachment
+            .as_ref()
+            .is_none_or(|local| Some(local.session.as_str()) == session_id && local.epoch == epoch)
+    }
+
     fn uses_local_root_transcript_snapshot(&self) -> bool {
-        true
+        self.local_attachment.is_none()
     }
 
     fn handle_paste(&mut self, text: &str) -> bool {
@@ -2193,11 +2512,12 @@ impl BottomPaneView for TranscriptView {
     }
 
     fn is_root_transcript_view(&self) -> bool {
-        !self.report
+        !self.report && self.local_attachment.is_none()
     }
 
     fn conversation_tab_id(&self) -> Option<ConversationTabId> {
-        (!self.report).then_some(ConversationTabId::Root)
+        self.is_root_transcript_view()
+            .then_some(ConversationTabId::Root)
     }
 
     fn owns_primary_canvas(&self) -> bool {
@@ -2473,7 +2793,7 @@ mod tests {
         assert!(visible.contains("TAIL-MARKER"), "{visible}");
         assert!(!visible.contains('\x1b'));
         let cached_line = view.lines[1].clone();
-        view.replace_snapshot(view.snapshot.clone(), 80);
+        view.replace_snapshot((*view.snapshot).clone(), 80);
         assert!(std::sync::Arc::ptr_eq(&cached_line, &view.lines[1]));
         let exported = view.export_plain_lines().join("\n");
         assert!(exported.contains("TAIL-MARKER") && !exported.contains('\x1b'));
@@ -2515,6 +2835,55 @@ mod tests {
             80,
         );
         assert_eq!(view.selection_anchor, None);
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_uses_latest_width_while_loading_and_after_reopening() {
+        use crate::tui::frame_requester::FrameRequester;
+        use std::time::{Duration, Instant};
+
+        let (draw, mut drawn) = tokio::sync::mpsc::channel(1);
+        let frames = FrameRequester::new(draw);
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            Arc::new(UserCell::new(
+                "one two three four five six seven eight nine ten eleven twelve",
+            )),
+            0,
+        )]);
+        let open = |snapshot| {
+            TranscriptView::local_scrollback(
+                snapshot,
+                24,
+                80,
+                "session".into(),
+                1,
+                frames.clone(),
+                slot.clone(),
+            )
+        };
+        // The first view has reserved the worker but has not yet yielded.
+        drop(open(plain_snapshot(vec![Line::from("dismissed")])));
+        let mut view = open(snapshot.clone());
+        view.fit_workspace(20, 44);
+        view.fit_workspace(10, 32);
+        let expected = TranscriptView::from_snapshot(snapshot.clone(), 10, 32);
+        assert_ne!(
+            rendered(&expected),
+            rendered(&TranscriptView::from_snapshot(snapshot, 24, 80))
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rendered(&view) != rendered(&expected) {
+                drawn.recv().await.unwrap();
+                view.pre_draw_tick(Instant::now());
+            }
+        })
+        .await
+        .expect("reopened history did not reflow to the latest width");
+        assert!(view.is_following_tail());
+        assert!(view.visible_in_attachment(Some("session"), 1));
+        assert!(!view.visible_in_attachment(Some("session"), 2));
     }
 
     #[test]
