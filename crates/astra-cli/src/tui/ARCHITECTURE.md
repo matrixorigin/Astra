@@ -27,10 +27,13 @@ in fenced rows expand at eight-column stops even on short lines. Physical wrappi
 separators are removed so short viewports retain the latest nonempty result. An
 omission notice marks hidden earlier rows. Ctrl+O opens the searchable transcript.
 In attached sessions, L opens a separate snapshot of local history, including
-slash-command receipts and inline errors. A worker prepares the layout while
-the view remains dismissible. Closing the view drops its result channel. Esc returns to the durable transcript. Committed
-cells cross to the normal screen only at bounded history handoffs and shutdown;
-transient composer/footer rows never participate in normal-screen reflow.
+slash-command receipts and inline errors. A single worker per chat widget handles
+both initial layout and width changes. Pending resizes keep the latest width.
+Esc closes the result channel and returns to the durable transcript. A dismissed
+worker stops between cells and wakes the current view when it releases the slot.
+Committed cells cross to the normal screen only at bounded history handoffs
+and shutdown. Transient composer/footer rows never participate in normal-screen
+reflow.
 
 ## Core model
 

@@ -9660,6 +9660,7 @@ async fn dispatch_bottom_pane_view_action(
                         session_id,
                         backends.session_attachment_epoch,
                         frame_requester.clone(),
+                        chat_widget.local_history_slot.clone(),
                     ),
                 ));
                 frame_requester.schedule_frame();

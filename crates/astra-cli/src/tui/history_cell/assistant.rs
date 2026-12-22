@@ -2205,6 +2205,7 @@ mod tests {
                 "session".into(),
                 1,
                 crate::tui::frame_requester::FrameRequester::test_dummy(),
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
             );
             let _ = tx.send(view);
         });
@@ -2218,6 +2219,103 @@ mod tests {
         drop(cache);
         worker.join().unwrap();
         assert!(dismissed, "opening or closing L waited for the layout lock");
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_resize_does_not_wait_for_committed_layout() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crate::tui::frame_requester::FrameRequester;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::{Duration, Instant};
+
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("busy layout"));
+        let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            cell.clone(),
+            0,
+        )]);
+        let (draw, mut drawn) = tokio::sync::mpsc::channel(1);
+        let frames = FrameRequester::new(draw);
+        let mut view = TranscriptView::local_scrollback(
+            snapshot,
+            24,
+            80,
+            "session".into(),
+            1,
+            frames.clone(),
+            std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        tokio::time::timeout(Duration::from_secs(5), drawn.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        view.pre_draw_tick(Instant::now());
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            view.fit_workspace(24, 40);
+            view.fit_workspace(18, 34);
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            let _ = tx.send(view.is_complete());
+        });
+        let result = rx.recv_timeout(Duration::from_secs(3));
+        drop(cache);
+        worker.join().unwrap();
+        assert_eq!(
+            result,
+            Ok(true),
+            "resizing L blocked input on the layout lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_scrollback_dismissal_drops_waiting_snapshots() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crate::tui::frame_requester::FrameRequester;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let frames = FrameRequester::test_dummy();
+        let slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let open = |cell| {
+            let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(1),
+                cell,
+                0,
+            )]);
+            TranscriptView::local_scrollback(
+                snapshot,
+                24,
+                80,
+                "session".into(),
+                1,
+                frames.clone(),
+                slot.clone(),
+            )
+        };
+        let dismiss = |mut view: TranscriptView| {
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(view.is_complete());
+        };
+        let held = std::sync::Arc::new(AssistantCell::from_markdown("first"));
+        let cache = held.render_cache.lock().unwrap();
+        dismiss(open(held.clone()));
+        for text in ["second", "third", "fourth"] {
+            let next = std::sync::Arc::new(AssistantCell::from_markdown(text));
+            let released = std::sync::Arc::downgrade(&next);
+            dismiss(open(next));
+            assert!(
+                released.upgrade().is_none(),
+                "dismissed view retained {text}"
+            );
+        }
+        drop(cache);
     }
 
     #[test]
