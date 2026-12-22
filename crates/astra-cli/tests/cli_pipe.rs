@@ -2357,6 +2357,61 @@ async fn local_work_sigint_during_binding_reports_the_created_session_without_ch
 }
 
 #[tokio::test]
+async fn local_work_preflight_never_creates_an_unstartable_work() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    Mock::given(path("/agents/edge"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/model-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "accesses":[], "offerings":[], "default_resolution":{"state":"missing"},
+            "default_offering_id":null,"next_cursor":null,"limit":50,"total":0,
+            "catalog_revision":"sha256:test","observed_at":"2026-09-21T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    for (root, expected) in [
+        (std::path::PathBuf::from("state"), "absolute path"),
+        (home.path().join("state"), "missing_model_selection"),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_LOCAL_STATE_ROOT", root)
+            .args([
+                "work",
+                "start",
+                "goal",
+                "--workspace",
+                "project",
+                "--permission-mode",
+                "deny",
+            ])
+            .output()
+            .await
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{error}"
+        );
+    }
+    assert!(!workspace.join("state").exists());
+    server.verify().await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_session() {
     use serde_json::json;
     use wiremock::matchers::{body_partial_json, method, path};
@@ -2418,6 +2473,15 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             "deny",
             "goal",
         ][..],
+        &[
+            "work",
+            "start",
+            "goal",
+            "--workspace",
+            ".",
+            "--permission-mode",
+            "prompt",
+        ],
         &["work", "start", "goal", "--permission-mode", "deny"],
     ] {
         let output = run(args).await;

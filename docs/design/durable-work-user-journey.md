@@ -456,7 +456,9 @@ even when no Controller writer lease exists.
   requires an explicit non-interactive permission mode. Chat starts only after
   the receipt confirms nonblank Work and branch IDs and the exact requested goal.
   As in Chat, a configured default does not pin the model. Only an explicit
-  model selection does.
+  model selection does. Local Work requires a resolved model before it creates
+  a Session. If set, `ASTRA_LOCAL_STATE_ROOT` must be absolute so changing
+  workspace cannot move local state.
   Omitting both flags retains Server execution. Local Work never resumes an
   earlier conversation. Options can precede or
   follow the goal. Use `--` before literal goal text containing option names.

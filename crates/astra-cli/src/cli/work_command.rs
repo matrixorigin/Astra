@@ -68,24 +68,15 @@ pub(crate) fn resolve_local_work_start(
             workspace.display()
         ));
     }
-    let requested_mode = args
-        .permission_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-        .ok_or_else(|| {
-            "local Work start requires an explicit --permission-mode; prompt approvals are not available in a headless process".to_string()
-        })?;
-    let permission_mode = requested_mode
-        .parse::<crate::cli::permission_manager::PermissionMode>()
-        .map_err(|_| format!("unsupported Work permission mode: {requested_mode}"))?
-        .to_string();
-    if permission_mode == "prompt" {
-        return Err(
-            "local Work start cannot wait for interactive approvals; choose --permission-mode deny, plan, accept_edits, auto, or bypass after reviewing the grant"
-                .to_string(),
-        );
+    // Changing cwd must never move the process-owned settings or journals.
+    if astra_core::local_state::local_state_root_override().is_some_and(|root| !root.is_absolute())
+    {
+        return Err("ASTRA_LOCAL_STATE_ROOT must be an absolute path for local Work".into());
     }
+    let permission_mode = args.permission_mode.clone().ok_or_else(|| {
+        "local Work start requires an explicit --permission-mode (see work start --help)"
+            .to_string()
+    })?;
     Ok(LocalWorkStartOptions {
         workspace,
         goal: work_goal(args)?,
@@ -857,13 +848,6 @@ Done when:
         args.permission_mode = None;
         let error = resolve_local_work_start(&args).expect_err("permission context is required");
         assert!(error.contains("explicit --permission-mode"), "{error}");
-
-        args.permission_mode = Some("prompt".into());
-        let error = resolve_local_work_start(&args).expect_err("headless prompt must fail");
-        assert!(
-            error.contains("cannot wait for interactive approvals"),
-            "{error}"
-        );
 
         args.permission_mode = Some("auto".into());
         let options = resolve_local_work_start(&args).expect("valid local Work options");

@@ -2775,6 +2775,10 @@ async fn execute_cli_command_impl(
             };
             let effective_model = resolved_model.model;
             let effective_offering_id = resolved_model.offering_id;
+            // A bound Work is durable even when its first Chat cannot start.
+            if local_work && effective_offering_id.is_none() {
+                return Err(astra_core::model_override::missing_model_selection_error().to_string());
+            }
             let native_collaborators_requested =
                 crate::cli::edge_lifecycle::native_delivery::native_collaborators_requested()?;
             let fresh_session = local_work

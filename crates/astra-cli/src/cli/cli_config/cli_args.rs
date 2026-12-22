@@ -605,7 +605,7 @@ impl ChatArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum WorkSubcommand {
-    /// Create a Work and start its server-owned developer loop
+    /// Start Work on the Server or in a local --workspace
     Start(WorkStartArgs),
     /// Show the current Goal, delivery state, and canonical Task Graph
     Show(WorkShowArgs),
@@ -619,7 +619,7 @@ pub(crate) struct WorkStartArgs {
     #[arg(long, value_name = "PATH")]
     pub workspace: Option<PathBuf>,
     /// Explicit non-interactive permission policy required with --workspace
-    #[arg(long = "permission-mode", requires = "workspace", value_parser = parse_permission_mode_arg)]
+    #[arg(long = "permission-mode", requires = "workspace", value_parser = ["deny", "plan", "accept_edits", "auto", "bypass"])]
     pub permission_mode: Option<String>,
     /// Explicit user-authored Done-when criterion; may be repeated
     #[arg(long = "done-when")]
