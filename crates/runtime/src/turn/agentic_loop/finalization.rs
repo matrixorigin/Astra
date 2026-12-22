@@ -767,11 +767,24 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
                         astra_core::model_wire::responses::HISTORY_INCOMPLETE:true
                     })
                 });
+        let had_anthropic_replay = message
+            .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+            .is_some();
         if let Some(object) = message.as_object_mut() {
             object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
+            object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
+            object.remove("reasoning_signature");
+            if had_anthropic_replay {
+                object.remove("reasoning_content");
+            }
         }
         if let Some(saved) = lost_reasoning {
             message[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
+        }
+        if !terminal_message_fits(state, &message)
+            && let Some(object) = message.as_object_mut()
+        {
+            object.remove("reasoning_content");
         }
         message[OVERSIZED_TERMINAL_MARKER] = serde_json::json!(true);
         if !terminal_message_fits(state, &message) {
@@ -1097,6 +1110,113 @@ mod tests {
         assert!(request(&restored, "another-route").is_ok());
         crate::turn::llm::private_continuation::discard_completed_turn_reasoning(&mut restored);
         assert!(request(&restored, route).is_ok());
+    }
+
+    #[tokio::test]
+    async fn oversized_anthropic_replay_blocks_preserve_fittable_answer_and_record_loss() {
+        use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+
+        let answer = "a".repeat(5 * 1024 * 1024);
+        assert!(
+            astra_turn_types::json_serialized_fits(
+                &serde_json::json!({"role": "assistant", "content": &answer}),
+                astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES,
+            )
+            .unwrap(),
+            "5 MiB answer alone must fit the 8 MiB canonical segment"
+        );
+        let replay_blocks = vec![
+            AnthropicReplayBlock::Thinking {
+                thinking: "brief thought".into(),
+                signature: "sig-brief".into(),
+            },
+            AnthropicReplayBlock::Text {
+                text: answer.clone(),
+            },
+        ];
+
+        for ingested in [false, true] {
+            let mut host = MockHost::new(vec![]);
+            let mut state = make_state();
+            let user = serde_json::json!({"role": "user", "content": "summarize"});
+            state.messages = vec![user.clone()];
+            state.initialize_provider_canonical_wal_base(std::slice::from_ref(&user));
+            state.final_text = answer.clone();
+            state.final_text_streamed = true;
+            state.final_text_model_item_id = Some("anthropic-msg-1".into());
+            state.current_model_item_id = Some("anthropic-msg-1".into());
+            state.pending_anthropic_replay_blocks = Some(replay_blocks.clone());
+            state.begin_run_transcript_capture(std::iter::empty());
+
+            if ingested {
+                let mut message = serde_json::json!({
+                    "role": "assistant",
+                    "content": &answer,
+                    "reasoning_content": "brief thought",
+                    "reasoning_signature": "sig-brief",
+                });
+                message[REPLAY_BLOCKS_KEY] =
+                    astra_core::model_wire::anthropic::serialize_replay_blocks(&replay_blocks)
+                        .expect("valid replay blocks");
+                astra_turn_types::mark_model_message(&mut message, Some("anthropic-msg-1"));
+                let start = state.messages.len();
+                state.messages.push(message);
+                state.record_appended_prompt_history_from(start);
+                bound_ingested_terminal_message(&mut state, start);
+            }
+
+            finalize_and_render(&mut host, &mut state).await;
+
+            assert_eq!(state.final_text, answer);
+            assert!(state.pending_anthropic_replay_blocks.is_none());
+            let interruption = state
+                .interruption
+                .as_ref()
+                .expect("oversized replay loss must be recorded in interruption state");
+            assert!(
+                interruption
+                    .user_message
+                    .contains(OVERSIZED_TERMINAL_DETAIL),
+                "{}",
+                interruption.user_message
+            );
+            let assistant = state.messages.last().expect("assistant message");
+            assert_eq!(
+                assistant["content"].as_str(),
+                Some(answer.as_str()),
+                "ingested={ingested}: fittable 5 MiB answer must not be replaced by placeholder"
+            );
+            assert!(assistant.get(REPLAY_BLOCKS_KEY).is_none());
+            assert!(assistant.get("reasoning_signature").is_none());
+            assert!(assistant.get("reasoning_content").is_none());
+            assert_eq!(assistant[OVERSIZED_TERMINAL_MARKER], true);
+
+            let (_, segments) = crate::turn::canonical_commit::canonical_commit_delta(
+                &[],
+                false,
+                &state.messages,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(segments.iter().all(|segment| {
+                astra_turn_types::json_serialized_fits(
+                    segment,
+                    astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES,
+                )
+                .unwrap()
+            }));
+            let restored = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(
+                segments.concat(),
+            )
+            .unwrap();
+            assert!(
+                restored.iter().any(|msg| msg["role"] == "assistant"
+                    && msg["content"].as_str() == Some(answer.as_str())),
+                "restored canonical history must retain the fittable answer"
+            );
+        }
     }
 
     #[tokio::test]
