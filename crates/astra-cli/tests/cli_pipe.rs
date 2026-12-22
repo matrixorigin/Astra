@@ -2368,6 +2368,21 @@ async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
             error.contains(expected) && error.contains("No Chat turn was sent"),
             "{error}"
         );
+        if paused == "/skills" {
+            assert!(
+                error.contains("astra work show work-1 --branch branch-1"),
+                "{error}"
+            );
+            assert!(
+                error.contains("astra work continue work-1 --branch branch-1"),
+                "{error}"
+            );
+            assert!(
+                error.contains("without local --workspace or --permission-mode"),
+                "{error}"
+            );
+            assert!(!error.contains("Resume this session"), "{error}");
+        }
         if !matches!(paused, "/models" | "/sessions") {
             assert!(error.contains(ID), "{error}");
         } else {

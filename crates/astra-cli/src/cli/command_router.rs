@@ -2819,6 +2819,7 @@ async fn execute_cli_command_impl(
             }
             let fresh_session = local_work
                 || (session_routing.server_session_id.is_none() && native_collaborators_requested);
+            let mut bound_work = None;
             if fresh_session {
                 let session_id = if local_work {
                     setup_await!(
@@ -2843,12 +2844,12 @@ async fn execute_cli_command_impl(
                     })?;
                 if local_work {
                     use crate::cli::work_command::bind_work_session;
-                    setup_await!(
+                    bound_work = Some(setup_await!(
                         bind_work_session(api, &token, &session_id, &message),
                         Err(format!(
                             "Work binding interrupted for Session {session_id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
                         ))
-                    )?;
+                    )?);
                 }
                 session_routing.bind_fresh_server_session(session_id);
             }
@@ -2860,10 +2861,8 @@ async fn execute_cli_command_impl(
                 session_routing.continuation_turn_inputs()?
             };
             let interrupted_during_setup = || {
-                if local_work && let Some(id) = session_id.as_deref() {
-                    return Err(format!(
-                        "Interrupted after Work was bound to Session {id}. No Chat turn was sent. Resume this session to continue."
-                    ));
+                if let (Some(work), Some(id)) = (&bound_work, session_id.as_deref()) {
+                    return Err(work.interrupted_before_chat(id));
                 }
                 interrupted_before_chat_admission(args.json, local_work)
             };

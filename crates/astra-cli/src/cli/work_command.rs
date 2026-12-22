@@ -111,12 +111,29 @@ fn confirmed_binding<'a>(receipt: &'a Value, goal: &str) -> Result<(&'a str, &'a
     Ok(identity)
 }
 
+#[derive(Debug)]
+pub(crate) struct BoundWork {
+    work_id: String,
+    branch_id: String,
+}
+
+impl BoundWork {
+    pub(crate) fn interrupted_before_chat(&self, session_id: &str) -> String {
+        let Self { work_id, branch_id } = self;
+        format!(
+            "Interrupted after Work was bound to Session {session_id}. No Chat turn was sent.\n\
+             Inspect with `astra work show {work_id} --branch {branch_id}`.\n\
+             To continue with the Work execution provider (without local --workspace or --permission-mode), run `astra work continue {work_id} --branch {branch_id} Continue the original goal`."
+        )
+    }
+}
+
 pub(crate) async fn bind_work_session(
     api: &ThinClient,
     token: &str,
     session_id: &str,
     goal: &str,
-) -> Result<(), String> {
+) -> Result<BoundWork, String> {
     // Only an exact replay can confirm this goal. Looking up a binding by
     // session alone does not prove which request created it.
     use astra_thin_client::ThinClientError;
@@ -143,7 +160,10 @@ pub(crate) async fn bind_work_session(
     let observation = observation.map_err(|error| failure(error.to_string()))?;
     let (work_id, branch_id) = confirmed_binding(&observation, goal).map_err(failure)?;
     eprintln!("Work {work_id} · branch {branch_id} · Session {session_id}");
-    Ok(())
+    Ok(BoundWork {
+        work_id: work_id.into(),
+        branch_id: branch_id.into(),
+    })
 }
 
 async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
@@ -800,6 +820,21 @@ mod tests {
         }
     }
 
+    async fn mount_work_snapshot(server: &MockServer, receipt: &Value, reads: u64) {
+        Mock::given(method("GET"))
+            .and(path("/v1/works/work-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(reads)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/works/work-1/branches/branch-1/task-graph"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(complete_graph()))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     #[tokio::test]
     async fn start_work_uses_one_server_owned_loop_then_refreshes_the_task_graph() {
         let server = MockServer::start().await;
@@ -828,18 +863,7 @@ Done when:
             ),
         )
         .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/works/work-1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&receipt))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/works/work-1/branches/branch-1/task-graph"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(complete_graph()))
-            .expect(1)
-            .mount(&server)
-            .await;
+        mount_work_snapshot(&server, &receipt, 1).await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
         start_work(
@@ -909,14 +933,14 @@ Done when:
             .and(body_partial_json(json!({
                 "goal": "Run the tests\n\nDone when:\n- All tests pass"
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(receipt))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&receipt))
             .expect(1)
             .mount(&server)
             .await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
         let local = create_work_session(&api, "token", None).await.unwrap();
-        bind_work_session(&api, "token", &local, &options.goal)
+        let bound = bind_work_session(&api, "token", &local, &options.goal)
             .await
             .expect("Session-backed Work start");
         assert_eq!(local, "session-1");
@@ -925,6 +949,30 @@ Done when:
             "Run the tests\n\nDone when:\n- All tests pass"
         );
         assert_eq!(options.permission_mode, "deny");
+
+        // Exercise the exact recovery command before any Chat history exists.
+        use crate::cli::cli_config::cli_args::{Cli, Command};
+        use clap::Parser;
+        let advice = bound.interrupted_before_chat(&local);
+        let command = advice
+            .split('`')
+            .find(|s| s.starts_with("astra work continue "))
+            .unwrap();
+        let Some(Command::Work(command)) = Cli::try_parse_from(command.split_whitespace())
+            .unwrap()
+            .command
+        else {
+            panic!("expected a Work command");
+        };
+        mount_work_snapshot(&server, &receipt, 2).await;
+        mount_work_turn_fixture(
+            &server,
+            "Continue the original goal",
+            "data: {\"type\":\"run_finished\",\"status\":\"completed\"}\n\n",
+        )
+        .await;
+        execute_work_command(command, "token", &api).await.unwrap();
+        server.verify().await;
     }
 
     #[tokio::test]

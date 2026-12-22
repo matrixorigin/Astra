@@ -486,6 +486,10 @@ even when no Controller writer lease exists.
   reports the Session ID and stops before sending Chat. An interrupt during
   Session creation leaves creation unconfirmed. After binding, an interrupt
   during setup identifies the bound Session and states that Chat did not start.
+  Before the first turn there may be no Session history to resume. The CLI
+  offers `work show` and `work continue` for the confirmed Work and branch.
+  Continuing uses the Work execution provider without the local workspace
+  or permission flags and requires an explicit user command.
   Each Task Graph page must match the requested Work and branch. The CLI
   labels delivery status with the delivery branch and the plan with the
   selected branch and graph revision.
