@@ -1252,9 +1252,18 @@ impl ErrorKind {
     }
 }
 
+/// Delivery may be unknown even when the client has not received any headers.
+#[must_use]
+pub fn is_pre_header_failure(reason: &str) -> bool {
+    matches!(reason, "eof_before_headers" | "timeout_before_headers")
+}
+
 /// Content-free transport observations emitted by the provider stream owner.
 #[must_use]
 pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
+    if is_pre_header_failure(value) {
+        return Some(value);
+    }
     matches!(
         value,
         "invalid_sse_frame_json_eof"
@@ -1276,7 +1285,6 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "connection_aborted"
             | "broken_pipe"
             | "unexpected_eof"
-            | "eof_before_headers"
             | "provider_error_event"
             | "provider_failed_event"
             | "provider_incomplete_event"

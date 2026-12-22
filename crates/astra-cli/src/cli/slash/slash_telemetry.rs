@@ -1155,6 +1155,14 @@ fn show_session_analysis(
         traces.len().to_string().magenta()
     );
 
+    eprintln!(
+        "  {} {} of {} observed turns · {} unobserved",
+        "Saved excerpts visible:".bold(),
+        agg.memory_turns_visible,
+        agg.memory_turns_observed,
+        agg.turn_count - agg.memory_turns_observed
+    );
+
     // ── Per-Turn Timeline ──
     eprintln!();
     eprintln!("  {}", "▸ Per-Turn Timeline".bold());
@@ -1217,7 +1225,7 @@ fn show_session_analysis(
     );
     eprintln!(
         "    {:<24} {:.1} memories (avg relevance: {:.2})",
-        "memory_selection:".dim(),
+        "retrieval_selection:".dim(),
         agg.avg_memories_selected,
         agg.avg_memory_relevance
     );

@@ -519,7 +519,12 @@ pub struct TraceAggregation {
     pub avg_tool_schema_tokens: f64,
     /// Compression statistics.
     pub compression_trigger_rate: f64,
-    /// Memory effectiveness.
+    /// Saved excerpts admitted to the prompt, independent of retrieval calls.
+    #[serde(default)]
+    pub memory_turns_observed: u32,
+    #[serde(default)]
+    pub memory_turns_visible: u32,
+    /// On-demand retrieval statistics.
     pub avg_memories_selected: f64,
     pub avg_memory_relevance: f64,
     /// Tool surface statistics.
@@ -533,6 +538,15 @@ impl TraceAggregation {
         }
 
         let n = traces.len() as f64;
+        let mut memory_turns_observed = 0;
+        let mut memory_turns_visible = 0;
+        for entries in traces
+            .iter()
+            .filter_map(|t| t.system_prompt.admitted_memories())
+        {
+            memory_turns_observed += 1;
+            memory_turns_visible += u32::from(!entries.is_empty());
+        }
         let compression_triggered_count = traces
             .iter()
             .filter(|t| t.token_budget.compression_triggered)
@@ -540,6 +554,8 @@ impl TraceAggregation {
 
         Self {
             turn_count: traces.len() as u32,
+            memory_turns_observed,
+            memory_turns_visible,
             avg_system_prompt_tokens: traces
                 .iter()
                 .map(|t| t.system_prompt.total_tokens as f64)
@@ -813,6 +829,27 @@ mod tests {
             MEMORY_TRACE_MIN_RELEVANCE_SCORE
         );
         assert_eq!(trace.candidates_considered, 3);
+    }
+
+    #[test]
+    fn prompt_visibility_counts_observed_empty_but_not_unconfirmed_candidates() {
+        let mut trace = ContextAssemblyTrace::default();
+        trace
+            .system_prompt
+            .repository_memories
+            .push(MemoryInjection::from_excerpt(
+                "id", "semantic", "preview", 0.5,
+            ));
+        let candidate = trace.clone();
+        trace.system_prompt.memory_admission_recorded = true;
+        let visible = trace.clone();
+        trace.system_prompt.repository_memories.clear();
+        let agg = TraceAggregation::from_traces(&[candidate, visible, trace]);
+        assert_eq!(
+            (agg.memory_turns_visible, agg.memory_turns_observed),
+            (1, 2)
+        );
+        assert_eq!(agg.avg_memories_selected, 0.0);
     }
 
     #[test]
