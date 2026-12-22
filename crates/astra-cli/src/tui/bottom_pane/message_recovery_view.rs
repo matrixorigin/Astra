@@ -18,7 +18,7 @@ use super::{
     },
 };
 
-const PAGE_STEP: u16 = 5;
+const PAGE_STEP: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -51,8 +51,8 @@ pub(crate) struct MessageRecoveryView {
     selected: usize,
     mode: Mode,
     list_scroll: Cell<usize>,
-    detail_scroll: Cell<u16>,
-    detail_max_scroll: Cell<u16>,
+    detail_scroll: Cell<usize>,
+    detail_max_scroll: Cell<usize>,
     confirmation: Option<PendingConfirmation>,
     paste_burst: PasteBurstDetector,
     pending_action: Option<ViewActionRequest>,
@@ -317,9 +317,108 @@ impl MessageRecoveryView {
         self.list_scroll.set(scroll);
     }
 
-    fn scroll_detail_to(&self, position: u16) {
+    fn scroll_detail_to(&self, position: usize) {
         self.detail_scroll
             .set(position.min(self.detail_max_scroll.get()));
+    }
+
+    fn detail_logical_lines<'a>(
+        row: &'a MessageRow,
+        status: &'a str,
+        theme: &crate::tui::theme::Theme,
+    ) -> impl Iterator<Item = (&'a str, Style)> {
+        let header = [(status, Style::default().bold()), ("", Style::default())];
+        let body = row
+            .intent
+            .text
+            .split('\n')
+            .map(|line| (line, Style::default()));
+        let notice = row.notice.as_deref().into_iter().flat_map(move |text| {
+            [
+                ("", Style::default()),
+                (text, Style::default().fg(theme.warn)),
+            ]
+        });
+        header.into_iter().chain(body).chain(notice)
+    }
+
+    fn wrapped_row_count(text: &str, width: usize) -> usize {
+        let width = width.max(1);
+        if text.is_empty() {
+            return 1;
+        }
+        let sanitized = crate::tui::render::line_utils::sanitize_terminal_text_for_buffer(text);
+        if sanitized.is_empty() {
+            return 1;
+        }
+        if sanitized.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return sanitized.len().div_ceil(width);
+        }
+        let mut max_row = 0usize;
+        crate::tui::wrapping::walk_data_line(&sanitized, width, |_, _, row, _| {
+            max_row = row;
+            true
+        });
+        max_row + 1
+    }
+
+    fn collect_wrapped_slice(
+        text: &str,
+        style: Style,
+        width: usize,
+        start_row: usize,
+        end_row: usize,
+        out: &mut Vec<Line<'static>>,
+    ) {
+        if start_row >= end_row {
+            return;
+        }
+        let width = width.max(1);
+        if text.is_empty() {
+            if start_row == 0 {
+                out.push(Line::from("").style(style));
+            }
+            return;
+        }
+        let sanitized = crate::tui::render::line_utils::sanitize_terminal_text_for_buffer(text);
+        if sanitized.is_empty() {
+            if start_row == 0 {
+                out.push(Line::from("").style(style));
+            }
+            return;
+        }
+        if sanitized.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            let total_rows = sanitized.len().div_ceil(width);
+            let limit = end_row.min(total_rows);
+            for row in start_row..limit {
+                let start = row * width;
+                let end = (start + width).min(sanitized.len());
+                out.push(Line::from(sanitized[start..end].to_owned()).style(style));
+            }
+            return;
+        }
+        let needed = end_row - start_row;
+        let mut rows: Vec<String> = Vec::with_capacity(needed);
+        crate::tui::wrapping::walk_data_line(&sanitized, width, |_, part, row, _| {
+            if row >= end_row {
+                return false;
+            }
+            if row >= start_row {
+                let rel = row - start_row;
+                while rows.len() <= rel {
+                    rows.push(String::new());
+                }
+                rows[rel].push_str(part);
+            }
+            true
+        });
+        if rows.is_empty() && start_row == 0 {
+            out.push(Line::from("").style(style));
+            return;
+        }
+        for row_text in rows {
+            out.push(Line::from(row_text).style(style));
+        }
     }
 
     fn refresh_rows(
@@ -495,26 +594,41 @@ impl BottomPaneView for MessageRecoveryView {
                     self.completed_view(area, buf);
                     return;
                 };
-                let mut lines = vec![Line::from(Self::status(row)).bold(), Line::from("")];
-                lines.extend(
-                    row.intent
-                        .text
-                        .split('\n')
-                        .map(|line| Line::from(line.to_owned())),
-                );
-                if let Some(notice) = &row.notice {
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(notice.clone()).style(Style::default().fg(theme.warn)));
-                }
-                let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-                let max_scroll = paragraph
-                    .line_count(area.width)
-                    .saturating_sub(area.height as usize)
-                    .min(u16::MAX as usize) as u16;
+                let width = usize::from(area.width);
+                let viewport_height = usize::from(area.height);
+                let status = Self::status(row);
+                let total_rows: usize = Self::detail_logical_lines(row, &status, theme)
+                    .map(|(text, _)| Self::wrapped_row_count(text, width))
+                    .fold(0usize, usize::saturating_add);
+                let max_scroll = total_rows.saturating_sub(viewport_height);
                 self.detail_max_scroll.set(max_scroll);
                 let scroll = self.detail_scroll.get().min(max_scroll);
                 self.detail_scroll.set(scroll);
-                paragraph.scroll((scroll, 0)).render(area, buf);
+
+                let visible_end = scroll.saturating_add(viewport_height);
+                let mut visible_lines = Vec::with_capacity(viewport_height);
+                let mut row_offset = 0usize;
+                for (text, style) in Self::detail_logical_lines(row, &status, theme) {
+                    if row_offset >= visible_end {
+                        break;
+                    }
+                    let line_rows = Self::wrapped_row_count(text, width);
+                    let line_end = row_offset.saturating_add(line_rows);
+                    if line_end > scroll {
+                        let start_in_line = scroll.saturating_sub(row_offset);
+                        let end_in_line = visible_end.min(line_end).saturating_sub(row_offset);
+                        Self::collect_wrapped_slice(
+                            text,
+                            style,
+                            width,
+                            start_in_line,
+                            end_in_line,
+                            &mut visible_lines,
+                        );
+                    }
+                    row_offset = line_end;
+                }
+                Paragraph::new(visible_lines).render(area, buf);
             }
         }
     }
@@ -585,10 +699,10 @@ impl BottomPaneView for MessageRecoveryView {
             Mode::List => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => self.move_up(),
                 KeyCode::Down | KeyCode::Char('j') => self.move_down(),
-                KeyCode::PageUp => self.selected = self.selected.saturating_sub(PAGE_STEP as usize),
+                KeyCode::PageUp => self.selected = self.selected.saturating_sub(PAGE_STEP),
                 KeyCode::PageDown => {
                     self.selected =
-                        (self.selected + PAGE_STEP as usize).min(self.rows.len().saturating_sub(1));
+                        (self.selected + PAGE_STEP).min(self.rows.len().saturating_sub(1));
                 }
                 KeyCode::Home => self.selected = 0,
                 KeyCode::End => self.selected = self.rows.len().saturating_sub(1),
@@ -963,6 +1077,90 @@ mod tests {
         let _ = render(&view, 3);
         assert!(view.detail_max_scroll.get() > 0);
         assert_eq!(view.detail_scroll.get(), view.detail_max_scroll.get());
+    }
+
+    #[test]
+    fn detail_scrolls_past_u16_line_limit_to_the_final_retained_row() {
+        let line_count = usize::from(u16::MAX) + 5_000;
+        let mut text = String::with_capacity(line_count * 2 + 24);
+        text.push_str("FIRST-ROW-MARKER\n");
+        for _ in 1..line_count {
+            text.push_str("x\n");
+        }
+        text.push_str("FINAL-ROW-MARKER-70K");
+        let mut view = MessageRecoveryView::new(vec![intent(
+            "large-returned",
+            &text,
+            astra_turn_types::UserIntentStatus::Returned,
+            PendingUserIntentCustody::Run,
+        )]);
+        view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let top = render(&view, 6);
+        assert!(top.contains("FIRST-ROW-MARKER"), "{top}");
+        assert!(!top.contains("FINAL-ROW-MARKER-70K"), "{top}");
+        assert!(
+            view.detail_max_scroll.get() > usize::from(u16::MAX),
+            "expected detail_max_scroll > u16::MAX, got {}",
+            view.detail_max_scroll.get()
+        );
+
+        view.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let bottom = render(&view, 6);
+        assert!(
+            bottom.contains("FINAL-ROW-MARKER-70K"),
+            "expected final row past u16::MAX to be visible: {bottom}"
+        );
+        assert_eq!(view.detail_scroll.get(), view.detail_max_scroll.get());
+
+        view.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(
+            view.detail_scroll.get(),
+            view.detail_max_scroll.get() - PAGE_STEP
+        );
+        view.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let back_at_top = render(&view, 6);
+        assert!(back_at_top.contains("FIRST-ROW-MARKER"), "{back_at_top}");
+        assert_eq!(view.detail_scroll.get(), 0);
+    }
+
+    #[test]
+    fn detail_scrolls_single_long_wrapped_line_past_u16_rows() {
+        // A single logical line without newlines whose wrapped visual rows
+        // exceed u16::MAX at a narrow width must still slice only the visible
+        // window and reach its tail marker.
+        let width: u16 = 10;
+        let prefix = "HEAD012345";
+        let tail = "TAIL-END99";
+        let body_len = (usize::from(u16::MAX) + 100) * usize::from(width);
+        let mut text = String::with_capacity(prefix.len() + body_len + tail.len());
+        text.push_str(prefix);
+        for _ in 0..body_len {
+            text.push('a');
+        }
+        text.push_str(tail);
+        let mut view = MessageRecoveryView::new(vec![intent(
+            "single-long-line",
+            &text,
+            astra_turn_types::UserIntentStatus::Returned,
+            PendingUserIntentCustody::Run,
+        )]);
+        view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let render_narrow = |view: &MessageRecoveryView| {
+            let area = Rect::new(0, 0, width, 6);
+            let mut buffer = Buffer::empty(area);
+            view.render(area, &mut buffer);
+            crate::tui::testing::render::buffer_to_string(&buffer)
+        };
+
+        let top = render_narrow(&view);
+        assert!(top.contains(prefix), "{top}");
+        assert!(view.detail_max_scroll.get() > usize::from(u16::MAX));
+
+        view.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        let bottom = render_narrow(&view);
+        assert!(bottom.contains(tail), "{bottom}");
     }
 
     #[test]
