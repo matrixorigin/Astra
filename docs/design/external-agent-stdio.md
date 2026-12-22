@@ -240,10 +240,48 @@ Stop and denial validate the original login independently of bearer rotation.
 A live interrupt can signal cancellation during native or legacy refresh.
 Only a confirmed outcome settles Stop.
 
-For an expired or rotating native token, keep the approval open and refresh
-under the original login outside the input loop. Refresh and confirmation share
-the 25-second approval deadline. Recheck the login before granting. Stop,
-denial or closure can withdraw the prompt while refresh is pending.
+Before delivering a local grant, obtain a fresh credential for the original
+native or legacy login outside the input loop. Refresh and confirmation share
+the 25-second approval deadline. Stop, denial or withdrawal of this particular
+prompt releases the waiting RPC with `approval_closed`. A superseding prompt
+does not cancel the turn. A rotation already sent to the issuer settles
+independently and cannot revive a withdrawn decision.
+The final credential read keeps the existing shared store lock through delivery
+to the tool. Logout and login replacement therefore serialize with the decision.
+The lease never spans issuer I/O, waiting for the application mutex, or server
+confirmation. Initialization reports native lock contention as retryable even
+when the lock was acquired after process startup.
+
+After attachment, the worker uses the original login for both native and
+legacy credentials. It retries a busy credential check before registration,
+chat admission or observation, with backoff capped at 500 ms. The entire
+credential wait, including issuer I/O, is bounded by 20 seconds or the
+remaining admission window, whichever is shorter. A native rotation already
+handed to the credential store settles independently of the waiting action.
+On exhaustion a new start reports `attempt_rejected` with retryable
+`credentials_busy`, while observation defers with `credentials_busy`. No chat
+request is replayed. Missing or replaced logins do not enter this retry loop.
+
+For legacy credentials, a pending marker is only retryable while the
+per-profile rotation lock is held. If the marker remains after acquiring the
+lock, report `credentials_unavailable` and require sign-in recovery. A new
+start rejected before admission has no run to observe. Preserve the action
+key and Stop intent when an existing observation cannot authenticate.
+
+Both SDKs close stdin and wait for process exit, even when stdout closes
+first during teardown. The CLI allows 20 seconds for native refresh settlement.
+The SDKs allow 22 seconds before forced termination. This grace period does
+not extend admission or replay a request. Forced termination or a crash can
+still leave an unconfirmed refresh.
+
+A cached legacy token without a usable expiry requires a successful issuer
+refresh before a grant. A busy native login store during initialization,
+an active rotation or a changed bearer under the same login returns retryable
+`credentials_busy`. Retry initialization or revalidate the original prompt
+against current credentials. An unconfirmed rotation cannot authorize a tool.
+Missing or replaced native logins reject `initialize` with
+`credentials_unavailable`, including on reattachment. Persist a newly requested
+Stop through the end of connection cleanup, including after retry exhaustion.
 An unsuccessful refresh never grants access. A pending action preserves
 observation and Stop, not permission to replay a decision after disconnect.
 
@@ -471,7 +509,8 @@ close independently. No second task or message content crosses the pipe.
 | `action_not_visible`, `observation_unavailable`, incomplete replay or lost pipe | Reattach with bounded backoff. Use the same interrupt if Stop is pending, otherwise observe. On exhaustion return pending. A miss never clears prior evidence. |
 | Retryable `credentials_busy` on approval or live Stop | Retry the same control on the same pipe at most twice. Preserve the saved action and Stop intent on exhaustion. |
 | Retryable `credentials_busy` on reattachment | Use the configured retry budget with the saved key and operation. Return pending with the reason on exhaustion. |
-| `credentials_unavailable` or binding changed during execution | Retain pending. Withhold data and controls until the original authority is restored. |
+| `credentials_unavailable` during approval, reconnect initialization, observation or Stop | Return the saved action, Stop intent and reason immediately. Do not repeat the submission. |
+| Authority mismatch | Withhold data and controls until the original authority is restored. |
 | `chat_action_admitted` or verified binding | Preserve admission and follow that action. Never resubmit. |
 | `idempotency_mismatch` | Reject the conflicting input. Only the original owner may reconcile the winning request. Never deliver its answer or send Stop on behalf of the conflict. |
 | Confirmed outcome with incomplete evidence | Recover the projection or report the gap. Never repeat a tool. |

@@ -276,8 +276,18 @@ impl NativeStore {
 
     /// Read the selected identity without waiting for a credential writer.
     pub fn try_current(&self) -> Result<NativeSession, CredentialFailure> {
-        Self::selected_session(self.read_with_lock(true)?)
-            .map_err(CredentialFailure::from_session_read)
+        self.try_current_leased().map(|(session, _)| session)
+    }
+
+    /// Keep the exact selection stable until a local decision is handed off.
+    pub fn try_current_leased(
+        &self,
+    ) -> Result<(NativeSession, crate::CredentialReadLease), CredentialFailure> {
+        let lock = self.shared_lock(true)?;
+        let state = self.read_locked().map_err(CredentialFailure::Unavailable)?;
+        let session =
+            Self::selected_session(state).map_err(CredentialFailure::from_session_read)?;
+        Ok((session, crate::CredentialReadLease { _lock: lock }))
     }
 
     fn try_shared_lock(&self) -> Result<Option<File>, String> {

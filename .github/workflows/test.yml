@@ -122,6 +122,8 @@ jobs:
           (cd packages/python && "$ASTRA_A2A_PYTHON" -m unittest test_astra_stdio a2a_contract)
           cargo nextest run --locked -p astra-cli --test stdio_approval --profile strict \
             --run-ignored only --no-tests fail -- --exact official_a2a_client_through_real_stdio_submits_once
+          cargo nextest run --locked -p astra-cli --test stdio_native_binding --profile strict \
+            --run-ignored only --no-tests fail -- --exact sdk_shutdown_preserves_a_sent_refresh_after_start_times_out
       - name: Test CLI recovery and journal harness
         if: ${{ !cancelled() && steps.cli_inventory.outcome != 'skipped' }}
         run: >-

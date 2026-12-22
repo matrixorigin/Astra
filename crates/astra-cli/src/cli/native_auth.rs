@@ -119,6 +119,39 @@ impl Binding {
             .map_err(|_| native::CredentialFailure::AccountChanged)
     }
 
+    /// Verify that the checked token still belongs to this login. A concurrent
+    /// rotation requires a new grant check, never delivery of the old token.
+    pub(crate) async fn validate_grant(
+        &self,
+        token: &str,
+    ) -> Result<astra_credentials::CredentialReadLease, native::AccessMiss> {
+        use native::{AccessMiss, SignInStatus};
+        let (session, lease) = self
+            .store
+            .try_current_leased()
+            .map_err(|e| e.access_miss())?;
+        let session = self
+            .check_identity(session)
+            .map_err(|_| AccessMiss::AccountChanged)?;
+        if session.refresh_pending {
+            drop(lease);
+            return Err(match self.sign_in_status().await? {
+                SignInStatus::RefreshInProgress | SignInStatus::SignedIn => {
+                    AccessMiss::RefreshInProgress
+                }
+                SignInStatus::RefreshOutcomeUnknown => AccessMiss::RefreshOutcomeUnknown,
+                SignInStatus::ReauthenticationRequired => AccessMiss::ReauthenticationRequired,
+            });
+        }
+        if session.access_token != token {
+            return Err(AccessMiss::CredentialBusy);
+        }
+        if !native::unix_now().is_ok_and(|now| session.expires_at > now) {
+            return Err(AccessMiss::Unavailable);
+        }
+        Ok(lease)
+    }
+
     pub(crate) fn snapshot(&self) -> Result<native::NativeSession, String> {
         let current = self.check_identity(self.store.current()?)?;
         if current.refresh_pending {
@@ -307,6 +340,15 @@ pub(crate) fn bind_process(
         return Ok(None);
     }
     let session = store.current()?;
+    bind_session(base, explicit_api, store, session).map(Some)
+}
+
+fn bind_session(
+    base: &mut String,
+    explicit_api: bool,
+    store: NativeStore,
+    session: native::NativeSession,
+) -> Result<Arc<Binding>, String> {
     session.environment.validate()?;
     if explicit_api && base.trim_end_matches('/') != session.environment.astra_url {
         return Err("Astra endpoint differs from the MOI login; sign in there first, or select an explicit legacy --profile".into());
@@ -317,7 +359,51 @@ pub(crate) fn bind_process(
     *ACTIVE
         .write()
         .map_err(|_| "native identity lock poisoned")? = Some(binding.clone());
-    Ok(Some(binding))
+    Ok(binding)
+}
+
+/// Bind a caller's native login before the app server captures its owner.
+/// Other names continue through the explicit legacy-profile path. Native
+/// profile names contain the environment key, so a changed or logged-out MOI
+/// selection must never silently fall back to a similarly named legacy login.
+pub(crate) fn bind_stdio_caller_auth(
+    api_url: &str,
+    login: &str,
+    account_id: &str,
+) -> Result<(), native::AccessMiss> {
+    use super::cli_config::cli_utils::{
+        CliProfileIdentityAdmission, configure_cli_profile_identity, install_cli_profile_identity,
+    };
+    use native::AccessMiss;
+    let is_native = login.strip_prefix("moi-").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        bytes.len() > 65
+            && bytes[..64]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+            && bytes[64] == b'-'
+    });
+    if !is_native {
+        return configure_cli_profile_identity(
+            Some(login),
+            CliProfileIdentityAdmission::RequireBoundAccount,
+        )
+        .map_err(|_| AccessMiss::Unavailable);
+    }
+    // One typed snapshot: no blocking configured()/current() preflight and
+    // no second account read between validation and identity installation.
+    let store = NativeStore::new().map_err(|_| AccessMiss::Unavailable)?;
+    let session = store.try_current().map_err(|e| e.access_miss())?;
+    if session_profile_name(&session) != login || session.astra_user_id != account_id {
+        return Err(AccessMiss::AccountChanged);
+    }
+    let binding = bind_session(&mut api_url.to_owned(), true, store, session)
+        .map_err(|_| AccessMiss::Unavailable)?;
+    install_cli_profile_identity(
+        binding.profile_name(),
+        Some(binding.bound_account_id().to_owned()),
+    )
+    .map_err(|_| AccessMiss::Unavailable)
 }
 
 /// Only called at an explicit, quiesced authentication boundary. Existing
@@ -694,6 +780,19 @@ mod tests {
                 .unwrap(),
             "new-access"
         );
+        assert_eq!(
+            old.validate_grant("test-access-a").await.map(drop),
+            Err(native::AccessMiss::CredentialBusy)
+        );
+        let lease = old.validate_grant("new-access").await.unwrap();
+        let writer = std::fs::File::open(store.directory().join("auth.lock")).unwrap();
+        assert!(matches!(
+            writer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lease);
+        writer.try_lock().unwrap();
+        drop(writer);
         let second = binding_for_test(store.clone(), second);
         relogin(&store, next.clone());
         for bound in [&old, &second] {
@@ -703,6 +802,10 @@ mod tests {
         store.logout().unwrap();
         let fresh = relogin(&store, next.clone());
         assert!(old.access_token().await.is_err());
+        assert_eq!(
+            old.validate_grant("new-access").await.map(drop),
+            Err(native::AccessMiss::AccountChanged)
+        );
         let post_logout = binding_for_test(store.clone(), fresh);
         let mut changed = next.clone();
         changed.moi_principal_id = "different".into();
