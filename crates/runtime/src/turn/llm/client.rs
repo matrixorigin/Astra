@@ -4843,7 +4843,7 @@ pub(crate) fn strip_empty_assistant_tool_calls(messages: &mut [Value]) {
 
 #[cfg(test)]
 pub(crate) fn consolidate_system_messages(messages: &[Value]) -> Vec<Value> {
-    consolidate_system_messages_inner(messages, false, true, false)
+    consolidate_system_messages_inner(messages, LlmProviderProtocol::OpenAiCompatible, true)
 }
 
 pub(crate) fn consolidate_system_messages_for_provider(
@@ -4866,29 +4866,21 @@ pub(crate) fn consolidate_system_messages_for_protocol(
     protocol: LlmProviderProtocol,
 ) -> Vec<Value> {
     let cache_cap = CacheCapability::from_explicit_or_provider(explicit_cache_capability, provider);
-    let preserve_runtime_system_tail = matches!(protocol, LlmProviderProtocol::AnthropicMessages);
     let allow_suffix_dependent_history_repair = !matches!(
         cache_cap.volatile_placement,
         VolatilePlacement::AppendOnlyUserTail
     );
-    if matches!(
+    let projected;
+    let messages = if matches!(
         protocol,
         LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::OpenAiResponses
     ) {
-        let projected = crate::turn::wire_assembly::project_runtime_roles(messages);
-        return consolidate_system_messages_inner(
-            &projected,
-            false,
-            allow_suffix_dependent_history_repair,
-            matches!(protocol, LlmProviderProtocol::OpenAiResponses),
-        );
-    }
-    consolidate_system_messages_inner(
-        messages,
-        preserve_runtime_system_tail,
-        allow_suffix_dependent_history_repair,
-        false,
-    )
+        projected = crate::turn::wire_assembly::project_runtime_roles(messages);
+        projected.as_slice()
+    } else {
+        messages
+    };
+    consolidate_system_messages_inner(messages, protocol, allow_suffix_dependent_history_repair)
 }
 
 // Retained only as an outbound safety rule for persisted messages; the retired
@@ -5074,10 +5066,11 @@ fn strip_internal_runtime_markers_with_ids(
 
 fn consolidate_system_messages_inner(
     messages: &[Value],
-    preserve_runtime_system_tail: bool,
+    protocol: LlmProviderProtocol,
     allow_suffix_dependent_history_repair: bool,
-    preserve_responses: bool,
 ) -> Vec<Value> {
+    let preserve_anthropic = matches!(protocol, LlmProviderProtocol::AnthropicMessages);
+    let preserve_responses = matches!(protocol, LlmProviderProtocol::OpenAiResponses);
     let mut system_parts: Vec<String> = Vec::new();
     let mut system_blocks: Vec<Value> = Vec::new();
     let mut structured_system = false;
@@ -5095,7 +5088,7 @@ fn consolidate_system_messages_inner(
 
     for msg in messages {
         let is_system = msg.get("role").and_then(|r| r.as_str()) == Some("system");
-        let preserve_runtime_control = preserve_runtime_system_tail
+        let preserve_runtime_control = preserve_anthropic
             && is_system
             && (primary_system_seen || crate::turn::wire_assembly::is_runtime_system_context(msg));
         if is_system && !preserve_runtime_control {
@@ -5165,12 +5158,22 @@ fn consolidate_system_messages_inner(
                     && message["tool_calls"].as_array().is_none_or(Vec::is_empty))
         });
     }
-    if !allow_suffix_dependent_history_repair {
-        let provider_ids = provider_history_ids(&out);
-        strip_internal_runtime_markers_with_ids(&mut out, &provider_ids, preserve_responses, false);
-        return out;
+    if allow_suffix_dependent_history_repair {
+        repair_assistant_tool_calls(&mut out);
     }
+    // Both projection modes must retain the native continuation until the
+    // corresponding wire builder consumes it and remap its tool IDs together.
+    let provider_ids = provider_history_ids(&out);
+    strip_internal_runtime_markers_with_ids(
+        &mut out,
+        &provider_ids,
+        preserve_responses,
+        preserve_anthropic,
+    );
+    out
+}
 
+fn repair_assistant_tool_calls(out: &mut [Value]) {
     // Sanitize assistant messages: remove empty tool_calls arrays and fix
     // tool_calls with empty function names.
     // Some providers (e.g. MiniMax) reject messages containing tool_calls
@@ -5193,9 +5196,9 @@ fn consolidate_system_messages_inner(
         })
         .collect();
 
-    strip_empty_assistant_tool_calls(&mut out);
+    strip_empty_assistant_tool_calls(out);
 
-    for msg in &mut out {
+    for msg in out {
         if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
             continue;
         }
@@ -5233,10 +5236,6 @@ fn consolidate_system_messages_inner(
             }
         }
     }
-
-    let provider_ids = provider_history_ids(&out);
-    strip_internal_runtime_markers_with_ids(&mut out, &provider_ids, preserve_responses, false);
-    out
 }
 
 fn anthropic_text_blocks_from_content(content: Option<&Value>) -> Vec<Value> {
@@ -20690,6 +20689,90 @@ mod tests {
             .as_array()
             .expect("assistant content blocks")
             .clone()
+    }
+
+    #[tokio::test]
+    async fn anthropic_prepared_tool_continuations_preserve_replay_on_both_transports() {
+        use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let app = Router::new().route("/v1/messages", post(move |body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let stream = request["stream"] == true;
+                tx.send(request).unwrap();
+                let (mime, reply) = if stream {
+                    ("text/event-stream", anthropic_sse(&[
+                        json!({"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                        json!({"type":"message_stop"}),
+                    ]))
+                } else {
+                    ("application/json", json!({"type":"message","role":"assistant","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}).to_string())
+                };
+                Response::builder().header("content-type", mime).body(Body::from(reply)).unwrap()
+            }
+        }));
+        let base = spawn_local_http_server(app).await;
+        let blocks = json!([
+            {"type":"thinking","thinking":"","signature":"sig-a"},
+            {"type":"redacted_thinking","data":"redacted-fixture"},
+            {"type":"thinking","thinking":"second","signature":"sig-b"},
+            {"type":"tool_use","id":"toolu_1","name":"lookup","input":{"k":"v"}}
+        ]);
+        let result = parse_anthropic_nonstream_response(
+            &json!({
+                "content":blocks,"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":1}
+            }),
+            "m",
+        );
+        let assistant = assistant_history_from_anthropic_result(&result);
+        let messages = [
+            json!({"role":"user","content":"lookup"}),
+            assistant,
+            json!({"role":"tool","tool_call_id":"toolu_1","content":"ok"}),
+        ];
+        for stream in [false, true] {
+            let mut call = collect_provider_call(&base, &messages, "anthropic");
+            call.max_output_tokens = Some(4096);
+            call.thinking = &ThinkingConfig::Enabled {
+                budget_tokens: 1024,
+            };
+            let reply = if stream {
+                call_llm_and_collect(call, LlmCancel::None).await
+            } else {
+                call_llm_nonstream(global_llm_client(), call, std::time::Duration::from_secs(5))
+                    .await
+            }
+            .unwrap();
+            assert_eq!(reply.full_text, "done");
+            let request = rx.try_recv().unwrap();
+            assert_eq!(request["stream"] == true, stream);
+            assert_eq!(request["messages"][1]["content"], blocks, "stream={stream}");
+            assert_eq!(
+                request["messages"][2]["content"][0]["tool_use_id"],
+                "toolu_1"
+            );
+            assert!(!request.to_string().contains(REPLAY_BLOCKS_KEY));
+        }
+        // Append-only projection skips suffix repair. Its final marker pass must
+        // preserve the same replay state even before transport validation.
+        let projected = consolidate_system_messages_for_provider(
+            &messages,
+            "anthropic",
+            Some(append_only_test_capability()),
+        );
+        assert_eq!(
+            projected[1][REPLAY_BLOCKS_KEY],
+            messages[1][REPLAY_BLOCKS_KEY]
+        );
+        for provider in ["openai", "bedrock"] {
+            let other = consolidate_system_messages_for_provider(&messages, provider, None);
+            assert!(other[1].get(REPLAY_BLOCKS_KEY).is_none());
+        }
     }
 
     #[test]
