@@ -19026,9 +19026,7 @@ impl ServerAgenticLoopHost {
         // load. Provisional prose/reasoning and tool calls remain suppressed.
         let mut accum = Self::result_to_accum_with_usage(provider_result, aggregate_usage);
         accum.full_text.clear();
-        accum.reasoning_content.clear();
-        accum.reasoning_signature.clear();
-        accum.anthropic_replay_blocks = None;
+        accum.discard_reasoning_replay();
         accum.tool_calls = vec![start_work];
         accum.has_tool_calls = true;
         Ok(Some(HostTurnResult {
@@ -22828,7 +22826,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "output cap continuation exhausted without new answer text"
                 );
             }
-            if !output_cap_partial_reasoning.is_empty() {
+            // A signature authenticates only this physical response.
+            if !output_cap_partial_reasoning.is_empty()
+                && result.tool_calls.is_empty()
+                && result.anthropic_replay_blocks.is_none()
+                && result.reasoning_signature.is_empty()
+            {
                 result.reasoning =
                     merge_output_cap_continuation(&output_cap_partial_reasoning, &result.reasoning);
             }
@@ -23299,7 +23302,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
         let mut accum = Self::result_to_accum_with_usage(&result, Some(physical_attempt_usage));
         if scheduler_dispatched.is_some() {
-            accum.anthropic_replay_blocks = None;
+            accum.discard_reasoning_replay();
         }
         accum.model_item_id = state.current_model_item_id.clone();
         accum.qualified_usage = qualified_attempt_usage;

@@ -78,9 +78,7 @@ fn fit_tool_group(
     tracing::warn!(
         "Anthropic replay exceeds tool history budget; retaining canonical text and calls"
     );
-    accum.anthropic_replay_blocks = None;
-    accum.reasoning_content.clear();
-    accum.reasoning_signature.clear();
+    accum.discard_reasoning_replay();
     Ok(remaining)
 }
 
@@ -2701,6 +2699,24 @@ mod tests {
         };
         assert_eq!(observed_tool_execution_ms(&[unknown], 1), None);
         assert_eq!(observed_tool_execution_ms(&[], 0), Some(0));
+    }
+
+    #[test]
+    fn scheduler_dispatch_budgets_only_the_retained_answer_and_host_call() {
+        let mut accum = astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum {
+            full_text: "answer".into(),
+            reasoning_content: "x"
+                .repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize),
+            reasoning_signature: "sig".into(),
+            tool_calls: vec![
+                json!({"id":"host","type":"function","function":{"name":"run_next_work_item","arguments":"{}"}}),
+            ],
+            ..Default::default()
+        };
+        accum.discard_reasoning_replay();
+        assert!(fit_tool_group(&mut accum, None, &[]).is_ok());
+        assert!(accum.reasoning_signature.is_empty());
+        assert_eq!(accum.full_text, "answer");
     }
 
     #[test]

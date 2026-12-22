@@ -1473,7 +1473,10 @@ impl LlmCallResult {
     pub(crate) fn lifecycle_finish_reason(&self) -> Option<&str> {
         self.effective_finish_reason
             .as_deref()
-            .or(self.finish_reason.as_deref())
+            .or(match self.finish_reason.as_deref() {
+                Some("max_tokens") => Some("length"),
+                raw => raw,
+            })
     }
 }
 
@@ -5316,7 +5319,7 @@ fn anthropic_message_from_openai(msg: &Value) -> Option<Value> {
             };
 
             let mut blocks = Vec::new();
-            let text_blocks = anthropic_text_blocks_from_content(msg.get("content"));
+            let mut text_blocks = anthropic_text_blocks_from_content(msg.get("content"));
             let mut canonical_tool_uses: Vec<(String, Option<Value>)> = msg
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -5337,8 +5340,31 @@ fn anthropic_message_from_openai(msg: &Value) -> Option<Value> {
                     .last()
                     .and_then(|block| block.get("cache_control"))
                     .cloned();
-                let mut emitted_text = false;
+                // Replay owns ordering, but a continuation or redaction can
+                // change the public text after the provider blocks were captured.
+                let unchanged = replay_blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        AnthropicReplayBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .flat_map(str::bytes)
+                    .eq(text_blocks
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .flat_map(str::bytes));
                 for block in replay_blocks {
+                    // A tool-only suffix still needs the earlier public text
+                    // before its first call. Moving the vector emits it once.
+                    if !unchanged
+                        && matches!(
+                            block,
+                            AnthropicReplayBlock::Text { .. }
+                                | AnthropicReplayBlock::ToolUseRef { .. }
+                        )
+                    {
+                        blocks.append(&mut text_blocks);
+                    }
                     match block {
                         AnthropicReplayBlock::Thinking {
                             thinking,
@@ -5361,12 +5387,11 @@ fn anthropic_message_from_openai(msg: &Value) -> Option<Value> {
                             }
                         }
                         AnthropicReplayBlock::Text { text } => {
-                            if !text.is_empty() {
+                            if unchanged && !text.is_empty() {
                                 blocks.push(json!({
                                     "type": "text",
                                     "text": text,
                                 }));
-                                emitted_text = true;
                             }
                         }
                         AnthropicReplayBlock::ToolUseRef { id } => {
@@ -5380,10 +5405,9 @@ fn anthropic_message_from_openai(msg: &Value) -> Option<Value> {
                         }
                     }
                 }
-                if !emitted_text && !text_blocks.is_empty() {
+                if !unchanged {
                     blocks.extend(text_blocks);
-                } else if emitted_text
-                    && let Some(cache_control) = trailing_text_cache_control
+                } else if let Some(cache_control) = trailing_text_cache_control
                     && let Some(last_text) = blocks
                         .iter_mut()
                         .rev()
@@ -8781,11 +8805,20 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
             Some("content_block_stop") => {
                 if let Some(active) = open_input.take()
                     && block_index == Some(active)
-                    && tool_calls_map[&active]["function"]["arguments"] == ""
                 {
-                    charge!("{}".len());
-                    if let Some(call) = tool_calls_map.get_mut(&active) {
+                    if let Some(call) = tool_calls_map.get_mut(&active)
+                        && call["function"]["arguments"] == ""
+                    {
+                        charge!("{}".len());
                         call["function"]["arguments"] = json!("{}");
+                    }
+                    // Report one completed argument buffer. Per-fragment progress
+                    // is tracked independently, without cloning every prefix.
+                    if let Some(callback) = stream_callback.as_deref_mut() {
+                        callback(LlmStreamUpdate::ToolCall {
+                            index: active,
+                            tool_call: Value::Object(tool_calls_map[&active].clone()),
+                        });
                     }
                 }
                 None
@@ -8847,12 +8880,6 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                     true,
                     TokioInstant::now(),
                 );
-                if let Some(callback) = stream_callback.as_deref_mut() {
-                    callback(LlmStreamUpdate::ToolCall {
-                        index,
-                        tool_call: Value::Object(call.clone()),
-                    });
-                }
             }
             continue;
         }
@@ -8936,7 +8963,8 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 initial_arguments_advanced,
                                 TokioInstant::now(),
                             );
-                            if let Some(callback) = stream_callback.as_deref_mut()
+                            if initial_arguments_advanced
+                                && let Some(callback) = stream_callback.as_deref_mut()
                                 && let Some(tool_call) = tool_calls_map.get(&index)
                             {
                                 callback(LlmStreamUpdate::ToolCall {
@@ -20680,6 +20708,111 @@ mod tests {
             assert_eq!(bytes + 2 * header_bytes, MAX_STREAM_ACCUMULATION_BYTES);
             assert!(partial.full_text.is_empty() && !published_text);
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_output_limit_keeps_raw_reason_on_both_transports() {
+        let wire = anthropic_sse(&[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let streamed = collect_anthropic_llm_stream(
+            stream::iter([Ok(Bytes::from(wire))]),
+            "test",
+            Instant::now(),
+            LlmCancel::None,
+            stream_idle_timeout(),
+            stream_idle_timeout_after_progress(),
+            None,
+        )
+        .await
+        .unwrap();
+        let plain = parse_anthropic_nonstream_response(
+            &json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}),
+            "test",
+        );
+        for result in [streamed, plain] {
+            assert_eq!(result.finish_reason.as_deref(), Some("max_tokens"));
+            assert_eq!(result.lifecycle_finish_reason(), Some("length"));
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_fragmented_tool_delivers_one_complete_callback_per_call() {
+        let mut events = Vec::new();
+        for index in 0..2 {
+            events.push(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("toolu_{index}"),"name":"lookup","input":{}}}));
+            if index == 0 {
+                for fragment in [r#"{"q":"#, "12", "34", "}"] {
+                    events.push(json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":fragment}}));
+                }
+            }
+            events.push(json!({"type":"content_block_stop","index":index}));
+        }
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+        events.push(json!({"type":"message_stop"}));
+        let mut delivered = Vec::new();
+        let wire = anthropic_sse(&events);
+        let result = collect_anthropic_llm_stream(
+            stream::iter([Ok(Bytes::from(wire))]),
+            "test",
+            Instant::now(),
+            LlmCancel::None,
+            stream_idle_timeout(),
+            stream_idle_timeout_after_progress(),
+            Some(&mut |update| {
+                if let LlmStreamUpdate::ToolCall { tool_call, .. } = update {
+                    delivered.push(tool_call);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(delivered, result.tool_calls);
+        assert_eq!(delivered[0]["function"]["arguments"], r#"{"q":1234}"#);
+        assert_eq!(delivered[1]["function"]["arguments"], "{}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_replay_tracks_canonical_text_after_host_edits() {
+        let mut result = finish_anthropic_replay_fixture(vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"thought","signature":"sig"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"suffix"}}),
+            json!({"type":"content_block_stop","index":1}),
+        ], 2).await;
+        for canonical in ["prefix\nsuffix", "replaced", ""] {
+            result.full_text = canonical.into();
+            let wire = next_anthropic_tool_continuation_assistant_content(
+                assistant_history_from_anthropic_result(&result),
+            );
+            assert_eq!(wire[0]["signature"], "sig");
+            assert_eq!(wire.last().unwrap()["id"], "toolu_1");
+            assert_eq!(
+                wire.iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<String>(),
+                canonical
+            );
+        }
+        result
+            .anthropic_replay_blocks
+            .as_mut()
+            .unwrap()
+            .retain(|block| {
+                !matches!(
+                    block,
+                    astra_core::model_wire::anthropic::AnthropicReplayBlock::Text { .. }
+                )
+            });
+        result.full_text = "prefix".into();
+        let wire = next_anthropic_tool_continuation_assistant_content(
+            assistant_history_from_anthropic_result(&result),
+        );
+        assert_eq!(wire[1]["text"], "prefix");
+        assert_eq!(wire[2]["id"], "toolu_1");
     }
 
     #[tokio::test]

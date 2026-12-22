@@ -1683,6 +1683,10 @@ Anthropic stream collection applies one 16 MiB response budget to text,
 thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
 names and arguments. Tool IDs and names are each limited to 512 bytes.
 Initial arguments and JSON deltas consume the same budget before delivery.
+Fragments update progress without copying the argument prefix. The stream
+callback receives the assembled input once at the matching block stop.
+The raw `max_tokens` reason remains available for diagnostics and drives
+the same lifecycle handling as `length`.
 Both transports require a JSON object for native tool input. In a stream,
 only an explicit empty object opens an argument buffer. Empty string deltas
 carry no data or progress. Missing or non-string fragments stop collection
@@ -1696,7 +1700,9 @@ or overflow. Whenever no valid replay remains, including unsigned thinking,
 tool continuations drop the associated flat reasoning and signature.
 Terminal answers still report the observed reasoning.
 Index and size violations produce a warning.
-The next request uses the complete canonical text and tool calls.
+The next request uses the complete canonical text and tool calls. If the
+host changes public text, the original replay text cannot override it.
+Host-generated calls discard private reasoning before budget checks.
 A conflicting tool index, an argument delta outside its tool block or a
 batch over the call limit stops the response before execution. Already
 observed calls remain diagnostic evidence only. A partial
