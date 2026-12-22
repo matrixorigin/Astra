@@ -29,9 +29,15 @@ pub enum AnthropicReplayBlock {
     ToolUseRef { id: String },
 }
 
+/// Per-field bound for streamed tool IDs and names, aligned with canonical call IDs.
+pub const MAX_TOOL_IDENTITY_BYTES: usize = 512;
+
 #[must_use]
 pub fn is_valid_tool_use_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control)
+    !id.is_empty()
+        && id.len() <= MAX_TOOL_IDENTITY_BYTES
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
 }
 
 #[must_use]

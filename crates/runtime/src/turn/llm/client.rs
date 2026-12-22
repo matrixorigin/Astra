@@ -8436,7 +8436,8 @@ fn replay_blocks_at(
 }
 
 fn finalize_anthropic_replay_blocks(
-    raw_blocks: Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>,
+    raw_blocks: Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
+    tool_reasoning: Option<&mut String>,
 ) -> (
     Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     String,
@@ -8446,6 +8447,16 @@ fn finalize_anthropic_replay_blocks(
         validate_replay_blocks,
     };
 
+    // Unusable replay must not consume tool history space. A terminal
+    // answer still reports its observed reasoning independently of replay.
+    let Some(raw_blocks) = raw_blocks
+        .filter(|blocks| blocks.len() <= astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS)
+    else {
+        if let Some(reasoning) = tool_reasoning {
+            *reasoning = String::new();
+        }
+        return (None, String::new());
+    };
     let filtered: Vec<AnthropicReplayBlock> = raw_blocks
         .into_iter()
         .filter(|block| match block {
@@ -8487,7 +8498,12 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
     use astra_core::model_wire::anthropic::AnthropicReplayBlock;
     // Tool identity must survive even when optional thinking replay is discarded.
     let mut highest_block = None;
-    let mut open_tool = None;
+    struct OpenTool {
+        index: usize,
+        // Only an explicit {} with no deltas can finish as a no-argument call.
+        empty_input: bool,
+    }
+    let mut open_tool: Option<OpenTool> = None;
     let mut stream_blocks = Some(AnthropicStreamBlocks::new());
     let reasoning_signature = String::new();
     let mut tool_calls_map: HashMap<usize, Map<String, Value>> = HashMap::new();
@@ -8709,12 +8725,14 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 });
             }
         };
-        if response_id.is_none() {
-            response_id = event
+        if response_id.is_none()
+            && let Some(id) = event
                 .pointer("/message/id")
                 .or_else(|| event.get("id"))
                 .and_then(Value::as_str)
-                .map(ToString::to_string);
+        {
+            charge!(id.len());
+            response_id = Some(id.to_owned());
         }
         let event_type = event.get("type").and_then(Value::as_str);
         let block_index = event
@@ -8730,29 +8748,49 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 // A repeated empty header for the same open call carries no
                 // progress. Never reset arguments or refresh the deadline.
                 let block = &event["content_block"];
+                let empty_input = block["input"].as_object().is_some_and(Map::is_empty);
                 if block_index.is_some()
-                    && open_tool == block_index
+                    && open_tool
+                        .as_ref()
+                        .is_some_and(|tool| tool.index == index && tool.empty_input)
                     && let Some(call) = tool_calls_map.get(&index)
                     && call["id"] == block["id"]
                     && call["function"]["name"] == block["name"]
-                    && call["function"]["arguments"] == ""
-                    && block["input"].as_object().is_some_and(Map::is_empty)
+                    && empty_input
                 {
                     continue;
                 }
                 if block_index.is_none() || highest_block.is_some_and(|last| index <= last) {
                     Some("Anthropic tool block has a missing, repeated or out-of-order index")
+                } else if ["id", "name"].iter().any(|key| {
+                    block[*key].as_str().is_some_and(|s| {
+                        s.len() > astra_core::model_wire::anthropic::MAX_TOOL_IDENTITY_BYTES
+                    })
+                }) {
+                    Some("Anthropic tool identity exceeds the byte limit")
                 } else if tool_calls_map.len() >= MAX_STREAM_TOOL_CALLS {
                     Some("Anthropic tool batch exceeds the call limit")
                 } else {
-                    open_tool = block_index;
+                    open_tool = Some(OpenTool { index, empty_input });
                     None
                 }
             }
             Some("content_block_start") if tool_calls_map.contains_key(&index) => {
                 Some("Anthropic content block reused a tool index")
             }
-            Some("content_block_start" | "content_block_stop") => {
+            Some("content_block_stop") => {
+                if let Some(tool) = open_tool.take()
+                    && tool.empty_input
+                    && block_index == Some(tool.index)
+                {
+                    charge!("{}".len());
+                    if let Some(call) = tool_calls_map.get_mut(&index) {
+                        call["function"]["arguments"] = json!("{}");
+                    }
+                }
+                None
+            }
+            Some("content_block_start") => {
                 open_tool = None;
                 None
             }
@@ -8760,9 +8798,17 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 let input = event.pointer("/delta/type").and_then(Value::as_str)
                     == Some("input_json_delta");
                 let tool = tool_calls_map.contains_key(&index);
-                (input != tool
-                    || (tool && (open_tool != Some(index) || block_index != highest_block)))
-                    .then_some("Anthropic tool arguments do not match the active tool block")
+                if input
+                    && tool
+                    && block_index == highest_block
+                    && let Some(active) = open_tool.as_mut().filter(|active| active.index == index)
+                {
+                    active.empty_input = false;
+                    None
+                } else {
+                    (input || tool)
+                        .then_some("Anthropic tool arguments do not match the active tool block")
+                }
             }
             _ => None,
         };
@@ -8832,6 +8878,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or("_unknown");
+                            charge!(id.len() + name.len());
                             // Anthropic starts streamed tool input with an empty
                             // object placeholder; the JSON deltas carry its actual bytes.
                             let arguments = block
@@ -9081,6 +9128,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(Value::as_str)
                 {
+                    charge!(stop_reason.len());
                     finish_reason = Some(stop_reason.to_string());
                     made_progress = true;
                 }
@@ -9162,13 +9210,15 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
 
     let mut sorted_tcs: Vec<_> = tool_calls_map.into_iter().collect();
     sorted_tcs.sort_by_key(|(idx, _)| *idx);
-    let tool_calls = sorted_tcs
+    let tool_calls: Vec<_> = sorted_tcs
         .into_iter()
         .map(|(_, v)| Value::Object(v))
         .collect();
-    let raw_replay_blocks = stream_blocks.unwrap_or_default().into_values().collect();
-    let (anthropic_replay_blocks, reasoning_signature) =
-        finalize_anthropic_replay_blocks(raw_replay_blocks);
+    let raw_replay_blocks = stream_blocks.map(|blocks| blocks.into_values().collect());
+    let (anthropic_replay_blocks, reasoning_signature) = finalize_anthropic_replay_blocks(
+        raw_replay_blocks,
+        (!tool_calls.is_empty()).then_some(&mut reasoning),
+    );
     let (usage_tokens, reported_presence) =
         usage_tokens.qualified_snapshot(retained_usage_presence);
     Ok(LlmCallResult {
@@ -10053,8 +10103,10 @@ fn parse_anthropic_nonstream_response(v: &Value, model_name: &str) -> LlmCallRes
             }
         }
     }
-    let (anthropic_replay_blocks, reasoning_signature) =
-        finalize_anthropic_replay_blocks(raw_replay_blocks);
+    let (anthropic_replay_blocks, reasoning_signature) = finalize_anthropic_replay_blocks(
+        Some(raw_replay_blocks),
+        (!tool_calls.is_empty()).then_some(&mut reasoning),
+    );
     let usage = v.get("usage").and_then(Value::as_object);
     let (usage, usage_presence) = usage
         .and_then(|u| {
@@ -20604,8 +20656,10 @@ mod tests {
         // Two individually valid frames reach the exact limit. The final
         // byte must not enter the partial result or a delivery callback.
         for via_delta in [false, true] {
-            let input = json!({"q":"x".repeat(MAX_STREAM_ACCUMULATION_BYTES / 2 - 8)});
-            assert_eq!(input.to_string().len(), MAX_STREAM_ACCUMULATION_BYTES / 2);
+            let header_bytes = "call0".len() + "lookup".len();
+            let argument_bytes = MAX_STREAM_ACCUMULATION_BYTES / 2 - header_bytes;
+            let input = json!({"q":"x".repeat(argument_bytes - 8)});
+            assert_eq!(input.to_string().len(), argument_bytes);
             let mut frames = Vec::new();
             for index in 0..2 {
                 let initial = if via_delta { json!({}) } else { input.clone() };
@@ -20641,15 +20695,59 @@ mod tests {
                 .iter()
                 .map(|call| call["function"]["arguments"].as_str().unwrap().len())
                 .sum();
-            assert_eq!(bytes, MAX_STREAM_ACCUMULATION_BYTES);
+            assert_eq!(bytes + 2 * header_bytes, MAX_STREAM_ACCUMULATION_BYTES);
             assert!(partial.full_text.is_empty() && !published_text);
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_empty_input_requires_an_explicit_object_and_matching_stop() {
+        use astra_turn_core::tool::args::shape::parse_tool_call_arguments;
+        for (input, delta, stop, valid) in [
+            (Some(json!({})), None, Some(0), true),
+            (Some(json!({})), Some("{}"), Some(0), true),
+            (Some(json!({})), Some("{"), Some(0), false),
+            (Some(json!({})), None, None, false),
+            (Some(json!({})), None, Some(1), false),
+            (None, None, Some(0), false),
+            (Some(json!(null)), None, Some(0), false),
+        ] {
+            let mut block = json!({"type":"tool_use","id":"call","name":"lookup"});
+            if let Some(input) = input {
+                block["input"] = input;
+            }
+            let mut events =
+                vec![json!({"type":"content_block_start","index":0,"content_block":block})];
+            if let Some(fragment) = delta {
+                events.push(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":fragment}}));
+            }
+            if let Some(index) = stop {
+                events.push(json!({"type":"content_block_stop","index":index}));
+            }
+            events.push(json!({"type":"message_stop"}));
+            let result = collect_anthropic_llm_stream(
+                stream::iter([Ok(Bytes::from(anthropic_sse(&events)))]),
+                "test",
+                Instant::now(),
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                None,
+            )
+            .await
+            .unwrap();
+            let args = parse_tool_call_arguments(&result.tool_calls[0]);
+            assert_eq!(args.ok(), valid.then(|| json!({})), "{events:?}");
         }
     }
 
     #[tokio::test]
     async fn anthropic_conflicting_tool_blocks_stop_before_overwriting_a_call() {
         let start = json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"first","name":"lookup","input":{"q":"original"}}});
+        let oversized = "x".repeat(astra_core::model_wire::anthropic::MAX_TOOL_IDENTITY_BYTES + 1);
         for conflict in [
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"next","name":oversized,"input":{}}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":oversized,"name":"lookup","input":{}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"next","name":"other","input":{}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"unexpected"}}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
@@ -20751,9 +20849,14 @@ mod tests {
     async fn anthropic_replay_overflow_preserves_complete_text_and_tool_use() {
         use astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS;
         for limit in [MAX_REPLAY_BLOCKS - 2, MAX_REPLAY_BLOCKS] {
+            let thinking = if limit == MAX_REPLAY_BLOCKS {
+                "x".repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize)
+            } else {
+                "think".to_owned()
+            };
             let mut ev = vec![
                 json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"think"}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":thinking}}),
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
                 json!({"type":"content_block_stop","index":0}),
             ];
@@ -20765,6 +20868,7 @@ mod tests {
             }
             let r = finish_anthropic_replay_fixture(ev, limit + 1).await;
             assert!(r.full_text.ends_with("SUFFIX"));
+            assert_eq!(r.reasoning.is_empty(), limit + 2 > MAX_REPLAY_BLOCKS);
             let msg = assistant_history_from_anthropic_result(&r);
             let next = next_anthropic_tool_continuation_assistant_content(msg);
             let text: String = next.iter().filter_map(|v| v["text"].as_str()).collect();

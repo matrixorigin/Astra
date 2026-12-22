@@ -1680,14 +1680,18 @@ missing metadata at the deadline remains a partial transport failure.
 Anthropic completes immediately on `message_stop` and does not enter a tail wait.
 
 Anthropic stream collection applies one 16 MiB response budget to text,
-thinking, signatures, redacted blocks and tool arguments. Nonempty initial
-inputs and JSON deltas consume the same budget before delivery. Empty input
-placeholders do not consume argument bytes.
+thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
+names and arguments. Tool IDs and names are each limited to 512 bytes.
+Initial arguments and JSON deltas consume the same budget before delivery.
+An explicit empty input object becomes `{}` only on its matching block stop
+if no argument delta arrived. Missing or truncated input remains invalid.
 
 Anthropic tool continuations preserve ordered signed and redacted thinking
 blocks on the same model route. The collector discards the entire optional replay sequence
 on duplicate or decreasing block starts, conflicting text or thinking deltas,
-or overflow. It logs a warning for index and size violations.
+or overflow. Tool continuations also drop the associated flat reasoning
+and signature. Terminal answers still report the observed reasoning.
+Index and size violations produce a warning.
 The next request uses the complete canonical text and tool calls.
 A conflicting tool index, an argument delta outside its tool block or a
 batch over the call limit stops the response before execution. Already
