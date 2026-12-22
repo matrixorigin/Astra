@@ -2412,6 +2412,64 @@ async fn local_work_preflight_never_creates_an_unstartable_work() {
 }
 
 #[tokio::test]
+async fn local_work_rejects_invalid_capacity_before_session_creation() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    for (window, native, expected) in [
+        (0, "0", "context_window"),
+        (128000, "1", "authenticated Session owner"),
+    ] {
+        let server = MockServer::start().await;
+        let mut catalog = pipe_model_catalog().0;
+        catalog["items"][0]["context_window"] = serde_json::json!(window);
+        for (route, body) in [
+            ("/agents/edge", serde_json::json!({"ok":true})),
+            ("/models", catalog),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_NATIVE_COLLABORATORS", native)
+            .args([
+                "--model",
+                "mock-model",
+                "work",
+                "start",
+                "goal",
+                "--workspace",
+                ".",
+                "--permission-mode",
+                "deny",
+            ])
+            .output()
+            .await
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{error}"
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| matches!(r.url.path(), "/models" | "/agents/edge"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_session() {
     use serde_json::json;
     use wiremock::matchers::{body_partial_json, method, path};
@@ -2443,6 +2501,15 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         r#"{"default_model":"mock-model"}"#,
     )
     .unwrap();
+    // The explicit launch-relative prompt aliases the global instructions.
+    // Project instructions must still come from the selected workspace.
+    std::fs::create_dir_all(home.path().join(".astra")).unwrap();
+    std::fs::write(home.path().join(".astra/instructions.md"), "explicit-rule").unwrap();
+    std::fs::hard_link(
+        home.path().join(".astra/instructions.md"),
+        home.path().join("launch/rules.md"),
+    )
+    .unwrap();
     let run = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
         command
@@ -2452,7 +2519,7 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
             .env("ASTRA_API_URL", server.uri())
             .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
-            .args(["--system-prompt", "explicit-rule"])
+            .args(["--system-prompt", "@rules.md"])
             .args(args)
             .kill_on_drop(true);
         async move {
@@ -2564,7 +2631,7 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         .mount(&server)
         .await;
     Mock::given(method("POST")).and(path(format!("/v1/works/session-bindings/{SESSION}"))).and(body_partial_json(json!({"goal":"goal"})))
-        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"overview":{"work_id":"work-1","goal":{"goal":"goal"},"delivery_branch":{"branch_id":"branch-1"},"delivery":{"status":"needs_verification"}}}))).expect(1).mount(&server).await;
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"overview":{"work_id":"work-1","goal":{"goal":"goal"},"delivery_branch":{"work_id":"work-1","branch_id":"branch-1"},"delivery":{"status":"needs_verification"}}}))).expect(1).mount(&server).await;
     let stream = [
         json!({"type":"session_info","session_id":SESSION,"run_id":"work-run"}),
         json!({"type":"text_delta","content":"ok"}),
@@ -2616,6 +2683,13 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         .unwrap()
         .body_json::<serde_json::Value>()
         .unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/models")
+            .count(),
+        1
+    );
     assert_eq!(chat["requested_model_policy"]["mode"], "inherit");
     assert_eq!(chat["model_selection"]["offering_id"], "pipe-offering");
     assert_eq!(chat["message"], "goal");

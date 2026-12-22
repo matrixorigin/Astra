@@ -101,6 +101,14 @@ pub(crate) async fn create_work_session(api: &ThinClient, token: &str) -> Result
 
 fn confirmed_binding<'a>(receipt: &'a Value, goal: &str) -> Result<(&'a str, &'a str), String> {
     let identity = work_identity(receipt, None)?;
+    if required_str(
+        receipt,
+        "/overview/delivery_branch/work_id",
+        "branch Work ID",
+    )? != identity.0
+    {
+        return Err("Work binding returned a branch from another Work".into());
+    }
     if required_str(receipt, "/overview/goal/goal", "Work goal")? != goal {
         return Err("Work binding returned a different goal".into());
     }
@@ -601,7 +609,7 @@ mod tests {
             "overview": {
                 "work_id": "work-1",
                 "goal": {"goal": "Ship the feature"},
-                "delivery_branch": {"branch_id": "branch-1"},
+                "delivery_branch": {"work_id":"work-1","branch_id": "branch-1"},
                 "delivery": {"status": "needs_verification"}
             }
         })
@@ -944,6 +952,8 @@ Done when:
     async fn invalid_binding_never_confirms_work_even_on_replay() {
         for (pointer, value) in [
             ("/overview/work_id", json!("   ")),
+            ("/overview/delivery_branch/work_id", Value::Null),
+            ("/overview/delivery_branch/work_id", json!("other")),
             ("/overview/delivery_branch/branch_id", json!(" ")),
             ("/overview/goal/goal", Value::Null),
             ("/overview/goal/goal", json!("another goal")),

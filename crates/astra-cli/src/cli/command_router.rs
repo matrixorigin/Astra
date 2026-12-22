@@ -656,6 +656,29 @@ struct ResolvedOneShotModel {
     _device_runner: Option<crate::cli::device_models::DeviceRunner>,
     model: Option<String>,
     offering_id: Option<String>,
+    context_window: Option<u32>,
+}
+
+fn validated_one_shot_selection(
+    selection: session_runtime::ServerModelSelection,
+    requested_model: Option<&str>,
+    #[cfg(unix)] device_runner: Option<crate::cli::device_models::DeviceRunner>,
+) -> Result<ResolvedOneShotModel, String> {
+    let Some(window) = selection.context_window.filter(|value| *value > 0) else {
+        return Err(format!(
+            "model '{}' is missing positive context_window metadata in the server registry",
+            selection.name
+        ));
+    };
+    Ok(ResolvedOneShotModel {
+        #[cfg(unix)]
+        _device_runner: device_runner,
+        // Keep the requested spelling and thinking suffix, but pin the
+        // offering and its budget to the same catalog observation.
+        model: Some(requested_model.map(str::to_owned).unwrap_or(selection.name)),
+        offering_id: Some(selection.offering_id),
+        context_window: Some(window),
+    })
 }
 
 async fn resolve_one_shot_model(
@@ -669,21 +692,19 @@ async fn resolve_one_shot_model(
     let Some(requested_model) = requested_model else {
         return match session_runtime::resolve_server_default_model(api, token).await {
             session_runtime::ServerDefaultModel::Selected(selection) => {
-                // The default resolver already validated the Offering against
-                // the authoritative Model Access projection. Do not fetch the
-                // model catalog a second time just to recover the same id.
-                Ok(ResolvedOneShotModel {
+                validated_one_shot_selection(
+                    selection,
+                    None,
                     #[cfg(unix)]
-                    _device_runner: None,
-                    model: Some(selection.name),
-                    offering_id: Some(selection.offering_id),
-                })
+                    None,
+                )
             }
             session_runtime::ServerDefaultModel::NoModels => Ok(ResolvedOneShotModel {
                 #[cfg(unix)]
                 _device_runner: None,
                 model: None,
                 offering_id: None,
+                context_window: None,
             }),
             session_runtime::ServerDefaultModel::Unavailable(error) => Err(error.to_string()),
         };
@@ -737,14 +758,12 @@ async fn resolve_one_shot_model(
     let selection = selection.map_err(|error| {
         format!("failed to resolve selected model '{requested_model}': {error}")
     })?;
-    Ok(ResolvedOneShotModel {
+    validated_one_shot_selection(
+        selection,
+        Some(requested_model),
         #[cfg(unix)]
-        _device_runner: device_runner,
-        // Preserve the caller's thinking suffix and spelling in the turn
-        // payload; the shared resolver owns the canonical Offering identity.
-        model: Some(requested_model.to_string()),
-        offering_id: Some(selection.offering_id),
-    })
+        device_runner,
+    )
 }
 
 #[cfg(test)]
@@ -1090,6 +1109,7 @@ mod exact_model_resolution_tests {
 
         assert_eq!(resolved.model.as_deref(), Some("default-model"));
         assert_eq!(resolved.offering_id.as_deref(), Some("offer-default"));
+        assert_eq!(resolved.context_window, Some(128000));
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].url.path(), "/model-access");
@@ -1952,7 +1972,7 @@ pub(crate) fn execute_cli_command<'a>(
     profile: Option<String>,
     global_model: Option<String>,
     auto_approve: bool,
-    system_prompt: Option<String>,
+    system_prompt: Option<crate::cli::project_instructions::ResolvedPrompt>,
     api: &'a astra_thin_client::ThinClient,
     no_instructions: bool,
     cli_context: &'a crate::cli::cli_config::cli_context::CliContext,
@@ -2058,7 +2078,7 @@ async fn execute_cli_command_impl(
     profile: Option<String>,
     global_model: Option<String>,
     auto_approve: bool,
-    system_prompt: Option<String>,
+    system_prompt: Option<crate::cli::project_instructions::ResolvedPrompt>,
     api: &astra_thin_client::ThinClient,
     no_instructions: bool,
     cli_context: &crate::cli::cli_config::cli_context::CliContext,
@@ -2136,6 +2156,11 @@ async fn execute_cli_command_impl(
 
         // Inline message: astra "what is the answer to life?"
         Some(Command::Message(words)) => {
+            let system_prompt = crate::cli::project_instructions::workspace_prompt(
+                system_prompt,
+                no_instructions,
+                None,
+            );
             let raw_message = words.join(" ");
             let message = apply_system_prompt(&raw_message, system_prompt.as_deref());
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
@@ -2164,7 +2189,6 @@ async fn execute_cli_command_impl(
             )
             .await?;
             let effective_model = resolved_model.model;
-            let effective_offering_id = resolved_model.offering_id;
             let effective_permission_mode = effective_one_shot_permission_mode(
                 None,
                 auto_approve,
@@ -2194,7 +2218,8 @@ async fn execute_cli_command_impl(
                 auth_owner,
                 message: &message,
                 model: effective_model.as_deref(),
-                offering_id: effective_offering_id.as_deref(),
+                offering_id: resolved_model.offering_id.as_deref(),
+                preflight_context_window: resolved_model.context_window,
                 provider: None,
                 explain: ExplainMode::Off,
                 runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),
@@ -2774,13 +2799,18 @@ async fn execute_cli_command_impl(
                 setup_await!(model_future)?
             };
             let effective_model = resolved_model.model;
-            let effective_offering_id = resolved_model.offering_id;
             // A bound Work is durable even when its first Chat cannot start.
-            if local_work && effective_offering_id.is_none() {
+            if local_work && resolved_model.offering_id.is_none() {
                 return Err(astra_core::model_override::missing_model_selection_error().to_string());
             }
             let native_collaborators_requested =
                 crate::cli::edge_lifecycle::native_delivery::native_collaborators_requested()?;
+            let account_id = cli_utils::cli_account_id();
+            if native_collaborators_requested && account_id.is_none() {
+                return Err(
+                    "selected native collaborators require an authenticated Session owner".into(),
+                );
+            }
             let fresh_session = local_work
                 || (session_routing.server_session_id.is_none() && native_collaborators_requested);
             if fresh_session {
@@ -2836,40 +2866,35 @@ async fn execute_cli_command_impl(
                         .join("one-shot"),
                 );
             let mut native_executor = None;
-            let mut native_delivery = if let (Some(session_id), Some(account_id)) =
-                (session_id.as_deref(), cli_utils::cli_account_id())
-            {
-                // This is the first local permission attachment for a
-                // one-shot session, matching SessionState::set_session_id.
-                // The server remains the authority for the invocation
-                // ceiling; the epoch only prevents stale local policy from
-                // being reused by this process.
-                pm.bind_permission_attachment(session_id, 1);
-                let project_root = std::env::current_dir().unwrap_or_default();
-                let executor = std::sync::Arc::new(
-                    crate::edge_tools::ToolExecutor::new(project_root)
-                        .with_active_session_id(session_id.to_owned())
-                        .with_cloud(api.api_origin(), token.to_owned()),
-                );
-                native_executor = Some(executor.clone());
-                setup_await!(
-                    crate::cli::edge_lifecycle::native_delivery::start_headless_native_delivery(
-                        api,
-                        &token,
-                        account_id,
-                        session_id,
-                        executor,
-                        pm.subscribe_permission_policy(),
-                        one_shot_terminal_deadline,
-                    )
-                )?
-            } else if native_collaborators_requested {
-                return Err(
-                    "selected native collaborators require an authenticated Session owner".into(),
-                );
-            } else {
-                None
-            };
+            let mut native_delivery =
+                if let (Some(session_id), Some(account_id)) = (session_id.as_deref(), account_id) {
+                    // This is the first local permission attachment for a
+                    // one-shot session, matching SessionState::set_session_id.
+                    // The server remains the authority for the invocation
+                    // ceiling; the epoch only prevents stale local policy from
+                    // being reused by this process.
+                    pm.bind_permission_attachment(session_id, 1);
+                    let project_root = std::env::current_dir().unwrap_or_default();
+                    let executor = std::sync::Arc::new(
+                        crate::edge_tools::ToolExecutor::new(project_root)
+                            .with_active_session_id(session_id.to_owned())
+                            .with_cloud(api.api_origin(), token.to_owned()),
+                    );
+                    native_executor = Some(executor.clone());
+                    setup_await!(
+                        crate::cli::edge_lifecycle::native_delivery::start_headless_native_delivery(
+                            api,
+                            &token,
+                            account_id,
+                            session_id,
+                            executor,
+                            pm.subscribe_permission_policy(),
+                            one_shot_terminal_deadline,
+                        )
+                    )?
+                } else {
+                    None
+                };
             let explain_mode = args.explain.unwrap_or(ExplainMode::Off);
 
             // --json implies --quiet
@@ -2918,7 +2943,8 @@ async fn execute_cli_command_impl(
                 auth_owner,
                 message: &message,
                 model: effective_model.as_deref(),
-                offering_id: effective_offering_id.as_deref(),
+                offering_id: resolved_model.offering_id.as_deref(),
+                preflight_context_window: resolved_model.context_window,
                 provider: None,
                 explain: explain_mode,
                 runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),
@@ -4878,7 +4904,6 @@ pub(crate) async fn run_print_mode(
     )
     .await?;
     let effective_model = resolved_model.model;
-    let effective_offering_id = resolved_model.offering_id;
     let (mut continuation_messages, deferred_tool_activations) =
         session_routing.continuation_turn_inputs()?;
     let _pipeline = create_pipeline_modules(api, profile).await;
@@ -4923,7 +4948,8 @@ pub(crate) async fn run_print_mode(
         auth_owner,
         message: &message,
         model: effective_model.as_deref(),
-        offering_id: effective_offering_id.as_deref(),
+        offering_id: resolved_model.offering_id.as_deref(),
+        preflight_context_window: resolved_model.context_window,
         provider: None,
         explain: ExplainMode::Off,
         runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),

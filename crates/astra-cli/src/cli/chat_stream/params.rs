@@ -578,6 +578,8 @@ pub(crate) struct ChatTurnParams<'a> {
     pub(crate) semantic_query_override: Option<&'a str>,
     pub(crate) session_id: Option<&'a str>,
     pub(crate) offering_id: Option<String>,
+    /// Only set by a fresh catalog lookup for this request.
+    pub(crate) preflight_context_window: Option<u32>,
     pub(crate) model: Option<&'a str>,
     /// Explicit provider hint for provider-specific cache/compaction behavior.
     /// Prefer this over model-name heuristics when the resolved provider is known.
@@ -755,6 +757,7 @@ pub(crate) struct BasicCliChatContext<'a> {
     pub auth_owner: Option<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
     pub message: &'a str,
     pub offering_id: Option<&'a str>,
+    pub preflight_context_window: Option<u32>,
     pub model: Option<&'a str>,
     pub provider: Option<&'a str>,
     pub explain: ExplainMode,
@@ -817,6 +820,7 @@ impl<'a> ChatTurnParams<'a> {
             input_work_unit_observations: &[],
             semantic_query_override: None,
             session_id,
+            preflight_context_window: ctx.preflight_context_window,
             offering_id: ctx.offering_id.map(ToOwned::to_owned),
             model: ctx.model,
             provider: ctx.provider,

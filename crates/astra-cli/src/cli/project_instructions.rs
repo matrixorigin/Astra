@@ -41,18 +41,30 @@ fn read_prompt(mut reader: impl Read, limit: usize, allow_excerpt: bool) -> io::
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+#[derive(Debug)]
+pub(crate) struct ResolvedPrompt {
+    pub text: String,
+    source: Option<Handle>,
+}
+
 /// Resolve a system prompt, expanding `@file` syntax to file contents.
 ///
 /// If the prompt starts with `@`, the rest is treated as a file path and
 /// the file contents are returned. Otherwise, the prompt is returned as-is.
-pub(crate) fn resolve_system_prompt(sp: String) -> Result<String, String> {
+pub(crate) fn resolve_system_prompt(sp: String) -> Result<ResolvedPrompt, String> {
     if let Some(path) = sp.strip_prefix('@') {
         if path.is_empty() {
             return Err("Error: @file syntax requires a file path (e.g. @prompt.txt)".to_string());
         }
         match open_regular_file(Path::new(path))
-            .and_then(|file| read_prompt(file, EXPLICIT_PROMPT_BYTES, false))
-        {
+            .and_then(Handle::from_file)
+            .and_then(|source| {
+                let text = read_prompt(source.as_file(), EXPLICIT_PROMPT_BYTES, false)?;
+                Ok(ResolvedPrompt {
+                    text,
+                    source: Some(source),
+                })
+            }) {
             Ok(content) => Ok(content),
             Err(e) => Err(format!(
                 "Error: cannot read system prompt file '{}': {}",
@@ -60,7 +72,10 @@ pub(crate) fn resolve_system_prompt(sp: String) -> Result<String, String> {
             )),
         }
     } else {
-        Ok(sp)
+        Ok(ResolvedPrompt {
+            text: sp,
+            source: None,
+        })
     }
 }
 
@@ -83,7 +98,7 @@ pub(crate) fn discover_instructions_from_paths(
     project_root: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<String> {
-    load_instructions(project_root, home, |path, error| {
+    load_instructions(project_root, home, None, |path, error| {
         tracing::warn!(path = %path.display(), %error, "Skipped workspace instructions");
     })
 }
@@ -91,6 +106,7 @@ pub(crate) fn discover_instructions_from_paths(
 fn load_instructions(
     project_root: Option<&Path>,
     home: Option<&Path>,
+    explicit: Option<&Handle>,
     warn: impl Fn(&Path, &io::Error),
 ) -> Option<String> {
     let mut seen = Vec::new();
@@ -105,7 +121,7 @@ fn load_instructions(
                 return None;
             }
         };
-        if seen.contains(&handle) {
+        if explicit == Some(&handle) || seen.contains(&handle) {
             return None;
         }
         let result = read_prompt(handle.as_file(), limit, excerpt);
@@ -135,7 +151,7 @@ fn load_instructions(
 
 /// Resolve project context only after the caller has selected its workspace.
 pub(crate) fn workspace_prompt(
-    explicit: Option<String>,
+    explicit: Option<ResolvedPrompt>,
     no_instructions: bool,
     append: Option<String>,
 ) -> Option<String> {
@@ -145,11 +161,12 @@ pub(crate) fn workspace_prompt(
         load_instructions(
             std::env::current_dir().ok().as_deref(),
             dirs::home_dir().as_deref(),
+            explicit.as_ref().and_then(|prompt| prompt.source.as_ref()),
             |path, error| eprintln!("Warning: skipped {path:?} ({error})"),
         )
         .map(|text| format_project_instructions(&text))
     };
-    [explicit, project, append]
+    [explicit.map(|prompt| prompt.text), project, append]
         .into_iter()
         .flatten()
         .filter(|part| !part.is_empty())
@@ -179,7 +196,7 @@ mod tests {
     #[test]
     fn resolve_system_prompt_plain_text() {
         let result = resolve_system_prompt("Hello world".to_string());
-        assert_eq!(result, Ok("Hello world".to_string()));
+        assert_eq!(result.unwrap().text, "Hello world");
     }
 
     #[test]
@@ -203,7 +220,7 @@ mod tests {
         fs::write(&file_path, "Test prompt content").unwrap();
 
         let result = resolve_system_prompt(format!("@{}", file_path.display()));
-        assert_eq!(result, Ok("Test prompt content".to_string()));
+        assert_eq!(result.unwrap().text, "Test prompt content");
     }
 
     #[test]

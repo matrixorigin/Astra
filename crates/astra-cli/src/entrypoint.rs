@@ -404,18 +404,6 @@ async fn run_async() -> i32 {
         None => None,
     };
 
-    // Local Work selects its workspace in the router. Only inline and
-    // print need their project instructions here.
-    let system_prompt = if print_mode
-        || matches!(
-            &command,
-            Some(cli::cli_config::cli_args::Command::Message(_))
-        ) {
-        workspace_prompt(system_prompt, no_instructions, None)
-    } else {
-        system_prompt
-    };
-
     let _ = verbose;
 
     // --mcp-config: load MCP server configs from files/JSON strings
@@ -456,6 +444,7 @@ async fn run_async() -> i32 {
 
     // --print mode: headless single-shot, always auto-approve (can't prompt)
     if print_mode {
+        let system_prompt = workspace_prompt(system_prompt, no_instructions, None);
         match run_print_mode(
             &api,
             profile.as_deref(),
@@ -935,7 +924,7 @@ mod tests {
     #[test]
     fn resolve_system_prompt_literal_text() {
         let result = resolve_system_prompt("You are a helpful assistant.".to_string());
-        assert_eq!(result.unwrap(), "You are a helpful assistant.");
+        assert_eq!(result.unwrap().text, "You are a helpful assistant.");
     }
 
     #[test]
@@ -944,7 +933,7 @@ mod tests {
         let path = dir.path().join("prompt.txt");
         std::fs::write(&path, "Custom system prompt from file").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "Custom system prompt from file");
+        assert_eq!(result.unwrap().text, "Custom system prompt from file");
     }
 
     #[test]
@@ -964,7 +953,7 @@ mod tests {
         let path = dir.path().join("empty.txt");
         std::fs::write(&path, "").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "");
+        assert_eq!(result.unwrap().text, "");
     }
 
     #[test]
@@ -980,7 +969,7 @@ mod tests {
         let path = dir.path().join("unicode.txt");
         std::fs::write(&path, "你好世界 🌍 مرحبا").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "你好世界 🌍 مرحبا");
+        assert_eq!(result.unwrap().text, "你好世界 🌍 مرحبا");
     }
 
     #[test]
@@ -989,13 +978,13 @@ mod tests {
         let path = dir.path().join("multi.txt");
         std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "line1\nline2\nline3\n");
+        assert_eq!(result.unwrap().text, "line1\nline2\nline3\n");
     }
 
     #[test]
     fn resolve_system_prompt_no_at_prefix_passes_through() {
         let result = resolve_system_prompt("/some/path/prompt.txt".to_string());
-        assert_eq!(result.unwrap(), "/some/path/prompt.txt");
+        assert_eq!(result.unwrap().text, "/some/path/prompt.txt");
     }
 
     #[test]
@@ -1005,7 +994,7 @@ mod tests {
         let content = "x".repeat(1_000_000);
         std::fs::write(&path, &content).unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap().len(), 1_000_000);
+        assert_eq!(result.unwrap().text.len(), 1_000_000);
     }
 
     #[test]

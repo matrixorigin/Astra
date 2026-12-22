@@ -403,6 +403,7 @@ pub(crate) async fn handle_review_command(
         semantic_query_override: None,
         deferred_tool_activations: None,
         session_id: state.session_id.as_deref(),
+        preflight_context_window: None,
         offering_id: None,
         model: state.model.as_deref(),
         provider: None,

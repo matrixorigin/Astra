@@ -454,10 +454,14 @@ even when no Controller writer lease exists.
 - CLI `astra work start --workspace <PATH> --permission-mode deny <goal>`
   binds a new Session and starts turn one through local Chat. The workspace
   requires an explicit non-interactive permission mode. Chat starts only after
-  the receipt confirms nonblank Work and branch IDs and the exact requested goal.
+  the receipt confirms nonblank Work and branch IDs, the branch belongs to
+  that Work and the goal matches the request.
   As in Chat, a configured default does not pin the model. Only an explicit
-  model selection does. Local Work requires a resolved model before it creates
-  a Session. If set, `ASTRA_LOCAL_STATE_ROOT` must be absolute so changing
+  model selection does. Before creating a Session, local Work checks the
+  model context window
+  and requires an authenticated owner for native collaborators. The first turn
+  reuses the same Offering and window without a second catalog lookup.
+  If set, `ASTRA_LOCAL_STATE_ROOT` must be absolute so changing
   workspace cannot move local state.
   Omitting both flags retains Server execution. Local Work never resumes an
   earlier conversation. Options can precede or
@@ -466,7 +470,8 @@ even when no Controller writer lease exists.
   workspace. The runtime prompt contains the explicit system prompt, project
   instructions and any appended prompt in that order. `--no-instructions`
   skips automatic discovery only. These instructions never change the Work goal.
-  Only regular files are loaded, once per file identity. If a knowledge file
+  Only regular files are loaded, once per file identity, including explicit
+  `@file` prompts resolved from the launch directory. If a knowledge file
   aliases an instruction file, the complete instruction policy wins even if
   the file is skipped. Distinct sources retain project, knowledge, user order.
   Automatic instruction files over 64 KiB are skipped with a warning on stderr.
