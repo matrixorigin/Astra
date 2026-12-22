@@ -2299,6 +2299,15 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         std::fs::create_dir_all(dir.join(".astra")).unwrap();
         std::fs::write(dir.join(".astra/instructions.md"), rule).unwrap();
     }
+    // A special file must not hold up the actual CLI or hide other rules.
+    #[cfg(unix)]
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(workspace.join(".astra/knowledge.md"))
+            .status()
+            .unwrap()
+            .success()
+    );
     let run = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
         command
@@ -2416,6 +2425,8 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             .iter()
             .any(|r| r.method.as_str() == "GET" && r.url.path().starts_with("/sessions"))
     );
+    #[cfg(unix)]
+    assert!(String::from_utf8_lossy(&output.stderr).contains("knowledge.md"));
     let chat = requests
         .iter()
         .find(|r| r.url.path() == "/chat/stream")
