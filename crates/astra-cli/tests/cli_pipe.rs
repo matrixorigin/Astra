@@ -2412,11 +2412,13 @@ async fn local_work_preflight_never_creates_an_unstartable_work() {
 }
 
 #[tokio::test]
-async fn local_work_rejects_invalid_capacity_before_session_creation() {
+async fn local_work_checks_capacity_before_creation_and_lease_before_binding() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
-    for (window, native, expected) in [
-        (0, "0", "context_window"),
-        (128000, "1", "authenticated Session owner"),
+    const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    for (window, native, lease_failure, expected) in [
+        (0, "0", false, "context_window"),
+        (128000, "1", false, "authenticated Session owner"),
+        (128000, "0", true, "Work was not bound"),
     ] {
         let server = MockServer::start().await;
         let mut catalog = pipe_model_catalog().0;
@@ -2431,6 +2433,17 @@ async fn local_work_rejects_invalid_capacity_before_session_creation() {
                 .await;
         }
         let home = tempfile::tempdir().unwrap();
+        Mock::given(path("/sessions"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":SESSION})),
+            )
+            .expect(u64::from(lease_failure))
+            .mount(&server)
+            .await;
+        if lease_failure {
+            std::fs::create_dir(home.path().join("state")).unwrap();
+            std::fs::write(home.path().join("state/sessions"), "not a directory").unwrap();
+        }
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
             .env_clear()
             .current_dir(home.path())
@@ -2458,13 +2471,17 @@ async fn local_work_rejects_invalid_capacity_before_session_creation() {
             !output.status.success() && error.contains(expected),
             "{error}"
         );
+        if lease_failure {
+            assert!(error.contains(SESSION), "{error}");
+        }
+        server.verify().await;
         assert!(
             server
                 .received_requests()
                 .await
                 .unwrap()
                 .iter()
-                .all(|r| matches!(r.url.path(), "/models" | "/agents/edge"))
+                .all(|r| matches!(r.url.path(), "/models" | "/agents/edge" | "/sessions"))
         );
     }
 }

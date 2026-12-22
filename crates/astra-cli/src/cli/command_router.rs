@@ -2815,19 +2815,7 @@ async fn execute_cli_command_impl(
                 || (session_routing.server_session_id.is_none() && native_collaborators_requested);
             if fresh_session {
                 let session_id = if local_work {
-                    use crate::cli::work_command::{bind_work_session, create_work_session};
-                    let id = setup_await!(create_work_session(api, &token))?;
-                    tokio::select! {
-                        biased;
-                        signal = &mut interrupt => {
-                            signal.map_err(|error| error.to_string())?;
-                            return Err(format!(
-                                "Work binding interrupted for Session {id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
-                            ));
-                        }
-                        result = bind_work_session(api, &token, &id, &message) => result?,
-                    }
-                    id
+                    setup_await!(crate::cli::work_command::create_work_session(api, &token))?
                 } else {
                     setup_await!(create_native_server_session_identity(
                         api,
@@ -2837,7 +2825,26 @@ async fn execute_cli_command_impl(
                 };
                 request_session_execution_lease
                     .bind(&session_id)
-                    .map_err(|failure| failure.message)?;
+                    .map_err(|failure| {
+                        if local_work {
+                            format!("Session {session_id} was created, but Work was not bound and no Chat turn was sent. {}", failure.message)
+                        } else {
+                            failure.message
+                        }
+                    })?;
+                if local_work {
+                    use crate::cli::work_command::bind_work_session;
+                    tokio::select! {
+                        biased;
+                        signal = &mut interrupt => {
+                            signal.map_err(|error| error.to_string())?;
+                            return Err(format!(
+                                "Work binding interrupted for Session {session_id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
+                            ));
+                        }
+                        result = bind_work_session(api, &token, &session_id, &message) => result?,
+                    }
+                }
                 session_routing.bind_fresh_server_session(session_id);
             }
             let session_id = session_routing.server_session_id.clone();

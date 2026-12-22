@@ -453,13 +453,14 @@ even when no Controller writer lease exists.
 
 - CLI `astra work start --workspace <PATH> --permission-mode deny <goal>`
   binds a new Session and starts turn one through local Chat. The workspace
-  requires an explicit non-interactive permission mode. Chat starts only after
-  the receipt confirms nonblank Work and branch IDs, the branch belongs to
-  that Work and the goal matches the request.
+  requires an explicit non-interactive permission mode. The CLI acquires the
+  new Session’s execution lease before binding Work. If acquisition fails,
+  it reports the Session ID without binding Work or sending Chat.
+  Both start paths require valid Work and branch IDs, a matching branch owner
+  and the exact requested goal before starting the turn.
   As in Chat, a configured default does not pin the model. Only an explicit
   model selection does. Before creating a Session, local Work checks the
-  model context window
-  and requires an authenticated owner for native collaborators. The first turn
+  model context window and requires an authenticated owner for native collaborators. The first turn
   reuses the same Offering and window without a second catalog lookup.
   If set, `ASTRA_LOCAL_STATE_ROOT` must be absolute so changing
   workspace cannot move local state.

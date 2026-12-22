@@ -101,14 +101,6 @@ pub(crate) async fn create_work_session(api: &ThinClient, token: &str) -> Result
 
 fn confirmed_binding<'a>(receipt: &'a Value, goal: &str) -> Result<(&'a str, &'a str), String> {
     let identity = work_identity(receipt, None)?;
-    if required_str(
-        receipt,
-        "/overview/delivery_branch/work_id",
-        "branch Work ID",
-    )? != identity.0
-    {
-        return Err("Work binding returned a branch from another Work".into());
-    }
     if required_str(receipt, "/overview/goal/goal", "Work goal")? != goal {
         return Err("Work binding returned a different goal".into());
     }
@@ -162,7 +154,7 @@ async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Resul
         )
         .await
         .map_err(|error| format!("Start Work failed: {error}"))?;
-    let (work_id, branch_id) = work_identity(&observation, None)?;
+    let (work_id, branch_id) = confirmed_binding(&observation, &goal)?;
     eprintln!("Work {work_id} · branch {branch_id}");
     run_work_turn(api, token, work_id, branch_id, &goal).await?;
     print_current_work(api, token, work_id, branch_id, false).await
@@ -386,9 +378,14 @@ pub(crate) async fn release_work_controller_with_client(
 }
 
 async fn load_work(api: &ThinClient, token: &str, work_id: &str) -> Result<Value, String> {
-    api.get_work(token, work_id)
+    let observation = api
+        .get_work(token, work_id)
         .await
-        .map_err(|error| format!("Unable to read Work {work_id}: {error}"))
+        .map_err(|error| format!("Unable to read Work {work_id}: {error}"))?;
+    if required_str(&observation, "/overview/work_id", "Work identity")? != work_id {
+        return Err("Work response returned a different Work".into());
+    }
+    Ok(observation)
 }
 
 async fn load_task_graph(
@@ -458,15 +455,24 @@ fn work_identity<'a>(
     branch_override: Option<&'a str>,
 ) -> Result<(&'a str, &'a str), String> {
     let work_id = required_str(observation, "/overview/work_id", "Work identity")?;
+    astra_services::work::WorkId::parse(work_id).map_err(|error| error.to_string())?;
+    if required_str(
+        observation,
+        "/overview/delivery_branch/work_id",
+        "branch Work ID",
+    )? != work_id
+    {
+        return Err("Work response returned a branch from another Work".into());
+    }
     let branch_id = match branch_override {
-        Some(branch_id) if !branch_id.is_empty() => branch_id,
-        Some(_) => return Err("Work branch identity cannot be empty".to_string()),
+        Some(id) => id,
         None => required_str(
             observation,
             "/overview/delivery_branch/branch_id",
             "delivery branch identity",
         )?,
     };
+    astra_services::work::WorkBranchId::parse(branch_id).map_err(|error| error.to_string())?;
     Ok((work_id, branch_id))
 }
 
@@ -793,13 +799,15 @@ mod tests {
 
 Done when:
 - The user accepts the result";
+        let mut receipt = observation();
+        receipt["overview"]["goal"]["goal"] = json!(goal);
         Mock::given(method("POST"))
             .and(path("/v1/works"))
             .and(header("authorization", "Bearer token"))
             .and(body_partial_json(json!({
                 "goal": goal
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(observation()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&receipt))
             .expect(1)
             .mount(&server)
             .await;
@@ -814,7 +822,7 @@ Done when:
         .await;
         Mock::given(method("GET"))
             .and(path("/v1/works/work-1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(observation()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&receipt))
             .expect(1)
             .mount(&server)
             .await;
@@ -949,16 +957,47 @@ Done when:
     }
 
     #[tokio::test]
+    async fn continue_rejects_another_works_receipt_before_attaching() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/works/work-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(observation()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let error = continue_work(
+            &api,
+            "token",
+            WorkContinueArgs {
+                work_id: "work-2".into(),
+                branch: None,
+                message: vec!["continue".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("different Work"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn invalid_binding_never_confirms_work_even_on_replay() {
         for (pointer, value) in [
             ("/overview/work_id", json!("   ")),
             ("/overview/delivery_branch/work_id", Value::Null),
             ("/overview/delivery_branch/work_id", json!("other")),
             ("/overview/delivery_branch/branch_id", json!(" ")),
+            ("/overview/delivery_branch/branch_id", json!("bad/id")),
+            ("/overview/delivery_branch/branch_id", json!("..")),
+            ("/overview/work_id", json!("bad/id")),
             ("/overview/goal/goal", Value::Null),
             ("/overview/goal/goal", json!("another goal")),
         ] {
             let mut receipt = observation();
+            if pointer == "/overview/work_id" {
+                receipt["overview"]["delivery_branch"]["work_id"] = value.clone();
+            }
             *receipt.pointer_mut(pointer).unwrap() = value;
             let server = MockServer::start().await;
             Mock::given(method("POST"))
