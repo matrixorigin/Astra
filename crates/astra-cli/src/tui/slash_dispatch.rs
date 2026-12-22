@@ -718,6 +718,15 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             }
         },
 
+        "/messages" if args.trim().is_empty() => {
+            ctx.bottom_pane.open_message_recovery();
+            SlashResult::Handled
+        }
+        "/messages" => {
+            ctx.show_error("Usage: /messages".to_string());
+            SlashResult::Handled
+        }
+
         "/agent" if matches!(args.trim(), "" | "list") => {
             if !crate::tui::agent_view::open_agents_view(ctx.chat_widget, ctx.bottom_pane) {
                 ctx.show_info(

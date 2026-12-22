@@ -168,11 +168,17 @@ pub(crate) enum BottomPaneViewAction {
         target: AgentControlTarget,
     },
     OpenReturnedAgentGuide,
+    OpenMessages,
     NextRecoverableGuidance {
         after_intent_id: String,
     },
-    RecoverReturnedRootGuidance,
+    RecoverReturnedRootGuidance {
+        intent_id: String,
+    },
     OpenUnconfirmedRootGuidance,
+    CheckUnconfirmedRootGuidance {
+        intent_id: String,
+    },
     OpenAppliedRootGuidance {
         after_cell_id: Option<u64>,
     },
@@ -306,6 +312,21 @@ pub(crate) trait BottomPaneView: Send {
 
     fn visible_in_attachment(&self, _session_id: Option<&str>, _epoch: u64) -> bool {
         true
+    }
+
+    /// Refresh the message projection from BottomPane's canonical pending
+    /// intents. The returned flag reports a visible projection change.
+    fn refresh_message_recovery_rows(
+        &mut self,
+        _intents: &[&super::PendingUserIntent],
+        _session_id: Option<&str>,
+        _epoch: u64,
+    ) -> bool {
+        false
+    }
+
+    fn select_message_recovery(&mut self, _intent_id: &str) -> bool {
+        false
     }
 
     /// A local editor can outlive the attachment that displayed it.
