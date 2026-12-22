@@ -1683,7 +1683,8 @@ new content, another message start or contradictory reasons fail the stream.
 Private replay requires closed blocks, string thinking content (including
 an explicit empty string) and well-formed signature fragments after the text.
 An omitted signature may arrive in later deltas. Both transports discard
-the entire private replay on a malformed thinking or signature field.
+the entire private replay on a malformed thinking or signature field or
+missing, empty or non-string redacted data.
 Public output and valid tools remain available.
 A missing tool name stays invalid in both streaming and non-streaming responses.
 
@@ -1695,7 +1696,8 @@ Initial arguments and JSON deltas consume the same budget before delivery.
 Fragments update progress without copying the argument prefix. The stream
 callback receives each assembled call once, in order, after `message_stop`.
 On both transports, a tool batch requires `tool_use` or the existing
-`max_tokens` truncation path. Missing or conflicting stop reasons, including
+`max_tokens` truncation path. A `tool_use` stop without calls is a protocol
+failure even if the response contains text. Missing or conflicting stop reasons, including
 `refusal` and `end_turn` with tools, fail before tool delivery.
 An unclosed tool, including one with complete initial arguments, stops
 collection before batch admission. A late delta on a closed thinking

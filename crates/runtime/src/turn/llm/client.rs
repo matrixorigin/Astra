@@ -8473,16 +8473,17 @@ fn validate_anthropic_tool_stop(
     has_calls: bool,
     reason: Option<&str>,
 ) -> Result<(), astra_core::ClassifiedError> {
-    if !has_calls || matches!(reason, Some("tool_use" | "max_tokens")) {
-        return Ok(());
-    }
+    let message = match (has_calls, reason) {
+        (false, Some("tool_use")) => "Anthropic reported tool use without returning a tool call.",
+        (false, _) | (true, Some("tool_use" | "max_tokens")) => return Ok(()),
+        (true, Some("refusal")) => "Anthropic refused the response. No tool calls were dispatched.",
+        (true, _) => {
+            "Anthropic returned tool calls without a compatible stop reason. No tool calls were dispatched."
+        }
+    };
     Err(astra_core::ClassifiedError::new(
         astra_core::ErrorKind::ProviderFailure,
-        if reason == Some("refusal") {
-            "Anthropic refused the response. No tool calls were dispatched."
-        } else {
-            "Anthropic returned tool calls without a compatible stop reason. No tool calls were dispatched."
-        },
+        message,
     ))
 }
 
@@ -8511,6 +8512,10 @@ fn anthropic_thinking_fields(block: &Value) -> Option<(&str, &str)> {
     Some((thinking, signature))
 }
 
+fn anthropic_redacted_data(block: &Value) -> Option<&str> {
+    block.get("data")?.as_str().filter(|data| !data.is_empty())
+}
+
 fn finalize_anthropic_replay_blocks(
     raw_blocks: Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     reasoning: &mut String,
@@ -8529,7 +8534,7 @@ fn finalize_anthropic_replay_blocks(
         .and_then(|mut blocks| {
             blocks.retain(|block| match block {
                 AnthropicReplayBlock::Thinking { signature, .. } => !signature.is_empty(),
-                AnthropicReplayBlock::RedactedThinking { data } => !data.is_empty(),
+                AnthropicReplayBlock::RedactedThinking { .. } => true,
                 AnthropicReplayBlock::Text { text } => !text.is_empty(),
                 AnthropicReplayBlock::ToolUseRef { id } => is_valid_tool_use_id(id),
             });
@@ -9088,10 +9093,11 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                             made_progress = true;
                         }
                         Some("redacted_thinking") => {
-                            let data = block
-                                .get("data")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
+                            let Some(data) = anthropic_redacted_data(&event["content_block"])
+                            else {
+                                stream_blocks = None;
+                                continue;
+                            };
                             charge!(data.len());
                             if let Some(blocks) = replay_blocks_at(&mut stream_blocks, index, true)
                             {
@@ -10190,10 +10196,11 @@ fn parse_anthropic_nonstream_response(
                     }
                 }
                 Some("redacted_thinking") => {
-                    if let Some(data) = block.get("data").and_then(Value::as_str)
-                        && !data.is_empty()
-                        && let Some(blocks) = &mut raw_replay_blocks
-                    {
+                    let Some(data) = anthropic_redacted_data(block) else {
+                        raw_replay_blocks = None;
+                        continue;
+                    };
+                    if let Some(blocks) = &mut raw_replay_blocks {
                         blocks.push(AnthropicReplayBlock::RedactedThinking {
                             data: data.to_string(),
                         });
@@ -21016,19 +21023,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_closed_calls_require_a_compatible_message_stop_on_both_transports() {
+    async fn anthropic_stop_reason_agrees_with_tool_presence_on_both_transports() {
         let tool = json!({"type":"tool_use","id":"call","name":"lookup","input":{}});
-        for reason in [
-            json!("refusal"),
-            json!("end_turn"),
-            json!("stop_sequence"),
-            Value::Null,
-            json!("tool_use"),
-            json!("max_tokens"),
+        let text = json!({"type":"text","text":"looking up"});
+        for (block, reason, valid) in [
+            (&tool, json!("refusal"), false),
+            (&tool, json!("end_turn"), false),
+            (&tool, json!("stop_sequence"), false),
+            (&tool, Value::Null, false),
+            (&tool, json!("tool_use"), true),
+            (&tool, json!("max_tokens"), true),
+            (&text, json!("tool_use"), false),
+            (&text, json!("end_turn"), true),
+            (&text, json!("max_tokens"), true),
         ] {
-            let valid = reason == "tool_use" || reason == "max_tokens";
+            let has_call = block == &tool;
             let events = [
-                json!({"type":"content_block_start","index":0,"content_block":tool}),
+                json!({"type":"content_block_start","index":0,"content_block":block}),
                 json!({"type":"content_block_stop","index":0}),
                 json!({"type":"message_delta","delta":{"stop_reason":reason}}),
                 json!({"type":"message_stop"}),
@@ -21049,17 +21060,22 @@ mod tests {
             )
             .await;
             let direct = parse_anthropic_nonstream_response(
-                &json!({"content":[tool],"stop_reason":reason}),
+                &json!({"content":[block],"stop_reason":reason}),
                 "test",
             );
             assert_eq!(direct.is_ok(), valid, "{reason}");
             assert_eq!(streamed.is_ok(), valid, "{reason}");
-            assert_eq!(delivered, usize::from(valid), "{reason}");
+            assert_eq!(delivered, usize::from(valid && has_call), "{reason}");
             if !valid {
                 let Err(StreamCollectError::Provider { partial, .. }) = streamed else {
                     panic!("expected protocol failure")
                 };
-                assert_eq!(partial.tool_calls[0]["id"], "call");
+                if has_call {
+                    assert_eq!(partial.tool_calls[0]["id"], "call");
+                } else {
+                    assert_eq!(partial.full_text, "looking up");
+                    assert!(partial.tool_calls.is_empty());
+                }
             }
         }
     }
@@ -21069,6 +21085,11 @@ mod tests {
         let first = json!({"type":"thinking","thinking":"first","signature":"valid"});
         let tool = json!({"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"ok"}});
         for (block, valid) in [
+            (json!({"type":"redacted_thinking"}), false),
+            (json!({"type":"redacted_thinking","data":null}), false),
+            (json!({"type":"redacted_thinking","data":12}), false),
+            (json!({"type":"redacted_thinking","data":""}), false),
+            (json!({"type":"redacted_thinking","data":"opaque"}), true),
             (json!({"type":"thinking","signature":"sig"}), false),
             (
                 json!({"type":"thinking","thinking":null,"signature":"sig"}),
@@ -21096,7 +21117,7 @@ mod tests {
                 json!({"type":"content_block_stop","index":0}),
                 json!({"type":"content_block_start","index":1,"content_block":block}),
             ];
-            if !valid {
+            if !valid && block["type"] == "thinking" {
                 events.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"tail"}}));
             }
             events.push(json!({"type":"content_block_stop","index":1}));
