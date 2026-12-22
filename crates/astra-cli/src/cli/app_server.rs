@@ -128,13 +128,43 @@ impl ServerContext {
         &self,
         scope: &str,
     ) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
-        let Ok((token, Some(owner))) = self.auth_snapshot().await else {
-            return Err(AppServerFailure::action_credentials_unavailable());
-        };
-        if self.chat_action_scope(Some(&owner)).as_deref() != Some(scope) {
-            return Err(AppServerFailure::action_credentials_unavailable());
+        match self.auth_snapshot().await {
+            Ok((token, Some(owner)))
+                if self.chat_action_scope(Some(&owner)).as_deref() == Some(scope) =>
+            {
+                Ok((token, owner))
+            }
+            Err(busy) if busy.code == "credentials_busy" => Err(busy),
+            _ => Err(AppServerFailure::action_credentials_unavailable()),
         }
-        Ok((token, owner))
+    }
+
+    // Only attachment workers wait. Never replay registration, chat or Stop,
+    // and never cancel an issuer request to enforce the contention budget.
+    async fn attachment_auth(
+        &self,
+        scope: &str,
+        admission: Option<tokio::time::Instant>,
+    ) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
+        use tokio::time::Instant;
+        let limit = Instant::now() + Duration::from_secs(20);
+        let deadline = admission.map_or(limit, |end| end.min(limit));
+        let mut delay = Duration::from_millis(25);
+        loop {
+            match self.scoped_auth(scope).await {
+                Err(busy) if busy.code == "credentials_busy" => {
+                    if Instant::now() + delay >= deadline {
+                        return Err(busy);
+                    }
+                    tokio::time::sleep(delay).await;
+                    if Instant::now() >= deadline {
+                        return Err(busy);
+                    }
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn chat_action_scope(&self, owner: Option<&CliOwnerAuthSnapshot>) -> Option<String> {
@@ -1217,10 +1247,10 @@ async fn observe_action_with_auth(
     observation: observation::Observation<'_>,
     scope: &str,
 ) -> TurnOutcome {
-    let Ok((_, owner)) = ctx.scoped_auth(scope).await else {
-        return TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE);
-    };
-    follow_action(&ctx.api, writer, observation, owner).await
+    match ctx.attachment_auth(scope, None).await {
+        Ok((_, owner)) => follow_action(&ctx.api, writer, observation, owner).await,
+        Err(failure) => TurnOutcome::Deferred(failure.code),
+    }
 }
 
 async fn follow_action(
@@ -1311,10 +1341,15 @@ async fn prepare_turn_auth(
     ctx: &ServerContext,
     cancel: &CancellationToken,
     action_scope: Option<&str>,
+    accepted: Option<&wire::Accepted>,
 ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
     // Resolve the registered bearer with the owner captured before preflight.
     let (token, owner) = if let Some(scope) = action_scope {
-        let (token, owner) = ctx.scoped_auth(scope).await?;
+        let admission = accepted.map(|input| input.clock.admission_deadline());
+        let (token, owner) = ctx.attachment_auth(scope, admission).await?;
+        if accepted.is_some_and(|input| input.grant.tools.is_none()) {
+            return Ok((token, Some(owner)));
+        }
         (token, Some(owner))
     } else {
         ctx.auth_snapshot().await?
@@ -1472,12 +1507,7 @@ async fn run_turn(
     // materialization before asking the Server to admit a turn, as one-shot
     // chat does.
     let auth = async {
-        let (token, owner) = if accepted.as_ref().is_some_and(|a| a.grant.tools.is_none()) {
-            let (token, owner) = ctx.scoped_auth(action_scope.unwrap_or_default()).await?;
-            (token, Some(owner))
-        } else {
-            prepare_turn_auth(&ctx, &cancel, action_scope).await?
-        };
+        let (token, owner) = prepare_turn_auth(&ctx, &cancel, action_scope, accepted.as_ref()).await?;
         if let Some(input) = &mut accepted {
             let owner = owner.as_ref().ok_or_else(AppServerFailure::action_credentials_unavailable)?;
             tokio::select! {
@@ -4278,7 +4308,8 @@ mod tests {
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
             };
-            let prepared = super::prepare_turn_auth(&ctx, &CancellationToken::new(), None).await;
+            let prepared =
+                super::prepare_turn_auth(&ctx, &CancellationToken::new(), None, None).await;
             if transition == "rotation" {
                 let (token, owner) = prepared.expect("registration and confirmed rotation");
                 let owner =

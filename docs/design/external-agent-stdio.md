@@ -252,6 +252,13 @@ The lease never spans issuer I/O, waiting for the application mutex, or server
 confirmation. Initialization reports native lock contention as retryable even
 when the lock was acquired after process startup.
 
+After attachment, the worker retries only a busy credential check, before
+registration, chat admission or observation. Backoff is capped at 500 ms.
+The wait budget is 20 seconds or the remaining admission window, whichever
+is shorter. On exhaustion a new start reports `attempt_rejected` with retryable
+`credentials_busy`, while observation defers with `credentials_busy`. No chat
+request is replayed. Missing or replaced logins do not enter this retry loop.
+
 A cached legacy token without a usable expiry requires a successful issuer
 refresh before a grant. A busy native login store during initialization,
 an active rotation or a changed bearer under the same login returns retryable
