@@ -593,28 +593,21 @@ cargo test -p astra-cli --test tui_pty_journey \
 
 ## Terminal resize and reflow
 
-The session-owned alternate-screen regression drives the real binary through a
-controlling PTY and xterm.js's headless terminal (including native reflow). It
-checks repeated narrow/wide and short/tall transitions, including 100×12 through
-100×6 and committed-history wrapping at 40 and 30 columns, the continuous
-width-plus-height drag from #1722, missing cursor replies, duplicate or partial
-composer/footer rows, multiline drafts, and panel/transcript round trips.
-Dedicated journeys submit `/explain` before and after resize, require the result
-to be visible in the alternate viewport, and exit through `/exit` rather than
-SIGHUP. The PTY bridge propagates the real Astra exit status; deliberate SIGHUP
-cleanup remains a separate successful harness-termination path. Assertions cover
-both normal and alternate buffers: pre-launch shell output and committed history
-must survive without `CSI 3 J`, transient rows must stay off the normal screen,
-and alternate-screen resizes must not issue cursor queries. Normal-buffer history
-assertions also run while the alternate screen is active, and committed history
-is checked again after normal-screen restoration on exit. Rust terminal tests
-cover exact 15/16/17/32-row batch boundaries, pending asynchronous layouts, and
-bounded history drains. Compact preview tests check trusted Markdown links,
-short fenced tabs, long pasted messages and a busy layout cache.
-Opening local history must remain responsive while that cache is locked. The bound-session test opens the
-local snapshot with L and returns to durable history with Esc. The PTY harness uses a synthetic token and an unavailable
-loopback endpoint; no model or real account is needed. Python 3 and the
-repository's Node.js version are required.
+The inline TUI regression drives the real binary through a controlling PTY and
+xterm.js's headless terminal (including native reflow). It checks repeated
+the startup banner on the normal screen, committed command results, repeated
+narrow/wide and short/tall transitions, continuous dragging, draft input, and
+return from full-screen panels. It checks native scrollback for duplicate
+composer and footer rows. Missing cursor reports must not stall typing or
+cause overlapping queries. The Rust PTY journey also checks that an 80-row
+answer fits a tall screen without clipping or duplicating rows.
+When tmux is installed, the same npm command starts a private tmux server
+with an empty configuration. It checks the native pane history after repeated
+width changes and verifies that the next result stays next to the composer.
+The initialization cursor getter and
+resize queries share the same reader and outstanding-request ownership. It uses a
+synthetic token and an unavailable loopback endpoint; no model or real account
+is needed. Python 3 and the repository's Node.js version are required.
 
 ```bash
 cargo build --locked -p astra-cli --bin astra

@@ -147,6 +147,7 @@ pub(crate) struct TerminalGuard {
     pending_history: VecDeque<PendingHistory>,
     workspace: Option<WorkspaceScreen>,
     is_zellij: bool,
+    tmux_min_width: Option<u16>,
     pub(crate) resize_pending: Arc<AtomicBool>,
     pub(crate) alternate_screen: Arc<AtomicBool>,
     clear_viewport_from: Option<u16>,
@@ -264,6 +265,7 @@ impl TerminalGuard {
             pending_history: VecDeque::new(),
             workspace: None,
             is_zellij,
+            tmux_min_width: None,
             resize_pending: Arc::new(AtomicBool::new(false)),
             alternate_screen: Arc::new(AtomicBool::new(false)),
             clear_viewport_from: None,
@@ -429,6 +431,27 @@ impl TerminalGuard {
             };
             if append_pending || timed_out {
                 // The reader keeps the unanswered cursor request quarantined.
+                // Clear relative to the physical cursor. Its absolute row is
+                // unknown, so never clear from the previous screen origin.
+                if !append_pending && self.terminal.viewport_area.height > 0 {
+                    let (before, after) = self.terminal.viewport_reflow_rows(size);
+                    let up = self
+                        .terminal
+                        .last_known_cursor_pos
+                        .y
+                        .saturating_sub(self.terminal.viewport_area.top())
+                        .saturating_add(before)
+                        .saturating_add(after);
+                    let backend = self.terminal.backend_mut();
+                    if up > 0 {
+                        queue!(backend, cursor::MoveUp(up))?;
+                    }
+                    execute!(
+                        backend,
+                        cursor::MoveToColumn(0),
+                        crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+                    )?;
+                }
                 // Reflow may have moved committed rows into the old frame's
                 // footprint. Allocate fresh rows after the physical bottom.
                 self.terminal.set_viewport_area(ratatui::layout::Rect::new(
@@ -491,6 +514,16 @@ impl TerminalGuard {
             - i32::from(self.terminal.last_known_cursor_pos.y)
             - i32::from(reflow_rows);
         let mut area = self.terminal.viewport_area;
+        // tmux wraps the transient rows before it delivers SIGWINCH.
+        // Size the next frame for a return to the narrowest observed width.
+        if unreconciled_width && super::background_shortcut::is_tmux_session() {
+            self.tmux_min_width = Some(
+                self.tmux_min_width
+                    .unwrap_or(area.width)
+                    .min(size.width)
+                    .max(1),
+            );
+        }
         area.y =
             (i32::from(area.y) + offset).clamp(0, i32::from(size.height.saturating_sub(1))) as u16;
         // A coalesced resize can return to the last drawn dimensions while
@@ -518,44 +551,20 @@ impl TerminalGuard {
         Ok(self.resize_pending.load(Ordering::Acquire))
     }
 
-    /// Draw a focused workspace without moving or clearing the normal-screen chat.
-    /// Committed lines stay in the normal history queue until the next handoff.
+    /// Draw a focused workspace without moving or clearing the inline chat.
+    /// Committed lines stay in the normal history queue until chat is visible.
     pub(crate) fn draw_workspace(
         &mut self,
-        draw_fn: impl FnOnce(&mut custom_terminal::Frame),
-    ) -> io::Result<()> {
-        self.draw_owned_screen(None, draw_fn)
-    }
-
-    /// Draw on the session-owned alternate screen. Compact chat uses a
-    /// bottom-aligned viewport; primary workspaces use the full screen. The
-    /// normal screen is entered only for committed-history handoffs, so
-    /// transient composer rows never participate in normal-screen reflow.
-    fn draw_owned_screen(
-        &mut self,
-        compact_height: Option<u16>,
         draw_fn: impl FnOnce(&mut custom_terminal::Frame),
     ) -> io::Result<()> {
         if self.defer_draw_for_resize()? {
             return Ok(());
         }
         stdout().sync_update(|_| {
-            if self.workspace.is_some()
-                && pending_history_has_ready_lines(&mut self.pending_history)
-            {
-                // Committed output owns a brief normal-screen handoff. This
-                // keeps native history bounded without ever repainting the
-                // transient composer there. A resized normal screen is first
-                // reconciled by the existing input owner.
-                self.restore_inline_screen()?;
-                if self.defer_draw_for_resize()? {
-                    return Ok(());
-                }
-            }
             if self.workspace.is_none() {
-                // Leave only committed output on the normal screen. Its cursor
-                // then tracks the next history row across native reflow. The
-                // composer draft itself stays in the pane.
+                // Leave only scrollback on the normal screen. Its cursor then
+                // tracks the start of the footer across native terminal reflow.
+                // The composer draft itself stays in the pane.
                 let size = self.terminal.last_known_screen_size;
                 let top = self.terminal.viewport_area.top();
                 if top >= size.height {
@@ -570,24 +579,12 @@ impl TerminalGuard {
                 }
                 let top = self.terminal.viewport_area.top();
                 let clear_from = self.clear_viewport_from.take().map_or(top, |y| y.min(top));
-                // Clear the previous transient footprint before appending new
-                // committed rows; reversing this order erases those rows.
                 self.terminal
                     .clear_after_position(ratatui::layout::Position::new(0, clear_from))?;
                 if clear_from != top {
                     self.terminal
                         .set_cursor_position(ratatui::layout::Position::new(0, top))?;
                 }
-                self.flush_ready_history()?;
-                // The history writer restores the previous cursor for inline
-                // repainting. Before leaving the normal screen, move both the
-                // real and saved cursor to the committed-history boundary;
-                // otherwise a later height shrink may discard committed rows
-                // below the stale transient cursor.
-                let history_top = self.terminal.viewport_area.top();
-                let cursor_y = history_top.min(size.height.saturating_sub(1));
-                self.terminal
-                    .set_cursor_position(ratatui::layout::Position::new(0, cursor_y))?;
                 pop_keyboard_enhancement_if_owned_fallible()?;
                 execute!(self.terminal.backend_mut(), EnterAlternateScreen)?;
                 self.alternate_screen.store(true, Ordering::Release);
@@ -601,13 +598,7 @@ impl TerminalGuard {
             }
             let terminal = &mut self.terminal;
             let size = terminal.last_known_screen_size;
-            let area = compact_height.map_or_else(
-                || ratatui::layout::Rect::new(0, 0, size.width, size.height),
-                |height| {
-                    let height = height.min(size.height);
-                    ratatui::layout::Rect::new(0, size.height - height, size.width, height)
-                },
-            );
+            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
             if self.clear_viewport_from.take().is_some() || terminal.viewport_area != area {
                 terminal.clear_after_position(ratatui::layout::Position::ORIGIN)?;
                 terminal.set_viewport_area(area);
@@ -643,15 +634,46 @@ impl TerminalGuard {
         Ok(())
     }
 
-    /// Draw compact chat on the session-owned alternate screen. Committed
-    /// history is flushed to the normal screen at handoff and shutdown rather
-    /// than sharing a reflow-prone viewport with the live composer.
+    /// Clear the old inline footprint, insert committed history above the
+    /// viewport, then repaint the live content in one synchronized update.
     pub fn draw(
         &mut self,
         height: u16,
         draw_fn: impl FnOnce(&mut custom_terminal::Frame),
     ) -> io::Result<()> {
-        self.draw_owned_screen(Some(height), draw_fn)
+        // A runtime overlay may arrive while the input owner is still reading
+        // a workspace cursor report. Keep that report on its own screen.
+        if self.defer_draw_for_resize()? {
+            return Ok(());
+        }
+        self.restore_inline_screen()?;
+        if self.defer_draw_for_resize()? {
+            return Ok(());
+        }
+        stdout().sync_update(|_| {
+            // Keep reflow space inside the live frame only. New committed
+            // output must always start directly below the previous result.
+            if !self.pending_history.is_empty() {
+                self.tmux_min_width = None;
+            }
+            let size = self.terminal.last_known_screen_size;
+            let padding = self.tmux_min_width.map_or(0, |cols| {
+                // Allow one more wrap if the drag crosses the previous minimum.
+                height
+                    .saturating_mul(size.width.div_ceil(cols))
+                    .min(size.height / 2)
+                    .min(size.height.saturating_sub(height))
+                    .saturating_sub(self.terminal.viewport_area.top())
+            });
+            Self::update_inline_viewport(
+                &mut self.terminal,
+                height + padding,
+                self.clear_viewport_from.take(),
+            )?;
+            self.flush_ready_history()?;
+            self.terminal.draw(draw_fn)
+        })??;
+        Ok(())
     }
 
     /// Use spare rows before scrolling history. A shorter inline frame
@@ -706,10 +728,9 @@ impl TerminalGuard {
         )
     }
 
-    /// Flush at most one bounded batch to the normal screen at an ownership
-    /// boundary. Remaining ready work schedules another frame; an assistant
-    /// layout still being prepared is woken by its blocking-layout guard.
-    fn flush_ready_history(&mut self) -> io::Result<bool> {
+    /// Flush at most one bounded batch. Ready work schedules another frame.
+    /// A pending layout wakes the renderer when its worker finishes.
+    fn flush_ready_history(&mut self) -> io::Result<()> {
         let flushed = if pending_history_has_ready_lines(&mut self.pending_history) {
             Self::flush_pending_history(
                 &mut self.terminal,
@@ -727,7 +748,7 @@ impl TerminalGuard {
         {
             requester.schedule_frame();
         }
-        Ok(flushed)
+        Ok(())
     }
 
     /// Take input ownership for an external command or final scrollback drain.

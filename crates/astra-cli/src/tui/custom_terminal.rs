@@ -329,9 +329,8 @@ where
 
     /// Rows added by reflow of the transient frame itself. The terminal's
     /// cursor relocation includes these rows as well as reflow of history;
-    /// only the latter should move the viewport origin. The cursor line is
-    /// retained by xterm during reflow, and height shrink discards rows below
-    /// the cursor before applying width reflow.
+    /// only the latter should move the viewport origin. Height shrink
+    /// discards rows below the cursor before applying width reflow.
     pub fn viewport_reflow_rows(&self, size: Size) -> (u16, u16) {
         if size.width == 0 || size.width >= self.viewport_area.width {
             return (0, 0);
@@ -341,6 +340,7 @@ where
             .max(self.last_known_cursor_pos.y.saturating_add(1));
         let mut before_cursor = 0u16;
         let mut after_cursor = 0u16;
+        let mut cursor_row = 0;
         for (row, cells) in self
             .previous_buffer()
             .content
@@ -348,15 +348,27 @@ where
             .enumerate()
         {
             let y = self.viewport_area.y.saturating_add(row as u16);
-            if y >= retained_bottom || y == self.last_known_cursor_pos.y {
+            if y >= retained_bottom {
                 continue;
             }
             let added = reflow_rows_added(cells, size.width);
             if y < self.last_known_cursor_pos.y {
                 before_cursor = before_cursor.saturating_add(added);
+            } else if y == self.last_known_cursor_pos.y {
+                cursor_row = added;
             } else {
                 after_cursor = after_cursor.saturating_add(added);
             }
+        }
+        // tmux tracks the text at the cursor. Only rows preceding it
+        // change its distance from the top of the inline viewport.
+        if super::background_shortcut::is_tmux_session() {
+            return (before_cursor, 0);
+        }
+        // xterm reflows bottom-up. Wrapping a lower row moves the cursor
+        // before it reaches the original cursor line, so that line wraps too.
+        if after_cursor > 0 {
+            after_cursor = after_cursor.saturating_add(cursor_row);
         }
         (before_cursor, after_cursor)
     }
@@ -512,7 +524,18 @@ where
     /// Clear from position through the end of the visible screen and force a full redraw.
     pub(crate) fn clear_after_position(&mut self, position: Position) -> io::Result<()> {
         self.set_cursor_position(position)?;
-        Self::backend_io(self.backend.clear_region(ClearType::AfterCursor))?;
+        // At home, tmux saves the entire screen to history on ED 0.
+        // Erase the first line separately so a transient frame stays transient.
+        if position == Position::ORIGIN && super::background_shortcut::is_tmux_session() {
+            Self::backend_io(self.backend.clear_region(ClearType::CurrentLine))?;
+            if self.last_known_screen_size.height > 1 {
+                self.set_cursor_position(Position::new(0, 1))?;
+                Self::backend_io(self.backend.clear_region(ClearType::AfterCursor))?;
+                self.set_cursor_position(position)?;
+            }
+        } else {
+            Self::backend_io(self.backend.clear_region(ClearType::AfterCursor))?;
+        }
         // Reset the back buffer to make sure the next update will redraw everything.
         self.previous_buffer_mut().reset();
         Ok(())

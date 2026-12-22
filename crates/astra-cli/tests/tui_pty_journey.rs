@@ -5469,6 +5469,42 @@ async fn image_paste_preserves_annotations_and_rejects_busy_attachments() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_chat_keeps_the_entire_completed_reply_in_a_tall_terminal() {
+    static ANSWER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| (1..=80).map(|i| format!("- Evidence {i:02}\n")).collect());
+    let _journey = pty_journey_lock().lock().await;
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        &ANSWER,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.resize(100, 100);
+    astra.paste_and_submit("List the evidence.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for_screen("complete inline reply", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Evidence 80") && screen.contains(" total")
+    });
+    let screen = astra.current_screen();
+    let evidence: Vec<_> = screen
+        .lines()
+        .filter_map(|line| line.split_once("Evidence ").map(|(_, n)| n.trim()))
+        .collect();
+    assert_eq!(
+        evidence,
+        (1..=80).map(|i| format!("{i:02}")).collect::<Vec<_>>(),
+        "{screen}"
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
 

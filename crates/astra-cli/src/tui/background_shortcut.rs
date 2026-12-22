@@ -18,7 +18,7 @@ pub(crate) fn ctrl_b_background_shortcut_for_tmux(is_tmux: bool) -> &'static str
     }
 }
 
-fn is_tmux_session() -> bool {
+pub(super) fn is_tmux_session() -> bool {
     std::env::var_os("TMUX").is_some()
 }
 

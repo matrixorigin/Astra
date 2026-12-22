@@ -17,10 +17,7 @@ def resize(fd, columns, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
 
 
-binary, root, history_rows = sys.argv[1:]
-pid, fd = pty.fork()
-if pid == 0:
-    resize(0, 100, 30)
+def launch(binary, root, history_rows, *, tmux=False):
     os.chdir(root)
     # Explicit local roots and a fake gateway handoff keep this independent of
     # developer credentials, configuration, model access and an Astra server.
@@ -34,6 +31,8 @@ if pid == 0:
         "MOI_AUTH_DIR": root + "/auth",
         "MOI_AGENT_CALL": "1",
     }
+    if tmux:
+        env.update(TERM=os.environ["TERM"], TMUX=os.environ["TMUX"], HOME=root)
     # This is an explicitly provisioned standalone test profile, not a fresh
     # profile label that is allowed to choose an account system implicitly.
     credentials = Path(env["ASTRA_CLI_CREDENTIALS_DIR"])
@@ -51,6 +50,16 @@ if pid == 0:
     os.execve(binary, [binary, "--api-url", env["ASTRA_API_URL"],
                        "--profile", "resize-test", "--model", "resize-model",
                        "--no-instructions", "interactive"], env)
+
+
+binary, root, history_rows = sys.argv[1:4]
+if sys.argv[4:] == ["--tmux"]:
+    launch(binary, root, history_rows, tmux=True)
+
+pid, fd = pty.fork()
+if pid == 0:
+    resize(0, 100, 30)
+    launch(binary, root, history_rows)
 
 pending_commands = bytearray()
 running = True
