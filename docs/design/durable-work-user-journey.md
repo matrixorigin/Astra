@@ -465,7 +465,9 @@ even when no Controller writer lease exists.
   the file is skipped. Distinct sources retain project, knowledge, user order.
   Automatic instruction files over 64 KiB are skipped with a warning on stderr.
   Knowledge uses an 8 KiB excerpt. An explicit `--system-prompt @file` over 1 MiB returns an error.
-  The combined goal and completion criteria must fit the 16 KiB Work limit
+  Both local and Server Work start reject `--print`, `--resume`, `--continue`
+  and `--session-id` before dispatch. The goal and each `--done-when` criterion
+  must separately contain text. Together they must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
   the same Session and request ID. If binding is interrupted or remains unconfirmed, the CLI
   reports the Session ID and stops before sending Chat.

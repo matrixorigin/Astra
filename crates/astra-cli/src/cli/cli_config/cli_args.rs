@@ -290,7 +290,7 @@ impl Cli {
     /// interpreted as a direct model message and appended to a session.
     /// Direct-message shorthand remains supported; command-looking help must
     /// fail fast because its natural meaning is CLI discovery, not chat.
-    pub(crate) fn validate_external_message_shorthand(&self) -> Result<(), String> {
+    fn validate_external_message_shorthand(&self) -> Result<(), String> {
         let Some(Command::Message(words)) = self.command.as_ref() else {
             return Ok(());
         };
@@ -342,12 +342,36 @@ impl Cli {
         }
     }
 
-    /// Reject contradictory permission choices before any session is started.
-    /// Restored session modes are deliberately not inputs to this check.
-    pub(crate) fn validate_permission_options(&self) -> Result<(), String> {
+    /// Resolve conflicts before print or resume can take over command dispatch.
+    pub(crate) fn validate_launch_options(&self) -> Result<(), String> {
+        self.validate_external_message_shorthand()?;
         let explicit_mode = match self.command.as_ref() {
             Some(Command::Chat(args)) => args.permission_mode.as_deref(),
-            Some(Command::Work(WorkSubcommand::Start(args))) => args.permission_mode.as_deref(),
+            Some(Command::Work(WorkSubcommand::Start(args))) => {
+                for (selected, flag) in [
+                    (self.print, "--print"),
+                    (self.continue_last, "--continue"),
+                    (self.resume.is_some(), "--resume"),
+                    (self.session_id.is_some(), "--session-id"),
+                ] {
+                    if selected {
+                        return Err(format!(
+                            "Remove {flag} to start a new Work with `work start`."
+                        ));
+                    }
+                }
+                if args.goal.iter().all(|word| word.trim().is_empty()) {
+                    return Err("work start requires a non-blank goal".into());
+                }
+                if args
+                    .done_when
+                    .iter()
+                    .any(|criterion| criterion.trim().is_empty())
+                {
+                    return Err("Each --done-when criterion must contain text".into());
+                }
+                args.permission_mode.as_deref()
+            }
             _ => None,
         };
         Self::validate_permission_mode_combination(
@@ -1747,7 +1771,7 @@ mod tests {
             ])
             .expect("the individual options should parse");
             let error = cli
-                .validate_permission_options()
+                .validate_launch_options()
                 .expect_err("contradictory explicit modes must fail before dispatch");
             assert!(error.contains("--dangerously-bypass-approvals-and-sandbox"));
             assert!(error.contains("remove --permission-mode"));
@@ -1761,7 +1785,7 @@ mod tests {
             "test",
         ])
         .unwrap();
-        assert!(danger_only.validate_permission_options().is_ok());
+        assert!(danger_only.validate_launch_options().is_ok());
 
         let mode_only = Cli::try_parse_from([
             "astra",
@@ -1772,7 +1796,7 @@ mod tests {
             "plan",
         ])
         .unwrap();
-        assert!(mode_only.validate_permission_options().is_ok());
+        assert!(mode_only.validate_launch_options().is_ok());
     }
 
     #[test]

@@ -2419,6 +2419,45 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         assert!(String::from_utf8_lossy(&output.stderr).contains("--permission-mode"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
+    let start = [
+        "work",
+        "start",
+        "--workspace",
+        ".",
+        "--permission-mode",
+        "deny",
+    ];
+    for flags in [
+        &["--print"][..],
+        &["--continue"],
+        &["--resume", SESSION],
+        &["--session-id", SESSION],
+    ] {
+        let output = run(&[flags, &start, &["goal"]].concat()).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.code() == Some(2)
+                && error.contains("work start")
+                && error.contains(flags[0]),
+            "{error}"
+        );
+    }
+    for route in [&start[..], &start[..2]] {
+        for (goal, criterion, field) in [("  ", "passes", "goal"), ("build", "  ", "--done-when")] {
+            let output = run(&[
+                route,
+                &[goal, "--done-when", "first", "--done-when", criterion],
+            ]
+            .concat())
+            .await;
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.code() == Some(2) && error.contains(field),
+                "{error}"
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
     let criterion = "x".repeat(16 * 1024);
     let output = run(&[
         "work",

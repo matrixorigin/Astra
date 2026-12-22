@@ -164,11 +164,7 @@ async fn run_async() -> i32 {
             }
         };
     }
-    if let Err(error) = cli.validate_external_message_shorthand() {
-        eprintln!("Error: {error}");
-        return 2;
-    }
-    if let Err(error) = cli.validate_permission_options() {
+    if let Err(error) = cli.validate_launch_options() {
         eprintln!("Error: {error}");
         return 2;
     }
