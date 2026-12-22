@@ -2321,7 +2321,7 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             "deny",
             "goal",
         ][..],
-        &["work", "start", "--permission-mode", "deny", "goal"],
+        &["work", "start", "goal", "--permission-mode", "deny"],
     ] {
         let output = run(args).await;
         assert!(!output.status.success());
@@ -2373,11 +2373,11 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
     let output = run(&[
         "work",
         "start",
+        "goal",
         "--workspace",
         ".",
         "--permission-mode",
         "deny",
-        "goal",
     ])
     .await;
     let requests = server.received_requests().await.unwrap();

@@ -600,8 +600,8 @@ pub(crate) struct WorkStartArgs {
     /// Explicit user-authored Done-when criterion; may be repeated
     #[arg(long = "done-when")]
     pub done_when: Vec<String>,
-    /// Desired outcome
-    #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+    /// Desired outcome. Use -- before literal text that looks like an option.
+    #[arg(required = true, num_args = 1..)]
     pub goal: Vec<String>,
 }
 
@@ -1489,6 +1489,32 @@ pub(crate) struct ConfigShowPolicyArgs {
 mod tests {
     use super::{Cli, Command, ModelCmd, SessionCmd, WorkSubcommand};
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn work_start_distinguishes_options_from_literal_goal_text() {
+        for args in [
+            ["--workspace", ".", "--permission-mode", "deny", "build"],
+            ["--workspace", ".", "build", "--permission-mode", "deny"],
+            ["build", "--workspace", ".", "--permission-mode", "deny"],
+        ] {
+            let cli =
+                Cli::try_parse_from(["astra", "work", "start"].into_iter().chain(args)).unwrap();
+            let Some(Command::Work(WorkSubcommand::Start(start))) = cli.command else {
+                panic!()
+            };
+            assert_eq!(start.workspace, Some(".".into()));
+            assert_eq!(start.permission_mode.as_deref(), Some("deny"));
+            assert_eq!(start.goal, ["build"]);
+        }
+        let cli =
+            Cli::try_parse_from(["astra", "work", "start", "--", "build", "--workspace", "."])
+                .unwrap();
+        let Some(Command::Work(WorkSubcommand::Start(start))) = cli.command else {
+            panic!()
+        };
+        assert_eq!(start.goal, ["build", "--workspace", "."]);
+        assert!(start.workspace.is_none());
+    }
 
     #[test]
     fn device_code_login_is_explicit_and_conflicts_with_other_login_methods() {
