@@ -2182,6 +2182,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn local_scrollback_opens_while_layout_is_busy() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItem, TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        let cell = std::sync::Arc::new(AssistantCell::from_markdown("busy layout"));
+        let snapshot = TranscriptSnapshot::new(vec![TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            cell.clone(),
+            0,
+        )]);
+        let cache = cell.render_cache.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _guard = runtime.enter();
+            let view = TranscriptView::local_scrollback(
+                snapshot,
+                24,
+                80,
+                "session".into(),
+                1,
+                crate::tui::frame_requester::FrameRequester::test_dummy(),
+            );
+            let _ = tx.send(view);
+        });
+        let opened = rx.recv_timeout(std::time::Duration::from_secs(3));
+        let dismissed = opened.is_ok_and(|mut view| {
+            use crate::tui::bottom_pane::view::BottomPaneView;
+            use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            view.is_complete()
+        });
+        drop(cache);
+        worker.join().unwrap();
+        assert!(dismissed, "opening or closing L waited for the layout lock");
+    }
+
     #[test]
     fn compact_history_remains_available_during_scrollback_layout() {
         let cell = std::sync::Arc::new(AssistantCell::from_markdown("ready tail"));

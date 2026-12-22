@@ -800,6 +800,7 @@ pub(crate) struct TranscriptView {
     title: String,
     report: bool,
     local_attachment: Option<(String, u64)>,
+    pending_local: Option<tokio::sync::oneshot::Receiver<Box<Self>>>,
     snapshot: TranscriptSnapshot,
     lines: Vec<Arc<Line<'static>>>,
     row_items: Vec<Option<TranscriptItemId>>,
@@ -845,6 +846,7 @@ impl TranscriptView {
             title: "Transcript".to_string(),
             report: false,
             local_attachment: None,
+            pending_local: None,
             snapshot,
             lines: Vec::new(),
             row_items: Vec::new(),
@@ -876,10 +878,27 @@ impl TranscriptView {
         width: u16,
         session: String,
         epoch: u64,
+        frames: crate::tui::frame_requester::FrameRequester,
     ) -> Self {
-        let mut view =
-            Self::from_snapshot(snapshot, height, width).with_title("Local history · snapshot");
+        let mut view = Self::from_snapshot(TranscriptSnapshot::default(), height, width)
+            .with_title("Local history · loading…");
         view.local_attachment = Some((session, epoch));
+        // The worker may wait for the scrollback layout lock. Dropping this
+        // view on Esc or reattachment also drops its private result channel.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        view.pending_local = Some(rx);
+        tokio::spawn(async move {
+            let built = tokio::task::spawn_blocking(move || {
+                Self::from_snapshot(snapshot, height, width).with_title("Local history · snapshot")
+            })
+            .await;
+            if let Ok(ready) = built {
+                let _ = tx.send(Box::new(ready));
+            } else {
+                drop(tx);
+            }
+            frames.schedule_frame();
+        });
         view
     }
 
@@ -935,8 +954,10 @@ impl TranscriptView {
             .selection_anchor
             .and_then(|anchor| self.row_locator(anchor));
         self.max_visible = max_visible;
-        self.width = width;
-        self.rebuild_lines();
+        if self.width != width {
+            self.width = width;
+            self.rebuild_lines();
+        }
 
         if self.lines.is_empty() {
             self.scroll = 0;
@@ -1878,6 +1899,29 @@ fn line_plain_text(line: &Line<'_>) -> String {
 }
 
 impl BottomPaneView for TranscriptView {
+    fn pre_draw_tick(&mut self, _now: std::time::Instant) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.completed {
+            return;
+        }
+        let Some(loader) = &mut self.pending_local else {
+            return;
+        };
+        match loader.try_recv() {
+            Ok(mut ready) => {
+                ready.local_attachment = self.local_attachment.take();
+                ready.max_visible = self.max_visible;
+                ready.scroll = ready.max_scroll();
+                *self = *ready;
+            }
+            Err(TryRecvError::Closed) => {
+                self.pending_local = None;
+                self.title = "Local history · unavailable".into();
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -2022,6 +2066,12 @@ impl BottomPaneView for TranscriptView {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        if self.pending_local.is_some() {
+            if key.code == KeyCode::Esc {
+                self.completed = true;
+            }
+            return;
+        }
         if self.search_input.is_some() {
             match key.code {
                 KeyCode::Esc => {

@@ -21,11 +21,14 @@ Compact chat gives live output its natural height first, then uses leftover rows
 for a bounded tail of committed HistoryCells above the composer. Prepared
 assistant layouts are read without synchronous full-message layout or replacing
 the final scrollback cache; unprepared cells use a separate bounded live-layout
-preview. Physical wrapping happens before tail clipping, and redundant trailing
+preview. User messages retain a rolling tail of wrapped rows. Other committed
+previews share a bounded cache keyed by cell identity, width and theme. Tabs
+in fenced rows expand at eight-column stops even on short lines. Physical wrapping happens before tail clipping, and redundant trailing
 separators are removed so short viewports retain the latest nonempty result. An
 omission notice marks hidden earlier rows. Ctrl+O opens the searchable transcript.
 In attached sessions, L opens a separate snapshot of local history, including
-slash-command receipts and inline errors. Esc returns to the durable transcript. Committed
+slash-command receipts and inline errors. A worker prepares the layout while
+the view remains dismissible. Closing the view drops its result channel. Esc returns to the durable transcript. Committed
 cells cross to the normal screen only at bounded history handoffs and shutdown;
 transient composer/footer rows never participate in normal-screen reflow.
 

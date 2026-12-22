@@ -462,6 +462,77 @@ fn truncate_state_line(text: &str, max_width: usize) -> String {
     out
 }
 
+const MAX_PREVIEW_CELLS: usize = 32;
+
+struct PreviewEntry {
+    // A late receipt replaces the Arc even when the widget id is unchanged.
+    cell: std::sync::Weak<dyn super::history_cell::HistoryCell>,
+    width: u16,
+    theme: &'static super::theme::Theme,
+    glyphs: &'static super::glyphs::Glyphs,
+    lines: Vec<Line<'static>>,
+    omitted: bool,
+}
+
+#[derive(Default)]
+pub(super) struct CompactHistoryCache(std::collections::VecDeque<PreviewEntry>);
+
+impl CompactHistoryCache {
+    fn project(
+        &mut self,
+        cell: &std::sync::Arc<dyn super::history_cell::HistoryCell>,
+        width: u16,
+    ) -> (Vec<Line<'static>>, bool) {
+        let identity = std::sync::Arc::downgrade(cell);
+        let theme = super::theme::current();
+        let glyphs = super::glyphs::current();
+        if let Some(pos) = self.0.iter().position(|entry| {
+            entry.width == width
+                && std::ptr::eq(entry.theme, theme)
+                && std::ptr::eq(entry.glyphs, glyphs)
+                && entry.cell.ptr_eq(&identity)
+        }) {
+            let entry = self.0.remove(pos).unwrap();
+            let lines = (entry.lines.clone(), entry.omitted);
+            self.0.push_front(entry);
+            return lines;
+        }
+        let limit = AssistantCell::PREVIEW_ROWS + 1;
+        let rows = if let Some(user) = cell
+            .as_any_ref()
+            .downcast_ref::<super::history_cell::user::UserCell>()
+        {
+            super::render::line_utils::sanitize_lines_for_buffer(user.compact_lines(width, limit))
+        } else {
+            history_cell_lines_for_buffer(cell.as_ref(), width)
+        };
+        let omitted = rows.len() > limit;
+        let mut lines = wrap_history_lines(
+            rows.into_iter()
+                .rev()
+                .take(limit)
+                .rev()
+                .map(Into::into)
+                .collect(),
+            width,
+        );
+        let omitted = omitted || lines.len() > limit;
+        if lines.len() > limit {
+            lines = lines.split_off(lines.len() - limit);
+        }
+        self.0.push_front(PreviewEntry {
+            cell: identity,
+            width,
+            theme,
+            glyphs,
+            omitted,
+            lines: lines.clone(),
+        });
+        self.0.truncate(MAX_PREVIEW_CELLS);
+        (lines, omitted)
+    }
+}
+
 /// Project only the recent committed tail into the compact alternate screen.
 /// Ctrl+O opens the transcript. Attached sessions also expose their local
 /// history there with L. Bounding both
@@ -471,34 +542,27 @@ fn committed_history_preview(
     width: u16,
     rows: u16,
 ) -> Vec<Line<'static>> {
-    const MAX_CELLS: usize = 32;
-
     let max_rows = usize::from(rows.saturating_sub(8)).clamp(4, AssistantCell::PREVIEW_ROWS);
     let history = chat_widget.history();
     let mut chunks = Vec::new();
     let mut first_index = history.len();
     let mut total_rows = 0usize;
     let mut content_omitted = false;
-    for (index, cell) in history.iter().enumerate().rev().take(MAX_CELLS) {
+    for (index, cell) in history.iter().enumerate().rev().take(MAX_PREVIEW_CELLS) {
         let next = history
             .get(index + 1)
             .map(|next| next.as_ref())
             .or_else(|| chat_widget.active_cell());
         let separator_rows = super::history_cell::separator_rows_after(cell.as_ref(), next);
-        let (rows, assistant_omitted) =
+        let (lines, omitted) =
             if let Some(assistant) = cell.as_any_ref().downcast_ref::<AssistantCell>() {
-                assistant.compact_history_rows(width, max_rows)
+                let (rows, omitted) = assistant.compact_history_rows(width, max_rows);
+                (wrap_history_lines(rows, width), omitted)
             } else {
-                (
-                    history_cell_lines_for_buffer(cell.as_ref(), width)
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                    false,
-                )
+                astra_core::sync_poison::recover_mutex_lock(&chat_widget.compact_history_cache)
+                    .project(cell, width)
             };
-        let lines = wrap_history_lines(rows, width);
-        content_omitted |= assistant_omitted;
+        content_omitted |= omitted;
         total_rows = total_rows.saturating_add(lines.len() + separator_rows);
         chunks.push((lines, separator_rows));
         first_index = index;
@@ -526,7 +590,10 @@ fn wrap_history_lines(
         .into_iter()
         .flat_map(|row| {
             let line = super::render::line_utils::sanitize_line_for_buffer_with_links(&row.line);
-            if row.verbatim && line.width() > usize::from(width) {
+            if row.verbatim
+                && (line.width() > usize::from(width)
+                    || line.spans.iter().any(|s| s.content.contains('\t')))
+            {
                 return super::wrapping::wrap_code_tail(
                     &line,
                     width.into(),
@@ -1436,6 +1503,60 @@ mod compact_surface_tests {
             rendered.contains("\x1b]8;;https://example.com\x1b\\Astra"),
             "{rendered:?}"
         );
+    }
+
+    #[test]
+    fn pasted_user_preview_keeps_wrapped_tail_and_full_history() {
+        use crate::tui::history_cell::{HistoryCell, user::UserCell};
+        let text = format!("earlier prompt\n{}\nend of paste", "中\t".repeat(300));
+        let mut widget = super::chat_widget::ChatWidget::new(String::new());
+        widget.handle_event(super::chat_widget::AppEvent::User(UserCell::new(text)));
+        let cell = widget.history()[0]
+            .as_any_ref()
+            .downcast_ref::<UserCell>()
+            .unwrap();
+        for width in [32, 80, 32] {
+            let full = cell.display_lines(width);
+            let tail = cell.compact_lines(width, super::AssistantCell::PREVIEW_ROWS + 1);
+            assert_eq!(tail[2..], full[full.len() - tail.len() + 2..]);
+            for _ in 0..2 {
+                let lines = super::committed_history_preview(&widget, width, 24);
+                let preview = lines.iter().map(ToString::to_string).collect::<String>();
+                assert!(
+                    preview.contains("end of paste") && !preview.contains("earlier prompt"),
+                    "{preview}"
+                );
+            }
+            assert!(
+                cell.terminal_lines(width)
+                    .iter()
+                    .any(|line| line.to_string().contains("earlier prompt"))
+            );
+        }
+    }
+
+    #[test]
+    fn committed_preview_expands_short_fenced_tabs_in_viewport() {
+        let mut widget = super::chat_widget::ChatWidget::new(String::new());
+        widget.commit_work_response("```\na\tb\n```");
+        let cell = widget.history()[0]
+            .as_any_ref()
+            .downcast_ref::<super::AssistantCell>()
+            .unwrap();
+        for prepared in [false, true] {
+            if prepared {
+                cell.prepare_scrollback_layout(80);
+            }
+            let area = Rect::new(0, 0, 80, 24);
+            let frame =
+                super::active_viewport(&widget, &StatusIndicator::new(), None, false, None, 80, 24);
+            let mut pane = BottomPane::new();
+            let flex = compact_view(frame, &mut pane, 80, 24);
+            let mut buffer = Buffer::empty(area);
+            flex.render(area, &mut buffer);
+            let text = buffer_to_string(&buffer);
+            assert!(text.contains("  a     b"), "{prepared}: {text}");
+        }
     }
 
     #[test]

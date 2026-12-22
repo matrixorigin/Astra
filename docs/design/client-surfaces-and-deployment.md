@@ -238,7 +238,7 @@ happens before tail clipping, and redundant trailing separators are removed so
 short viewports retain the latest nonempty result. Primary workspaces use the
 full screen. Ctrl+O opens the scrollable, searchable transcript.
 With a bound session, press L there to inspect local history, including command
-receipts and inline errors. Esc returns to the durable transcript without
+receipts and inline errors. Local history loads in the background. Esc returns to the durable transcript without
 changing its pagination or exports. Alternate-screen resize consumes only the
 latest dimensions and does not issue cursor-position queries, so terminal reflow
 cannot move composer/footer rows into normal-screen scrollback.

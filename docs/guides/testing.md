@@ -610,7 +610,8 @@ assertions also run while the alternate screen is active, and committed history
 is checked again after normal-screen restoration on exit. Rust terminal tests
 cover exact 15/16/17/32-row batch boundaries, pending asynchronous layouts, and
 bounded history drains. Compact preview tests check trusted Markdown links,
-code whitespace and a busy layout cache. The bound-session test opens the
+short fenced tabs, long pasted messages and a busy layout cache.
+Opening local history must remain responsive while that cache is locked. The bound-session test opens the
 local snapshot with L and returns to durable history with Esc. The PTY harness uses a synthetic token and an unavailable
 loopback endpoint; no model or real account is needed. Python 3 and the
 repository's Node.js version are required.

@@ -9659,6 +9659,7 @@ async fn dispatch_bottom_pane_view_action(
                         viewport_width,
                         session_id,
                         backends.session_attachment_epoch,
+                        frame_requester.clone(),
                     ),
                 ));
                 frame_requester.schedule_frame();
@@ -31185,6 +31186,8 @@ mod tests {
         let mut background = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
             output.path().to_path_buf(),
         );
+        let (tx, mut frames) = tokio::sync::mpsc::channel(1);
+        let requester = FrameRequester::new(tx);
         dispatch_bottom_pane_view_action(
             action,
             &mut background,
@@ -31194,12 +31197,23 @@ mod tests {
             &[],
             &mut chat_widget,
             &mut bottom_pane,
-            &FrameRequester::test_dummy(),
+            &requester,
             80,
             24,
         )
         .await;
-        let local = render_bottom_pane_text(&bottom_pane, 80, 24);
+        let local = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                frames.recv().await.expect("frame scheduler closed");
+                bottom_pane.pre_draw_tick(std::time::Instant::now());
+                let text = render_bottom_pane_text(&bottom_pane, 80, 24);
+                if text.contains("local slash receipt") {
+                    break text;
+                }
+            }
+        })
+        .await
+        .expect("local history did not finish");
         assert!(
             local.contains("Local history") && local.contains("local slash receipt"),
             "{local}"

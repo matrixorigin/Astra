@@ -1882,6 +1882,7 @@ pub(crate) struct ChatWidget {
     /// a cell is created, not when it is committed, so a live cell keeps the
     /// same identity across mid-turn user insertions and live -> settled.
     history_cell_ids: Vec<u64>,
+    pub(super) compact_history_cache: std::sync::Mutex<super::draw::CompactHistoryCache>,
     active_cell: Option<Box<dyn HistoryCell>>,
     active_cell_id: Option<u64>,
     /// Late reasoning for the active answer's explicit model item. Keep the
@@ -1978,6 +1979,7 @@ impl ChatWidget {
             root_stream_history_start: 0,
             history: Vec::new(),
             history_cell_ids: Vec::new(),
+            compact_history_cache: Default::default(),
             active_cell: None,
             active_cell_id: None,
             late_reasoning: None,
