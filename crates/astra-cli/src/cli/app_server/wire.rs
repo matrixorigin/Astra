@@ -1,5 +1,6 @@
 //! The only public stdio contract. Internal turn events are projected at the pipe boundary.
 use super::*;
+use astra_credentials::native::AccessMiss;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,6 +41,14 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
+    pub(super) fn bind_login(&self) -> Result<(), AccessMiss> {
+        crate::cli::native_auth::bind_stdio_caller_auth(
+            &self.api_url,
+            &self.login,
+            &self.account_id,
+        )
+    }
+
     pub(super) fn load(name: &str, bound: Option<String>) -> Result<Self, String> {
         if name.is_empty()
             || name.len() > 80
@@ -326,14 +335,16 @@ struct Attachment {
 }
 #[derive(Debug)]
 pub(super) struct Connection {
+    login: Result<(), AccessMiss>,
     pub caller: Caller,
     pub terminal_lost: tokio_util::sync::CancellationToken,
     pending: StdMutex<Pending>,
 }
 impl Connection {
-    pub fn new(caller: Caller) -> Self {
+    pub fn new(caller: Caller, login: Result<(), AccessMiss>) -> Self {
         Self {
             caller,
+            login,
             terminal_lost: Default::default(),
             pending: Default::default(),
         }
@@ -543,7 +554,6 @@ fn obj_publication(params: &Value) -> Value {
 pub(super) struct Handshake {
     methods: Vec<&'static str>,
     scope: Option<String>,
-    owner: Option<CliOwnerAuthSnapshot>,
     approvals: bool,
     images: bool,
     thread: Option<String>,
@@ -553,7 +563,7 @@ pub(super) struct Handshake {
 pub(super) enum Dispatch {
     Reply(Value),
     Start(Accepted),
-    RefreshApproval(CliOwnerAuthSnapshot),
+    AuthorizeGrant(CliOwnerAuthSnapshot),
     Continue,
 }
 #[derive(Debug)]
@@ -586,7 +596,7 @@ impl Handshake {
     }
     pub async fn check(
         &mut self,
-        ctx: &ServerContext,
+        ctx: &mut ServerContext,
         wire: &Connection,
         method: &str,
         params: &mut Value,
@@ -635,15 +645,25 @@ impl Handshake {
             })?;
         let credentials = || Reject(-32000, "credentials_unavailable", None);
         if let Call::Init(init) = call {
-            let (token, Some(owner)) = ctx.auth_snapshot().await.map_err(|_| credentials())? else {
-                return Err(credentials());
+            let login = match wire.login {
+                Err(AccessMiss::CredentialBusy) => caller.bind_login(),
+                result => result,
             };
+            login.map_err(|miss| match miss {
+                AccessMiss::CredentialBusy => Reject(-32000, "credentials_busy", None),
+                _ => credentials(),
+            })?;
+            let (token, owner) = ctx.auth_snapshot().await.map_err(|failure| {
+                if failure.code == "credentials_busy" {
+                    Reject(-32000, failure.code, None)
+                } else {
+                    credentials()
+                }
+            })?;
             if owner.server_account_id.as_deref() != Some(caller.account_id.as_str()) {
                 return Err(credentials());
             }
-            let scope = ctx
-                .chat_action_scope(Some(&owner))
-                .ok_or_else(credentials)?;
+            let scope = ctx.chat_action_scope(&owner).ok_or_else(credentials)?;
             let mut methods = vec!["turn/observe"];
             self.approvals = init.approvals && caller.approvals;
             let mut caps = json!({"maxActiveTurns":1,"inputTypes":[],"permissionModes":[],"approvalDecisions":[],"artifactTypes":[],"outputSchema":true,"outputSchemaProfile":"astra-bounded-v1","toolResults":"summary","limits":{"maxFrameBytes":MAX_FRAME,"timeoutSeconds":caller.timeout_seconds,"hardTurnLimit":caller.hard_turn_limit}});
@@ -720,7 +740,7 @@ impl Handshake {
             self.methods = methods.clone();
             caps["methods"] = json!(methods);
             self.scope = Some(scope.clone());
-            self.owner = Some(owner);
+            ctx.owner = Some(owner);
             self.thread = caller.bound.clone();
             return Ok(Dispatch::Reply(
                 json!({"protocolVersion":init.protocol_version,"callerRevision":caller.revision,"serverInfo":{"name":"astra-cli","version":env!("CARGO_PKG_VERSION")},"actionScope":scope,"capabilities":caps}),
@@ -746,37 +766,31 @@ impl Handshake {
         }
         // Only the login bound at initialize may control this attachment.
         // An account-derived scope alone survives logout and re-login.
-        use astra_credentials::native::AccessMiss;
-        let owner = self.owner.as_ref().ok_or_else(credentials)?;
+        let owner = ctx.owner.as_ref().ok_or_else(credentials)?;
         let validate = || {
             if !owner.is_current() {
                 return Err(AccessMiss::AccountChanged);
             }
             if let Some(binding) = &owner.native_binding {
-                let session = binding.try_snapshot().map_err(|e| e.access_miss())?;
-                if session.astra_user_id != caller.account_id {
+                if binding.try_account_id().map_err(|e| e.access_miss())? != caller.account_id {
                     return Err(AccessMiss::AccountChanged);
                 }
-                // Only a grant can authorize a local effect without a Server call.
-                if matches!(&call, Call::Approval(d) if d.decision == "allow_once")
-                    && (session.refresh_pending
-                        || session.expires_at
-                            <= astra_credentials::native::unix_now()
-                                .map_err(|_| AccessMiss::Unavailable)?)
-                {
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(())
             } else {
-                owner
+                let binding = owner
                     .legacy_binding
                     .as_ref()
-                    .ok_or(AccessMiss::Unavailable)?
-                    .try_validate(
-                        matches!(&call, Call::Interrupt(_))
-                            || matches!(&call, Call::Approval(d) if d.decision == "deny"),
-                    )
-                    .map(|()| false)
+                    .ok_or(AccessMiss::Unavailable)?;
+                let control = matches!(&call, Call::Interrupt(_) | Call::Approval(_));
+                match binding.try_validate(control) {
+                    // The worker waits for the bearer after checking the login here.
+                    Err(AccessMiss::RefreshInProgress)
+                        if matches!(&call, Call::Start(_) | Call::Observe(_)) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                }
             }
         };
         // Let a concurrent local reader finish. Never wait for a refresh
@@ -789,7 +803,10 @@ impl Handshake {
             tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
             result = validate();
         }
-        let refresh_grant = result.map_err(|miss| {
+        if owner.legacy_binding.is_some() {
+            result = session_runtime::resolve_legacy_read(owner, result).await;
+        }
+        result.map_err(|miss| {
             if miss.is_transient() {
                 Reject(-32000, "credentials_busy", None)
             } else {
@@ -872,7 +889,11 @@ impl Handshake {
             Call::Approval(d) if wire.active().is_none_or(|a| a["actionId"] != d.action_id) => {
                 Err(Reject(-32000, "approval_closed", None))
             }
-            Call::Approval(_) if refresh_grant => Ok(Dispatch::RefreshApproval(owner.clone())),
+            // A local grant may execute without a subsequent Server request.
+            // Both login types must prove bearer freshness before delivery.
+            Call::Approval(d) if d.decision == "allow_once" => {
+                Ok(Dispatch::AuthorizeGrant(owner.clone()))
+            }
             Call::Create(_) if self.created => Err(Reject::denied()),
             Call::Create(_) => {
                 self.created = true;

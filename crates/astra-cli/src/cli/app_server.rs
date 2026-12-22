@@ -74,6 +74,7 @@ impl JsonWriter {
 struct ServerContext {
     api: astra_thin_client::ThinClient,
     auth_profile: Option<String>,
+    owner: Option<CliOwnerAuthSnapshot>,
     default_model: Option<String>,
     system_prompt: Option<String>,
     // Loaded before entering the caller-selected workspace.
@@ -81,26 +82,53 @@ struct ServerContext {
 }
 
 impl ServerContext {
-    async fn auth_snapshot(
-        &self,
-    ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
-        let token = if let Some(binding) = crate::cli::native_auth::active() {
-            // Native refresh is authoritative even when legacy profile metadata
-            // is unavailable or a rotation is pending.
-            binding
-                .access_token()
+    async fn auth_snapshot(&self) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
+        // Reuse the login captured at initialize. A new login may have the
+        // same account scope but must never inherit a waiting attachment.
+        let owner = match &self.owner {
+            Some(owner) => owner.clone(),
+            None => crate::cli::cli_config::cli_utils::try_presented_owner_auth_snapshot()
+                .map_err(AppServerFailure::credential_miss)?,
+        };
+        if !owner.is_current()
+            || self
+                .auth_profile
+                .as_ref()
+                .is_some_and(|name| Some(name) != owner.profile_name.as_ref())
+        {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        }
+        let token = if let Some(binding) = &owner.native_binding {
+            if binding.endpoint().trim_end_matches('/')
+                != self.api.api_origin().trim_end_matches('/')
+            {
+                return Err(AppServerFailure::action_credentials_unavailable());
+            }
+            let token = binding
+                .try_access_token_with_rejected(None)
                 .await
-                .map_err(|_| AppServerFailure::action_credentials_unavailable())?
+                .map_err(|e| AppServerFailure::credential_miss(e.access_miss()))?;
+            binding
+                .validate_grant(&token)
+                .await
+                .map_err(AppServerFailure::credential_miss)?;
+            token
         } else {
-            let (_, _, _, token) = get_profile_and_token(self.auth_profile.as_deref())?;
+            let binding = owner
+                .legacy_binding
+                .as_ref()
+                .ok_or_else(AppServerFailure::action_credentials_unavailable)?;
+            let token = session_runtime::resolve_legacy_read(&owner, binding.try_bearer())
+                .await
+                .map_err(AppServerFailure::credential_miss)?;
+            if session_runtime::uses_environment_access_token(&token) {
+                return Err(AppServerFailure::action_credentials_unavailable());
+            }
             token
         };
-        let owner = session_runtime::capture_admitted_auth_owner(
-            &self.api,
-            self.auth_profile.as_deref(),
-            &token,
-        )
-        .await;
+        if !owner.is_current() {
+            return Err(AppServerFailure::action_credentials_unavailable());
+        }
         Ok((token, owner))
     }
 
@@ -108,19 +136,46 @@ impl ServerContext {
         &self,
         scope: &str,
     ) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
-        let Ok((token, Some(owner))) = self.auth_snapshot().await else {
-            return Err(AppServerFailure::action_credentials_unavailable());
-        };
-        if self.chat_action_scope(Some(&owner)).as_deref() != Some(scope) {
+        let (token, owner) = self.auth_snapshot().await?;
+        if self.chat_action_scope(&owner).as_deref() != Some(scope) {
             return Err(AppServerFailure::action_credentials_unavailable());
         }
         Ok((token, owner))
     }
 
-    fn chat_action_scope(&self, owner: Option<&CliOwnerAuthSnapshot>) -> Option<String> {
+    // NativeStore owns durable rotation settlement independently of this
+    // waiter. Only credential acquisition can be retried, never admission.
+    async fn attachment_auth(
+        &self,
+        scope: &str,
+        admission: Option<tokio::time::Instant>,
+    ) -> Result<(String, CliOwnerAuthSnapshot), AppServerFailure> {
+        use tokio::time::Instant;
+        let limit = Instant::now() + Duration::from_secs(20);
+        let deadline = admission.map_or(limit, |end| end.min(limit));
+        let acquire = async {
+            let mut delay = Duration::from_millis(25);
+            loop {
+                match self.scoped_auth(scope).await {
+                    Err(busy) if busy.code == "credentials_busy" => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_millis(500));
+                    }
+                    result => return result,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err(AppServerFailure::credentials_busy()),
+            result = acquire => result,
+        }
+    }
+
+    fn chat_action_scope(&self, owner: &CliOwnerAuthSnapshot) -> Option<String> {
         use sha2::{Digest, Sha256};
 
-        let account = owner?.server_account_id.as_deref()?;
+        let account = owner.server_account_id.as_deref()?;
         let route = self.api.base_url().join("./").ok()?;
         let scope = Sha256::new()
             .chain_update(b"astra.stdio-chat-action-scope.v1\0")
@@ -158,7 +213,8 @@ struct ActiveTurn {
 }
 
 struct PendingApproval {
-    refreshing: bool,
+    // Dropping the prompt also wakes its sole outstanding grant check.
+    grant_waiter: Option<oneshot::Sender<()>>,
     thread_id: String,
     turn_id: String,
     response_tx: oneshot::Sender<PendingApprovalResponse>,
@@ -168,7 +224,10 @@ struct PendingApproval {
 
 #[derive(Debug)]
 enum PendingApprovalResponse {
-    User(ApprovalResponse),
+    User(
+        ApprovalResponse,
+        Option<astra_credentials::CredentialReadLease>,
+    ),
     Deny,
 }
 
@@ -221,6 +280,26 @@ impl AppServerFailure {
             ..Self::turn_failed(
                 "The Server did not confirm the approval decision. Check the run before acting again.",
             )
+        }
+    }
+
+    fn credential_miss(miss: astra_credentials::native::AccessMiss) -> Self {
+        use astra_credentials::native::AccessMiss;
+        if matches!(
+            miss,
+            AccessMiss::CredentialBusy | AccessMiss::RefreshInProgress
+        ) {
+            Self::credentials_busy()
+        } else {
+            Self::action_credentials_unavailable()
+        }
+    }
+
+    fn credentials_busy() -> Self {
+        Self {
+            code: "credentials_busy",
+            retryable: true,
+            ..Self::turn_failed("Credentials are busy. Retry shortly.")
         }
     }
 
@@ -412,14 +491,8 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         return Err("stdio requires durable local continuation".into());
     }
     let caller = wire::Caller::load(name, bound)?;
-    crate::entrypoint::bind_stdio_caller_auth(&caller.api_url, &caller.login, &caller.account_id)?;
-    use crate::cli::cli_config::cli_utils::{
-        CliProfileIdentityAdmission, configure_cli_profile_identity,
-    };
-    configure_cli_profile_identity(
-        Some(&caller.login),
-        CliProfileIdentityAdmission::RequireBoundAccount,
-    )?;
+
+    let login = caller.bind_login();
     // Resolve user settings, environment and the CLI overlay in a private cwd;
     // neither the launch directory nor the granted workspace is a config source.
     let private = tempfile::tempdir().map_err(|_| "Cannot create isolated working directory")?;
@@ -438,14 +511,13 @@ pub(crate) async fn run_stdio_app_server(name: &str, bound: Option<String>) -> R
         api: astra_thin_client::ThinClient::new(&caller.api_url, None)
             .map_err(|_| "Invalid caller API")?,
         auth_profile: Some(caller.login.clone()),
+        owner: None,
         default_model: None,
         system_prompt: None,
         runtime_config,
     };
-    let writer = JsonWriter(
-        JsonWriter::default().0,
-        Some(Arc::new(wire::Connection::new(caller))),
-    );
+    let connection = wire::Connection::new(caller, login);
+    let writer = JsonWriter(JsonWriter::default().0, Some(Arc::new(connection)));
     // A blocked stdin read must not keep a broken attachment alive. Use a
     // detached reader, like stdout, with bounded read-ahead.
     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -492,7 +564,7 @@ async fn run_app_server_lines(
 
 async fn dispatch_lines(
     lines: &mut (impl tokio_stream::Stream<Item = std::io::Result<String>> + Unpin),
-    ctx: ServerContext,
+    mut ctx: ServerContext,
     state: Arc<Mutex<AppState>>,
     writer: JsonWriter,
     session_bind_timeout: Duration,
@@ -531,7 +603,7 @@ async fn dispatch_lines(
         let method = parsed["method"].as_str().unwrap_or_default();
         let mut params = parsed["params"].clone();
         let mut accepted = None;
-        let mut refresh_grant = None;
+        let mut grant_owner = None;
         if let Some(connection) = writer.1.as_ref() {
             if parsed["jsonrpc"] != "2.0"
                 || method.is_empty()
@@ -551,7 +623,7 @@ async fn dispatch_lines(
                 continue;
             }
             match handshake
-                .check(&ctx, connection, method, &mut params, &line)
+                .check(&mut ctx, connection, method, &mut params, &line)
                 .await
             {
                 Ok(wire::Dispatch::Reply(result)) => {
@@ -559,7 +631,7 @@ async fn dispatch_lines(
                     continue;
                 }
                 Ok(wire::Dispatch::Start(input)) => accepted = Some(input),
-                Ok(wire::Dispatch::RefreshApproval(owner)) => refresh_grant = Some(owner),
+                Ok(wire::Dispatch::AuthorizeGrant(owner)) => grant_owner = Some(owner),
                 Ok(wire::Dispatch::Continue) => {}
                 Err(rejection) => {
                     write_json_line(&writer, rejection.response(id)).await?;
@@ -893,8 +965,15 @@ async fn dispatch_lines(
                         continue;
                     }
                 };
-                dispatch_approval(&state, &writer, id, approval_id, response, refresh_grant)
-                    .await?;
+                dispatch_approval(
+                    &state,
+                    &writer,
+                    id,
+                    approval_id,
+                    response,
+                    grant_owner.map(|owner| (ctx.api.clone().without_bearer_provider(), owner)),
+                )
+                .await?;
             }
             _ => {
                 write_response_error(&writer, id, &format!("unknown method `{method}`")).await?;
@@ -909,32 +988,28 @@ async fn dispatch_lines(
     Ok(())
 }
 
-async fn refresh_native_grant(owner: &CliOwnerAuthSnapshot) -> bool {
-    let Some(binding) = &owner.native_binding else {
-        return false;
-    };
-    // The binding checks login lineage again after issuer I/O.
-    binding.access_token().await.is_ok()
-        && binding.try_snapshot().is_ok_and(|session| {
-            !session.refresh_pending
-                && astra_credentials::native::unix_now().is_ok_and(|now| session.expires_at > now)
-        })
-}
-
 async fn dispatch_approval(
     state: &Arc<Mutex<AppState>>,
     writer: &JsonWriter,
     id: Value,
     approval_id: String,
     response: ApprovalResponse,
-    refresh: Option<CliOwnerAuthSnapshot>,
+    grant: Option<(astra_thin_client::ThinClient, CliOwnerAuthSnapshot)>,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + APPROVAL_CONFIRM_TIMEOUT;
     let mut guard = state.lock().await;
-    let Some(owner) = refresh else {
+    let Some((api, owner)) = grant else {
         let pending = guard.pending_approvals.remove(&approval_id);
         drop(guard);
-        return respond_to_approval(pending, writer, id, approval_id, response, deadline).await;
+        return respond_to_approval(
+            pending,
+            writer,
+            id,
+            approval_id,
+            PendingApprovalResponse::User(response, None),
+            deadline,
+        )
+        .await;
     };
     // Keep the prompt cancellable and reserve at most one refresh per prompt.
     let cancel = guard.active_turn.as_ref().map(|turn| turn.cancel.clone());
@@ -948,7 +1023,7 @@ async fn dispatch_approval(
         )
         .await;
     };
-    if pending.refreshing {
+    if pending.grant_waiter.is_some() {
         drop(guard);
         return write_json_line(
             writer,
@@ -956,38 +1031,64 @@ async fn dispatch_approval(
         )
         .await;
     }
-    pending.refreshing = true;
+    let (waiter, closed) = oneshot::channel();
+    pending.grant_waiter = Some(waiter);
     drop(guard);
     let state = state.clone();
     let writer = writer.clone();
     tokio::spawn(async move {
-        let refreshed = tokio::select! {
+        use astra_credentials::native::AccessMiss;
+        let authorized = tokio::select! {
             biased;
-            _ = cancel.cancelled() => false,
-            result = tokio::time::timeout_at(deadline, refresh_native_grant(&owner)) => result.unwrap_or(false),
+            _ = cancel.cancelled() => Err(AccessMiss::Unavailable),
+            _ = closed => Err(AccessMiss::Unavailable),
+            result = tokio::time::timeout_at(deadline, session_runtime::authorize_grant(&api, &owner)) => result.unwrap_or(Err(AccessMiss::Unavailable)),
         };
-        let mut guard = state.lock().await;
-        if !cancel.is_cancelled()
-            && (!refreshed || !owner.is_current())
-            && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
-        {
-            prompt.refreshing = false;
-            drop(guard);
-            let _ = write_json_line(
-                &writer,
-                wire::Reject(-32000, ACTION_CREDENTIALS_UNAVAILABLE, None).response(id),
-            )
-            .await;
-            return;
-        }
+        // Never queue behind the application mutex with the store locked.
+        let (mut guard, authorized) = match state.try_lock() {
+            Ok(guard) => (guard, authorized),
+            Err(_) => {
+                let miss = authorized.err().unwrap_or(AccessMiss::CredentialBusy);
+                (state.lock().await, Err(miss))
+            }
+        };
+        let authorized = if owner.is_current() {
+            authorized
+        } else {
+            Err(AccessMiss::AccountChanged)
+        };
+        let lease = match authorized {
+            Ok(lease) => lease,
+            Err(miss) => {
+                let code = if !cancel.is_cancelled()
+                    && let Some(prompt) = guard.pending_approvals.get_mut(&approval_id)
+                {
+                    prompt.grant_waiter = None;
+                    AppServerFailure::credential_miss(miss).code
+                } else {
+                    "approval_closed"
+                };
+                drop(guard);
+                let _ =
+                    write_json_line(&writer, wire::Reject(-32000, code, None).response(id)).await;
+                return;
+            }
+        };
         let pending = if cancel.is_cancelled() {
             None
         } else {
             guard.pending_approvals.remove(&approval_id)
         };
         drop(guard);
-        if let Err(error) =
-            respond_to_approval(pending, &writer, id, approval_id, response, deadline).await
+        if let Err(error) = respond_to_approval(
+            pending,
+            &writer,
+            id,
+            approval_id,
+            PendingApprovalResponse::User(response, Some(lease)),
+            deadline,
+        )
+        .await
         {
             eprintln!("app-server approval response unavailable: {error}");
         }
@@ -1000,10 +1101,11 @@ async fn respond_to_approval(
     writer: &JsonWriter,
     id: Value,
     approval_id: String,
-    response: ApprovalResponse,
+    response: PendingApprovalResponse,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     let Some(pending) = pending else {
+        drop(response);
         write_response_failure(
             writer,
             id,
@@ -1012,12 +1114,7 @@ async fn respond_to_approval(
         .await?;
         return Ok(());
     };
-    if pending
-        .response_tx
-        .send(PendingApprovalResponse::User(response))
-        .is_err()
-        || !pending.delivered.await.unwrap_or(false)
-    {
+    if pending.response_tx.send(response).is_err() || !pending.delivered.await.unwrap_or(false) {
         write_response_failure(
             writer,
             id,
@@ -1160,10 +1257,10 @@ async fn observe_action_with_auth(
     observation: observation::Observation<'_>,
     scope: &str,
 ) -> TurnOutcome {
-    let Ok((_, owner)) = ctx.scoped_auth(scope).await else {
-        return TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE);
-    };
-    follow_action(&ctx.api, writer, observation, owner).await
+    match ctx.attachment_auth(scope, None).await {
+        Ok((_, owner)) => follow_action(&ctx.api, writer, observation, owner).await,
+        Err(failure) => TurnOutcome::Deferred(failure.code),
+    }
 }
 
 async fn follow_action(
@@ -1254,13 +1351,29 @@ async fn prepare_turn_auth(
     ctx: &ServerContext,
     cancel: &CancellationToken,
     action_scope: Option<&str>,
+    accepted: Option<&wire::Accepted>,
 ) -> Result<(String, Option<CliOwnerAuthSnapshot>), AppServerFailure> {
     // Resolve the registered bearer with the owner captured before preflight.
     let (token, owner) = if let Some(scope) = action_scope {
-        let (token, owner) = ctx.scoped_auth(scope).await?;
+        let admission = accepted.map(|input| input.clock.admission_deadline());
+        let (token, owner) = ctx.attachment_auth(scope, admission).await?;
+        if accepted.is_some_and(|input| input.grant.tools.is_none()) {
+            return Ok((token, Some(owner)));
+        }
+        (token, Some(owner))
+    } else if crate::cli::native_auth::active().is_some() {
+        let (token, owner) = ctx.auth_snapshot().await?;
         (token, Some(owner))
     } else {
-        ctx.auth_snapshot().await?
+        // Unscoped callers may have a static bearer without a bound login.
+        let (_, _, _, token) = get_profile_and_token(ctx.auth_profile.as_deref())?;
+        let owner = session_runtime::capture_admitted_auth_owner(
+            &ctx.api,
+            ctx.auth_profile.as_deref(),
+            &token,
+        )
+        .await;
+        (token, owner)
     };
     let unavailable = || {
         if action_scope.is_some() {
@@ -1415,12 +1528,7 @@ async fn run_turn(
     // materialization before asking the Server to admit a turn, as one-shot
     // chat does.
     let auth = async {
-        let (token, owner) = if accepted.as_ref().is_some_and(|a| a.grant.tools.is_none()) {
-            let (token, owner) = ctx.scoped_auth(action_scope.unwrap_or_default()).await?;
-            (token, Some(owner))
-        } else {
-            prepare_turn_auth(&ctx, &cancel, action_scope).await?
-        };
+        let (token, owner) = prepare_turn_auth(&ctx, &cancel, action_scope, accepted.as_ref()).await?;
         if let Some(input) = &mut accepted {
             let owner = owner.as_ref().ok_or_else(AppServerFailure::action_credentials_unavailable)?;
             tokio::select! {
@@ -1433,9 +1541,6 @@ async fn run_turn(
     }.await;
     let (token, auth_owner) = match auth {
         Ok(auth) => auth,
-        Err(failure) if failure.code == ACTION_CREDENTIALS_UNAVAILABLE => {
-            return Ok(TurnOutcome::Deferred(ACTION_CREDENTIALS_UNAVAILABLE));
-        }
         Err(_)
             if let Some(scope) = action_scope
                 && cancel.is_cancelled() =>
@@ -2282,7 +2387,7 @@ async fn register_pending_approval(
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
-            refreshing: false,
+            grant_waiter: None,
             thread_id,
             turn_id: turn_id.to_string(),
             response_tx,
@@ -2320,11 +2425,12 @@ async fn deliver_approval(
         },
     };
     if let Some(response) = response {
-        let (response, notify_closed) = match response {
-            PendingApprovalResponse::User(response) => (response, false),
-            PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true),
+        let (response, notify_closed, lease) = match response {
+            PendingApprovalResponse::User(response, lease) => (response, false, lease),
+            PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true, None),
         };
         let accepted = target.send(response).is_ok();
+        drop(lease);
         let _ = delivered.send(accepted);
         if accepted && !notify_closed {
             return;
@@ -2903,6 +3009,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap(),
             auth_profile: None,
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3114,7 +3221,7 @@ mod tests {
             "revision":"test", "offeringId":"test", "timeoutSeconds":60, "hardTurnLimit":8
         }))
         .unwrap();
-        let connection = Arc::new(super::wire::Connection::new(caller));
+        let connection = Arc::new(super::wire::Connection::new(caller, Ok(())));
         connection.attach(&json!("1"), "thread", "turn", None);
         writer.1 = Some(connection.clone());
         let (reply, result) = oneshot::channel();
@@ -3124,6 +3231,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&connection.caller.api_url, None).unwrap(),
             auth_profile: None,
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3343,6 +3451,7 @@ mod tests {
             ServerContext {
                 api: astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap(),
                 auth_profile: None,
+                owner: None,
                 default_model: None,
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3722,6 +3831,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
             auth_profile: Some("default".to_string()),
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3785,6 +3895,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
             auth_profile: Some("default".to_string()),
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3925,6 +4036,7 @@ mod tests {
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
             auth_profile: Some(login.clone()),
+            owner: None,
             default_model: None,
             system_prompt: None,
             runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -3954,7 +4066,7 @@ mod tests {
             captured.lock().unwrap().push(line.to_owned());
             Ok(())
         });
-        writer.1 = Some(Arc::new(super::wire::Connection::new(caller)));
+        writer.1 = Some(Arc::new(super::wire::Connection::new(caller, Ok(()))));
         let lines = vec![Ok(serde_json::json!({
             "jsonrpc":"2.0", "id":"1", "method":"initialize",
             "params":{"protocolVersion":"1"}
@@ -3999,8 +4111,9 @@ mod tests {
             "refresh_failure",
             "approval",
             "approval_stop",
+            "approval_closed",
         ] {
-            let approval = matches!(transition, "approval" | "approval_stop");
+            let approval = matches!(transition, "approval" | "approval_stop" | "approval_closed");
             let root = tempfile::tempdir().unwrap();
             let store =
                 astra_credentials::native::NativeStore::with_directory(root.path().join("native"));
@@ -4050,7 +4163,7 @@ mod tests {
                 }]}))).expect(1).mount(&server).await;
             let token_request = Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
                 .respond_with(ResponseTemplate::new(if transition == "refresh_failure" {400} else {200})
-                    .set_delay(Duration::from_millis(if approval {500} else {0}))
+                    .set_delay(Duration::from_millis(if transition == "approval_closed" {2000} else if approval {500} else {0}))
                     .set_body_json(serde_json::json!({"access_token":rotated,"refresh_token":"synthetic-rotated", "expires_in":900,"token_type":"Bearer"})))
                 .expect(1).mount_as_scoped(&server).await;
             if approval {
@@ -4067,14 +4180,18 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                let writer = JsonWriter::start(|_| Ok(()));
+                let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+                let writer = JsonWriter::start(move |line| {
+                    let _ = tx.send(serde_json::from_str::<serde_json::Value>(line).unwrap());
+                    Ok(())
+                });
                 let (target, mut decision) = oneshot::channel();
                 let delivery = register_pending_approval(&state, "prompt", "turn", target, None)
                     .await
                     .unwrap();
                 let (sent, notified) = oneshot::channel();
                 sent.send(()).unwrap();
-                tokio::spawn(deliver_approval(
+                let relay = deliver_approval(
                     delivery,
                     notified,
                     state.clone(),
@@ -4082,17 +4199,60 @@ mod tests {
                     "thread".into(),
                     "turn".into(),
                     "prompt".into(),
-                ));
+                );
+                let (release, paused) = oneshot::channel();
+                let pause = transition == "approval";
+                tokio::spawn(async move {
+                    if pause {
+                        let _ = paused.await;
+                    }
+                    relay.await;
+                });
                 super::dispatch_approval(
                     &state,
                     &writer,
                     serde_json::json!("grant"),
                     "prompt".into(),
                     ApprovalResponse::AllowOnce,
-                    Some(owner),
+                    Some((
+                        astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
+                        owner,
+                    )),
                 )
                 .await
                 .unwrap();
+                if transition == "approval_closed" {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        token_request.wait_until_satisfied(),
+                    )
+                    .await
+                    .unwrap();
+                    drop(decision); // Guidance supersedes this prompt, not the whole turn.
+                    tokio::time::timeout(Duration::from_secs(1), async {
+                        while let Some(frame) = frames.recv().await {
+                            if frame["id"] == "grant" {
+                                assert_eq!(frame["error"]["data"]["code"], "approval_closed");
+                                return;
+                            }
+                        }
+                        panic!("missing grant response");
+                    })
+                    .await
+                    .expect("prompt closure must release the RPC before refresh settles");
+                    assert!(
+                        !state
+                            .lock()
+                            .await
+                            .active_turn
+                            .as_ref()
+                            .unwrap()
+                            .cancel
+                            .is_cancelled()
+                    );
+                    assert_eq!(binding.access_token().await.unwrap(), rotated);
+                    continue;
+                }
                 if transition == "approval_stop" {
                     tokio::time::timeout(
                         Duration::from_secs(5),
@@ -4115,6 +4275,21 @@ mod tests {
                         .await
                         .is_err()
                 );
+                // Pause after validation and removal from AppState, before the
+                // tool receives the decision. Logout must still be fenced here.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while state.lock().await.pending_approvals.contains_key("prompt") {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let logout = std::fs::File::open(store.directory().join("auth.lock")).unwrap();
+                assert!(matches!(
+                    logout.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ));
+                release.send(()).unwrap();
                 assert_eq!(
                     tokio::time::timeout(Duration::from_secs(5), decision)
                         .await
@@ -4153,11 +4328,13 @@ mod tests {
                     .unwrap()
                     .with_bearer_provider(binding),
                 auth_profile: None,
+                owner: None,
                 default_model: None,
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
             };
-            let prepared = super::prepare_turn_auth(&ctx, &CancellationToken::new(), None).await;
+            let prepared =
+                super::prepare_turn_auth(&ctx, &CancellationToken::new(), None, None).await;
             if transition == "rotation" {
                 let (token, owner) = prepared.expect("registration and confirmed rotation");
                 let owner =
@@ -4236,6 +4413,7 @@ mod tests {
             ServerContext {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth_profile: None,
+                owner: None,
                 default_model: None,
                 system_prompt: None,
                 runtime_config: Arc::new(astra_config::RuntimeConfig::default()),
@@ -4453,6 +4631,7 @@ mod tests {
             .response_tx
             .send(super::PendingApprovalResponse::User(
                 ApprovalResponse::AllowOnce,
+                None,
             ))
             .expect("first approval receiver remains alive");
         assert!(pending.delivered.await.unwrap());

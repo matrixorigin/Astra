@@ -123,6 +123,28 @@ pub(crate) struct BackgroundTaskFanoutMembership {
     pub slot_label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundTaskNotice {
+    OutcomeUnknown,
+    CleanupUnconfirmed,
+}
+
+impl BackgroundTaskNotice {
+    pub(crate) fn compact_label(self) -> &'static str {
+        match self {
+            Self::OutcomeUnknown => "unknown",
+            Self::CleanupUnconfirmed => "cleanup",
+        }
+    }
+
+    pub(crate) fn detail_label(self) -> &'static str {
+        match self {
+            Self::OutcomeUnknown => "outcome unknown",
+            Self::CleanupUnconfirmed => "cleanup unconfirmed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BackgroundTaskRow {
     pub id: String,
@@ -137,6 +159,8 @@ pub(crate) struct BackgroundTaskRow {
     /// Existing task-owner delivery cursor; rendering never acknowledges it.
     pub terminal_unobserved: bool,
     pub outcome_unsettled: bool,
+    pub outcome_unknown: bool,
+    pub cleanup_unconfirmed: bool,
     pub live_control: LiveControlState,
     pub elapsed_ms: u64,
     pub no_recent_output_ms: Option<u64>,
@@ -224,6 +248,8 @@ impl BackgroundTaskRow {
             dismissible: false,
             terminal_unobserved: false,
             outcome_unsettled: false,
+            outcome_unknown: false,
+            cleanup_unconfirmed: false,
             live_control: LiveControlState::Available,
             elapsed_ms: init.elapsed_ms,
             no_recent_output_ms: None,
@@ -246,17 +272,23 @@ impl BackgroundTaskRow {
 
     pub(crate) fn shell(
         id: impl Into<String>,
-        status: impl AsRef<str>,
+        status: BackgroundTaskStatus,
         elapsed_ms: u64,
         title: impl Into<String>,
         output_ref: Option<String>,
         output_tail: Option<String>,
         total_bytes: Option<u64>,
     ) -> Self {
-        Self::new(
-            BackgroundTaskRowInit::new(id, BackgroundTaskKind::Shell, status, elapsed_ms, title)
-                .with_output(output_ref, output_tail, total_bytes),
-        )
+        Self::new(BackgroundTaskRowInit {
+            id: id.into(),
+            kind: BackgroundTaskKind::Shell,
+            status,
+            elapsed_ms,
+            title: title.into(),
+            output_ref,
+            output_tail,
+            total_bytes,
+        })
     }
 
     pub(crate) fn with_input_available(mut self, available: bool) -> Self {
@@ -272,6 +304,43 @@ impl BackgroundTaskRow {
         self.needs_attention = needs_attention;
         self.outcome_unsettled = unsettled;
         self
+    }
+
+    pub(crate) fn with_outcome_unknown(mut self, outcome_unknown: bool) -> Self {
+        self.outcome_unknown = outcome_unknown;
+        self
+    }
+
+    pub(crate) fn with_cleanup_unconfirmed(mut self, cleanup_unconfirmed: bool) -> Self {
+        self.cleanup_unconfirmed = cleanup_unconfirmed;
+        self
+    }
+
+    /// A restored terminal result is history, not an active-state warning.
+    pub(crate) fn has_stale_nonterminal_status(&self) -> bool {
+        self.live_control == LiveControlState::StaleHandle
+            && matches!(
+                self.status,
+                BackgroundTaskStatus::Pending
+                    | BackgroundTaskStatus::Running
+                    | BackgroundTaskStatus::WaitingForInput
+                    | BackgroundTaskStatus::Stopping
+                    | BackgroundTaskStatus::Unavailable
+            )
+    }
+
+    pub(crate) fn notices(&self) -> Vec<BackgroundTaskNotice> {
+        let mut notices = Vec::with_capacity(2);
+        if self.has_stale_nonterminal_status() {
+            return notices;
+        }
+        if self.outcome_unknown {
+            notices.push(BackgroundTaskNotice::OutcomeUnknown);
+        }
+        if self.cleanup_unconfirmed {
+            notices.push(BackgroundTaskNotice::CleanupUnconfirmed);
+        }
+        notices
     }
 
     pub(crate) fn with_dismissed(mut self, dismissed: bool) -> Self {

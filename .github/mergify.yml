@@ -37,5 +37,4 @@ pull_request_rules:
         name: main
 
 merge_queue:
-  mode: serial
   max_parallel_checks: 1

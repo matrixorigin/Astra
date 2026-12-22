@@ -32,6 +32,18 @@ for line in sys.stdin:
     rid, method, params = (request[k] for k in ("id", "method", "params"))
     assert request["jsonrpc"] == "2.0" and isinstance(rid, str)
     if method == "initialize":
+        if profile == "init-lost" and bound:
+            with (root / "initializations").open("a") as log:
+                print(thread, file=log)
+            emit(
+                id=rid,
+                error={
+                    "code": -32000,
+                    "message": "unavailable",
+                    "data": {"code": "credentials_unavailable", "retryable": False},
+                },
+            )
+            continue
         assert params["protocolVersion"] == "1"
         emit(
             id=rid,
@@ -150,7 +162,7 @@ for line in sys.stdin:
             continue
         with path.open("x") as started:
             json.dump({"runId": "run"}, started)
-        if profile == "reattach-busy":
+        if profile in ("reattach-busy", "init-lost"):
             emit(id=rid, result=key)
             emit(method="turn/admitted", params=key)
             break
@@ -395,6 +407,13 @@ for line in sys.stdin:
         )
     else:
         raise ValueError(method)
+
+if profile == "settle":
+    import time
+
+    os.close(sys.stdout.fileno())
+    time.sleep(2.3)
+    (root / "settled").write_text("done")
 
 if profile == "ignore-eof":
     import time

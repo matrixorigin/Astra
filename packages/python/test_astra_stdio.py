@@ -93,6 +93,12 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                     child.kill()
                     await child.wait()
 
+    async def test_close_waits_for_settlement_after_stdout_eof(self):
+        client = Client("settle", None, executable=FIXTURE)
+        await client.discover()
+        self.assertEqual((Path(self.peer) / "settled").read_text(), "done")
+
+    @patch("astra_stdio._SHUTDOWN_GRACE_SECONDS", 0.2)
     async def test_repeated_cancellation_waits_for_forced_reap(self):
         client = Client("ignore-eof", None, executable=FIXTURE)
         await client._open()
@@ -315,6 +321,73 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, {"pending": saved[-1], "reason": reason})
             self.assertTrue(result["pending"]["admitted"])
             self.assertEqual(result["pending"]["key"], saved[0]["key"])
+
+    async def test_failed_reconnect_login_preserves_the_saved_action(self):
+        saved = []
+
+        async def save(record):
+            saved.append(record)
+
+        client = Client("init-lost", save, executable=FIXTURE)
+        result = await client.run({"input": [{"type": "text", "text": "hello"}]})
+        record = saved[-1]
+        self.assertTrue(record["admitted"])
+        self.assertEqual(
+            result, {"pending": record, "reason": "credentials_unavailable"}
+        )
+        stop = dict(record, stopPending=True)
+        self.assertEqual(
+            await client.run(pending=stop),
+            {"pending": stop, "reason": "credentials_unavailable"},
+        )
+        self.assertEqual(
+            (Path(self.peer) / "initializations").read_text().splitlines(),
+            [record["key"]["threadId"]] * 2,
+        )
+
+        signal = asyncio.Event()
+        original = client._open
+
+        async def signal_during_open(thread):
+            signal.set()
+            return await original(thread)
+
+        with patch.object(client, "_open", signal_during_open):
+            self.assertEqual(
+                await client.run(pending=record, stop_requested=signal, retries=0),
+                {"pending": stop, "reason": "credentials_unavailable"},
+            )
+        self.assertEqual(saved[-1], stop)
+
+        original_close = client.close
+
+        async def signal_during_close():
+            signal.set()
+            await original_close()
+
+        async def lost_pipe(thread):
+            raise ConnectionError("attachment lost")
+
+        for opening, reason in (
+            (original, "credentials_unavailable"),
+            (lost_pipe, "pipe_lost"),
+        ):
+            signal.clear()
+            saved.clear()
+            with (
+                patch.object(client, "_open", opening),
+                patch.object(client, "close", signal_during_close),
+            ):
+                result = await client.run(
+                    pending=record, stop_requested=signal, retries=0
+                )
+            self.assertEqual(result, {"pending": stop, "reason": reason})
+            self.assertEqual(saved, [stop])
+
+        # Opening the same thread for new work has no pending action to recover.
+        with self.assertRaises(Rejected) as caught:
+            await client.run(record["request"], thread=record["key"]["threadId"])
+        self.assertEqual(caught.exception.method, "initialize")
 
     async def test_busy_reattachment_preserves_observation_and_stop(self):
         async def save(record):
