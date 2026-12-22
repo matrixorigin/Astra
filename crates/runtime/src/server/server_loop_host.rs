@@ -3386,6 +3386,13 @@ fn build_handoff_continuation(
 /// Web+Edge/server+edge runs execute workspace tools through the runtime
 /// executor transport. The browser ledger is reserved for thin clients that
 /// can execute local tools and post results to `POST /tools/result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkEstablishmentRejection {
+    error_kind: String,
+    error: String,
+    next_action: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct PendingWorkEstablishment {
     /// The exact host- or provider-selected payload is retried through fresh
@@ -3399,6 +3406,10 @@ struct PendingWorkEstablishment {
     activation: astra_services::work::WorkEstablishmentActivation,
     control: WorkEstablishmentCarrierControl,
     attempts: u32,
+    /// Non-retryable typed rejection returned by `start_work` when the carrier
+    /// cannot recover automatically. Stops bounded retry and preserves the
+    /// original precondition error.
+    terminal_rejection: Option<WorkEstablishmentRejection>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10563,6 +10574,8 @@ impl ServerAgenticLoopHost {
             activation,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
     }
 
@@ -10686,10 +10699,50 @@ impl ServerAgenticLoopHost {
         admission.admitted = retained;
     }
 
+    fn matching_non_retryable_work_establishment_rejection(
+        &self,
+        state: &AgenticLoopState,
+        call_id: &str,
+    ) -> Option<WorkEstablishmentRejection> {
+        state
+            .stall
+            .tool_call_records
+            .iter()
+            .rev()
+            .find_map(|record| {
+                if record.tool_call_id.as_deref() != Some(call_id)
+                    || record.name
+                        != astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkEstablishment
+                            .tool_name()
+                    || !record.was_executed()
+                    || record.ok
+                {
+                    return None;
+                }
+                match record.runtime_work_establishment_receipt.as_ref() {
+                    Some(
+                        astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                            error_kind,
+                            error,
+                            next_action,
+                        },
+                    ) => Some(WorkEstablishmentRejection {
+                        error_kind: error_kind.clone(),
+                        error: error.clone(),
+                        next_action: next_action.clone(),
+                    }),
+                    _ => None,
+                }
+            })
+    }
+
     /// Reconcile the exact carrier's outcome. An unadmitted argument rejection
     /// retires only that invalid proposal; the model must submit a corrected
-    /// call through ordinary admission. Once an operation is admitted or Work
-    /// is bound, retain its recovery authority until a successful receipt.
+    /// call through ordinary admission. A non-retryable typed precondition
+    /// rejection stops bounded retry immediately, preserving any existing
+    /// canonical Work binding and durable operation. Once an operation is
+    /// admitted or Work is bound, transient failures retain recovery authority
+    /// until a successful receipt or bounded retry exhaustion.
     fn reconcile_pending_work_establishment(&mut self, state: &AgenticLoopState) -> bool {
         let Some(pending) = self.pending_work_establishment.as_ref() else {
             return false;
@@ -10713,6 +10766,45 @@ impl ServerAgenticLoopHost {
                 "retiring an unadmitted Work carrier rejected before execution"
             );
             self.pending_work_establishment = None;
+            return false;
+        }
+        if let Some(rejection) =
+            self.matching_non_retryable_work_establishment_rejection(state, &pending.call_id)
+        {
+            let recoverable_binding_conflict = pending.control
+                == WorkEstablishmentCarrierControl::Establish
+                && work_bound
+                && matches!(
+                    rejection.error_kind.as_str(),
+                    "work_establishment_binding_changed" | "work_already_bound"
+                );
+            if recoverable_binding_conflict {
+                tracing::info!(
+                    target: "astra::work",
+                    call_id = %pending.call_id,
+                    operation_id = ?pending.operation_id,
+                    error_kind = %rejection.error_kind,
+                    next_action = ?rejection.next_action,
+                    "retiring host-owned Work establishment after non-retryable binding conflict; preserving existing canonical Work binding"
+                );
+                self.pending_work_establishment = None;
+                self.work_establishment_hydrated = true;
+                if let Some(assessment) = self.pending_work_admission.as_mut() {
+                    assessment.work_handoff_pending = false;
+                }
+            } else {
+                tracing::warn!(
+                    target: "astra::work",
+                    call_id = %pending.call_id,
+                    operation_id = ?pending.operation_id,
+                    error_kind = %rejection.error_kind,
+                    next_action = ?rejection.next_action,
+                    "stopping Work establishment retries after non-retryable precondition rejection"
+                );
+                if let Some(pending_mut) = self.pending_work_establishment.as_mut() {
+                    pending_mut.terminal_rejection = Some(rejection);
+                }
+            }
             return false;
         }
         if pending.control == WorkEstablishmentCarrierControl::Establish && !work_bound {
@@ -10795,6 +10887,9 @@ impl ServerAgenticLoopHost {
         let _ = self.reconcile_pending_work_establishment(state);
 
         if let Some(pending) = self.pending_work_establishment.as_mut() {
+            if pending.terminal_rejection.is_some() {
+                return None;
+            }
             if pending.attempts == 0 {
                 pending.attempts = 1;
                 pending.call_id = pending.call.get("id")?.as_str()?.to_string();
@@ -10876,6 +10971,8 @@ impl ServerAgenticLoopHost {
             },
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         // Do not consume `pending_work_admission` here.  It is the recovery
         // authority until the exact lifecycle receipt commits successfully.
@@ -11140,6 +11237,8 @@ impl ServerAgenticLoopHost {
             activation,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
     }
 
@@ -11305,6 +11404,8 @@ impl ServerAgenticLoopHost {
             activation,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         self.work_establishment_hydrated = true;
         Ok(())
@@ -14076,6 +14177,17 @@ impl ServerAgenticLoopHost {
         let Some(pending) = self.pending_work_establishment.as_ref() else {
             return;
         };
+        if pending.terminal_rejection.is_some() {
+            // A non-retryable precondition rejection (such as binding conflict
+            // or already-terminal operation) must not overwrite or cancel the
+            // durable operation or existing canonical Work binding.
+            self.pending_work_establishment = None;
+            self.work_establishment_hydrated = true;
+            if let Some(assessment) = self.pending_work_admission.as_mut() {
+                assessment.work_handoff_pending = false;
+            }
+            return;
+        }
         let should_close = match outcome {
             Ok(AgenticLoopOutcome::Delegated | AgenticLoopOutcome::Waiting(_)) => false,
             Ok(_) | Err(_) => true,
@@ -18755,6 +18867,44 @@ impl ServerAgenticLoopHost {
             self.close_current_turn_effect_obligation_after_work_defer(state);
         }
         let Some(start_work) = self.take_admitted_work_establishment_call(state) else {
+            if let Some(rejection) = self
+                .pending_work_establishment
+                .as_ref()
+                .and_then(|pending| pending.terminal_rejection.clone())
+            {
+                // Retire the in-memory carrier without mutating any durable
+                // operation or existing canonical Work binding.
+                self.pending_work_establishment = None;
+                self.work_establishment_hydrated = true;
+                if let Some(assessment) = self.pending_work_admission.as_mut() {
+                    assessment.work_handoff_pending = false;
+                }
+                let message = match rejection.next_action.as_deref() {
+                    Some(next_action) => format!(
+                        "Work establishment rejected ({}): {}; next_action={}",
+                        rejection.error_kind, rejection.error, next_action
+                    ),
+                    None => format!(
+                        "Work establishment rejected ({}): {}",
+                        rejection.error_kind, rejection.error
+                    ),
+                };
+                return Err(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ToolBinding,
+                    message,
+                )
+                .with_details_json(
+                    json!({
+                        "source": "work_establishment",
+                        "status": "rejected",
+                        "error_kind": rejection.error_kind,
+                        "error": rejection.error,
+                        "retryable": false,
+                        "next_action": rejection.next_action,
+                    })
+                    .to_string(),
+                ));
+            }
             if self
                 .pending_work_establishment
                 .as_ref()
@@ -22949,6 +23099,20 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             if !admission_authority_acquired {
                 self.hydrate_pending_work_establishment(state).await?;
             }
+        }
+        if let Some(pending) = self.pending_work_establishment.as_ref()
+            && self
+                .matching_non_retryable_work_establishment_rejection(state, &pending.call_id)
+                .is_some_and(|rejection| {
+                    matches!(
+                        rejection.error_kind.as_str(),
+                        "work_establishment_binding_changed" | "work_already_bound"
+                    )
+                })
+            && !self.work_lifecycle_is_bound(state)
+            && let Some(executor) = state.runtime_tool_executor.as_deref()
+        {
+            let _ = executor.resolve_work_binding().await;
         }
         if !explicit_work_continuation
             && let Some(mut admitted_work) = self.admitted_work_turn_result(
@@ -35405,6 +35569,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 2,
+
+            terminal_rejection: None,
         });
         let retry_state = create_test_state();
         let retry_admitted = retrying_bound.admit_terminal_tool_calls(
@@ -46667,6 +46833,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         let mut state = create_test_state();
         state.current_run_id = Some(run_id.clone());
@@ -47069,6 +47237,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
 
         host.prefer_explicit_work_carrier_over_unpersisted_sidecar(&[json!({
@@ -47422,6 +47592,8 @@ mod tests {
                 activation: astra_services::work::WorkEstablishmentActivation::Start,
                 control,
                 attempts: 1,
+
+                terminal_rejection: None,
             });
             state.stall.tool_call_records.push(ToolCallRecord {
                 tool_call_id: Some(receipt_id.into()),
@@ -47602,6 +47774,269 @@ mod tests {
             "settled Work must not discard the user's later delegation constraint"
         );
         assert!(host.pending_work_establishment.is_none());
+    }
+
+    #[test]
+    fn binding_conflict_stops_work_establishment_retry_and_preserves_existing_work_recovery() {
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735".to_string(),
+            "s-work-1735".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        host.initial_work_planning_bound = true;
+        host.pending_work_admission = Some(
+            astra_services::WorkAdmissionDecision::Required {
+                assessment: None,
+                domain: None,
+                workspace_mutation: astra_config::user_profile::WorkspaceMutationIntent::ReadOnly,
+                mutation_completion_scope:
+                    astra_config::user_profile::MutationCompletionScope::Unknown,
+                goal: "Work B goal".to_string(),
+                tasks: vec![astra_services::WorkAdmissionTask {
+                    after_initial_tasks: vec![],
+                    objective: "Execute Work B".to_string(),
+                    expected_result: "Work B output".to_string(),
+                }],
+                deferred_graph_mutations: Vec::new(),
+                activation: astra_services::WorkAdmissionActivation::Start,
+                execution_topology: astra_services::WorkExecutionTopology::Primary,
+                required_capabilities: Vec::new(),
+            }
+            .into(),
+        );
+        host.pending_work_establishment = Some(PendingWorkEstablishment {
+            call: json!({
+                "id": "server-work-admission-work-b",
+                "type": "function",
+                "function": {
+                    "name": "start_work",
+                    "arguments": "{\"activation\":\"start\",\"goal\":\"Work B goal\"}"
+                }
+            }),
+            call_id: "server-work-admission-work-b".to_string(),
+            operation_id: Some("op-work-b".to_string()),
+            activation: astra_services::work::WorkEstablishmentActivation::Start,
+            control: WorkEstablishmentCarrierControl::Establish,
+            attempts: 0,
+            terminal_rejection: None,
+        });
+
+        // First attempt dispatches start_work once.
+        let first_call = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("first start_work attempt");
+        let first_call_id = first_call["id"].as_str().unwrap().to_string();
+        assert_eq!(first_call_id, "server-work-admission-work-b");
+
+        // Handler returns non-retryable binding conflict because Work A is bound.
+        state
+            .stall
+            .tool_call_records
+            .push(astra_services::session_journal::ToolCallRecord {
+            tool_call_id: Some(first_call_id),
+            name: "start_work".to_string(),
+            ok: false,
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+            runtime_work_establishment_receipt: Some(
+                astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                    error_kind: "work_establishment_binding_changed".to_string(),
+                    error:
+                        "pending Work establishment conflicts with the canonical session binding"
+                            .to_string(),
+                    next_action: Some("refresh_work_state".to_string()),
+                },
+            ),
+            ..Default::default()
+        });
+
+        // Host must stop retrying immediately and allow recovery on the bound Work
+        // instead of issuing a second start_work or throwing contract_violation.
+        assert!(
+            host.take_admitted_work_establishment_call(&state).is_none(),
+            "non-retryable binding conflict must not issue a second start_work"
+        );
+        assert!(
+            host.pending_work_establishment.is_none(),
+            "pending establishment carrier must retire while preserving existing binding"
+        );
+        assert!(host.initial_work_planning_bound);
+        assert!(host.pending_work_decision().is_none());
+
+        // Subsequent model turn calling run_next_work_item passes through without
+        // contract_violation or replacement by start_work.
+        let continuation = LlmCallResult {
+            tool_calls: vec![json!({
+                "id": "call-continue-work-a",
+                "type": "function",
+                "function": {"name": "run_next_work_item", "arguments": "{}"}
+            })],
+            ..Default::default()
+        };
+        let replacement = host
+            .admitted_work_turn_result(&mut state, &continuation, None)
+            .expect("binding conflict recovery must not raise contract_violation");
+        assert!(
+            replacement.is_none(),
+            "run_next_work_item continuation must proceed on the existing bound Work"
+        );
+    }
+
+    #[test]
+    fn non_retryable_work_establishment_rejection_stops_retry_and_preserves_reason() {
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735".to_string(),
+            "s-work-1735".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        host.pending_work_establishment = Some(PendingWorkEstablishment {
+            call: json!({
+                "id": "server-work-admission-terminal",
+                "type": "function",
+                "function": {
+                    "name": "start_work",
+                    "arguments": "{\"activation\":\"start\",\"goal\":\"Terminal op\"}"
+                }
+            }),
+            call_id: "server-work-admission-terminal".to_string(),
+            operation_id: Some("op-terminal".to_string()),
+            activation: astra_services::work::WorkEstablishmentActivation::Start,
+            control: WorkEstablishmentCarrierControl::Establish,
+            attempts: 0,
+            terminal_rejection: None,
+        });
+
+        let first_call = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("first start_work attempt");
+        let first_call_id = first_call["id"].as_str().unwrap().to_string();
+
+        state
+            .stall
+            .tool_call_records
+            .push(astra_services::session_journal::ToolCallRecord {
+                tool_call_id: Some(first_call_id),
+                name: "start_work".to_string(),
+                ok: false,
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                runtime_work_establishment_receipt: Some(
+                    astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                        error_kind: "work_establishment_terminal".to_string(),
+                        error: "this Work establishment operation is already terminal".to_string(),
+                        next_action: Some("inspect_work_plan".to_string()),
+                    },
+                ),
+                ..Default::default()
+            });
+
+        assert!(
+            host.take_admitted_work_establishment_call(&state).is_none(),
+            "retryable:false rejection must never trigger a second start_work"
+        );
+        let err = host
+            .admitted_work_turn_result(&mut state, &LlmCallResult::default(), None)
+            .err()
+            .expect("unrecoverable non-retryable rejection must surface original error");
+        assert_eq!(err.kind, astra_core::ErrorKind::ToolBinding);
+        assert!(err.message.contains("work_establishment_terminal"));
+        assert!(err.message.contains("already terminal"));
+        assert!(err.message.contains("inspect_work_plan"));
+        assert!(
+            !err.message.contains("after the bounded retry"),
+            "must not mask original rejection as missing receipt after bounded retry"
+        );
+        let details: Value = serde_json::from_str(
+            err.details_json
+                .as_deref()
+                .expect("structured rejection details"),
+        )
+        .expect("valid details JSON");
+        assert_eq!(details["error_kind"], "work_establishment_terminal");
+        assert_eq!(details["retryable"], false);
+        assert_eq!(details["next_action"], "inspect_work_plan");
+        assert!(host.pending_work_establishment.is_none());
+    }
+
+    #[test]
+    fn transient_work_establishment_failure_still_retries_once_with_same_operation_id() {
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735".to_string(),
+            "s-work-1735".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        host.pending_work_establishment = Some(PendingWorkEstablishment {
+            call: json!({
+                "id": "server-work-admission-transient",
+                "type": "function",
+                "function": {
+                    "name": "start_work",
+                    "arguments": "{\"activation\":\"start\",\"goal\":\"Transient op\"}"
+                }
+            }),
+            call_id: "server-work-admission-transient".to_string(),
+            operation_id: Some("op-transient-stable".to_string()),
+            activation: astra_services::work::WorkEstablishmentActivation::Start,
+            control: WorkEstablishmentCarrierControl::Establish,
+            attempts: 0,
+            terminal_rejection: None,
+        });
+
+        let first = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("first start_work attempt");
+        let first_id = first["id"].as_str().unwrap().to_string();
+
+        // Transient failure without a non-retryable rejection receipt.
+        state
+            .stall
+            .tool_call_records
+            .push(astra_services::session_journal::ToolCallRecord {
+                tool_call_id: Some(first_id.clone()),
+                name: "start_work".to_string(),
+                ok: false,
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                runtime_work_establishment_receipt: None,
+                ..Default::default()
+            });
+
+        let retry = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("transient failure must retain its bounded retry");
+        assert_ne!(retry["id"].as_str(), Some(first_id.as_str()));
+        assert_eq!(
+            host.pending_work_establishment
+                .as_ref()
+                .and_then(|pending| pending.operation_id.as_deref()),
+            Some("op-transient-stable"),
+            "bounded retry must keep the same stable operation_id"
+        );
+        assert!(
+            host.take_admitted_work_establishment_call(&state).is_none(),
+            "bounded retry stops after MAX_WORK_ESTABLISHMENT_ATTEMPTS"
+        );
+        let err = host
+            .admitted_work_turn_result(&mut state, &LlmCallResult::default(), None)
+            .err()
+            .expect("exhausted transient retries still fail with contract_violation");
+        assert_eq!(err.kind, astra_core::ErrorKind::ContractViolation);
+        assert!(err.message.contains("after the bounded retry"));
     }
 
     #[test]
@@ -48779,6 +49214,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::DeferPending,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         let mut state = create_test_state();
         state.turn_intent = Some(astra_config::user_profile::TurnIntent {
@@ -49567,6 +50004,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         let defer_call = json!({
             "id": "provider-defer-1",
@@ -49612,6 +50051,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Defer,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         let provider_defer = json!({
             "id": "provider-plan-only",
@@ -49644,6 +50085,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         let mut state = create_test_state();
         state
@@ -55939,6 +56382,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         host.set_event_tx(tx);
@@ -56026,6 +56471,8 @@ mod tests {
                 activation: astra_services::work::WorkEstablishmentActivation::Start,
                 control: WorkEstablishmentCarrierControl::Establish,
                 attempts: 1,
+
+                terminal_rejection: None,
             });
             let (tx, mut rx) = tokio::sync::mpsc::channel(32);
             host.set_event_tx(tx);

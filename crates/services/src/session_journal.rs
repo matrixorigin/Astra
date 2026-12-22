@@ -957,7 +957,18 @@ pub struct ToolResultArtifactDescriptor {
 pub enum RuntimeWorkEstablishmentReceipt {
     Started,
     Continued,
-    Deferred { operation_id: String },
+    Deferred {
+        operation_id: String,
+    },
+    /// Non-retryable typed precondition rejection returned by `start_work`
+    /// (`status == "rejected"` and `retryable == false`), captured before
+    /// presentation/artifact substitution so host reconciliation stops
+    /// retrying immediately and preserves the original rejection reason.
+    Rejected {
+        error_kind: String,
+        error: String,
+        next_action: Option<String>,
+    },
 }
 
 /// Per-tool-call audit record, embedded in turn events for granular tracking.
