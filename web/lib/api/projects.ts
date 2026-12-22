@@ -35,7 +35,7 @@ export function updateProject(projectId: string, payload: Partial<CreateProjectR
 }
 
 export function setProjectStar(projectId: string, starred: boolean) {
-  return requestJson<{ starred: boolean }>(`/api/projects/${encodeURIComponent(projectId)}/star`, {
+  return requestJson<Pick<ProjectSummary, 'starred' | 'updatedAt'>>(`/api/projects/${encodeURIComponent(projectId)}/star`, {
     method: starred ? 'POST' : 'DELETE',
   });
 }

@@ -251,7 +251,7 @@ mod tests {
     fn row(status: &str, slot_index: usize) -> BackgroundTaskRow {
         BackgroundTaskRow::shell(
             format!("slot-{slot_index}"),
-            status,
+            BackgroundTaskStatus::parse(status).expect("valid test status"),
             1,
             format!("slot {slot_index}"),
             None,

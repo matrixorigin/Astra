@@ -3,12 +3,15 @@ vi.mock("@/lib/runtime-config", () => ({
 }));
 
 import {
+  beginStreamingMessage,
   createChatWithMessage,
+  createProject,
   getChatHydrated,
   getChat,
   getSidebar,
   getStore,
   listChats,
+  searchData,
   setChatActiveRun,
   updateStreamingAssistantMessage,
 } from "@/lib/api/web-store";
@@ -110,6 +113,31 @@ describe("web store user scoping", () => {
         201,
       ),
     );
+  });
+
+  it.each(["", "Atlas"])("ranks recent activity before applying workspace search caps (query: %j)", async (query) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      const owner = "search-owner";
+      const project = createProject(owner, { name: "Atlas original" });
+      const message = { message: "Atlas", model: "test-model", options: { webSearch: false, thinking: false } };
+      const chat = await createChatWithMessage(owner, { ...message, projectId: project.id });
+
+      for (let index = 0; index < 8; index++) createProject(owner, { name: `Atlas ${index}` });
+      for (let index = 0; index < 12; index++) await createChatWithMessage(owner, message);
+
+      vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
+      beginStreamingMessage(owner, chat.chatId, { content: "Atlas", pendingMessageId: chat.messageId });
+
+      const results = searchData(owner, query);
+      expect(results.projects).toHaveLength(8);
+      expect(results.chats).toHaveLength(12);
+      expect.soft(results.projects[0]?.id).toBe(project.id);
+      expect.soft(results.chats[0]?.id).toBe(chat.chatId);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("bounds sidebar reads to Web Session pages and has no Run or hydration side effects", async () => {

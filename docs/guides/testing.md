@@ -521,6 +521,11 @@ full-stack execution.
 
 ## Candidate CLI and Edge integration
 
+The shared CLI job runs the [Python stdio and A2A suites](../../packages/python/README.md)
+in a fresh virtual environment. It also selects the ignored official-client
+test explicitly against the real CLI and a mock provider. An empty selection
+fails the job. These tests require no live provider or database.
+
 The shared CLI CI job exercises the current CLI and standalone Edge against a
 fresh production Server backed by disposable MatrixOne and Memoria. The driver
 uses an isolated HOME, a synthetic account and a controlled model provider. It

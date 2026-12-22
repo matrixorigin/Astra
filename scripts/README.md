@@ -123,6 +123,15 @@ Runs a stdlib-only concurrent `POST /chat/stream` SSE capacity probe for the
 100 CLI / 500 CLI rollout model. The probe records per-request JSONL, samples
 `/metrics`, and writes a summary under `tmp/capacity-probe/`.
 
+Use a fresh `--output-dir` for each run. The probe stops before sending requests
+if the directory already contains `requests.jsonl`, `metrics.jsonl`,
+`metrics-snapshots.prom`, `summary.json`, or (with `--register-users`)
+`registered-tokens.json`. Other files can stay in the directory.
+
+HTTP failures cannot supply successful stream outcomes or metric samples.
+The probe follows the root run through recoverable attempt errors. SQL report
+display limits do not limit the evidence used for capacity decisions.
+
 Use `--auth-token` or `--token-file` for existing users. Use `--register-users`
 only against a disposable environment; distinct user testing requires distinct
 real access tokens because the runtime derives ownership from auth, not from a
@@ -144,6 +153,14 @@ RPM/TPM does not hide runtime, DB, SSE, or control-plane behavior:
 python3 scripts/load/mock_openai_server.py --port 18080 --model-name capacity-mock --write-model-yaml tmp/capacity-mock-model.yaml
 python3 scripts/load/multi_cli_capacity_probe.py --profile 500-cli --model capacity-mock --register-users --require-distinct-users --require-metrics --require-error-codes-for-failures --require-no-critical-ingestion-drops --require-no-run-control-errors --require-no-durable-event-errors --require-no-edge-dispatch-errors --output-dir tmp/capacity-probe/mock-strict-500
 ```
+
+The probe finishes its baseline scrape before starting workers and takes a final
+sample after they finish. Counter increments survive observed resets.
+`--require-metrics` needs one usable scrape. Explicit counter budgets and
+zero-error checks require matching counters across the window. A missing
+series (including one only emitted on error) can yield `insufficient_evidence`.
+The default poll limit of 8 applies when observed. Set it explicitly to require
+evidence. DB release checks require an explicit empty `contract_violations` list.
 
 After a probe, extract the matching API log window and generate a DB verdict:
 
@@ -216,6 +233,10 @@ make test-durable-event-pressure
 python3 scripts/load/durable_event_pressure_probe.py --profile smoke
 python3 scripts/load/durable_event_pressure_probe.py --profile pressure --runs 100 --text-deltas 10000 --progress-rows 525
 ```
+
+Compare `expected_workload` and `observed_workload` in the durable probe summary.
+If the runner raises progress rows to its minimum, the probe fails and reports
+both counts so you can rerun with the measured minimum.
 
 ### `scripts/schema/schema_inventory.py`
 Builds a stdlib-only inventory of static production `CREATE TABLE IF NOT EXISTS`
@@ -330,6 +351,13 @@ maintainer.
 
 ### `scripts/ops/*.sh`
 Operational helpers for health checks, backup/restore, and deployment.
+
+`backup.sh` reserves the timestamp in the destination directory and publishes
+a private compressed archive only after the dump and compression succeed.
+A competing export with the same name fails without replacing the first.
+After an abrupt host shutdown, check that no export is active before removing
+a leftover `.sql.gz.tmp` staging directory.
+
 `deploy.sh [api-replicas]` validates and starts the canonical production
 Compose profile using root `.env.production` (override the path with
 `ASTRA_PRODUCTION_ENV_FILE`). `validate_production_env.sh` enforces required

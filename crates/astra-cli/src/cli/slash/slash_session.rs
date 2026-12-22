@@ -1409,8 +1409,11 @@ async fn apply_restored_session(
                 &restored_owner.owner_scope,
                 &restored.session_id,
             )
-            .map_err(|error| {
-                format!("cannot project Server restore into the local workspace: {error}")
+            .map_err(|error| match error {
+                session_journal::SessionExecutionLeaseError::Conflict { session_id } => format!(
+                    "A local Astra process still holds session {session_id}. Wait for it to finish or close the previous CLI, then retry /resume {session_id}."
+                ),
+                other => format!("Cannot restore the local workspace: {other}"),
             })
         })
         .transpose()?;
@@ -4362,12 +4365,13 @@ mod resume_tests {
             workspace.last_context_trace.unwrap().turn_id,
             "local-trace-4"
         );
-        let _busy = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
+        let busy = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
         let mut contender = SessionState::default();
-        let error = apply_restored_session(None, &mut contender, restored)
+        let error = apply_restored_session(None, &mut contender, restored.clone())
             .await
             .unwrap_err();
-        assert!(error.contains("active execution"), "{error}");
+        assert!(error.contains("local Astra process"), "{error}");
+        assert!(error.contains(&format!("/resume {sid}")), "{error}");
         assert!(
             contender.session_id.is_none(),
             "busy restore must fail before live attachment replacement"
@@ -4376,6 +4380,11 @@ mod resume_tests {
             session_workspace::read_workspace(&sid).unwrap().turn_count,
             4
         );
+        drop(busy);
+        apply_restored_session(None, &mut contender, restored)
+            .await
+            .unwrap();
+        assert_eq!(contender.session_id.as_deref(), Some(sid.as_str()));
     }
 
     #[serial_test::serial]

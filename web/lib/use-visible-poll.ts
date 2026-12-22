@@ -19,7 +19,7 @@ export function useVisiblePoll({
   refresh,
 }: UseVisiblePollOptions) {
   const refreshRef = useRef(refresh);
-  const inFlight = useRef<Promise<boolean> | null>(null);
+  const inFlight = useRef<Promise<boolean | null> | null>(null);
   const trigger = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -65,11 +65,15 @@ export function useVisiblePoll({
         queued = false;
         if (cancelled || document.visibilityState !== "visible") return;
       }
-      const request = Promise.resolve().then(() => refreshRef.current()).catch(() => false);
+      const request = Promise.resolve().then(() => {
+        // Cleanup or a visibility change can run before this microtask.
+        if (cancelled || document.visibilityState !== "visible") return null;
+        return refreshRef.current();
+      }).catch(() => false);
       inFlight.current = request;
       const succeeded = await request;
       inFlight.current = null;
-      if (cancelled || queued || intervalMs === null) return;
+      if (succeeded === null || cancelled || queued || intervalMs === null) return;
       if (succeeded) {
         failures = 0;
         schedule(intervalMs);

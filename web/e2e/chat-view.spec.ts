@@ -1,3 +1,4 @@
+import type { ModelCatalogResponse } from '../lib/api/models';
 import { expect, test, type Page } from '@playwright/test';
 
 function canonicalTaskGraph() {
@@ -53,9 +54,16 @@ async function mockChatApis(page: Page, options: {
             name: 'Sonnet 4.6',
             subtitle: 'Responsive everyday work',
             tier: 'included',
+            accessLabel: 'Test access',
+            executionPlacement: 'server',
           },
         ],
-      },
+        accesses: [],
+        defaultOfferingId: 'sonnet-4.6-adaptive',
+        catalogRevision: 'test',
+        observedAt: '2026-06-07T00:00:00.000Z',
+        source: 'astra',
+      } satisfies ModelCatalogResponse,
     });
   });
   await page.route('**/api/skills**', async (route) => {
@@ -66,12 +74,15 @@ async function mockChatApis(page: Page, options: {
   });
   await page.route('**/api/chats/chat-e2e/work-surface', async (route) => {
     await route.fulfill({
-      json: options.workSurface ?? {
+      json: {
+        pendingApprovalsComplete: true,
+        pendingApprovals: [],
         sessionId: 'chat-e2e',
         runId: 'run-e2e',
         taskGraph: null,
         events: [],
         generatedAt: '2026-06-07T00:00:00.000Z',
+        ...options.workSurface,
       },
     });
   });
@@ -170,6 +181,7 @@ async function mockChatApis(page: Page, options: {
           archivedAt: null,
           model: 'sonnet-4.6-adaptive',
         },
+        session: { chatId: 'chat-e2e', backendSessionId: 'chat-e2e', persisted: true, messageCount: 0 },
         messages: [],
         activeRun,
       },
@@ -213,6 +225,51 @@ async function closeMobileWorkSurfaceIfOpen(page: Page) {
   }
 }
 
+test('IME confirmation and a non-text paste leave the selected draft intact', async ({ page }) => {
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle');
+  const editor = page.locator('[data-composer-input="true"]');
+  await editor.fill('保留这段文字');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  await editor.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const data = new DataTransfer();
+    data.setData('text/html', '<b>ignored</b>');
+    element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+    element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+  });
+  await expect(editor).toHaveText('保留这段文字');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+});
+
+test('moving a chat keeps its draft and transcript while changing the link', async ({ page }) => {
+  await mockChatApis(page);
+  const project = { id: 'destination', name: 'Destination' };
+  await page.route('**/api/projects?**', route => route.fulfill({
+    json: { items: [project], nextCursor: null },
+  }));
+  await page.route('**/api/chats/chat-e2e', route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    expect(route.request().postDataJSON()).toEqual({ projectId: project.id });
+    return route.fulfill({
+      json: { chat: { id: 'chat-e2e', projectId: project.id }, project, messages: [] },
+    });
+  });
+  await page.goto('/e2e/chat-view?status=idle#draft');
+  const editor = page.locator('[data-composer-input="true"]');
+  await editor.fill('Unsent note');
+  await page.getByRole('button', { name: 'Chat menu' }).click();
+  await page.getByText('Move to another project').click();
+  await page.getByRole('dialog').getByText('Destination').click();
+  await expect(page).toHaveURL('/projects/destination/chats/chat-e2e?status=idle#draft');
+  await expect(editor).toHaveText('Unsent note');
+  await expect(transcriptMessage(page, 'Existing message')).toBeVisible();
+});
+
 test('run-control buttons are mutexed while queueing deferred input', async ({ page }) => {
   await mockChatApis(page, {
     activeRunStatus: 'running',
@@ -249,7 +306,7 @@ test('empty streaming assistant shows main-chat typing feedback', async ({ page 
   await page.goto('/e2e/chat-view?status=running&assistant=empty-streaming');
 
   await expect(page.getByRole('status', { name: 'Astra is responding' })).toBeVisible();
-  await expect(page.getByText('Thinking', { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop run' })).toBeVisible();
 });
 
 test('reasoning segment completion stays in thinking state while streaming', async ({ page }) => {
@@ -441,7 +498,8 @@ test('activity tool cards show runtime files and connection', async ({ page }) =
 
   await surface.getByRole('button', { name: /Tools/ }).click();
 
-  await expect(surface.getByRole('heading', { name: 'bash' })).toBeVisible();
+  await surface.getByRole('button', { name: 'Expand bash details' }).click();
+  await expect(surface.getByRole('button', { name: 'Collapse bash details' })).toBeVisible();
   await expect(surface.getByText('MacBook Pro').first()).toBeVisible();
   await expect(surface.getByText('/workspace/astra').first()).toBeVisible();
   await expect(surface.getByText('Connection', { exact: true })).toBeVisible();
@@ -666,7 +724,11 @@ test('agent cards expand into live child run details with runtime metadata', asy
   const surface = await openWorkSurfaceIfNeeded(page);
 
   await surface.getByRole('button', { name: /Agents/ }).click();
-  await surface.getByRole('button', { name: /code-review/ }).click();
+  const agent = surface.getByRole('button', { name: /Child of Main conversation code review/ });
+  await expect(agent).toHaveAttribute('aria-expanded', 'true');
+  await agent.click();
+  await expect(surface.getByText('Child run events')).not.toBeVisible();
+  await agent.click();
 
   await expect(surface.getByText('Live activity')).toBeVisible();
   await expect(surface.getByText('Child run events')).toBeVisible();
@@ -682,34 +744,36 @@ test('agent cards expand into live child run details with runtime metadata', asy
   await expect(surface.getByText('disabled').first()).toBeVisible();
 });
 
+async function initiallyPinnedTranscript(page: Page) {
+  const scroller = page.getByTestId('chat-scroll-container');
+  // The server-rendered container exists before the initial scroll effect runs.
+  await expect.poll(() => scroller.evaluate(element =>
+    element.scrollTop > 0 && element.scrollHeight - element.scrollTop - element.clientHeight < 4,
+  )).toBe(true);
+  return scroller;
+}
+
 test('manual scrollback is preserved when a deferred message is appended', async ({ page }) => {
   await mockChatApis(page);
   await page.goto('/e2e/chat-view?status=running&long=1');
 
-  const scroller = page.getByTestId('chat-scroll-container');
-  await scroller.evaluate((element) => {
-    element.scrollTop = 120;
-    element.dispatchEvent(new Event('scroll', { bubbles: true }));
-  });
-  const before = await scroller.evaluate((element) => element.scrollTop);
+  const scroller = await initiallyPinnedTranscript(page);
+  await scroller.evaluate(element => { element.scrollTop = 120; });
+  await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(120);
 
   await typeComposerMessage(page, 'queued follow-up');
   await page.getByRole('button', { name: 'Send message' }).click();
   await expect(transcriptMessage(page, 'queued follow-up')).toBeVisible();
 
   const after = await scroller.evaluate((element) => element.scrollTop);
-  expect(after).toBe(before);
+  expect(after).toBe(120);
 });
 
 test('pinned chat scrolls to the newest deferred message', async ({ page }) => {
   await mockChatApis(page);
   await page.goto('/e2e/chat-view?status=running&long=1');
 
-  const scroller = page.getByTestId('chat-scroll-container');
-  await scroller.evaluate((element) => {
-    element.scrollTop = element.scrollHeight;
-    element.dispatchEvent(new Event('scroll', { bubbles: true }));
-  });
+  const scroller = await initiallyPinnedTranscript(page);
 
   await typeComposerMessage(page, 'queued follow-up');
   await page.getByRole('button', { name: 'Send message' }).click();
@@ -721,13 +785,13 @@ test('pinned chat scrolls to the newest deferred message', async ({ page }) => {
   expect(distanceFromBottom).toBeLessThan(4);
 });
 
-test('mobile queue placeholder is compact and visible', async ({ page }, testInfo) => {
+test('mobile running composer placeholder is compact and visible', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name !== 'mobile-chromium', 'mobile-only placeholder assertion');
   await mockChatApis(page);
   await page.goto('/e2e/chat-view?status=running');
 
   await expect(page.locator('[data-composer-input="true"]')).toHaveAttribute(
     'data-placeholder',
-    'Queue follow-up...',
+    'Message Astra...',
   );
 });

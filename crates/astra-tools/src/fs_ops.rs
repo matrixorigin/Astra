@@ -733,7 +733,7 @@ async fn read_file_inner(
                     format_file_size_mb(metadata.len())
                 ));
             }
-            let bytes = match std::fs::read(&path) {
+            let bytes = match read_regular_file(&path) {
                 Ok(bytes) => bytes,
                 Err(e) => return ToolResult::error(format!("Error reading image: {e}")),
             };
@@ -910,8 +910,63 @@ async fn read_file_inner(
     )
 }
 
+/// File tools and evidence collection must never wait for a pipe peer.
+/// Preserve authorized symlinks, but reject special files before opening them
+/// and verify the actual handle in case the path changed during open.
+pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    open_regular_file_with_metadata(path, &std::fs::metadata(path)?)
+}
+
+/// Workspace scans already have metadata for each entry. The handle check
+/// remains mandatory even when the caller just inspected the path.
+pub(crate) fn open_regular_file_with_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<std::fs::File> {
+    fn check(meta: &std::fs::Metadata) -> std::io::Result<()> {
+        if meta.is_file() {
+            return Ok(());
+        }
+        if meta.is_dir() {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read a special file; expected a regular file",
+        ))
+    }
+
+    check(metadata)?;
+    #[cfg(all(test, unix))]
+    if let Some(replacement) = tests::REPLACE_BEFORE_OPEN.take() {
+        std::fs::rename(replacement, path)?;
+    }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    check(&file.metadata()?)?;
+    Ok(file)
+}
+
+pub fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn read_regular_text(path: &Path) -> std::io::Result<String> {
+    let mut text = String::new();
+    open_regular_file(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 pub fn read_to_string_lossy(path: &Path) -> std::io::Result<String> {
-    std::fs::read(path).map(utf8_lossy)
+    read_regular_file(path).map(utf8_lossy)
 }
 
 fn utf8_lossy(bytes: Vec<u8>) -> String {
@@ -941,7 +996,7 @@ fn read_bounded_tool_file(
         return Err(tool_file_size_error(tool_name, limit).with_execution_not_started());
     }
     let mut bytes = Vec::with_capacity(size as usize);
-    std::fs::File::open(path)
+    open_regular_file(path)
         .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     if bytes.len() > limit {
@@ -1283,6 +1338,13 @@ impl PreparedWriteFile {
         self.content.as_bytes()
     }
 
+    /// Compare read authority with the exact preimage already hashed at preparation.
+    pub fn matches_original_digest(&self, digest: [u8; 32]) -> bool {
+        self.original_content_hash
+            .as_ref()
+            .is_some_and(|expected| *expected == hex::encode(digest))
+    }
+
     pub fn original_content_bytes(&self) -> Option<&[u8]> {
         self.original_content.as_deref()
     }
@@ -1412,7 +1474,7 @@ pub async fn prepare_write_file_with_discovery(
     // resolution.  The owner has already resolved and authorized `path`; a
     // later receipt check must not silently apply a different sandbox policy
     // (for example for an explicitly allowed absolute path).
-    let existing_bytes = match std::fs::read(&path) {
+    let existing_bytes = match read_regular_file(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
@@ -1793,7 +1855,7 @@ async fn prepare_str_replace_inner(
     let path_str = args["path"].as_str().expect("validated single-edit path");
     let path =
         resolve_existing_path_for_tool(workspace_root, path_str, "str_replace", discovery).await?;
-    let content = std::fs::read_to_string(&path)
+    let content = read_regular_text(&path)
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     PreparedStrReplace::from_authorized_preimage(path, content, &args)
 }
@@ -2051,7 +2113,7 @@ async fn prepare_multi_edit_inner(
     let path_str = batch_arguments(&args)?.0;
     let path =
         resolve_existing_path_for_tool(workspace_root, path_str, "multi_edit", discovery).await?;
-    let content = std::fs::read_to_string(&path)
+    let content = read_regular_text(&path)
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))?;
     PreparedMultiEdit::from_authorized_preimage(path, content, &args)
 }
@@ -2301,7 +2363,7 @@ pub async fn prepare_delete_file_with_discovery(
         )));
     }
 
-    let before_content = match std::fs::read(&path) {
+    let before_content = match read_regular_file(&path) {
         Ok(content) => content,
         Err(e) => {
             return Err(ToolResult::error(format!(
@@ -2917,22 +2979,21 @@ fn normalize_line_endings_to_lf(s: &str) -> String {
     out
 }
 
-fn sha256_digest_of_existing_file(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+pub fn file_content_sha256(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = open_regular_file(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
+    let mut buffer = [0_u8; 64 * 1024];
     loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return None,
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finalize().into());
         }
+        hasher.update(&buffer[..read]);
     }
-    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn sha256_digest_of_existing_file(path: &Path) -> Option<String> {
+    file_content_sha256(path).ok().map(hex::encode)
 }
 
 fn verify_expected_original_hash(
@@ -3473,6 +3534,37 @@ pub fn unified_diff_raw(old_content: &str, new_content: &str, path: &Path) -> St
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static REPLACE_BEFORE_OPEN: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_swapped_for_fifo_between_metadata_and_open() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("target");
+        let pipe = dir.path().join("pipe");
+        std::fs::write(&path, "ordinary").unwrap();
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        // No writer exists. A blocking open would hang before handle validation.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = path.clone();
+        let worker = std::thread::spawn(move || {
+            REPLACE_BEFORE_OPEN.set(Some(pipe));
+            tx.send(open_regular_file(&target)).unwrap();
+        });
+        let error = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open waited for a FIFO writer")
+            .unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(path.metadata().unwrap().file_type().is_fifo());
+    }
 
     #[cfg(unix)]
     #[test]

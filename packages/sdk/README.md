@@ -437,3 +437,60 @@ Vitest config: `vitest.config.ts`. Suites cover `AstraClient`, SSE/WebSocket hel
 ## License
 
 Apache-2.0. See the repository's [LICENSE](../../LICENSE).
+
+## Node subprocess client
+
+Use the Node-only `@astra/sdk/stdio` entry point with a
+[trusted caller profile](../../docs/reference/cli-commands.md#stdio-app-server).
+The browser entry point does not depend on Node subprocess APIs.
+
+```ts
+import { StdioClient, type Pending } from '@astra/sdk/stdio';
+
+async function summarize(save: (record: Pending) => Promise<void>) {
+  const client = new StdioClient({ profile: 'reviewer', save });
+  return client.run({
+    request: { input: [{ type: 'text', text: 'Summarize the discussion.' }] },
+  });
+}
+```
+
+Provide a protected, durable `save` implementation. It receives the full
+request before submission and subsequent identity and Stop updates. On
+restart call `client.run({ pending: record })` with that saved record. The
+client reattaches by action key and never reissues `turn/start`. Keep one
+owner per action. A failed Stop save rejects `interrupt()` and leaves the
+previously committed intent unchanged. Reattachment waits for outstanding
+saves before choosing observation or interrupt. Retire the record after durably accepting a conclusive
+receipt. Preserve it on pending, paused or uncertain outcomes.
+A pending result includes the original `pending` record and a separate
+`reason` from the last attempt, such as `action_not_visible`, `pipe_lost`
+or `rpc_timeout`. Resume with the saved record, never a new submission.
+Use `Rejected.method` to distinguish a rejected submission from a failed
+observation or control. The Node client raises `RangeError` for non-finite
+numbers and integers outside ±(2^53 − 1) before delivering them to callbacks.
+Use strings for large identifiers or the Python client for exact integer JSON.
+
+The SDK checks the 8 MiB UTF-8 frame limit before saving a new action.
+The optional async `event` callback receives notifications. Adjacent deltas
+from one model item can arrive combined. Under pressure previews may stop
+until the next snapshot. When the queue fills, the SDK removes queued
+previews first, then waits for consumer capacity. While an RPC is pending
+the reader can buffer up to 2,048 events or 16 MiB to reach its reply.
+Exceeding either limit triggers recovery by action key. Keep callbacks short
+and use the receipt for the final answer. Use `guide` with
+a stable intent UUID or `interrupt` on an active client. Only a configured
+async `approve(approval, signal)` handler returning `true` can approve once in prompt mode.
+Listen for the AbortSignal to dismiss closed prompts. The SDK continues
+processing events while a decision is pending and ignores late answers.
+If the approval has already closed, the client keeps observing the task.
+
+The CLI keeps the prompt open during native token refresh. An explicit
+retryable `credentials_busy` rejection allows at most two retries of the same
+approval or live Stop on that connection. An unresolved approval returns a
+pending action and credential reason. A failed Stop leaves the saved Stop
+intent intact. Reattachment retries observation or Stop with the original key
+and configured retry budget. After disconnect, resume the action without
+replaying an approval decision. Other approval errors propagate.
+Use independent clients for concurrent sessions. The request, frame and
+profile schemas are exported as `@astra/sdk/stdio-v1.schema.json`.

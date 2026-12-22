@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("multi_cli_capacity_probe.py")
@@ -21,6 +22,30 @@ assert SPEC is not None and SPEC.loader is not None
 probe = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = probe
 SPEC.loader.exec_module(probe)
+
+
+async def chunked_request(*chunks: bytes, status: int = 200, content_type: str = "text/event-stream"):
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        await reader.readexactly(2)
+        writer.write(
+            f"HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n".encode("ascii")
+        )
+        for chunk in chunks:
+            writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        return await probe.stream_sse_request(
+            request_id=1, user_index=1, token_index=None,
+            url_text=f"http://127.0.0.1:{port}/chat/stream",
+            headers={}, body=b"{}", connect_timeout_secs=1, request_timeout_secs=1,
+        )
 
 
 class CapacityProbeTests(unittest.TestCase):
@@ -55,6 +80,65 @@ class CapacityProbeTests(unittest.TestCase):
                     {"type": "run_finished"},
                 ])
 
+    def test_stream_request_waits_for_root_terminal_after_attempt_error(self) -> None:
+        session = b'data: {"type":"session_info","run_id":"root"}\n\n'
+        error = b'data: {"type":"error","run_id":"root","code":"attempt","message":"retry","retryable":true}\n\n'
+        completed = b'data: {"type":"run_finished","run_id":"root","status":"completed"}\n\n'
+        failed = (
+            b'data: {"type":"run_finished","run_id":"root","status":"failed",'
+            b'"error_code":"final","error":"stopped","retryable":false}\n\n'
+        )
+        for terminal in (completed, failed):
+            for chunks in ((session + error + terminal,), (session + error, terminal)):
+                with self.subTest(terminal=terminal, chunk_count=len(chunks)):
+                    result = asyncio.run(chunked_request(*chunks))
+                    self.assertEqual(result.event_count, 3)
+                    if terminal == completed:
+                        self.assertEqual(result.outcome, "completed")
+                        self.assertEqual(result.terminal_status, "completed")
+                        self.assertIsNone(result.error_code)
+                        self.assertIsNone(result.error_message)
+                        self.assertIsNone(result.retryable)
+                    else:
+                        self.assertEqual(result.outcome, "terminal_non_success")
+                        self.assertEqual(result.terminal_status, "failed")
+                        self.assertEqual(result.error_code, "final")
+                        self.assertEqual(result.error_message, "stopped")
+                        self.assertFalse(result.retryable)
+
+        result = asyncio.run(chunked_request(error, b"data: [DONE]\n\n"))
+        self.assertEqual(result.outcome, "sse_error")
+        self.assertEqual(result.error_code, "attempt")
+        self.assertTrue(result.retryable)
+        self.assertIsNone(result.terminal_status)
+
+        child_error = b'data: {"type":"run_error","run_id":"child","code":"child_error"}\n\n'
+        child_done = b'data: {"type":"run_finished","run_id":"child","status":"completed"}\n\n'
+        root_failed = b'data: {"type":"run_finished","run_id":"root","status":"failed"}\n\n'
+        result = asyncio.run(chunked_request(session + child_error + child_done, root_failed))
+        self.assertEqual(result.run_id, "root")
+        self.assertEqual(result.outcome, "terminal_non_success")
+        self.assertEqual(result.terminal_status, "failed")
+        self.assertIsNone(result.error_code)
+
+        run_error = b'data: {"type":"run_error","run_id":"root","code":"run_failed"}\n\n'
+        result = asyncio.run(chunked_request(session + run_error, root_failed))
+        self.assertEqual(result.outcome, "terminal_non_success")
+        self.assertEqual(result.error_code, "run_failed")
+
+    def test_http_failure_cannot_be_overridden_by_a_success_event(self) -> None:
+        event = b'data: {"type":"run_finished","status":"completed"}\n\n'
+        result = asyncio.run(chunked_request(event, status=503))
+        self.assertEqual(result.outcome, "http_error")
+        self.assertIsNone(result.terminal_status)
+
+    def test_malformed_terminal_does_not_hide_the_next_event_in_the_same_chunk(self) -> None:
+        malformed = b'data: {"type":"run_finished"}\n\n'
+        terminal = b'data: {"type":"run_finished","status":"failed"}\n\n'
+        for chunks in ((malformed + terminal,), (malformed, terminal)):
+            result = asyncio.run(chunked_request(*chunks))
+            self.assertEqual(result.terminal_status, "failed")
+
     def test_stream_request_recognizes_crlf_terminal_event(self) -> None:
         async def run() -> None:
             async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -87,6 +171,49 @@ class CapacityProbeTests(unittest.TestCase):
         events = probe.parse_sse_events_from_text("data: not-json\n\n")
         self.assertEqual(events[0]["type"], "malformed")
         self.assertEqual(events[0]["raw"], "not-json")
+
+    def test_metrics_gate_checks_baseline_and_required_series(self) -> None:
+        async def connect(url, timeout_secs):
+            reader = asyncio.StreamReader()
+            if url.target == "/metrics":
+                await asyncio.sleep(0)
+                events.append("metrics")
+                body = b"astra_capacity_run_slots_total 1\n"
+                length = len(body) + missing
+            else:
+                events.append("request")
+                body = b'data: {"type":"run_finished","status":"completed"}\n\n'
+                length = len(body)
+            reader.feed_data(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
+            reader.feed_eof()
+            return reader, mock.Mock(spec=asyncio.StreamWriter)
+
+        for missing, flags, violations in (
+            (0, [], []),
+            (100, [], ["metrics_required_but_no_prefixed_metrics_sampled"]),
+            (0, ["--require-no-durable-event-errors"], ["durable_run_event_error_batches:insufficient_evidence"]),
+        ):
+            events = []
+            with self.subTest(missing=missing, flags=flags), tempfile.TemporaryDirectory() as tmp:
+                with (
+                    mock.patch.object(probe, "open_http_connection", connect),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    code = probe.main([
+                        "--base-url", "http://probe.test", "--auth-token", "test-token",
+                        "--total", "1", "--concurrency", "1", "--model", "capacity-mock",
+                        "--require-metrics", "--output-dir", tmp, *flags,
+                    ])
+                summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["completed"], 1)
+                self.assertEqual(events, ["metrics", "request", "metrics"])
+                self.assertEqual(code, 2 if violations else 0)
+                self.assertEqual(summary["contract_violations"], violations)
+                metrics = summary["metrics"]
+                self.assertGreater(metrics["sample_count"], 0)
+                self.assertEqual(metrics["errors"], metrics["sample_count"] if missing else 0)
+                self.assertEqual(metrics["samples_with_metrics"], 0 if missing else metrics["sample_count"])
 
     def test_prometheus_parser_filters_capacity_metrics(self) -> None:
         metrics = probe.parse_prometheus_metrics(
@@ -248,6 +375,49 @@ class CapacityProbeTests(unittest.TestCase):
 
         self.assertIsNone(args.max_control_plane_polls_per_worker_per_sec)
 
+    def test_cli_rejects_invalid_sizes_and_nonfinite_limits_before_starting_probe(self) -> None:
+        flags = [
+            "--concurrency=0", "--concurrency=-1", "--total=0", "--total=-1",
+            "--register-concurrency=0",
+        ] + [
+            f"--{option}={value}"
+            for option in (
+                "connect-timeout-secs", "request-timeout-secs", "metrics-interval-secs",
+                "max-control-plane-polls-per-worker-per-sec", "max-edge-dispatch-errors-per-sec",
+            )
+            for value in ("nan", "inf", "-inf")
+        ]
+        with mock.patch.object(probe, "run_probe", side_effect=AssertionError("must not start probe")) as run:
+            for mode in ("--dry-run", "--skip-nofile-check"):
+                for flag in flags:
+                    with self.subTest(mode=mode, flag=flag):
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            self.assertEqual(probe.main([mode, flag]), 1)
+                        self.assertEqual(out.getvalue(), "")
+                        self.assertIn(flag.split("=", 1)[0], err.getvalue())
+            run.assert_not_called()
+
+    def test_dry_run_keeps_defaults_explicit_limits_and_disable_sentinel(self) -> None:
+        for profile, default in (("100-cli", 100), ("500-cli", 500)):
+            for flags, concurrency, total, control_limit, edge_limit in (
+                ([], default, default, 8.0, None),
+                (["--concurrency=3", "--total=7", "--metrics-interval-secs=0.5"], 3, 7, 8.0, None),
+                (
+                    ["--max-control-plane-polls-per-worker-per-sec=-1", "--max-edge-dispatch-errors-per-sec=0"],
+                    default, default, None, 0.0,
+                ),
+            ):
+                with self.subTest(profile=profile, flags=flags):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(probe.main(["--dry-run", "--profile", profile, *flags]), 0)
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["concurrency"], concurrency)
+                    self.assertEqual(report["total"], total)
+                    self.assertEqual(report["max_control_plane_polls_per_worker_per_sec"], control_limit)
+                    self.assertEqual(report["max_edge_dispatch_errors_per_sec"], edge_limit)
+
     def test_run_probe_records_final_metrics_sample_after_workers_finish(self) -> None:
         async def run_case(output_dir: Path) -> int:
             args = argparse.Namespace(
@@ -402,14 +572,44 @@ class CapacityProbeTests(unittest.TestCase):
             None,
         )
 
+    def test_http_errors_with_prefixed_metrics_cannot_satisfy_require_metrics(self) -> None:
+        metrics = probe.parse_prometheus_metrics("astra_capacity_run_slots_total 1\n")
+        self.assertTrue(metrics)
+        samples = [
+            {"unix_ms": 1_000, "http_status": 403, "metrics": metrics},
+            {"unix_ms": 2_000, "http_status": 503, "metrics": metrics},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in samples), encoding="utf-8")
+            summary = probe.summarize_metrics_file(path)
+
+        self.assertEqual(summary["sample_count"], 2)
+        self.assertEqual(summary["http_status"], {"403": 1, "503": 1})
+        self.assertEqual(summary["samples_with_metrics"], 0)
+        self.assertEqual(summary["last_metric_count"], 0)
+
+    def test_invalid_metrics_cannot_supply_capacity_evidence(self) -> None:
+        self.assertFalse(probe.parse_prometheus_metrics(
+            "astra_capacity_bad 1e999\nastra_capacity_bad_other 42oops\n"
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            path.write_text('null\n{"http_status":200,"metrics":{"astra_capacity_bad":"oops"}}\n')
+            summary = probe.summarize_metrics_file(path)
+        self.assertEqual(summary["errors"], 2)
+        self.assertEqual(summary["samples_with_metrics"], 0)
+
     def test_failed_scrapes_cannot_dilute_capacity_contracts(self) -> None:
         polls = 'astra_run_control_poll_attempts_total{operation="status",outcome="ok"}'
         misses = "astra_edge_dispatch_deliver_misses_total"
         samples = [
             {"unix_ms": 1_000, "http_status": None, "error": "timeout", "metrics": {}},
+            {"unix_ms": 1_500, "http_status": 200, "error": "timeout", "metrics": {polls: 10}},
             {"unix_ms": 2_000, "http_status": 200, "metrics": {polls: 10, misses: 2}},
             {"unix_ms": 2_500, "http_status": 503, "metrics": {}},
             {"unix_ms": 3_000, "http_status": 200, "metrics": {polls: 22, misses: 4}},
+            {"unix_ms": 3_500, "http_status": 503, "metrics": {polls: 22, misses: 4}},
             {"unix_ms": 4_000, "http_status": 200, "metrics": {}},
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -420,10 +620,11 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(summary["first_unix_ms"], 1_000)
         self.assertEqual(summary["last_unix_ms"], 4_000)
         self.assertEqual(summary["samples_with_metrics"], 2)
-        self.assertEqual(summary["sample_count"], 5)
-        self.assertEqual(summary["errors"], 1)
+        self.assertEqual(summary["sample_count"], 7)
+        self.assertEqual(summary["errors"], 2)
         summary["control_plane"] = probe.summarize_control_plane_metrics(summary, worker_count=1)
-        args = probe.build_parser().parse_args(["--max-edge-dispatch-errors-per-sec", "1.5"])
+        args = probe.build_parser().parse_args(["--max-edge-dispatch-errors-per-sec", "1.5", "--skip-nofile-check"])
+        probe.validate_args(args)
         self.assertEqual(
             probe.evaluate_capacity_contracts(args, summary),
             [
@@ -431,6 +632,47 @@ class CapacityProbeTests(unittest.TestCase):
                 "edge_dispatch_error_events_per_sec:2>1.5",
             ],
         )
+
+    def test_explicit_gates_distinguish_missing_reset_and_clean_samples(self) -> None:
+        key = 'astra_durable_run_event_batches_total{path="stream",outcome="error",compacted="true"}'
+        reordered = 'astra_durable_run_event_batches_total{compacted="true",outcome="error",path="stream"}'
+        args = probe.build_parser().parse_args(["--require-no-durable-event-errors", "--require-metrics"])
+        for values, expected in (
+            ([0, 3, 0, 2], ["durable_run_event_error_batches:5"]),
+            ([0, 3, 0], ["durable_run_event_error_batches:3"]),
+            ([0, None], ["durable_run_event_error_batches:insufficient_evidence"]),
+            ([0, 0, None], ["durable_run_event_error_batches:insufficient_evidence"]),
+            ([0, 0, "missing"], ["durable_run_event_error_batches:insufficient_evidence"]),
+            (["missing", 0, 0], ["durable_run_event_error_batches:insufficient_evidence"]),
+            ([0, 0], []),
+        ):
+            with self.subTest(values=values), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "metrics.jsonl"
+                samples = [
+                    {"unix_ms": i * 1000, "http_status": 503 if value is None else 200,
+                     "metrics": {"astra_capacity_slots": 1} if value == "missing" else {(key if i % 2 == 0 else reordered): value}}
+                    for i, value in enumerate(values)
+                ]
+                path.write_text("".join(json.dumps(row) + "\n" for row in samples))
+                summary = probe.summarize_metrics_file(path)
+                self.assertEqual(probe.evaluate_capacity_contracts(args, summary), expected)
+                if 3 in values:
+                    self.assertEqual(summary["counter_resets"], 1)
+
+    def test_explicit_budgets_cannot_pass_on_unrelated_metrics(self) -> None:
+        args = probe.build_parser().parse_args([
+            "--require-no-run-control-errors", "--require-no-edge-dispatch-errors",
+            "--require-no-durable-event-errors", "--max-edge-dispatch-errors-per-sec=0",
+            "--max-control-plane-polls-per-worker-per-sec=8", "--skip-nofile-check",
+        ])
+        probe.validate_args(args)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            path.write_text("".join(json.dumps({"unix_ms": i, "http_status": 200,
+                "metrics": {"astra_capacity_slots": 1}}) + "\n" for i in (1000, 2000)))
+            violations = probe.evaluate_capacity_contracts(args, probe.summarize_metrics_file(path))
+        self.assertEqual(len(violations), 5)
+        self.assertTrue(all(v.endswith(":insufficient_evidence") for v in violations))
 
     def test_single_counter_observation_does_not_imply_zero_rate(self) -> None:
         polls = 'astra_run_control_poll_attempts_total{operation="status",outcome="ok"}'
@@ -542,6 +784,40 @@ class CapacityProbeTests(unittest.TestCase):
             run_control["errors_by_operation_class"]["user_input_poll:missing"],
             {"last": 4.0, "delta": 4.0},
         )
+
+    def test_counter_deltas_are_independent_of_prometheus_label_order(self) -> None:
+        # A scrape can change the order of labels without changing series identity.
+        first = probe.parse_prometheus_metrics(
+            'astra_run_control_poll_attempts_total{operation="status",outcome="ok"} 10\n'
+            'astra_run_control_poll_attempts_total{operation="reset",outcome="ok"} 8\n'
+            'astra_run_control_poll_attempts_total{operation="gone",outcome="ok"} 5\n'
+        )
+        last = probe.parse_prometheus_metrics(
+            'astra_run_control_poll_attempts_total{outcome="ok",operation="status"} 16\n'
+            'astra_run_control_poll_attempts_total{outcome="ok",operation="reset"} 3\n'
+            'astra_run_control_poll_attempts_total{outcome="ok",operation="new"} 2\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            samples = [
+                {"unix_ms": 1000, "http_status": 200, "metrics": first},
+                {"unix_ms": 3000, "http_status": 200, "metrics": last},
+            ]
+            path.write_text(
+                "\n".join(json.dumps(sample) for sample in samples) + "\n",
+                encoding="utf-8",
+            )
+            run_control = probe.summarize_metrics_file(path)["run_control"]
+
+        self.assertEqual(run_control["attempts_last_total"], 21.0)
+        self.assertEqual(run_control["attempts_delta_total"], 11.0)
+        self.assertEqual(run_control["attempts_per_sec"], 5.5)
+        self.assertEqual(run_control["attempts_by_operation_outcome"], {
+            "status:ok": {"last": 16.0, "delta": 6.0},
+            "reset:ok": {"last": 3.0, "delta": 3.0},
+            "new:ok": {"last": 2.0, "delta": 2.0},
+            "gone:ok": {"last": None, "delta": None},
+        })
 
     def test_summarize_metrics_file_reports_durable_run_event_error_deltas(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -798,6 +1074,20 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(text_message, "plain boom")
         self.assertIsNone(text_retryable)
 
+    def test_stream_request_decodes_utf8_across_http_chunks(self) -> None:
+        message = "请求超时 ⏳ 🚦"
+        data = json.dumps({"type": "error", "message": message}, ensure_ascii=False).encode()
+        for status, content_type, payload, outcome, expected in (
+            (200, "text/event-stream", b"data: " + data + b"\n\n", "sse_error", message),
+            (503, "application/json", data, "http_error", message),
+            (503, "text/plain", b"truncated \xe2", "http_error", "truncated \ufffd"),
+        ):
+            with self.subTest(content_type=content_type):
+                chunks = (bytes([byte]) for byte in payload)
+                result = asyncio.run(chunked_request(*chunks, status=status, content_type=content_type))
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.to_json()["error_message"], expected)
+
     def test_stream_request_reads_http_error_json_body(self) -> None:
         async def run() -> None:
             async def handle(
@@ -928,6 +1218,48 @@ class CapacityProbeTests(unittest.TestCase):
         )
         self.assertEqual(summary["error_codes"], {"none": 1, "run_admission_timeout": 1})
         self.assertEqual(summary["failures_missing_error_code"], 1)
+
+    def test_main_rejects_prior_probe_output_before_bootstrap(self) -> None:
+        for name in (
+            "metrics.jsonl", "metrics-snapshots.prom", "requests.jsonl", "summary.json",
+            "registered-tokens.json",
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / name
+                previous = b'{"unix_ms":1,"metrics":{"astra_capacity_run_slots_total":1}}\n'
+                path.write_bytes(previous)
+                argv = ["--output-dir", tmp, "--model", "capacity-mock", "--require-metrics"]
+                if name == "registered-tokens.json":
+                    argv.append("--register-users")
+                stderr = io.StringIO()
+                with mock.patch.object(probe, "bootstrap_tokens", return_value=[]) as bootstrap:
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertEqual(probe.main(argv), 1)
+                    bootstrap.assert_not_awaited()
+                self.assertIn("--output-dir", stderr.getvalue())
+                self.assertIn(name, stderr.getvalue())
+                self.assertEqual(list(Path(tmp).iterdir()), [path])
+                self.assertEqual(path.read_bytes(), previous)
+
+    def test_output_writer_preserves_other_files_and_rejects_competing_writer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            note = output / "notes.txt"
+            note.write_text("keep", encoding="utf-8")
+            writer = probe.OutputWriter(output)
+            try:
+                # Simulate two preflight checks finishing before either probe creates files.
+                with mock.patch.object(Path, "exists", return_value=False):
+                    with self.assertRaisesRegex(probe.ProbeError, "--output-dir"):
+                        probe.OutputWriter(output).close()
+                writer.write_summary({"completed": 1})
+            finally:
+                writer.close()
+            for artifact in output.iterdir():
+                if artifact != note:
+                    self.assertEqual(artifact.stat().st_mode & 0o077, 0)
+            self.assertEqual(note.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(json.loads((output / "summary.json").read_text(encoding="utf-8")), {"completed": 1})
 
     def test_output_writer_keeps_jsonl_handles_open_until_closed(self) -> None:
         async def run(path: Path) -> probe.OutputWriter:

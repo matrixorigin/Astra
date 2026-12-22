@@ -79,6 +79,37 @@ The Web stream should carry:
 
 Malformed or out-of-order non-critical stream events should be isolated where possible. Critical identity or state corruption should fail closed with a structured error.
 
+## Browser interaction and recovery
+
+- Confirming an input method candidate preserves the draft in chat, Work
+  creation and Work guidance. Choosing a starting point preserves tool choices
+  and asks before replacing an edited draft. Moving a chat updates its URL in
+  place so the transcript and unsent input stay mounted. Persisted chats patch
+  the bound Session's project metadata before publishing the move. A move
+  during Session creation waits for that binding.
+- Chat and project lists use non-negative decimal offsets and positive decimal
+  limits within the JavaScript safe integer range. Invalid values return HTTP
+  400. A continuation belongs to its query and sort order. A failed page can
+  be retried without losing earlier results. Overlapping pages show one row
+  per ID. Offset pagination does not guarantee a snapshot during concurrent
+  writes. Star and unstar responses include the same `updatedAt` as the
+  project list so a delayed response cannot replace a newer star selection.
+- Leaving a project creation form does not cancel a submitted write. If the
+  form stays mounted after success, it shows a link to the created project
+  and clears the submitted draft without repeating the write.
+- Refreshes keep local instruction edits separate from persisted project data.
+  A failed refresh retains the last confirmed details. After an uncertain
+  upload, refreshing the file list does not resend the file. If another
+  project read supersedes that refresh, it takes responsibility for confirming
+  the file list. A read during the upload cannot release the upload control.
+- Archive cleanup checks the current session binding before each delete. If
+  cleanup stops partway through, the Web store removes only confirmed deletes
+  that still match their original bindings. The sidebar re-reads the archive
+  after an error without issuing another delete or assuming the open chat is gone.
+- Workspace search distinguishes unavailable results from an empty match.
+  Missing events make exact peak concurrency unknown. Failed initial Insights
+  reads wait for an explicit retry.
+
 ## Browser disconnect
 
 Browser disconnect is not the same as run cancellation.

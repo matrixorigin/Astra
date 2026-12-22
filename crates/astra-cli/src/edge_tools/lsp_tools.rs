@@ -245,7 +245,7 @@ impl ToolExecutor {
                     );
                 }
             };
-            let original_bytes = match std::fs::read(&bound_path) {
+            let original_bytes = match astra_tools::fs_ops::read_regular_file(&bound_path) {
                 Ok(original_bytes) => original_bytes,
                 Err(error) => {
                     return Self::workspace_edit_error(
@@ -497,7 +497,7 @@ impl ToolExecutor {
 
     fn lsp_full_document_range_params(&self, file: &str) -> Result<(PathBuf, Value), String> {
         let (file_path, uri) = self.ensure_lsp_file_ready(file)?;
-        let content = std::fs::read_to_string(&file_path)
+        let content = astra_tools::fs_ops::read_regular_text(&file_path)
             .map_err(|e| format!("Failed to read {}: {e}", file_path.display()))?;
         let lines: Vec<&str> = content.split('\n').collect();
         let end_line = lines.len().saturating_sub(1);
@@ -2610,7 +2610,7 @@ impl ToolExecutor {
             }
         }
 
-        let content = match std::fs::read_to_string(&file_path) {
+        let content = match astra_tools::fs_ops::read_regular_text(&file_path) {
             Ok(c) => c,
             Err(e) => {
                 return json!({

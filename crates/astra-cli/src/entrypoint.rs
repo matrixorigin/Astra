@@ -93,6 +93,38 @@ fn workspace_dotenv_cannot_select_trusted_state_roots() {
     }
 }
 
+/// Bind a caller's native login before the app server captures its owner.
+/// Other names continue through the explicit legacy-profile path. Native
+/// profile names contain the environment key, so a changed or logged-out MOI
+/// selection must never silently fall back to a similarly named legacy login.
+pub(crate) fn bind_stdio_caller_auth(
+    api_url: &str,
+    login: &str,
+    account_id: &str,
+) -> Result<(), String> {
+    let is_native = login.strip_prefix("moi-").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        bytes.len() > 65
+            && bytes[..64]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+            && bytes[64] == b'-'
+    });
+    if !is_native {
+        return Ok(());
+    }
+
+    // bind_process enforces the selected environment, exact endpoint, and the
+    // prohibition on mixing native credentials with an environment bearer.
+    let mut base = api_url.to_owned();
+    let binding = cli::native_auth::bind_process(&mut base, true, None, false)?
+        .ok_or("The selected MOI login is unavailable")?;
+    if binding.profile_name() != login || binding.account_id()? != account_id {
+        return Err("Caller profile does not match the selected MOI login".into());
+    }
+    Ok(())
+}
+
 pub fn run() -> i32 {
     match astra_core::process_runtime::build_process_runtime() {
         Ok(runtime) => runtime.block_on(async {
@@ -131,6 +163,42 @@ async fn run_async() -> i32 {
             return exit_code;
         }
     };
+    if let Some(cli::cli_config::cli_args::Command::Serve(args)) = &cli.command
+        && let Some(cli::cli_config::cli_args::ServeMode::Stdio {
+            caller_profile,
+            bound_thread,
+        }) = &args.mode
+    {
+        if cli.print
+            || cli.yes
+            || cli.dangerously_bypass_approvals_and_sandbox
+            || cli.settings.is_some()
+            || cli.system_prompt.is_some()
+            || cli.profile.is_some()
+            || cli.api_url.is_some()
+            || cli.model.is_some()
+            || cli.continue_last
+            || cli.resume.is_some()
+            || cli.session_id.is_some()
+            || cli.no_journal_content
+            || !cli.allowed_tools.is_empty()
+            || !cli.disallowed_tools.is_empty()
+            || !cli.mcp_config.is_empty()
+            || !cli.add_dir.is_empty()
+        {
+            eprintln!("stdio accepts authority only from --caller-profile");
+            return 2;
+        }
+        return match cli::app_server::run_stdio_app_server(caller_profile, bound_thread.clone())
+            .await
+        {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("stdio: {error}");
+                1
+            }
+        };
+    }
     if let Err(error) = cli.validate_external_message_shorthand() {
         eprintln!("Error: {error}");
         return 2;
