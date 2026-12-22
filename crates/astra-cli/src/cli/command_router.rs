@@ -2090,7 +2090,6 @@ async fn execute_cli_command_impl(
             let mut chat =
                 crate::cli::cli_config::cli_args::ChatArgs::one_shot_message(options.goal);
             chat.no_resume = true;
-            chat.model = global_model.clone();
             chat.permission_mode = Some(options.permission_mode);
             (Some(Command::Chat(chat)), true)
         }

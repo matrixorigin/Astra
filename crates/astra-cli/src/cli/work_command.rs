@@ -108,6 +108,14 @@ pub(crate) async fn create_work_session(api: &ThinClient, token: &str) -> Result
         .map_err(|error| format!("Could not create a durable Session for Work: {error}"))
 }
 
+fn confirmed_binding<'a>(receipt: &'a Value, goal: &str) -> Result<(&'a str, &'a str), String> {
+    let identity = work_identity(receipt, None)?;
+    if required_str(receipt, "/overview/goal/goal", "Work goal")? != goal {
+        return Err("Work binding returned a different goal".into());
+    }
+    Ok(identity)
+}
+
 pub(crate) async fn bind_work_session(
     api: &ThinClient,
     token: &str,
@@ -124,7 +132,7 @@ pub(crate) async fn bind_work_session(
     let bind = || api.post_work_session_binding(token, session_id, &binding);
     let first = bind().await;
     let uncertain = match &first {
-        Ok(receipt) => work_identity(receipt, None).is_err(),
+        Ok(receipt) => confirmed_binding(receipt, goal).is_err(),
         Err(ThinClientError::Http(_) | ThinClientError::Json(_)) => true,
         Err(ThinClientError::Api { status, .. }) => {
             status.is_server_error() || status.as_u16() == 408
@@ -138,7 +146,7 @@ pub(crate) async fn bind_work_session(
         )
     };
     let observation = observation.map_err(|error| failure(error.to_string()))?;
-    let (work_id, branch_id) = work_identity(&observation, None).map_err(failure)?;
+    let (work_id, branch_id) = confirmed_binding(&observation, goal).map_err(failure)?;
     eprintln!("Work {work_id} · branch {branch_id} · Session {session_id}");
     Ok(())
 }
@@ -554,7 +562,7 @@ fn required_str<'a>(value: &'a Value, pointer: &str, label: &str) -> Result<&'a 
     value
         .pointer(pointer)
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("Work response is missing {label}"))
 }
 
@@ -886,12 +894,14 @@ Done when:
             .expect(1)
             .mount(&server)
             .await;
+        let mut receipt = observation();
+        receipt["overview"]["goal"]["goal"] = json!(options.goal);
         Mock::given(method("POST"))
             .and(path("/v1/works/session-bindings/session-1"))
             .and(body_partial_json(json!({
                 "goal": "Run the tests\n\nDone when:\n- All tests pass"
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(observation()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(receipt))
             .expect(1)
             .mount(&server)
             .await;
@@ -947,6 +957,31 @@ Done when:
     }
 
     #[tokio::test]
+    async fn invalid_binding_never_confirms_work_even_on_replay() {
+        for (pointer, value) in [
+            ("/overview/work_id", json!("   ")),
+            ("/overview/delivery_branch/branch_id", json!(" ")),
+            ("/overview/goal/goal", Value::Null),
+            ("/overview/goal/goal", json!("another goal")),
+        ] {
+            let mut receipt = observation();
+            *receipt.pointer_mut(pointer).unwrap() = value;
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/works/session-bindings/session-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let err = bind_work_session(&api, "token", "session-1", "Ship the feature")
+                .await
+                .unwrap_err();
+            assert!(err.contains("No Chat turn was sent"));
+        }
+    }
+
+    #[tokio::test]
     async fn uncertain_binding_reuses_the_session_and_exact_request_once() {
         for recovered in [true, false] {
             let server = MockServer::start().await;
@@ -975,7 +1010,7 @@ Done when:
                 .await;
             let api = ThinClient::new(&server.uri(), None).unwrap();
             let id = create_work_session(&api, "token").await.unwrap();
-            let result = bind_work_session(&api, "token", &id, "Run tests").await;
+            let result = bind_work_session(&api, "token", &id, "Ship the feature").await;
             if recovered {
                 result.unwrap();
             } else {

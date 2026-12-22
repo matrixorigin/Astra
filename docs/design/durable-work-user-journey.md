@@ -453,8 +453,12 @@ even when no Controller writer lease exists.
 
 - CLI `astra work start --workspace <PATH> --permission-mode deny <goal>`
   binds a new Session and starts turn one through local Chat. The workspace
-  requires an explicit non-interactive permission mode. Omitting both flags
-  retains Server execution. Local Work never resumes an earlier conversation. Options can precede or
+  requires an explicit non-interactive permission mode. Chat starts only after
+  the receipt confirms nonblank Work and branch IDs and the exact requested goal.
+  As in Chat, a configured default does not pin the model. Only an explicit
+  model selection does.
+  Omitting both flags retains Server execution. Local Work never resumes an
+  earlier conversation. Options can precede or
   follow the goal. Use `--` before literal goal text containing option names.
   Local Work and one-shot Chat resolve project instructions from the selected
   workspace. The runtime prompt contains the explicit system prompt, project

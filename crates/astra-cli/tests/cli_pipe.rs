@@ -2382,6 +2382,12 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             .unwrap()
             .success()
     );
+    std::fs::create_dir_all(home.path().join("state")).unwrap();
+    std::fs::write(
+        home.path().join("state/settings.json"),
+        r#"{"default_model":"mock-model"}"#,
+    )
+    .unwrap();
     let run = |args: &[&str]| {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
         command
@@ -2391,7 +2397,7 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
             .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
             .env("ASTRA_API_URL", server.uri())
             .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
-            .args(["--model", "mock-model", "--system-prompt", "explicit-rule"])
+            .args(["--system-prompt", "explicit-rule"])
             .args(args)
             .kill_on_drop(true);
         async move {
@@ -2546,6 +2552,8 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         .unwrap()
         .body_json::<serde_json::Value>()
         .unwrap();
+    assert_eq!(chat["requested_model_policy"]["mode"], "inherit");
+    assert_eq!(chat["model_selection"]["offering_id"], "pipe-offering");
     assert_eq!(chat["message"], "goal");
     assert_eq!(
         chat["workspace_binding"]["root"],
