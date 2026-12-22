@@ -690,7 +690,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
-            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash. Check for implicit writes. For deletion, act only on verified targets; skip uncertain ones. Separate independent reads and checks. For slow work consider yield_time_ms if offered. Report only verified effects.\n",
+            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash. Check for implicit writes. For deletion, act only on verified targets; skip uncertain ones. Separate independent reads and checks. Report only verified effects.\n",
         );
     }
     body.push_str(&tool_precedence_section(tool_names));

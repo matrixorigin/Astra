@@ -968,6 +968,10 @@ async fn stream_chat_sse_inner(
         return Err(crate::TurnFailure {
             error,
             partial: crate::PartialTurnData {
+                pending_context_assembly_trace: state
+                    .telemetry
+                    .pending_context_assembly_trace
+                    .take(),
                 tool_call_records: std::mem::take(&mut state.stall.tool_call_records),
                 tools_used,
                 stall_events: Vec::new(),

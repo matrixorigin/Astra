@@ -7059,7 +7059,8 @@ impl CliSseEdgeHost<'_> {
                         run_id: Some(&run_id),
                         turn_chain_id: Some(&turn_chain_id),
                         tool_call_id: Some(&request_id),
-                        foreground_wait_epoch: (tool == "task_output").then_some(wait_epoch),
+                        foreground_wait_epoch: matches!(tool.as_str(), "bash" | "task_output")
+                            .then_some(wait_epoch),
                         command_timeout_cap_ms,
                         executor_permission_mode: Some(executor_permission_mode),
                         admission_source: Some(

@@ -519,6 +519,7 @@ impl OutputTransportFailure {
 /// Enables enriched error logging, failure learning, and post-mortem analysis.
 #[derive(Debug, Default)]
 pub(crate) struct PartialTurnData {
+    pub pending_context_assembly_trace: Option<(u32, serde_json::Value)>,
     pub qualified_usage: Option<astra_turn_types::CanonicalTokenUsage>,
     pub tool_call_records: Vec<astra_services::session_journal::ToolCallRecord>,
     pub tools_used: Vec<String>,
@@ -800,6 +801,7 @@ pub(crate) fn apply_partial_turn_data_to_error_event(
     if !partial.tool_call_records.is_empty() {
         event.tool_calls = Some(partial.tool_call_records.clone());
     }
+    event.llm_rounds = partial.llm_rounds;
     event.tool_outcomes = partial.canonical_tool_outcomes().cloned();
     event.tool_count = event
         .tool_outcomes

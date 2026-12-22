@@ -1249,7 +1249,8 @@ test-agent-continuity: CONTINUITY_CLI_FILTER := test(mixed_batch_preserves_read_
     test(task_output_) | test(output_search_) | test(read_file_missing_in_existing_) | test(task_execution_release_keeps_one_task_) | test(journal_fanout_) | \
     test(cancelled_output_read_) | test(cancelled_cold_scan_) | test(task_list_bg_surfaces_recoverable_fanout) | \
     test(detached_shell_finishes) | test(task_observation_) | test(independent_task_waits_) | test(expired_server_deadline_) | test(shell_wait_retires) | \
-    test(shell_admission_reclaims_delivered_output)
+    test(shell_admission_reclaims_delivered_output) | test(full_background_history_) | test(foreground_completions_do_not_evict_) | \
+    test(report_turn_failure_persists_) | test(server_only_tool_details_) | test(deferred_sidecar_persists_latest_context_)
 test-agent-continuity: export RUST_MIN_STACK ?= 16777216
 test-agent-continuity:
 	@$(CARGO) nextest run $(CARGO_MANIFEST_FLAG) -p astra-tools -p astra-memoria --lib $(NEXTEST_OFFLINE_FLAGS) \

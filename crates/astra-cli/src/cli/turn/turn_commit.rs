@@ -59,7 +59,10 @@ fn prepare_canonical_conversation_commit(
         .map_err(|error| error.to_string())
 }
 
-fn cache_pending_context_assembly_trace(state: &mut SessionState, trace_json: &serde_json::Value) {
+pub(super) fn cache_pending_context_assembly_trace(
+    state: &mut SessionState,
+    trace_json: &serde_json::Value,
+) {
     match serde_json::from_value::<astra_turn_core::context_assembly_trace::ContextAssemblyTrace>(
         trace_json.clone(),
     ) {
@@ -604,7 +607,7 @@ fn extend_runtime_sidecar_events(
 
 pub(crate) fn local_tool_observability_is_complete(result: &StreamResult) -> bool {
     !result.tool_record_coverage_partial
-        && (result.tool_calls_count == 0 || !result.tool_call_records.is_empty())
+        && result.tool_call_records.len() == result.tool_calls_count as usize
         && result
             .tool_call_records
             .iter()
@@ -939,6 +942,21 @@ pub(super) mod tests {
                 ..Default::default()
             })
         );
+
+        // Mixed Server and Edge runs can have a complete ledger but
+        // only a local subset of the per-call durations.
+        result
+            .tool_call_records
+            .push(session_journal::ToolCallRecord {
+                name: "bash".into(),
+                ok: true,
+                ms: 42,
+                ..Default::default()
+            });
+        let (mixed, _) = build_primary_turn_event(&state, "review", &mut result, Instant::now());
+        assert_eq!(mixed.total_tool_ms, None);
+        assert_eq!(mixed.tool_outcomes, event.tool_outcomes);
+        assert_eq!(mixed.tool_calls.unwrap().len(), 1);
 
         let mut sidecars = Vec::new();
         extend_runtime_sidecar_events(&mut sidecars, &state, &result);
@@ -1384,6 +1402,14 @@ pub(super) mod tests {
             .execute(false)
             .unwrap();
 
+        let (turn, recovered) =
+            crate::cli::session::session_runtime::latest_context_assembly_trace_from_journal(
+                &sid, None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn, 2);
+        assert_eq!(recovered.turn_id, "turn-2");
         let persisted = astra_services::session_workspace::read_workspace(&sid).unwrap();
         assert_eq!(persisted.turn_count, 2);
         assert_eq!(

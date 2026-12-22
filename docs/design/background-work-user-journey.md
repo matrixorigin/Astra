@@ -169,7 +169,11 @@ removal. No automatic shell-effect attribution or source rollback is promised.
 Capture and queues are bounded. Each executor admits at most 32 simultaneous
 shell tasks, with a 50 MiB capture limit per task and 256 MiB retained terminal
 capture budget. The ordinary terminal history retains up to 32 completed and
-32 failed tasks. Unobserved unknown outcomes retain their output within the
+32 failed tasks. Background tasks and truncated foreground outputs share
+each status budget equally when full, borrowing unused slots and keeping the
+most recently completed results in each group. A foreground capture remains readable through
+`task_output` while retained without appearing as a background launch.
+Unobserved unknown outcomes retain their output within the
 shared capture budget; admission applies backpressure when that budget is full.
 Each retained private capture pins two reader handles. Restored
 references remain read-only and cannot authorize deleting user files. Slow consumers

@@ -338,6 +338,10 @@ impl BackgroundTaskHandle {
             })
     }
 
+    fn retention_key(&self) -> (u64, &str) {
+        (self.ended_at_ms.unwrap_or(self.started_at_ms), &self.id)
+    }
+
     fn retain_terminal(&self) -> bool {
         self.background || self.has_retained_output()
     }
@@ -678,7 +682,7 @@ const MAX_RETAINED_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 // Tests run with a small retention budget so accumulation and eviction-retry
 // paths are exercised without creating dozens of processes.
 #[cfg(test)]
-const MAX_RETAINED_COMPLETED_TASKS: usize = 3;
+pub(super) const MAX_RETAINED_COMPLETED_TASKS: usize = 3;
 #[cfg(not(test))]
 const MAX_RETAINED_COMPLETED_TASKS: usize = 32;
 #[cfg(test)]
@@ -2231,20 +2235,11 @@ impl TaskRegistryState {
                 handle.live_control == BgTaskLiveControl::StaleHandle
                     || (handle.status().is_terminal() && handle.ended_at_ms.is_some())
             })
-            // Foreground results are not part of the visible background
-            // history and should be reclaimed before spending that budget.
-            .map(|handle| {
-                let priority = if handle.background {
-                    2
-                } else if handle.retain_terminal() {
-                    1
-                } else {
-                    0
-                };
-                (priority, handle.started_at, handle.id.clone())
-            })
+            // Inline-only results go first. All advertised captures share
+            // one age order, even when background history is already full.
+            .map(|h| (h.retain_terminal(), h.retention_key().0, h.id.clone()))
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|(background, started, _)| (*background, *started));
+        candidates.sort_unstable();
         for (_, _, id) in candidates {
             let handle = &self.tasks[&id];
             // An observer holding the existing capture owner must finish its
@@ -2289,7 +2284,16 @@ impl TaskRegistryState {
                     reclaimed += 1;
                 }
                 remove_cached_output(&handle.stdout_path, &handle.stderr_path);
-                tracing::debug!(task_id = %id, "terminal command output evicted by retention budget");
+                if handle.retain_terminal() {
+                    let reason = if force_reclaim {
+                        "descriptor_pressure"
+                    } else if !retain {
+                        "history_limit"
+                    } else {
+                        "byte_limit"
+                    };
+                    tracing::debug!(task_id = %id, background = handle.background, reason, "terminal command output evicted");
+                }
             }
         }
         // Keep startup and the latest boundary per retained task. Slow/absent views
@@ -2306,34 +2310,36 @@ impl TaskRegistryState {
         matches_status: impl Fn(BgTaskStatus) -> bool,
         max_retained: usize,
     ) -> std::collections::HashSet<String> {
-        let mut terminal: Vec<_> = self
+        let (mut background, mut foreground): (Vec<_>, Vec<_>) = self
             .tasks
             .values()
             .filter(|h| {
+                let status = h.status();
+                let stale =
+                    h.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal();
                 h.retain_terminal()
-                    && matches_status(
-                        if h.live_control == BgTaskLiveControl::StaleHandle
-                            && !h.status().is_terminal()
-                        {
-                            BgTaskStatus::Failed
-                        } else {
-                            h.status()
-                        },
-                    )
+                    && matches_status(if stale { BgTaskStatus::Failed } else { status })
             })
-            .map(|h| {
-                (
-                    h.id.clone(),
-                    h.ended_at_ms.unwrap_or(h.started_at_ms),
-                    h.background,
-                )
-            })
-            .collect();
-        terminal.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
-        terminal
+            .partition(|h| h.background);
+        // Share each status budget. Either class may borrow unused slots,
+        // but neither can crowd the other out on a long-running session.
+        let background_slots = (max_retained / 2)
+            .max(max_retained.saturating_sub(foreground.len()))
+            .min(background.len());
+        let newest = |tasks: &mut Vec<&BackgroundTaskHandle>, limit: usize| {
+            if tasks.len() > limit {
+                tasks.select_nth_unstable_by(limit, |a, b| {
+                    b.retention_key().cmp(&a.retention_key())
+                });
+                tasks.truncate(limit);
+            }
+        };
+        newest(&mut background, background_slots);
+        newest(&mut foreground, max_retained - background_slots);
+        background
             .into_iter()
-            .take(max_retained)
-            .map(|(id, _, _)| id)
+            .chain(foreground)
+            .map(|h| h.id.clone())
             .collect()
     }
 
