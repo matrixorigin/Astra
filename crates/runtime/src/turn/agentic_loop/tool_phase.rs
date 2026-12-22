@@ -47,6 +47,43 @@ use astra_turn_core::orchestration::agent_result_wire::agent_fanout_result_has_r
 use astra_turn_core::sse_stream_host::EdgeToolExecResult;
 use astra_turn_core::tool_result_semantics::ToolResultStatus;
 
+/// Use the same projection for admission and the actual history opening.
+/// Only optional Anthropic replay can be omitted. Canonical calls, text,
+/// pending history and the result reserve must still pass the full check.
+fn fit_tool_group(
+    accum: &mut astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum,
+    continuation: Option<&Value>,
+    pending: &[Value],
+) -> Result<u64, String> {
+    let budget = |reasoning: &str, signature: &str, blocks| {
+        validate_tool_group_storage_budget(
+            &accum.tool_calls,
+            reasoning,
+            signature,
+            blocks,
+            &accum.full_text,
+            continuation,
+            pending,
+        )
+    };
+    let full = budget(
+        &accum.reasoning_content,
+        &accum.reasoning_signature,
+        accum.anthropic_replay_blocks.as_deref(),
+    );
+    if full.is_ok() || accum.anthropic_replay_blocks.is_none() {
+        return full;
+    }
+    let remaining = budget("", "", None)?;
+    tracing::warn!(
+        "Anthropic replay exceeds tool history budget; retaining canonical text and calls"
+    );
+    accum.anthropic_replay_blocks = None;
+    accum.reasoning_content.clear();
+    accum.reasoning_signature.clear();
+    Ok(remaining)
+}
+
 /// Reserve a bounded canonical result for every call before any call can act.
 fn validate_tool_group_storage_budget(
     calls: &[Value],
@@ -74,15 +111,9 @@ fn validate_tool_group_storage_budget(
         .ok_or_else(|| {
             "Tool batch is too large to save safely; no requested tool ran".to_string()
         })?;
-    let anthropic_blocks_value = anthropic_replay_blocks
-        .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks);
-    for value in [
-        Some(calls),
-        continuation.map(std::slice::from_ref),
-        anthropic_blocks_value.as_ref().map(std::slice::from_ref),
-    ]
-    .into_iter()
-    .flatten()
+    for value in [Some(calls), continuation.map(std::slice::from_ref)]
+        .into_iter()
+        .flatten()
     {
         if !astra_turn_types::json_serialized_fits(value, available).unwrap_or(false) {
             return Err("Tool batch is too large to save safely; no requested tool ran".into());
@@ -118,13 +149,19 @@ fn validate_tool_group_storage_budget(
             assistant_content,
         )
         .assistant_message;
-    if let Some(blocks) = anthropic_blocks_value {
-        opening[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
-    }
     if let Some(continuation) = continuation {
         opening[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
     }
-    let opening_bytes = astra_turn_types::canonical_conversation_serialized_len(&[opening]);
+    let mut opening_bytes = astra_turn_types::canonical_conversation_serialized_len(&[opening]);
+    if let Some(blocks) = anthropic_replay_blocks {
+        // Count the borrowed sequence without building a second JSON tree.
+        // The opening is nonempty, so the field costs a comma, quotes and colon.
+        let field_bytes = astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY.len() as u64 + 4;
+        let replay_bytes = astra_turn_types::json_serialized_len(blocks).unwrap_or(u64::MAX);
+        opening_bytes = opening_bytes
+            .saturating_add(field_bytes)
+            .saturating_add(replay_bytes);
+    }
     if opening_bytes > available {
         return Err("Tool batch is too large to save safely; no requested tool ran".into());
     }
@@ -1437,7 +1474,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
     Box::pin(async move {
         let TurnExecutionPhase {
             llm_elapsed_ms,
-            turn_result,
+            mut turn_result,
         } = phase;
         let mut edge_tool_round = Vec::new();
 
@@ -1607,15 +1644,14 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &turn_result.accum.tool_calls,
         )
         .map_err(|error| format!("provider tool-call protocol violation: {error}"))?;
-        let canonical_result_budget = validate_tool_group_storage_budget(
-            &turn_result.accum.tool_calls,
-            &turn_result.accum.reasoning_content,
-            &turn_result.accum.reasoning_signature,
-            turn_result.accum.anthropic_replay_blocks.as_deref(),
-            &turn_result.accum.full_text,
+        let canonical_result_budget = fit_tool_group(
+            &mut turn_result.accum,
             state.pending_provider_continuation.as_ref(),
             state.pending_canonical_messages_for_commit(),
         )?;
+        if turn_result.accum.anthropic_replay_blocks.is_none() {
+            state.pending_anthropic_replay_blocks = None;
+        }
         let provider_tool_attempts =
             ToolLedgerAttemptBatch::from_validated_provider_calls(&turn_result.accum.tool_calls);
         let (provider_tool_calls_returned, provider_tool_call_names) =
@@ -2665,6 +2701,43 @@ mod tests {
         };
         assert_eq!(observed_tool_execution_ms(&[unknown], 1), None);
         assert_eq!(observed_tool_execution_ms(&[], 0), Some(0));
+    }
+
+    #[test]
+    fn anthropic_tool_budget_preserves_fitting_replay_and_never_drops_canonical_text() {
+        use astra_core::model_wire::anthropic::AnthropicReplayBlock;
+        use astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum;
+        let call =
+            json!({"id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}});
+        for mib in [1, 5, 9] {
+            let text = "x".repeat(mib * 1024 * 1024);
+            let mut accum = ChatTurnSseAccum {
+                full_text: text.clone(),
+                reasoning_content: "thought".into(),
+                reasoning_signature: "sig".into(),
+                tool_calls: vec![call.clone()],
+                anthropic_replay_blocks: Some(vec![
+                    AnthropicReplayBlock::Thinking {
+                        thinking: "thought".into(),
+                        signature: "sig".into(),
+                    },
+                    AnthropicReplayBlock::Text { text: text.clone() },
+                    AnthropicReplayBlock::ToolUseRef { id: "call".into() },
+                ]),
+                ..Default::default()
+            };
+            let budget = fit_tool_group(&mut accum, None, &[]);
+            assert_eq!(accum.full_text, text);
+            assert_eq!(accum.tool_calls, [call.clone()]);
+            if mib == 9 {
+                assert!(budget.is_err());
+                continue;
+            }
+            assert!(budget.unwrap() >= astra_core::runtime_limits::MIN_CANONICAL_TOOL_RESULT_BYTES);
+            assert_eq!(accum.anthropic_replay_blocks.is_some(), mib == 1);
+            assert_eq!(accum.reasoning_content.is_empty(), mib == 5);
+            assert_eq!(accum.reasoning_signature.is_empty(), mib == 5);
+        }
     }
 
     #[test]

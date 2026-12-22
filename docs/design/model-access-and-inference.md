@@ -1686,6 +1686,10 @@ The next request uses the complete canonical text and tool calls. A partial
 block sequence must never replace the assistant message. If durable redaction
 changes signed reasoning, discard the entire signed sequence and flat fallback
 together. Keep the sanitized public text, tool calls and their results.
+Tool admission reserves result space before execution. If only the extra
+Anthropic replay data exceeds the available segment or batch budget, omit
+it as a unit and log the loss. Reject calls when the canonical group alone
+cannot fit.
 
 
 The HTTP transport must not add a hidden total body timeout, including for
