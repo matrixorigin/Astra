@@ -6317,6 +6317,14 @@ fn sync_explain_presentation(
     );
 }
 
+struct RootGuideReconcileAuth(crate::cli::session::session_runtime::AdmittedAuth);
+
+impl std::fmt::Debug for RootGuideReconcileAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RootGuideReconcileAuth(..)")
+    }
+}
+
 #[derive(Debug)]
 enum AgentWorkbenchOutcome {
     ShellInput {
@@ -6365,13 +6373,21 @@ enum AgentWorkbenchOutcome {
         intent_id: String,
         status: Result<Option<AgentGuideDisposition>, ()>,
     },
+    RootGuideReconcile {
+        scope: Arc<bottom_pane::RootIntentScope>,
+        attachment_epoch: u64,
+        intent_id: String,
+        api: astra_thin_client::ThinClient,
+        auth: RootGuideReconcileAuth,
+        outcome_tx: tokio::sync::mpsc::Sender<AgentWorkbenchOutcome>,
+    },
     RootGuideStatus {
         scope: Arc<bottom_pane::RootIntentScope>,
         owner: crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         session_id: String,
         attachment_epoch: u64,
         intent_id: String,
-        status: Result<astra_turn_types::UserIntentStatus, ()>,
+        status: Result<astra_turn_types::UserIntentStatus, IntentStatusLookupError>,
     },
     TranscriptUpdate(bottom_pane::agent_transcript_view::AgentTranscriptUpdate),
     RootTranscriptUpdate(bottom_pane::root_transcript_view::RootTranscriptUpdate),
@@ -7229,6 +7245,64 @@ fn drain_agent_workbench_outcomes(
                 }
                 frame_requester.schedule_frame();
             }
+            AgentWorkbenchOutcome::RootGuideReconcile {
+                scope,
+                attachment_epoch: origin_epoch,
+                intent_id,
+                api,
+                auth: RootGuideReconcileAuth(auth),
+                outcome_tx,
+            } => {
+                if attachment_epoch != origin_epoch {
+                    continue;
+                }
+                let Some((owner, session_id, run_id)) = scope.recovery_context() else {
+                    continue;
+                };
+                if active_session_id != Some(session_id.as_str()) || !owner.is_current() {
+                    continue;
+                }
+                let Some(intent) = bottom_pane
+                    .unconfirmed_root_guidance(Some(&intent_id))
+                    .cloned()
+                else {
+                    continue;
+                };
+                if !intent
+                    .root_scope()
+                    .is_some_and(|candidate| Arc::ptr_eq(&candidate, &scope))
+                {
+                    continue;
+                }
+                let Some(guard) = scope.begin_recheck(&intent_id) else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let status = authorized_intent_status(
+                        &api,
+                        &owner,
+                        AgentActionAuth::capture(&owner, None),
+                        (&run_id, &session_id, &intent_id),
+                        None,
+                        Some(&auth),
+                    )
+                    .await;
+                    if !owner.is_current() {
+                        return;
+                    }
+                    let _ = outcome_tx
+                        .send(AgentWorkbenchOutcome::RootGuideStatus {
+                            scope,
+                            owner,
+                            session_id,
+                            attachment_epoch: origin_epoch,
+                            intent_id,
+                            status,
+                        })
+                        .await;
+                });
+            }
             AgentWorkbenchOutcome::RootGuideStatus {
                 scope,
                 owner,
@@ -7256,13 +7330,24 @@ fn drain_agent_workbench_outcomes(
                 {
                     continue;
                 }
-                let Ok(status) = status else {
-                    bottom_pane.root_guidance_check_notice(
-                        &intent_id,
-                        Some("Check failed. Alt+N next/check; no message resent."),
-                    );
-                    frame_requester.schedule_frame();
-                    continue;
+                let status = match status {
+                    Ok(status) => status,
+                    Err(IntentStatusLookupError::NotFound) => {
+                        bottom_pane.root_guidance_check_notice(
+                            &intent_id,
+                            Some("No server receipt was found; delivery remains unknown. No message was resent."),
+                        );
+                        frame_requester.schedule_frame();
+                        continue;
+                    }
+                    Err(IntentStatusLookupError::Unavailable(_)) => {
+                        bottom_pane.root_guidance_check_notice(
+                            &intent_id,
+                            Some("The receipt check failed temporarily; delivery remains unknown. No message was resent."),
+                        );
+                        frame_requester.schedule_frame();
+                        continue;
+                    }
                 };
                 if status == astra_turn_types::UserIntentStatus::AcceptedRemote {
                     bottom_pane.mark_root_guidance_received(&intent_id);
@@ -7301,7 +7386,7 @@ fn drain_agent_workbench_outcomes(
                     let preview = history_cell::recovered_guidance::guidance_preview(&intent.text);
                     chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
                         format!(
-                            "Earlier message was not used: {preview} · Alt+U restores unsent messages"
+                            "Earlier message was not used: {preview} · Alt+U to review unsent messages"
                         ),
                     ));
                 } else {
@@ -7511,6 +7596,121 @@ fn current_guide_recipient(
     }
 }
 
+/// Reconcile an acknowledgement that never arrived after its originating turn
+/// releases the ordered stream. The lookup uses the captured account and stable
+/// intent identity; a missing or failed lookup never authorizes a resend.
+fn schedule_unconfirmed_root_guidance_reconciliation(
+    intent: bottom_pane::PendingUserIntent,
+    api: astra_thin_client::ThinClient,
+    auth: crate::cli::session::session_runtime::AdmittedAuth,
+    attachment_epoch: u64,
+    outcome_tx: tokio::sync::mpsc::Sender<AgentWorkbenchOutcome>,
+) {
+    let Some(scope) = intent.root_scope() else {
+        return;
+    };
+    let intent_id = intent.intent_id;
+    tokio::spawn(async move {
+        if scope.recovery_context_after_turn().await.is_none() {
+            return;
+        }
+        // The event loop revalidates the latest pending collection before it
+        // starts a GET. A discarded or settled intent must not occupy a check.
+        let _ = outcome_tx
+            .send(AgentWorkbenchOutcome::RootGuideReconcile {
+                scope,
+                attachment_epoch,
+                intent_id,
+                api,
+                auth: RootGuideReconcileAuth(auth),
+                outcome_tx: outcome_tx.clone(),
+            })
+            .await;
+    });
+}
+
+/// Explicitly check one visible unknown message without reopening the view or
+/// sending its content. Recovery identity still comes from RootIntentScope.
+fn check_unconfirmed_root_guidance(
+    intent: bottom_pane::PendingUserIntent,
+    backends: &ViewActionBackends,
+    bottom_pane: &mut BottomPane,
+) {
+    let lookup = intent.root_scope().and_then(|scope| {
+        let (owner, session, run) = scope.recovery_context()?;
+        (backends.session_id.as_deref() == Some(session.as_str()))
+            .then_some((scope, owner, session, run))
+    });
+    if let Some((scope, owner, session_id, run_id)) = lookup {
+        if let Some(guard) = scope.begin_recheck(&intent.intent_id) {
+            bottom_pane.root_guidance_check_notice(&intent.intent_id, None);
+            let api = backends.api.clone().without_bearer_provider();
+            let auth = AgentActionAuth::capture(&owner, None);
+            let attachment_epoch = backends.session_attachment_epoch;
+            let intent_id = intent.intent_id;
+            let outcome_tx = backends.agent_workbench_tx.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let status = authorized_intent_status(
+                    &api,
+                    &owner,
+                    auth,
+                    (&run_id, &session_id, &intent_id),
+                    None,
+                    None,
+                )
+                .await;
+                if !owner.is_current() {
+                    return;
+                }
+                let _ = outcome_tx
+                    .send(AgentWorkbenchOutcome::RootGuideStatus {
+                        scope,
+                        owner,
+                        session_id,
+                        attachment_epoch,
+                        intent_id,
+                        status,
+                    })
+                    .await;
+            });
+        } else {
+            bottom_pane.root_guidance_check_notice(
+                &intent.intent_id,
+                Some("Check not started; a check was already in progress. Alt+N next/check again."),
+            );
+        }
+    } else {
+        bottom_pane.root_guidance_check_notice(
+            &intent.intent_id,
+            Some("Status check was unavailable; no message was resent."),
+        );
+    }
+}
+
+fn cycle_recoverable_guidance(
+    after_intent_id: &str,
+    backends: &ViewActionBackends,
+    bottom_pane: &mut BottomPane,
+) {
+    let Some(intent) = bottom_pane.next_recoverable_guidance(after_intent_id) else {
+        return;
+    };
+    if matches!(
+        &intent.target,
+        bottom_pane::PendingUserIntentTarget::ActiveRun
+    ) {
+        // Cycling is navigation only. Never recheck a receipt or enter the
+        // legacy editor when the user has closed the previous root panel.
+        if !bottom_pane.select_message_recovery(&intent.intent_id) {
+            bottom_pane.open_message_recovery();
+            bottom_pane.select_message_recovery(&intent.intent_id);
+        }
+    } else {
+        open_recoverable_guidance(intent, backends, bottom_pane);
+    }
+}
+
 /// Dispatch actions emitted by a live projection refresh. This keeps the
 /// event loop as the sole owner of effects while allowing an already-open
 /// transcript to upgrade itself when later typed metadata makes a durable
@@ -7523,11 +7723,6 @@ fn open_recoverable_guidance(
     let already_open = bottom_pane.activate_recoverable_guidance(&intent);
     match intent.target {
         bottom_pane::PendingUserIntentTarget::ActiveRun => {
-            let lookup = intent.root_scope().and_then(|scope| {
-                let (owner, session, run) = scope.recovery_context()?;
-                (backends.session_id.as_deref() == Some(session.as_str()))
-                    .then_some((scope, owner, session, run))
-            });
             if !already_open {
                 bottom_pane.push_view(Box::new(
                     bottom_pane::task_input_view::TaskInputView::unconfirmed_root(
@@ -7538,52 +7733,7 @@ fn open_recoverable_guidance(
                     ),
                 ));
             }
-            if let Some((scope, owner, session_id, run_id)) = lookup {
-                if let Some(guard) = scope.begin_recheck() {
-                    bottom_pane.root_guidance_check_notice(&intent.intent_id, None);
-                    let api = backends.api.clone().without_bearer_provider();
-                    let auth = AgentActionAuth::capture(&owner, None);
-                    let attachment_epoch = backends.session_attachment_epoch;
-                    let intent_id = intent.intent_id;
-                    let outcome_tx = backends.agent_workbench_tx.clone();
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        let status = authorized_intent_status(
-                            &api,
-                            &owner,
-                            auth,
-                            (&run_id, &session_id, &intent_id),
-                            None,
-                            None,
-                        )
-                        .await
-                        .map_err(|_| ());
-                        if !owner.is_current() {
-                            return;
-                        }
-                        let _ = outcome_tx
-                            .send(AgentWorkbenchOutcome::RootGuideStatus {
-                                scope,
-                                owner,
-                                session_id,
-                                attachment_epoch,
-                                intent_id,
-                                status,
-                            })
-                            .await;
-                    });
-                } else {
-                    bottom_pane.root_guidance_check_notice(
-                        &intent.intent_id,
-                        Some("Check not started; a check was already in progress. Alt+N next/check again."),
-                    );
-                }
-            } else {
-                bottom_pane.root_guidance_check_notice(
-                    &intent.intent_id,
-                    Some("Status check was unavailable; no message was resent."),
-                );
-            }
+            check_unconfirmed_root_guidance(intent, backends, bottom_pane);
         }
         bottom_pane::PendingUserIntentTarget::AgentRun { target } => {
             let recipient = AgentGuideTarget::capture(
@@ -8778,6 +8928,21 @@ enum AgentGuideDisposition {
     Returned,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum IntentStatusLookupError {
+    NotFound,
+    Unavailable(String),
+}
+
+impl IntentStatusLookupError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound => "the server receipt was not found".into(),
+            Self::Unavailable(message) => message,
+        }
+    }
+}
+
 async fn authorized_guide_status(
     target: &AgentGuideTarget,
     initial_token: Option<&str>,
@@ -8796,7 +8961,8 @@ async fn authorized_guide_status(
         initial_token,
         captured_auth,
     )
-    .await?
+    .await
+    .map_err(IntentStatusLookupError::into_message)?
     {
         astra_turn_types::UserIntentStatus::AcceptedRemote => Ok(None),
         astra_turn_types::UserIntentStatus::Applied => Ok(Some(AgentGuideDisposition::Applied)),
@@ -8812,28 +8978,29 @@ async fn authorized_intent_status(
     identity: (&str, &str, &str),
     initial_token: Option<&str>,
     captured_auth: Option<&crate::cli::session::session_runtime::AdmittedAuth>,
-) -> Result<astra_turn_types::UserIntentStatus, String> {
+) -> Result<astra_turn_types::UserIntentStatus, IntentStatusLookupError> {
     let (run_id, session_id, intent_id) = identity;
     let lookup = async {
+        let unavailable = |message: &str| IntentStatusLookupError::Unavailable(message.to_string());
         if !owner.is_current() {
-            return Err("Sign-in changed".to_string());
+            return Err(unavailable("Sign-in changed"));
         }
         let auth = match captured_auth {
             Some(auth) => auth.clone(),
             None => auth
                 .resolve(owner)
                 .await
-                .ok_or("authentication is unavailable")?,
+                .ok_or_else(|| unavailable("authentication is unavailable"))?,
         };
         let token = match initial_token {
             Some(token) => token.to_owned(),
             None => auth
                 .access_token(api, None)
                 .await
-                .ok_or("authentication is unavailable")?,
+                .ok_or_else(|| unavailable("authentication is unavailable"))?,
         };
         if !owner.is_current() {
-            return Err("Sign-in changed".to_string());
+            return Err(unavailable("Sign-in changed"));
         }
         let mut response = api
             .get_run_user_intent(Some(&token), run_id, session_id, intent_id)
@@ -8842,25 +9009,36 @@ async fn authorized_intent_status(
             && let Some(refreshed) = auth.access_token(api, Some(&token)).await
         {
             if !owner.is_current() {
-                return Err("Sign-in changed".to_string());
+                return Err(unavailable("Sign-in changed"));
             }
             response = api
                 .get_run_user_intent(Some(&refreshed), run_id, session_id, intent_id)
                 .await;
         }
         if !owner.is_current() {
-            return Err("Sign-in changed".to_string());
+            return Err(unavailable("Sign-in changed"));
         }
-        match response.map_err(|error| error.to_string())? {
+        let status = match response {
+            Ok(status) => status,
+            Err(astra_thin_client::ThinClientError::Api { status, .. })
+                if status.as_u16() == 404 =>
+            {
+                return Err(IntentStatusLookupError::NotFound);
+            }
+            Err(error) => {
+                return Err(IntentStatusLookupError::Unavailable(error.to_string()));
+            }
+        };
+        match status {
             status @ (astra_turn_types::UserIntentStatus::AcceptedRemote
             | astra_turn_types::UserIntentStatus::Applied
             | astra_turn_types::UserIntentStatus::Returned) => Ok(status),
-            _ => Err("the server returned an invalid receipt status".into()),
+            _ => Err(unavailable("the server returned an invalid receipt status")),
         }
     };
     tokio::time::timeout(Duration::from_secs(15), lookup)
         .await
-        .map_err(|_| "the receipt lookup timed out".to_string())?
+        .map_err(|_| IntentStatusLookupError::Unavailable("the receipt lookup timed out".into()))?
 }
 
 // This is a one-shot UI-to-runtime command boundary; identity, routing, and
@@ -9529,8 +9707,12 @@ async fn dispatch_bottom_pane_view_action(
             )));
             frame_requester.schedule_frame();
         }
-        BottomPaneViewAction::RecoverReturnedRootGuidance => {
-            if bottom_pane.recover_returned_root_guidance() {
+        BottomPaneViewAction::OpenMessages => {
+            bottom_pane.open_message_recovery();
+            frame_requester.schedule_frame();
+        }
+        BottomPaneViewAction::RecoverReturnedRootGuidance { intent_id } => {
+            if bottom_pane.recover_returned_root_guidance_by_id(&intent_id) {
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
                     "Unsent message restored to the composer. Review it before sending.",
                 ));
@@ -9540,6 +9722,15 @@ async fn dispatch_bottom_pane_view_action(
         BottomPaneViewAction::OpenUnconfirmedRootGuidance => {
             if let Some(intent) = bottom_pane.unconfirmed_root_guidance(None).cloned() {
                 open_recoverable_guidance(intent, &backends, bottom_pane);
+            }
+            frame_requester.schedule_frame();
+        }
+        BottomPaneViewAction::CheckUnconfirmedRootGuidance { intent_id } => {
+            if let Some(intent) = bottom_pane
+                .unconfirmed_root_guidance(Some(&intent_id))
+                .cloned()
+            {
+                check_unconfirmed_root_guidance(intent, &backends, bottom_pane);
             }
             frame_requester.schedule_frame();
         }
@@ -9649,9 +9840,7 @@ async fn dispatch_bottom_pane_view_action(
             frame_requester.schedule_frame();
         }
         BottomPaneViewAction::NextRecoverableGuidance { after_intent_id } => {
-            if let Some(intent) = bottom_pane.next_recoverable_guidance(&after_intent_id) {
-                open_recoverable_guidance(intent, &backends, bottom_pane);
-            }
+            cycle_recoverable_guidance(&after_intent_id, &backends, bottom_pane);
             frame_requester.schedule_frame();
         }
         BottomPaneViewAction::CopyReturnedAgentGuide {
@@ -13369,7 +13558,19 @@ pub(crate) async fn run_tui_session(
                                                             preinstalled_run_control.release_remote_user_intent_submission(
                                                                 &submission.intent_id,
                                                             );
-                                                            bottom_pane.mark_user_intent_unconfirmed(&submission.intent_id);
+                                                            if bottom_pane.mark_user_intent_unconfirmed(&submission.intent_id)
+                                                                && let Some(intent) = bottom_pane
+                                                                    .unconfirmed_root_guidance(Some(&submission.intent_id))
+                                                                    .cloned()
+                                                            {
+                                                                schedule_unconfirmed_root_guidance_reconciliation(
+                                                                    intent,
+                                                                    api.clone().without_bearer_provider(),
+                                                                    submission.auth.clone(),
+                                                                    live_session_attachment_epoch,
+                                                                    agent_workbench_tx.clone(),
+                                                                );
+                                                            }
                                                             chat_widget.commit_concurrent_system(
                                                                 history_cell::system::SystemCell::info(format!(
                                                                     "Couldn't confirm whether your message was received. It won't be sent again automatically. ({error})"
@@ -13756,6 +13957,11 @@ pub(crate) async fn run_tui_session(
                                                                                 open_live_agents(&mut chat_widget, &mut bottom_pane, &frame_requester);
                                                                                 continue;
                                                                             }
+                                                                            ("/messages", "") => {
+                                                                                bottom_pane.open_message_recovery();
+                                                                                frame_requester.schedule_frame();
+                                                                                continue;
+                                                                            }
                                                                             _ => {}
                                                                         }
                                                                         if slash_dispatch::open_active_local_view(
@@ -13957,6 +14163,8 @@ pub(crate) async fn run_tui_session(
                                                                             terminal_height,
                                                                         )
                                                                         .await;
+                                                                        // A local action may commit a receipt without a subsequent stream event.
+                                                                        flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                         guidance_dispatch_needed = true;
                                                                     }
                                                                     BottomPaneAction::ViewCompleted {
@@ -15266,6 +15474,7 @@ pub(crate) async fn run_tui_session(
                             }
                             BottomPaneAction::ViewAction(action) => {
                                 let terminal_size = guard.terminal.size().ok();
+                                let width = terminal_size.map(|size| size.width).unwrap_or(80);
                                 dispatch_bottom_pane_view_action(
                                     action,
                                     &mut background_registry,
@@ -15286,10 +15495,12 @@ pub(crate) async fn run_tui_session(
                                     &mut chat_widget,
                                     &mut bottom_pane,
                                     &frame_requester,
-                                    terminal_size.map(|size| size.width).unwrap_or(80),
+                                    width,
                                     terminal_size.map(|size| size.height).unwrap_or(0),
                                 )
                                 .await;
+                                // A local action may commit a receipt without a subsequent stream event.
+                                flush_chat_widget(&mut guard, &mut chat_widget, width);
                             }
                             BottomPaneAction::ViewCompleted { result, reopen } => {
                                 let mut followup_session_rebound = false;
@@ -28227,21 +28438,54 @@ mod tests {
         assert!(pane.mark_user_intent_unconfirmed("first"));
         assert!(pane.accept_agent_guide("second".into(), second.clone(), "second draft".into()));
         assert!(pane.mark_agent_guide_returned("second", &second));
-        let root = pane
-            .unconfirmed_root_guidance(Some("root"))
-            .unwrap()
-            .clone();
-        open_recoverable_guidance(root, &backends, &mut pane);
-        pane.handle_paste(" edited");
+        assert!(matches!(
+            pane.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('u'),
+                crossterm::event::KeyModifiers::ALT,
+            )),
+            BottomPaneAction::ViewAction(BottomPaneViewAction::OpenMessages)
+        ));
+        pane.open_message_recovery();
         for (after, expected) in [("root", "first"), ("first", "second"), ("second", "root")] {
             assert!(matches!(pane.handle_key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('n'), crossterm::event::KeyModifiers::ALT,
             )), BottomPaneAction::ViewAction(BottomPaneViewAction::NextRecoverableGuidance { after_intent_id }) if after_intent_id == after));
             let next = pane.next_recoverable_guidance(after).unwrap();
             assert_eq!(next.intent_id, expected);
-            open_recoverable_guidance(next, &backends, &mut pane);
+            cycle_recoverable_guidance(after, &backends, &mut pane);
         }
         assert!(render_bottom_pane_text(&pane, 100, 20).contains("root draft"));
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(
+            matches!(pane.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT)),
+            BottomPaneAction::ViewAction(BottomPaneViewAction::NextRecoverableGuidance { after_intent_id }) if after_intent_id == "second")
+        );
+        cycle_recoverable_guidance("second", &backends, &mut pane);
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("/messages"));
+        assert!(matches!(
+            pane.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('d'),
+                crossterm::event::KeyModifiers::ALT,
+            )),
+            BottomPaneAction::Consumed
+        ));
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("Discard this local message?"));
+        assert!(pane.unconfirmed_root_guidance(Some("root")).is_some());
+        pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(pane.return_user_intent(
+            "root",
+            astra_turn_types::UserIntentStatus::Returned,
+            "root draft"
+        ));
+        assert_eq!(
+            pane.next_recoverable_guidance("second").unwrap().intent_id,
+            "root"
+        );
+        cycle_recoverable_guidance("root", &backends, &mut pane);
+        cycle_recoverable_guidance("first", &backends, &mut pane);
+        cycle_recoverable_guidance("second", &backends, &mut pane);
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("Local only"));
         pane.set_session_attachment(Some("other"), 4);
         assert!(pane.next_recoverable_guidance("root").is_none());
     }
@@ -28307,6 +28551,78 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert!(render_bottom_pane_text(&pane, 100, 20).contains("first draft edited"));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn recovery_navigation_paste_tail_cannot_retry_a_returned_child() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _credentials = crate::tests::isolate_credentials();
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("recovery-owner"),
+        )
+        .unwrap();
+        let (backends, _rx) = root_recovery_backends("http://127.0.0.1:1");
+        let observer = crate::tui::server_agent_observer::ServerAgentObserver::new(
+            backends.api.clone(),
+            None,
+            Some("session"),
+        );
+        let output = tempfile::tempdir().unwrap();
+        let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            output.path().to_path_buf(),
+        );
+        let mut widget = chat_widget::ChatWidget::new("session");
+        let mut pane = BottomPane::new();
+        pane.set_session_attachment(Some("session"), 3);
+        pane.set_root_intent_scope(root_recovery_scope(None));
+        pane.try_accept_user_intent(
+            "root",
+            astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+            astra_turn_types::UserIntentStatus::AcceptedLocal,
+            "root draft",
+        )
+        .unwrap();
+        assert!(pane.mark_user_intent_unconfirmed("root"));
+        let target = test_member_guide_target(Some("session".into()), 3).for_delivery();
+        assert!(pane.accept_agent_guide("child".into(), target.clone(), "child draft".into()));
+        assert!(pane.mark_agent_guide_returned("child", &target));
+        pane.open_message_recovery();
+        let now = std::time::Instant::now();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let BottomPaneAction::ViewAction(
+            action @ BottomPaneViewAction::NextRecoverableGuidance { .. },
+        ) = pane.handle_key_at(key(KeyCode::Char('n')), now)
+        else {
+            panic!("expected navigation")
+        };
+        dispatch_bottom_pane_view_action(
+            action,
+            &mut registry,
+            &observer,
+            &mut None,
+            backends,
+            &[],
+            &mut widget,
+            &mut pane,
+            &FrameRequester::test_dummy(),
+            100,
+            24,
+        )
+        .await;
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("child draft"));
+        assert!(matches!(
+            pane.handle_key_at(
+                key(KeyCode::Enter),
+                now + std::time::Duration::from_millis(1)
+            ),
+            BottomPaneAction::Consumed
+        ));
+        assert!(
+            matches!(pane.handle_key_at(key(KeyCode::Enter), now + std::time::Duration::from_secs(1)),
+            BottomPaneAction::ViewAction(BottomPaneViewAction::RetryReturnedAgentGuide { content, intent_id, .. }) if content == "child draft" && intent_id == "child")
+        );
     }
 
     fn root_recovery_backends(
@@ -28648,6 +28964,29 @@ mod tests {
 
     #[serial_test::serial]
     #[test]
+    fn messages_detail_closes_when_the_session_changes() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let _credentials = crate::tests::isolate_credentials();
+        set_root_recovery_credentials("root-messages-attachment-owner");
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("root-messages-attachment-owner"),
+        )
+        .unwrap();
+        let scope = root_recovery_scope(Some("run"));
+        let mut pane = root_recovery_pane(scope, "session A private text", false);
+        pane.open_message_recovery();
+        pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(render_bottom_pane_text(&pane, 100, 20).contains("session A private text"));
+
+        pane.set_session_attachment(Some("other"), 4);
+
+        assert!(!pane.has_active_view());
+        assert!(!render_bottom_pane_text(&pane, 100, 20).contains("session A private text"));
+    }
+
+    #[serial_test::serial]
+    #[test]
     fn resolved_root_recovery_views_keep_only_the_focused_view() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let _credentials = crate::tests::isolate_credentials();
@@ -28796,7 +29135,7 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn root_receipt_reports_busy_and_can_check_next_message_later() {
+    async fn root_receipt_checks_are_isolated_by_intent_id() {
         let _credentials = crate::tests::isolate_credentials();
         let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
         set_root_recovery_credentials("root-receipt-busy-owner");
@@ -28836,15 +29175,17 @@ mod tests {
             .unconfirmed_root_guidance(Some("other"))
             .unwrap()
             .clone();
-        open_recoverable_guidance(first, &backends, &mut pane);
+        open_recoverable_guidance(first.clone(), &backends, &mut pane);
         open_recoverable_guidance(second.clone(), &backends, &mut pane);
+        assert!(!render_bottom_pane_text(&pane, 100, 20).contains("check was already in progress"));
+        open_recoverable_guidance(first, &backends, &mut pane);
         assert!(render_bottom_pane_text(&pane, 100, 20).contains("check was already in progress"));
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while rx.is_empty() {
+            while server.received_requests().await.unwrap().len() < 2 {
                 tokio::task::yield_now().await;
             }
-            while scope.begin_recheck().is_none() {
+            while rx.len() < 2 {
                 tokio::task::yield_now().await;
             }
         })
@@ -28859,23 +29200,7 @@ mod tests {
             &mut pane,
             &FrameRequester::test_dummy(),
         );
-        open_recoverable_guidance(second, &backends, &mut pane);
-        assert!(!render_bottom_pane_text(&pane, 100, 20).contains("check was already in progress"));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while rx.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        drain_agent_workbench_outcomes(
-            &mut rx,
-            Some("session"),
-            3,
-            &mut widget,
-            &mut pane,
-            &FrameRequester::test_dummy(),
-        );
+        assert!(pane.unconfirmed_root_guidance(Some("guide")).is_none());
         assert!(pane.unconfirmed_root_guidance(Some("other")).is_none());
 
         let mut unavailable = root_recovery_pane(root_recovery_scope(None), "draft", false);
@@ -28995,7 +29320,7 @@ mod tests {
             .unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if let Some(guard) = scope.begin_recheck() {
+                    if let Some(guard) = scope.begin_recheck("guide") {
                         drop(guard);
                         break;
                     }
@@ -29054,7 +29379,7 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 loop {
-                    if let Some(guard) = scope.begin_recheck() {
+                    if let Some(guard) = scope.begin_recheck("guide") {
                         drop(guard);
                         break;
                     }
@@ -29082,13 +29407,20 @@ mod tests {
                 );
                 assert!(rendered.contains("received; outcome unknown"), "{rendered}");
             }
-            if expected == 3 {
-                assert!(!rendered.contains("Check failed"), "{rendered}");
-            } else {
-                assert!(
-                    rendered.contains("Check failed. Alt+N next/check"),
+            match expected {
+                1 | 4 => assert!(
+                    rendered.contains("The receipt check failed temporarily"),
                     "{rendered}"
-                );
+                ),
+                2 => assert!(
+                    rendered.contains("No server receipt was found"),
+                    "{rendered}"
+                ),
+                3 => {
+                    assert!(!rendered.contains("receipt check failed temporarily"));
+                    assert!(!rendered.contains("No server receipt was found"));
+                }
+                _ => unreachable!(),
             }
             open_recoverable_guidance(intent.clone(), &backends, &mut pane);
         }

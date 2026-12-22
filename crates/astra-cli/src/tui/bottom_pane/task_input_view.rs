@@ -970,6 +970,13 @@ impl BottomPaneView for TaskInputView {
         if !self.child_owner_can_view() {
             return Some("Esc close".into());
         }
+        let root_check_available = matches!(
+            &self.purpose,
+            InputPurpose::RootGuidance {
+                scope: Some(scope),
+                ..
+            } if scope.recovery_context().is_some()
+        );
         Some(
             if matches!(self.purpose, InputPurpose::RootApplied { .. }) {
                 "Read-only · ↑↓ scroll · Alt+N next · Alt+C copy · Esc close"
@@ -983,9 +990,13 @@ impl BottomPaneView for TaskInputView {
                     ..
                 }
             ) {
-                "Alt+C copy · Esc close, then Alt+U restores returned messages"
-            } else if matches!(self.purpose, InputPurpose::RootGuidance { .. }) {
+                "Alt+C copy · Esc close, then /messages reviews returned messages"
+            } else if matches!(self.purpose, InputPurpose::RootGuidance { .. })
+                && root_check_available
+            {
                 "Read-only · Alt+N check · Alt+C copy · Alt+D discard · Esc keep"
+            } else if matches!(self.purpose, InputPurpose::RootGuidance { .. }) {
+                "Read-only · Alt+N next · Alt+C copy · Alt+D discard · Esc keep"
             } else if matches!(
                 self.purpose,
                 InputPurpose::Returned {
