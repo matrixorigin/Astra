@@ -8435,6 +8435,14 @@ fn replay_blocks_at(
     blocks.as_mut()
 }
 
+// Invalid native input must stay invalid at the strict tool admission boundary.
+fn anthropic_tool_arguments(input: Option<&Value>) -> String {
+    input
+        .filter(|input| input.is_object())
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
 fn finalize_anthropic_replay_blocks(
     raw_blocks: Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     tool_reasoning: Option<&mut String>,
@@ -8447,33 +8455,29 @@ fn finalize_anthropic_replay_blocks(
         validate_replay_blocks,
     };
 
-    // Unusable replay must not consume tool history space. A terminal
-    // answer still reports its observed reasoning independently of replay.
-    let Some(raw_blocks) = raw_blocks
+    let replay = raw_blocks
         .filter(|blocks| blocks.len() <= astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS)
-    else {
+        .and_then(|mut blocks| {
+            blocks.retain(|block| match block {
+                AnthropicReplayBlock::Thinking { signature, .. } => !signature.is_empty(),
+                AnthropicReplayBlock::RedactedThinking { data } => !data.is_empty(),
+                AnthropicReplayBlock::Text { text } => !text.is_empty(),
+                AnthropicReplayBlock::ToolUseRef { id } => is_valid_tool_use_id(id),
+            });
+            validate_replay_blocks(&blocks).then_some(blocks)
+        });
+    let Some(blocks) = replay else {
+        // Unusable replay must not consume tool history space. Terminal
+        // answers report observed reasoning independently of replay.
         if let Some(reasoning) = tool_reasoning {
             *reasoning = String::new();
         }
         return (None, String::new());
     };
-    let filtered: Vec<AnthropicReplayBlock> = raw_blocks
-        .into_iter()
-        .filter(|block| match block {
-            AnthropicReplayBlock::Thinking { signature, .. } => !signature.is_empty(),
-            AnthropicReplayBlock::RedactedThinking { data } => !data.is_empty(),
-            AnthropicReplayBlock::Text { text } => !text.is_empty(),
-            AnthropicReplayBlock::ToolUseRef { id } => is_valid_tool_use_id(id),
-        })
-        .collect();
-    if validate_replay_blocks(&filtered) {
-        let single_sig = single_thinking_signature(&filtered)
-            .unwrap_or_default()
-            .to_string();
-        (Some(filtered), single_sig)
-    } else {
-        (None, String::new())
-    }
+    let signature = single_thinking_signature(&blocks)
+        .unwrap_or_default()
+        .to_owned();
+    (Some(blocks), signature)
 }
 
 async fn collect_anthropic_llm_stream_with_usage_observer(
@@ -8498,12 +8502,8 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
     use astra_core::model_wire::anthropic::AnthropicReplayBlock;
     // Tool identity must survive even when optional thinking replay is discarded.
     let mut highest_block = None;
-    struct OpenTool {
-        index: usize,
-        // Only an explicit {} with no deltas can finish as a no-argument call.
-        empty_input: bool,
-    }
-    let mut open_tool: Option<OpenTool> = None;
+    // Only an explicit {} opens a streamed argument buffer.
+    let mut open_input = None;
     let mut stream_blocks = Some(AnthropicStreamBlocks::new());
     let reasoning_signature = String::new();
     let mut tool_calls_map: HashMap<usize, Map<String, Value>> = HashMap::new();
@@ -8740,6 +8740,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
             .and_then(Value::as_u64)
             .and_then(|index| usize::try_from(index).ok());
         let index = block_index.unwrap_or_default();
+        let mut argument_fragment = None;
         let tool_error = match event_type {
             Some("content_block_start")
                 if event.pointer("/content_block/type").and_then(Value::as_str)
@@ -8750,10 +8751,9 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 let block = &event["content_block"];
                 let empty_input = block["input"].as_object().is_some_and(Map::is_empty);
                 if block_index.is_some()
-                    && open_tool
-                        .as_ref()
-                        .is_some_and(|tool| tool.index == index && tool.empty_input)
+                    && open_input == block_index
                     && let Some(call) = tool_calls_map.get(&index)
+                    && call["function"]["arguments"] == ""
                     && call["id"] == block["id"]
                     && call["function"]["name"] == block["name"]
                     && empty_input
@@ -8771,7 +8771,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 } else if tool_calls_map.len() >= MAX_STREAM_TOOL_CALLS {
                     Some("Anthropic tool batch exceeds the call limit")
                 } else {
-                    open_tool = Some(OpenTool { index, empty_input });
+                    open_input = empty_input.then_some(index);
                     None
                 }
             }
@@ -8779,34 +8779,37 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 Some("Anthropic content block reused a tool index")
             }
             Some("content_block_stop") => {
-                if let Some(tool) = open_tool.take()
-                    && tool.empty_input
-                    && block_index == Some(tool.index)
+                if let Some(active) = open_input.take()
+                    && block_index == Some(active)
+                    && tool_calls_map[&active]["function"]["arguments"] == ""
                 {
                     charge!("{}".len());
-                    if let Some(call) = tool_calls_map.get_mut(&index) {
+                    if let Some(call) = tool_calls_map.get_mut(&active) {
                         call["function"]["arguments"] = json!("{}");
                     }
                 }
                 None
             }
             Some("content_block_start") => {
-                open_tool = None;
+                open_input = None;
                 None
             }
             Some("content_block_delta") => {
                 let input = event.pointer("/delta/type").and_then(Value::as_str)
                     == Some("input_json_delta");
-                let tool = tool_calls_map.contains_key(&index);
-                if input
-                    && tool
-                    && block_index == highest_block
-                    && let Some(active) = open_tool.as_mut().filter(|active| active.index == index)
-                {
-                    active.empty_input = false;
-                    None
+                if input && open_input == Some(index) && block_index == highest_block {
+                    match event.pointer("/delta/partial_json").and_then(Value::as_str) {
+                        Some("") => continue,
+                        Some(fragment) => {
+                            argument_fragment = Some(fragment);
+                            None
+                        }
+                        None => {
+                            Some("Anthropic tool argument delta requires a JSON string fragment")
+                        }
+                    }
                 } else {
-                    (input || tool)
+                    (input || tool_calls_map.contains_key(&index))
                         .then_some("Anthropic tool arguments do not match the active tool block")
                 }
             }
@@ -8829,6 +8832,29 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                     &finish_reason,
                 ),
             });
+        }
+        if let Some(fragment) = argument_fragment {
+            charge!(fragment.len());
+            if let Some(call) = tool_calls_map.get_mut(&index)
+                && let Value::String(existing) = &mut call["function"]["arguments"]
+            {
+                existing.push_str(fragment);
+                made_progress = true;
+                let name = call["function"]["name"].as_str().unwrap_or_default();
+                yield_state.observe_tool_delivery(
+                    name,
+                    authorized_tool_names,
+                    true,
+                    TokioInstant::now(),
+                );
+                if let Some(callback) = stream_callback.as_deref_mut() {
+                    callback(LlmStreamUpdate::ToolCall {
+                        index,
+                        tool_call: Value::Object(call.clone()),
+                    });
+                }
+            }
+            continue;
         }
         if matches!(
             event_type,
@@ -8879,15 +8905,11 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 .and_then(Value::as_str)
                                 .unwrap_or("_unknown");
                             charge!(id.len() + name.len());
-                            // Anthropic starts streamed tool input with an empty
-                            // object placeholder; the JSON deltas carry its actual bytes.
-                            let arguments = block
-                                .get("input")
-                                .filter(|input| {
-                                    input.as_object().is_some_and(|input| !input.is_empty())
-                                })
-                                .map(Value::to_string)
-                                .unwrap_or_default();
+                            let arguments = if open_input == Some(index) {
+                                String::new()
+                            } else {
+                                anthropic_tool_arguments(block.get("input"))
+                            };
                             charge!(arguments.len());
                             let initial_arguments_advanced = !arguments.is_empty();
                             tool_calls_map.insert(
@@ -9078,45 +9100,6 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                                 stream_blocks = None;
                             }
                             made_progress = true;
-                        }
-                    }
-                    Some("input_json_delta") => {
-                        let args = delta
-                            .get("partial_json")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        charge!(args.len());
-                        if let Some(entry) = tool_calls_map.get_mut(&index)
-                            && let Some(function) =
-                                entry.get_mut("function").and_then(Value::as_object_mut)
-                            && let Some(Value::String(existing)) = function.get_mut("arguments")
-                        {
-                            existing.push_str(args);
-                            made_progress = true;
-                        }
-                        if let Some(function) = tool_calls_map
-                            .get(&index)
-                            .and_then(|entry| entry.get("function"))
-                            .and_then(Value::as_object)
-                        {
-                            let name = function
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            yield_state.observe_tool_delivery(
-                                name,
-                                authorized_tool_names,
-                                !args.is_empty(),
-                                TokioInstant::now(),
-                            );
-                        }
-                        if let Some(callback) = stream_callback.as_deref_mut()
-                            && let Some(tool_call) = tool_calls_map.get(&index)
-                        {
-                            callback(LlmStreamUpdate::ToolCall {
-                                index,
-                                tool_call: Value::Object(tool_call.clone()),
-                            });
                         }
                     }
                     _ => {}
@@ -10085,13 +10068,12 @@ fn parse_anthropic_nonstream_response(v: &Value, model_name: &str) -> LlmCallRes
                         .get("name")
                         .and_then(Value::as_str)
                         .unwrap_or("_unknown");
-                    let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
                     tool_calls.push(json!({
                         "id": id,
                         "type": "function",
                         "function": {
                             "name": name,
-                            "arguments": input.to_string(),
+                            "arguments": anthropic_tool_arguments(block.get("input")),
                         }
                     }));
                     if !id.is_empty() {
@@ -20705,6 +20687,7 @@ mod tests {
         use astra_turn_core::tool::args::shape::parse_tool_call_arguments;
         for (input, delta, stop, valid) in [
             (Some(json!({})), None, Some(0), true),
+            (Some(json!({})), Some(""), Some(0), true),
             (Some(json!({})), Some("{}"), Some(0), true),
             (Some(json!({})), Some("{"), Some(0), false),
             (Some(json!({})), None, None, false),
@@ -20715,6 +20698,13 @@ mod tests {
             let mut block = json!({"type":"tool_use","id":"call","name":"lookup"});
             if let Some(input) = input {
                 block["input"] = input;
+            }
+            if delta.is_none() && stop == Some(0) {
+                let reply = parse_anthropic_nonstream_response(&json!({"content":[block]}), "test");
+                assert_eq!(
+                    parse_tool_call_arguments(&reply.tool_calls[0]).ok(),
+                    valid.then(|| json!({}))
+                );
             }
             let mut events =
                 vec![json!({"type":"content_block_start","index":0,"content_block":block})];
@@ -20738,6 +20728,39 @@ mod tests {
             .unwrap();
             let args = parse_tool_call_arguments(&result.tool_calls[0]);
             assert_eq!(args.ok(), valid.then(|| json!({})), "{events:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_malformed_fragments_never_join_two_valid_halves() {
+        for bad in [None, Some(json!(null)), Some(json!({"bad":true}))] {
+            let mut delta = json!({"type":"input_json_delta"});
+            if let Some(value) = bad {
+                delta["partial_json"] = value;
+            }
+            let wire = anthropic_sse(&[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"lookup","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+                json!({"type":"content_block_delta","index":0,"delta":delta}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_stop"}),
+            ]);
+            let result = collect_anthropic_llm_stream(
+                stream::iter([Ok(Bytes::from(wire))]),
+                "test",
+                Instant::now(),
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                None,
+            )
+            .await;
+            let Err(StreamCollectError::Provider { error, partial, .. }) = result else {
+                panic!("malformed fragment must stop collection");
+            };
+            assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
+            assert_eq!(partial.tool_calls[0]["function"]["arguments"], "{");
         }
     }
 
@@ -20848,8 +20871,12 @@ mod tests {
     #[tokio::test]
     async fn anthropic_replay_overflow_preserves_complete_text_and_tool_use() {
         use astra_core::model_wire::anthropic::MAX_REPLAY_BLOCKS;
-        for limit in [MAX_REPLAY_BLOCKS - 2, MAX_REPLAY_BLOCKS] {
-            let thinking = if limit == MAX_REPLAY_BLOCKS {
+        for (limit, signature, retained) in [
+            (MAX_REPLAY_BLOCKS - 2, "sig", true),
+            (MAX_REPLAY_BLOCKS, "sig", false),
+            (1, "", false),
+        ] {
+            let thinking = if !retained {
                 "x".repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize)
             } else {
                 "think".to_owned()
@@ -20857,7 +20884,7 @@ mod tests {
             let mut ev = vec![
                 json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),
                 json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":thinking}}),
-                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":signature}}),
                 json!({"type":"content_block_stop","index":0}),
             ];
 
@@ -20868,14 +20895,12 @@ mod tests {
             }
             let r = finish_anthropic_replay_fixture(ev, limit + 1).await;
             assert!(r.full_text.ends_with("SUFFIX"));
-            assert_eq!(r.reasoning.is_empty(), limit + 2 > MAX_REPLAY_BLOCKS);
+            assert_eq!(r.reasoning.is_empty(), !retained);
+            assert_eq!(r.reasoning_signature.is_empty(), !retained);
             let msg = assistant_history_from_anthropic_result(&r);
             let next = next_anthropic_tool_continuation_assistant_content(msg);
             let text: String = next.iter().filter_map(|v| v["text"].as_str()).collect();
-            assert_eq!(
-                r.anthropic_replay_blocks.is_some(),
-                limit + 2 <= MAX_REPLAY_BLOCKS
-            );
+            assert_eq!(r.anthropic_replay_blocks.is_some(), retained);
             assert_eq!(text, r.full_text);
             assert_eq!(next.last().unwrap()["input"]["q"], "ok");
         }

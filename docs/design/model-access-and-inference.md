@@ -1683,14 +1683,18 @@ Anthropic stream collection applies one 16 MiB response budget to text,
 thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
 names and arguments. Tool IDs and names are each limited to 512 bytes.
 Initial arguments and JSON deltas consume the same budget before delivery.
-An explicit empty input object becomes `{}` only on its matching block stop
-if no argument delta arrived. Missing or truncated input remains invalid.
+Both transports require a JSON object for native tool input. In a stream,
+only an explicit empty object opens an argument buffer. Empty string deltas
+carry no data or progress. Missing or non-string fragments stop collection
+before execution. A matching block stop finalizes an untouched buffer as
+`{}`. Missing and truncated arguments remain invalid.
 
 Anthropic tool continuations preserve ordered signed and redacted thinking
 blocks on the same model route. The collector discards the entire optional replay sequence
 on duplicate or decreasing block starts, conflicting text or thinking deltas,
-or overflow. Tool continuations also drop the associated flat reasoning
-and signature. Terminal answers still report the observed reasoning.
+or overflow. Whenever no valid replay remains, including unsigned thinking,
+tool continuations drop the associated flat reasoning and signature.
+Terminal answers still report the observed reasoning.
 Index and size violations produce a warning.
 The next request uses the complete canonical text and tool calls.
 A conflicting tool index, an argument delta outside its tool block or a
