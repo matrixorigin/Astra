@@ -2328,6 +2328,22 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         assert!(String::from_utf8_lossy(&output.stderr).contains("--permission-mode"));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
+    let criterion = "x".repeat(16 * 1024);
+    let output = run(&[
+        "work",
+        "start",
+        "goal",
+        "--workspace",
+        ".",
+        "--permission-mode",
+        "deny",
+        "--done-when",
+        &criterion,
+    ])
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("16384"));
+    assert!(server.received_requests().await.unwrap().is_empty());
     for (route, body) in [
         ("/models", pipe_model_catalog().0),
         (

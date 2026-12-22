@@ -35,13 +35,15 @@ pub(crate) struct LocalWorkStartOptions {
     pub permission_mode: String,
 }
 
-fn work_goal(args: &WorkStartArgs) -> String {
+fn work_goal(args: &WorkStartArgs) -> Result<String, String> {
     let mut goal = args.goal.join(" ");
     if !args.done_when.is_empty() {
         goal.push_str("\n\nDone when:\n- ");
         goal.push_str(&args.done_when.join("\n- "));
     }
-    goal
+    astra_services::work::WorkGoal::parse(goal)
+        .map(|goal| goal.as_str().to_owned())
+        .map_err(|error| error.to_string())
 }
 
 /// Resolve all local-only inputs before authentication or Work creation. The
@@ -86,7 +88,7 @@ pub(crate) fn resolve_local_work_start(
     }
     Ok(LocalWorkStartOptions {
         workspace,
-        goal: work_goal(args),
+        goal: work_goal(args)?,
         permission_mode,
     })
 }
@@ -108,24 +110,37 @@ pub(crate) async fn create_work_session(
     let session_id = crate::cli::slash::slash_state::create_server_session(api, token, request)
         .await
         .map_err(|error| format!("Could not create a durable Session for Work: {error}"))?;
-    let observation = api
-        .post_work_session_binding(
-            token,
-            &session_id,
-            &WorkCreateRequestV1 {
-                request_id: request_id("start"),
-                goal: goal.to_owned(),
-            },
+    // Only an exact replay can confirm this goal. Looking up a binding by
+    // session alone does not prove which request created it.
+    use astra_thin_client::ThinClientError;
+    let binding = WorkCreateRequestV1 {
+        request_id: request_id("start"),
+        goal: goal.to_owned(),
+    };
+    let bind = || api.post_work_session_binding(token, &session_id, &binding);
+    let first = bind().await;
+    let uncertain = match &first {
+        Ok(receipt) => work_identity(receipt, None).is_err(),
+        Err(ThinClientError::Http(_) | ThinClientError::Json(_)) => true,
+        Err(ThinClientError::Api { status, .. }) => {
+            status.is_server_error() || status.as_u16() == 408
+        }
+        _ => false,
+    };
+    let observation = if uncertain { bind().await } else { first };
+    let failure = |error: String| {
+        format!(
+            "Start Work failed for Session {session_id}: {error}. No Chat turn was sent. Check this session before starting another Work."
         )
-        .await
-        .map_err(|error| format!("Start Work failed: {error}"))?;
-    let (work_id, branch_id) = work_identity(&observation, None)?;
+    };
+    let observation = observation.map_err(|error| failure(error.to_string()))?;
+    let (work_id, branch_id) = work_identity(&observation, None).map_err(failure)?;
     eprintln!("Work {work_id} · branch {branch_id}");
     Ok(session_id)
 }
 
 async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
-    let goal = work_goal(&args);
+    let goal = work_goal(&args)?;
     let observation = api
         .post_work(
             token,
@@ -919,7 +934,50 @@ Done when:
         let error = create_work_session(&api, "token", &options.goal)
             .await
             .expect_err("binding failure must prevent Chat handoff");
-        assert!(error.contains("Start Work failed"), "{error}");
+        assert!(
+            error.contains("Start Work failed for Session session-1"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn uncertain_binding_reuses_the_session_and_exact_request_once() {
+        for recovered in [true, false] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/sessions"))
+                .respond_with(
+                    ResponseTemplate::new(201).set_body_json(json!({"session_id":"session-1"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let route = "/v1/works/session-bindings/session-1";
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(502))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let receipt = if recovered { observation() } else { json!({}) };
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(201).set_body_json(receipt))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let result = create_work_session(&api, "token", "Run tests").await;
+            if recovered {
+                assert_eq!(result.unwrap(), "session-1");
+            } else {
+                assert!(result.unwrap_err().contains("Session session-1"));
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1].body, requests[2].body);
+        }
     }
 
     #[tokio::test]

@@ -456,6 +456,10 @@ even when no Controller writer lease exists.
   requires an explicit non-interactive permission mode. Omitting both flags
   retains Server execution. Local Work never resumes an earlier conversation. Options can precede or
   follow the goal. Use `--` before literal goal text containing option names.
+  The combined goal and completion criteria must fit the 16 KiB Work limit
+  before Session creation. An uncertain binding response gets one retry with
+  the same Session and request ID. If binding remains unconfirmed, the CLI
+  reports the Session ID and stops before sending Chat.
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It
   reuses the Session on exact retry, and prints the Work id, the next action,
