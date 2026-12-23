@@ -6949,20 +6949,24 @@ printf 'probe.txt\0%s\n' '1:needle'
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
         let path = dir.path().join("sample.txt");
-        std::fs::write(&path, "zero\none\nneedle\ntwo\nthree\nfour\n").unwrap();
+        let contents = (1..=25)
+            .map(|n| if n == 13 { "needle" } else { "context" })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, contents).unwrap();
         for prefer_rg in [false, true] {
             if prefer_rg && !ripgrep_available() {
                 continue;
             }
             for (mut args, visible) in [
-                (serde_json::json!({}), 3..=3),
-                (serde_json::json!({"context_lines":1}), 2..=4),
+                (serde_json::json!({}), 13..=13),
+                (serde_json::json!({"context_lines":1}), 12..=14),
                 (
                     serde_json::json!({"before_context_lines":1, "after_context_lines":2}),
-                    2..=5,
+                    12..=15,
                 ),
-                (serde_json::json!({"context_lines":10}), 1..=6),
-                (serde_json::json!({"context_lines":20}), 1..=6),
+                (serde_json::json!({"context_lines":10}), 3..=23),
+                (serde_json::json!({"context_lines":20}), 3..=23),
             ] {
                 args["path"] = "sample.txt".into();
                 args["pattern"] = "needle".into();
@@ -6970,14 +6974,14 @@ printf 'probe.txt\0%s\n' '1:needle'
                     grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
                 let text = &result.output;
                 assert!(
-                    !result.is_error && text.contains("sample.txt:3:needle"),
+                    !result.is_error && text.contains("sample.txt:13:needle"),
                     "{text}"
                 );
                 assert_eq!(
                     text.contains("Context limited to 10"),
                     args["context_lines"] == 20
                 );
-                for line in [1, 2, 4, 5, 6] {
+                for line in (1..=25).filter(|&n| n != 13) {
                     assert_eq!(
                         text.contains(&format!("sample.txt-{line}-")),
                         visible.contains(&line),
