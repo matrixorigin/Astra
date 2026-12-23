@@ -1543,36 +1543,24 @@ fn provider_retry_assistant(result: &LlmCallResult) -> Value {
         "role": "assistant",
         "content": result.full_text,
     });
-    let Some(object) = assistant.as_object_mut() else {
-        return assistant;
-    };
-    if !result.reasoning.is_empty() {
-        object.insert(
-            "reasoning_content".to_string(),
-            Value::String(result.reasoning.clone()),
-        );
-    }
-    if !result.reasoning_signature.is_empty() {
-        object.insert(
-            "reasoning_signature".to_string(),
-            Value::String(result.reasoning_signature.clone()),
-        );
-    }
+    // Attest the same representation that canonical history restores.
+    // Structured Anthropic blocks already carry the signed reasoning.
     if let Some(blocks) = result
         .anthropic_replay_blocks
         .as_deref()
         .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks)
     {
-        object.insert(
-            astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY.to_string(),
-            blocks,
-        );
+        assistant[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
+    } else {
+        if !result.reasoning.is_empty() {
+            assistant["reasoning_content"] = Value::String(result.reasoning.clone());
+        }
+        if !result.reasoning_signature.is_empty() {
+            assistant["reasoning_signature"] = Value::String(result.reasoning_signature.clone());
+        }
     }
     if let Some(continuation) = &result.provider_continuation {
-        object.insert(
-            astra_core::model_wire::responses::CONTINUATION_KEY.to_string(),
-            continuation.clone(),
-        );
+        assistant[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
     }
     assistant
 }
@@ -39863,36 +39851,75 @@ mod tests {
     }
 
     #[test]
-    fn output_cap_retry_requires_complete_anthropic_replay_without_text() {
+    fn output_cap_retry_preserves_verified_anthropic_reasoning_across_restore() {
+        use crate::turn::llm::model_origin::{ReplayScope, attest, project};
         use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+        let key = mock_encryptor();
+        let scope = ReplayScope {
+            encryptor: &key,
+            user_id: "user",
+            session_id: "s",
+            allowed_session_ids: None,
+            run_id: "run",
+            selection_revision: None,
+            route: "route-a",
+        };
         for block in [
             AnthropicReplayBlock::RedactedThinking {
                 data: "opaque".into(),
             },
             AnthropicReplayBlock::Thinking {
-                thinking: String::new(),
+                thinking: "thought".into(),
                 signature: "sig".into(),
             },
             AnthropicReplayBlock::Thinking {
-                thinking: "unfinished".into(),
-                signature: String::new(),
+                thinking: String::new(),
+                signature: "sig".into(),
             },
         ] {
-            let result = LlmCallResult {
+            let mut result = LlmCallResult {
                 finish_reason: Some("max_tokens".into()),
                 anthropic_replay_blocks: Some(vec![block.clone()]),
                 ..Default::default()
             };
-            assert_eq!(result.lifecycle_finish_reason(), Some("length"));
-            let assistant = provider_retry_assistant(&result);
-            let complete = !matches!(&block, AnthropicReplayBlock::Thinking { signature, .. } if signature.is_empty());
-            assert_eq!(provider_retry_has_replayable_response(&result), complete);
-            if complete {
-                assert_eq!(assistant[REPLAY_BLOCKS_KEY], json!([block]));
-            } else {
-                assert!(assistant.get(REPLAY_BLOCKS_KEY).is_none());
+            if let AnthropicReplayBlock::Thinking {
+                thinking,
+                signature,
+            } = &block
+            {
+                result.reasoning.clone_from(thinking);
+                result.reasoning_signature.clone_from(signature);
             }
+            assert_eq!(result.lifecycle_finish_reason(), Some("length"));
+            assert!(provider_retry_has_replayable_response(&result));
+            let mut assistant = provider_retry_assistant(&result);
+            attest(&scope, &mut assistant);
+            let history = vec![
+                json!({"role":"user","content":"goal"}),
+                assistant,
+                json!({"role":"user","content":"continue"}),
+            ];
+            let mut restored = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(history).unwrap();
+            assert_eq!(
+                project(&scope, &restored).unwrap()[1][REPLAY_BLOCKS_KEY],
+                json!([block])
+            );
+            restored[1][REPLAY_BLOCKS_KEY] = json!([{"type":"redacted_thinking","data":"changed"}]);
+            assert!(project(&scope, &restored).is_err());
         }
+        let incomplete = LlmCallResult {
+            anthropic_replay_blocks: Some(vec![AnthropicReplayBlock::Thinking {
+                thinking: "unfinished".into(),
+                signature: String::new(),
+            }]),
+            ..Default::default()
+        };
+        assert!(!provider_retry_has_replayable_response(&incomplete));
+        assert!(
+            provider_retry_assistant(&incomplete)
+                .get(REPLAY_BLOCKS_KEY)
+                .is_none()
+        );
     }
 
     #[test]
