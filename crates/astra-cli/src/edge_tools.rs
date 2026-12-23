@@ -8479,15 +8479,33 @@ pub(crate) mod tests {
             .collect::<String>();
         std::fs::write(root.path().join("evidence.txt"), content).unwrap();
         executor.set_budget_pressure(1.0);
-        let result = executor
-            .execute_with_metadata(
-                "grep",
-                &serde_json::json!({"pattern":"needle", "head_limit":0}),
-            )
-            .await;
-        assert!(!result.is_error, "{result:?}");
-        assert!(result.output.len() < 4000, "pressure budget ignored");
-        assert!(result.output.contains("truncated"));
+        let mut seen = Vec::new();
+        loop {
+            let result = executor
+                .execute_with_metadata(
+                    "grep",
+                    &serde_json::json!({"pattern":"needle", "head_limit":0,"offset":seen.len()}),
+                )
+                .await;
+            assert!(!result.is_error, "{result:?}");
+            let before = seen.len();
+            let mut bytes = 0;
+            for row in result.output.lines().take_while(|row| !row.is_empty()) {
+                bytes += row.len() + 1;
+                let (_, record) = row.split_once("needle:").unwrap();
+                seen.push(record.split(':').next().unwrap().parse::<usize>().unwrap());
+            }
+            assert!(bytes <= astra_core::runtime_limits::SEARCH_PAGE_BYTES / 4 + 1);
+            assert!(seen.len() > before && seen.len() <= 200);
+            let Some((_, next)) = result.output.split_once("Continue with offset=") else {
+                break;
+            };
+            assert_eq!(
+                next.split('.').next().unwrap().parse::<usize>().unwrap(),
+                seen.len()
+            );
+        }
+        assert_eq!(seen, (0..200).collect::<Vec<_>>());
     }
 
     #[tokio::test]

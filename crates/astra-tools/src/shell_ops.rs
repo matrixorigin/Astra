@@ -248,25 +248,36 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
             "sudo" | "time" | "nice" | "ionice" | "env" | "nohup" | "exec" | "timeout"
         ) {
             i += 1;
-            // Skip any flags that belong to the wrapper (e.g. `nice -n 10`,
-            // `ionice -c 2`). A flag is any token starting with `-`; if it
-            // takes a value that doesn't start with `-` and isn't an env
-            // assignment, skip that too.
+            // Option arity belongs to the wrapper. Consuming the executable
+            // after e.g. `time -p` would classify `cargo test` as shell `test`.
             while i < tokens.len() && tokens[i].starts_with('-') {
                 let flag = tokens[i];
                 i += 1;
                 if flag == "--" {
                     break;
                 }
-                let takes_value = match program {
-                    "timeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
-                    _ => matches!(flag, "-n" | "-c" | "-p" | "-u" | "-i"),
-                };
-                if takes_value
-                    && i < tokens.len()
-                    && !tokens[i].starts_with('-')
-                    && !tokens[i].contains('=')
-                {
+                if matches!(
+                    (program, flag),
+                    ("timeout", "-k" | "--kill-after" | "-s" | "--signal")
+                        | (
+                            "env",
+                            "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0"
+                        )
+                        | ("time", "-o" | "--output" | "-f" | "--format")
+                        | (
+                            "sudo",
+                            "-u" | "--user"
+                                | "-g"
+                                | "--group"
+                                | "-p"
+                                | "--prompt"
+                                | "-D"
+                                | "--chdir"
+                        )
+                        | ("nice", "-n" | "--adjustment")
+                        | ("ionice", "-c" | "--class" | "-n" | "--classdata")
+                        | ("exec", "-a")
+                ) {
                     i += 1;
                 }
             }
@@ -2144,10 +2155,12 @@ async fn grep_at_authorized_path_with_rg(
         stdout_capped,
         ..
     } = command_output;
-    if partial_index
-        && (effective_limit.is_none() || args.get("sort_by").is_some() || lines.is_empty())
-    {
-        return grep_page_resource_limit();
+    // Single-file content can skip records before capture. Directory content
+    // distinguishes a full location index from a limited page of bodies.
+    let partial_index =
+        partial_index || (stdout_capped && !native_content && !timed_out && !cancelled);
+    if partial_index && !sample_allowed(args, offset, lines.is_empty()) {
+        return search_page_resource_limit("grep");
     }
     if offset >= lines.len() {
         let interrupted = timed_out || cancelled;
@@ -2216,12 +2229,13 @@ async fn grep_at_authorized_path_with_rg(
         ));
     }
     if partial_index {
-        if before_context_lines.unwrap_or_default() > 0
-            || after_context_lines.unwrap_or_default() > 0
+        if directory_content
+            && (before_context_lines.unwrap_or_default() > 0
+                || after_context_lines.unwrap_or_default() > 0)
         {
             result_text.insert_str(0, "[Context omitted from this sample.]\n");
         }
-        result_text.insert_str(0, "[Partial grep sample: the match index exceeded its budget. Global order and offsets are unavailable. Narrow 'path' or 'include' for a complete search.]\n");
+        result_text.insert_str(0, "[Partial grep sample: capture limit reached. Global order and offsets are unavailable. Narrow 'path' or 'include' for a complete search.]\n");
     } else if stdout_capped {
         result_text.push_str(if directory_content {
             "\n\n[Sorted grep page capped at the capture budget. Use a smaller 'head_limit' and 'offset' to continue.]"
@@ -2274,7 +2288,7 @@ async fn sorted_grep_page(
             // Only a first-page sample can use a partial index. Reuse already
             // filtered, redacted matches without replaying an incomplete scan.
             if page.start != 0 {
-                return Err(grep_page_resource_limit());
+                return Err(search_page_resource_limit("grep"));
             }
             partial_index = true;
         }
@@ -2302,7 +2316,7 @@ async fn sorted_grep_page(
             };
             if cost > RAW_GREP_OUTPUT_LIMIT - used {
                 if end == offset {
-                    return Err(grep_page_resource_limit());
+                    return Err(search_page_resource_limit("grep"));
                 }
                 break;
             }
@@ -2357,7 +2371,7 @@ async fn sorted_grep_page(
                 }
                 if command_output.stdout_capped {
                     if delivered == offset {
-                        return Err(grep_page_resource_limit());
+                        return Err(search_page_resource_limit("grep"));
                     }
                     break;
                 }
@@ -2383,8 +2397,14 @@ fn unverified_grep_page() -> ToolResult {
         .with_result_class(CommandResultClass::Inconclusive)
 }
 
-fn grep_page_resource_limit() -> ToolResult {
-    ToolResult::error("Error: grep reached its capture limit before it could return a verified sorted row. Narrow the search scope.".into())
+// A capped scan is an unordered sample. Sorting that subset cannot make
+// its offsets reproducible when the backend enumerates files in parallel.
+fn sample_allowed(args: &Value, offset: usize, empty: bool) -> bool {
+    !empty && offset == 0 && args.get("sort_by").is_none() && args["head_limit"].as_u64() != Some(0)
+}
+
+fn search_page_resource_limit(tool: &str) -> ToolResult {
+    ToolResult::error(format!("Error: {tool} reached its capture limit before it could verify this page. Narrow the search scope."))
         .with_failure_evidence(astra_core::ToolFailureEvidence::new(
             astra_core::ErrorKind::ResourceLimit,
             astra_core::ToolFailureCause::ScopeTooBroad,
@@ -2697,6 +2717,10 @@ async fn glob_with_rg(
         Err(e) => return ToolResult::error(e),
     };
 
+    let partial_index = stdout_capped && !timed_out && !cancelled;
+    if partial_index && !sample_allowed(args, offset, stdout.is_empty()) {
+        return search_page_resource_limit("glob");
+    }
     if stdout.trim().is_empty() && exit_code == 1 && !timed_out && !cancelled {
         return search_process_result("No files found".into(), exit_code, false, false);
     }
@@ -2758,6 +2782,9 @@ async fn glob_with_rg(
     });
 
     if files.is_empty() {
+        if partial_index {
+            return search_page_resource_limit("glob");
+        }
         // `rg --files -g <pattern>` may report process success even when its
         // filtered output is empty.  The public tool contract still treats
         // that domain outcome as a typed empty result.
@@ -2811,16 +2838,13 @@ async fn glob_with_rg(
         result_text.push_str(
             "\n\n[glob timed out after 15s — showing partial results. Narrow the search with 'path' or a more specific pattern.]",
         );
+    } else if partial_index {
+        result_text.insert_str(0, "[Partial glob sample: capture limit reached. Global order and offsets are unavailable. Narrow 'path' or 'pattern' for a complete search.]\n");
     } else {
         result_text.push_str(&format!("\n(showing {} of {} files)", shown, total_files));
-    }
-    if !cancelled && !timed_out && shown < paged_files.len() {
-        append_search_continuation(&mut result_text, "files", offset, shown);
-    }
-    if stdout_capped {
-        result_text.push_str(
-            "\n\n[glob backend output capped before pagination. Narrow 'path' or use a more specific pattern for complete results.]",
-        );
+        if shown < paged_files.len() {
+            append_search_continuation(&mut result_text, "files", offset, shown);
+        }
     }
     if !stderr.trim().is_empty() {
         result_text.push_str(&format!(
@@ -6953,6 +6977,48 @@ printf 'probe.txt\0%s\n' '1:needle'
     }
 
     #[tokio::test]
+    async fn capped_file_lists_never_offer_offsets_into_an_unstable_sample() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        // Long paths hit the raw capture caps independently of enumeration order.
+        let prefix = "x".repeat(200);
+        for n in 0..=RAW_GLOB_OUTPUT_LIMIT / prefix.len() {
+            std::fs::write(dir.path().join(format!("{prefix}{n}.txt")), "needle\n").unwrap();
+        }
+        for mode in ["glob", "files_with_matches", "count"] {
+            let mut args = serde_json::json!({"head_limit": 2, "pattern":"*.txt"});
+            if mode != "glob" {
+                args["pattern"] = "needle".into();
+                args["output_mode"] = mode.into();
+            }
+            for offset in [0, 2] {
+                args["offset"] = offset.into();
+                let result = if mode == "glob" {
+                    glob(&ctx, &args).await
+                } else {
+                    grep(&ctx, &args).await
+                };
+                assert!(
+                    !result.output.contains("Continue with offset="),
+                    "{result:?}"
+                );
+                if offset == 0 {
+                    assert!(
+                        !result.is_error && result.output.contains(".txt"),
+                        "{result:?}"
+                    );
+                    assert!(result.output.contains("offsets are unavailable"));
+                } else {
+                    assert!(
+                        result.is_error && result.output.contains("capture limit"),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn grep_partial_index_exposes_only_matches_without_claiming_rank_or_page() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
@@ -9496,6 +9562,12 @@ exec sleep 15
         assert_eq!(classify_bash_command("nice -n 10 cargo check"), Build);
         for command in [
             "timeout 300 cargo test 2>&1 | tail -30",
+            "timeout 5m env -i ./cargo test",
+            "timeout 5m env --ignore-environment ./cargo test",
+            "timeout 5m /usr/bin/time -p go test ./...",
+            "sudo -n -u builder cargo test",
+            "env -C /tmp time -p cargo test",
+            "nice -n -5 ionice -c 2 -n 3 cargo test",
             "time /usr/bin/timeout --foreground -k 5s 2m env MODE=ci go test ./...",
             "timeout --signal TERM --kill-after=2s -- 0.5h /usr/bin/pytest",
         ] {

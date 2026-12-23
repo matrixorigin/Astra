@@ -358,7 +358,11 @@ the page limit without changing capture or delivery bounds. For both `grep`
 and `glob`, the executor fits whole records into a page of up to 10,000 bytes.
 The model budget includes room for the continuation offset and warnings so
 readers can page directly without artifact access. The offset counts records
-actually shown. Partial samples identify missing context or unavailable paging.
+actually shown. If capture stops before ranking finishes, the first page may
+show a labeled sample without a continuation. An explicit sort, later page,
+unlimited request or empty sample requires narrowing the search. This also
+applies to file names and match counts. A bounded page from a complete index
+remains pageable.
 Grep keeps a bounded window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
@@ -376,8 +380,7 @@ second scan returns the verified prefix of the page with its cancellation or
 timeout status. If a completed scan cannot verify the requested rows, grep
 marks the result inconclusive and offers a narrower search. When the body
 budget fills, grep returns the sorted prefix with a truncation notice.
-An incomplete index returns a resource-limit error with guidance to narrow
-the scope. Optional scope labels use the matched filename and line number,
+Optional scope labels use the matched filename and line number,
 the symbol reader's input limit, and the same output budget as the match.
 
 Missing relative paths can trigger a candidate search. An async invocation
@@ -393,8 +396,8 @@ metadata. The separate delivery deadline includes callback settlement time and
 must not extend the command budget. Missing or invalid command authority rejects
 a Bash request. Model arguments remain unchanged for approval, invocation identity
 and journal evidence. Runtime controls are never injected into those arguments.
-Default duration hints look through command wrappers such as `timeout` to
-identify the underlying workload. An explicit tool budget and the server cap
+Default duration hints interpret options in the context of each wrapper, so
+`timeout 5m env -i cargo test` retains the test workload budget. An explicit tool budget and the server cap
 still apply independently of the wrapper's own deadline.
 
 Ordinary shell execution uses the selected provider's permission, sandbox and
