@@ -291,6 +291,10 @@ pub struct ChatTurnSseAccum {
     pub thinking_active: bool,
     /// Bedrock reasoning signature — must be passed back unmodified in multi-turn.
     pub reasoning_signature: String,
+    /// Ordered Anthropic assistant content blocks for same-provider signed and
+    /// redacted thinking replay.
+    pub anthropic_replay_blocks:
+        Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     pub tool_calls: Vec<Value>,
     /// Index from tool_call id -> position in `tool_calls` for O(1) merges.
     pub tool_call_id_index: std::collections::HashMap<String, usize>,
@@ -444,6 +448,13 @@ pub fn parse_user_intent_disposition(
 }
 
 impl ChatTurnSseAccum {
+    /// Drop private provider state together when replacing or omitting replay.
+    pub fn discard_reasoning_replay(&mut self) {
+        self.reasoning_content = String::new();
+        self.reasoning_signature = String::new();
+        self.anthropic_replay_blocks = None;
+    }
+
     /// An owner-stamped terminal observed for this physical stream's root.
     /// This is an observation, not proof of complete client-side settlement.
     pub fn observed_root_terminal(&self) -> Option<&DurableRunTerminal> {

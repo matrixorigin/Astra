@@ -3048,6 +3048,7 @@ mod tests {
                 edge_tool_round: edge,
                 reasoning_content: "",
                 reasoning_signature: "",
+                anthropic_replay_blocks: None,
                 assistant_content: "",
                 messages: &mut messages,
                 tool_results: &mut results,

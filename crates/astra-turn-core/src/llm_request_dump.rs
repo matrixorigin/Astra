@@ -124,6 +124,7 @@ pub fn build_llm_request_dump(
         messages: messages
             .iter()
             .map(astra_core::model_wire::responses::without_continuation)
+            .map(|msg| astra_core::model_wire::anthropic::without_opaque_reasoning(&msg))
             .collect(),
         tools: tools.to_vec(),
         round,
@@ -221,5 +222,35 @@ mod tests {
         assert_eq!(record.artifact_kind, "llm_request_dump");
         assert_eq!(record.round, Some(2));
         assert_eq!(record.metadata.as_ref().unwrap()["model"], "kimi-k2.5");
+    }
+
+    #[test]
+    fn request_dump_strips_opaque_anthropic_thinking_payloads() {
+        let messages = vec![json!({
+            "role": "assistant",
+            "content": "checking",
+            "reasoning_content": "",
+            "reasoning_signature": "sig-secret-flat",
+            astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY: [
+                {"type": "thinking", "thinking": "", "signature": "sig-secret-block"},
+                {"type": "redacted_thinking", "data": "opaque-redacted-blob"}
+            ]
+        })];
+        let dump = build_llm_request_dump(
+            "session",
+            None,
+            "claude-sonnet-4",
+            "anthropic",
+            "provider error",
+            &messages,
+            &[],
+            1,
+            None,
+        );
+        let serialized = dump.to_remote_artifact_record("user").content.to_string();
+        assert!(!serialized.contains("sig-secret-flat"));
+        assert!(!serialized.contains("sig-secret-block"));
+        assert!(!serialized.contains("opaque-redacted-blob"));
+        assert!(!serialized.contains(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY));
     }
 }

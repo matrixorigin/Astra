@@ -64,12 +64,19 @@ fn tool_calls_digest(scope: &ReplayScope<'_>, message: &Value) -> Option<String>
 fn reasoning_digest(scope: &ReplayScope<'_>, message: &Value) -> Option<String> {
     let content = message.get("reasoning_content").and_then(Value::as_str);
     let signature = message.get("reasoning_signature").and_then(Value::as_str);
-    if content.is_none() && signature.is_none() {
+    let anthropic_blocks =
+        astra_core::model_wire::anthropic::validated_replay_blocks_value(message);
+    if content.is_none() && signature.is_none() && anthropic_blocks.is_none() {
         return None;
     }
+    let payload = if let Some(blocks) = anthropic_blocks {
+        json!([content, signature, blocks])
+    } else {
+        json!([content, signature])
+    };
     Some(scope.encryptor.keyed_digest(
         "astra.model-replay-reasoning.v1",
-        &astra_core::canonical_json_string(&json!([content, signature])),
+        &astra_core::canonical_json_string(&payload),
     ))
 }
 
@@ -86,6 +93,9 @@ fn attest_with_kind(scope: &ReplayScope<'_>, message: &mut Value, runtime_genera
         || (!has_calls(message)
             && message.get("reasoning_content").is_none()
             && message.get("reasoning_signature").is_none()
+            && message
+                .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                .is_none()
             && message
                 .get(astra_core::model_wire::responses::CONTINUATION_KEY)
                 .is_none())
@@ -227,6 +237,7 @@ pub(crate) fn public_summary_history(
                 && object.get("role").and_then(Value::as_str) == Some("assistant")
             {
                 object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
+                object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
                 object.remove("reasoning_content");
                 object.remove("reasoning_signature");
                 object.remove(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD);
@@ -337,6 +348,9 @@ pub(crate) fn project<'a>(
         let private = message
             .get(astra_core::model_wire::responses::CONTINUATION_KEY)
             .is_some()
+            || message
+                .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                .is_some()
             || message.get("reasoning_content").is_some()
             || message.get("reasoning_signature").is_some()
             || has_calls(message)
@@ -359,6 +373,7 @@ pub(crate) fn project<'a>(
         let incomplete_history = index < active && incomplete(&projected[index]);
         let object = projected[index].as_object_mut().ok_or_else(invalid)?;
         object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
+        object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
         object.remove("reasoning_content");
         object.remove("reasoning_signature");
         if incomplete_history {
@@ -421,6 +436,9 @@ pub(crate) fn verify_projected(
             || message
                 .get(astra_core::model_wire::responses::CONTINUATION_KEY)
                 .is_some()
+            || message
+                .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                .is_some()
             || message.get("reasoning_content").is_some()
             || message.get("reasoning_signature").is_some()
             || message
@@ -440,6 +458,9 @@ pub(crate) fn verify_projected(
         if message[FOREIGN_GROUP] != true
             || message
                 .get(astra_core::model_wire::responses::CONTINUATION_KEY)
+                .is_some()
+            || message
+                .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
                 .is_some()
             || message.get("reasoning_content").is_some()
             || message.get("reasoning_signature").is_some()
@@ -697,5 +718,79 @@ mod tests {
         assert_eq!(public[0], opening);
         assert_eq!(public[2]["content"], "found");
         assert_eq!(messages[1]["reasoning_content"], "private-reasoning");
+    }
+
+    #[test]
+    fn anthropic_durable_redaction_invalidates_all_signed_replay_but_preserves_calls() {
+        use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
+        let key = FernetTokenEncryptor::new("model-origin-test").unwrap();
+        let route = scope(&key, "anthropic/claude-sonnet-4", None);
+        let thought = "example: api_key=synthetic_placeholder_0123456789abcdef";
+        for structured in [false, true] {
+            let mut group = tool_group("call", thought);
+            group[0]["reasoning_signature"] = json!("sig");
+            if structured {
+                group[0][REPLAY_BLOCKS_KEY] = json!([
+                    {"type":"thinking","thinking":thought,"signature":"sig"},
+                    {"type":"redacted_thinking","data":"opaque"},
+                    {"type":"tool_use_ref","id":"call"}
+                ]);
+            }
+            attest(&route, &mut group[0]);
+            group.insert(0, json!({"role":"user","content":"work"}));
+            let durable =
+                astra_turn_core::runtime_scaffolding::sanitize_durable_message_values(group);
+            let projected = project(&route, &durable).unwrap();
+            verify_projected(&route, &projected).unwrap();
+            assert!(projected[1].get(REPLAY_BLOCKS_KEY).is_none());
+            assert!(projected[1].get("reasoning_signature").is_none());
+            assert_eq!(projected[1]["reasoning_content"], "");
+            assert_eq!(projected[1]["tool_calls"][0]["id"], "call");
+            assert_eq!(projected[2]["content"], "found");
+            let mut missing = durable;
+            missing[1]
+                .as_object_mut()
+                .unwrap()
+                .remove("reasoning_content");
+            assert!(project(&route, &missing).is_err());
+        }
+    }
+
+    #[test]
+    fn anthropic_replay_blocks_stay_on_same_route_and_strip_on_foreign_or_summary() {
+        use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
+
+        let key = FernetTokenEncryptor::new("model-origin-test").unwrap();
+        let anthropic_route = scope(&key, "anthropic/claude-sonnet-4", None);
+        let foreign_route = scope(&key, "openai/gpt-5", None);
+
+        let mut group = tool_group("call", "");
+        group[0][REPLAY_BLOCKS_KEY] = json!([
+            {"type": "thinking", "thinking": "", "signature": "sig-empty"},
+            {"type": "redacted_thinking", "data": "opaque-redacted"},
+            {"type": "tool_use_ref", "id": "call"}
+        ]);
+        attest(&anthropic_route, &mut group[0]);
+
+        let messages = vec![
+            json!({"role":"user","content":"work"}),
+            group[0].clone(),
+            group[1].clone(),
+        ];
+
+        let same = project(&anthropic_route, &messages).unwrap();
+        verify_projected(&anthropic_route, &same).unwrap();
+        assert_eq!(same[1][REPLAY_BLOCKS_KEY], group[0][REPLAY_BLOCKS_KEY]);
+
+        let switched = project(&foreign_route, &messages).unwrap();
+        verify_projected(&foreign_route, &switched).unwrap();
+        assert!(switched[1].get(REPLAY_BLOCKS_KEY).is_none());
+        assert!(!json!(&switched).to_string().contains("opaque-redacted"));
+
+        let public = public_summary_history(&messages).unwrap();
+        let encoded = json!(&public).to_string();
+        assert!(!encoded.contains(REPLAY_BLOCKS_KEY));
+        assert!(!encoded.contains("opaque-redacted"));
+        assert!(!encoded.contains("sig-empty"));
     }
 }

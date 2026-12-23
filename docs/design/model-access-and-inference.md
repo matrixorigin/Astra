@@ -1678,6 +1678,73 @@ signal. Empty events and duplicate terminal signals cannot extend that window.
 Bedrock returns as soon as both `messageStop` and usage metadata are present;
 missing metadata at the deadline remains a partial transport failure.
 Anthropic completes immediately on `message_stop` and does not enter a tail wait.
+A stop reason closes content delivery. Usage-only updates may follow, but
+new content, another message start or contradictory reasons fail the stream.
+Private replay requires closed blocks, string thinking content (including
+an explicit empty string) and well-formed signature fragments after the text.
+An omitted signature may arrive in later deltas. Both transports discard
+the entire private replay on a malformed thinking or signature field or
+missing, empty or non-string redacted data. An unknown content block or
+an unrecognized or malformed block delta also invalidates replay. Signature
+fragments must never be joined across a gap.
+Public output and valid tools remain available.
+A missing tool name stays invalid in both streaming and non-streaming responses.
+
+Anthropic stream collection applies one 16 MiB response budget to text,
+thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
+names and arguments. Both transports allow at most 128 calls per response
+and limit each tool ID and name to 512 bytes.
+Initial arguments and JSON deltas consume the same budget before delivery.
+Tool fragments require both a content-block delta event and an input JSON
+delta. A misplaced fragment stops the batch before any tool callback.
+Heartbeats and unrelated extension events remain ignorable.
+Fragments update progress without copying the argument prefix. The stream
+callback receives each assembled call once, in order, after `message_stop`.
+On both transports, a tool batch requires `tool_use` or the existing
+`max_tokens` truncation path. A `tool_use` stop without calls is a protocol
+failure even if the response contains text. Missing or conflicting stop reasons, including
+`refusal` and `end_turn` with tools, fail before tool delivery.
+An unclosed tool, including one with complete initial arguments, stops
+collection before batch admission. A late delta on a closed thinking
+block invalidates optional replay. A flat signature is retained only
+when the entire flat reasoning matches its single signed block.
+The raw `max_tokens` reason remains available for diagnostics and drives
+the same lifecycle handling as `length`. A complete signed or redacted
+block is replayable for a retry even without visible text. Plain unfinished
+reasoning alone is insufficient.
+Both transports require a JSON object for native tool input. In a stream,
+only an explicit empty object opens an argument buffer. Empty string deltas
+carry no data or progress. Missing or non-string fragments stop collection
+before execution. A matching block stop finalizes an untouched buffer as
+`{}`. Missing and truncated arguments remain invalid.
+
+Anthropic tool continuations preserve ordered signed and redacted thinking
+blocks on the same model route. The collector discards the entire optional replay sequence
+on duplicate or decreasing block starts, conflicting text or thinking deltas,
+or overflow. Whenever no valid replay remains, including unsigned thinking,
+tool continuations drop the associated flat reasoning and signature.
+Terminal answers still report the observed reasoning.
+Index and size violations produce a warning.
+The next request uses the complete canonical text and tool calls. If the
+host changes public text, the original replay text cannot override it.
+Host-generated calls discard private reasoning before budget checks.
+A conflicting tool index, an argument delta outside its tool block or a
+batch over the call limit stops the response before execution. Already
+observed calls remain diagnostic evidence only. A partial
+block sequence must never replace the assistant message. If durable redaction
+changes signed reasoning, discard the entire signed sequence and flat fallback
+together. Keep the sanitized public text, tool calls and their results.
+Tool admission reserves result space before execution. If only the extra
+Anthropic replay data exceeds the available segment or batch budget, omit
+it as a unit and log the loss. Output-limit and Work retries apply the same
+segment and batch limits as terminal answers before attesting history. When
+only optional replay was present, dropping it leaves no assistant message.
+If an output-limited answer still cannot fit after optional replay is removed,
+preserve the visible response as interrupted and skip automatic continuation.
+A complete terminal answer still counts as
+successful when only optional replay was omitted. Reject calls when the canonical group alone
+cannot fit.
+
 
 The HTTP transport must not add a hidden total body timeout, including for
 user-owned compatible endpoints. An explicit caller budget or positive

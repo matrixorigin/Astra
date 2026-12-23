@@ -1367,6 +1367,7 @@ pub fn strip_stale_reasoning_with_policy(messages: &mut [Value], policy: &Reason
             .get("reasoning_signature")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
+            || astra_core::model_wire::anthropic::has_replay_blocks(msg)
         {
             continue;
         }
@@ -2334,6 +2335,46 @@ mod tests {
             strip_stale_reasoning_with_policy(&mut projected, &policy);
             assert_eq!(projected, original);
         }
+    }
+
+    #[test]
+    fn strip_stale_reasoning_preserves_anthropic_replay_blocks_without_flat_signature() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "q1"}),
+            json!({
+                "role": "assistant",
+                "content": "mid",
+                "reasoning_content": "t1t2",
+                astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY: [
+                    {"type": "thinking", "thinking": "t1", "signature": "sig-a"},
+                    {"type": "text", "text": "mid"},
+                    {"type": "thinking", "thinking": "t2", "signature": "sig-b"},
+                    {"type": "tool_use_ref", "id": "t1"}
+                ],
+                "tool_calls": [
+                    {"id":"t1","type":"function","function":{"name":"bash","arguments":"{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "r1"}),
+            json!({"role": "user", "content": "q2"}),
+            json!({
+                "role": "assistant",
+                "content": "done",
+                "reasoning_content": "latest"
+            }),
+        ];
+        let policy = ReasoningReplayPolicy {
+            enforce_reasoning_field: true,
+            can_strip_unsigned_reasoning: true,
+            placeholder: String::new(),
+        };
+        strip_stale_reasoning_with_policy(&mut msgs, &policy);
+        assert_eq!(msgs[1]["reasoning_content"], "t1t2");
+        assert!(
+            msgs[1]
+                .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+                .is_some()
+        );
     }
 
     #[test]

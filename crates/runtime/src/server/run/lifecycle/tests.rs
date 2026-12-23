@@ -9885,6 +9885,52 @@ fn completed_subrun_lifecycle_is_not_inferred_from_tool_outcome_votes() {
 }
 
 #[test]
+fn oversized_anthropic_replay_does_not_fail_completed_root_or_child() {
+    use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
+    let mut state = test_service().build_initial_state(
+        "test-user",
+        &test_request("complete"),
+        "session-1",
+        "run-1",
+        None,
+        None,
+        None,
+    );
+    state.final_text = "done".into();
+    let start = state.messages.len();
+    state.messages.push(json!({
+        "role":"assistant", "content":"done",
+        REPLAY_BLOCKS_KEY: [
+            {"type":"redacted_thinking","data":"x".repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize)},
+            {"type":"text","text":"done"}
+        ]
+    }));
+    crate::turn::agentic_loop::finalization::bound_ingested_terminal_message(&mut state, start);
+    assert!(state.messages[start].get(REPLAY_BLOCKS_KEY).is_none());
+    let outcome = Ok(AgenticLoopOutcome::Completed);
+    assert_eq!(
+        server_subrun_durable_status(&outcome, &state),
+        STATUS_COMPLETED
+    );
+    let (events, status, error) =
+        AgenticRunLifecycleService::finalize_run_events(outcome, Vec::new(), &state);
+    assert_eq!(status, RunStatus::Completed);
+    assert!(error.is_none());
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event_type"] == "run_error")
+    );
+    let text = events
+        .iter()
+        .find(|event| event["event_type"] == "text_done")
+        .unwrap();
+    assert_eq!(text["data"]["full_text"], "done");
+    assert_ne!(text["data"]["partial"], true);
+    assert_eq!(events.last().unwrap()["event_type"], "run_finished");
+}
+
+#[test]
 fn server_subrun_immediately_resumable_interruption_is_partial_not_paused() {
     let svc = test_service();
     let request = test_request("subrun resumable interruption");
