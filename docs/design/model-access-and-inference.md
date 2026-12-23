@@ -1739,6 +1739,8 @@ Anthropic replay data exceeds the available segment or batch budget, omit
 it as a unit and log the loss. Output-limit and Work retries apply the same
 segment and batch limits as terminal answers before attesting history. When
 only optional replay was present, dropping it leaves no assistant message.
+If an output-limited answer still cannot fit after optional replay is removed,
+preserve the visible response as interrupted and skip automatic continuation.
 A complete terminal answer still counts as
 successful when only optional replay was omitted. Reject calls when the canonical group alone
 cannot fit.

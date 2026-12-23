@@ -22733,14 +22733,18 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 && r.tool_calls.is_empty()
                 && output_cap_continuations < MAX_OUTPUT_CAP_CONTINUATIONS
             {
-                let assistant = provider_retry_assistant(state, &r).map(|mut reply| {
-                    output_cap_partial_text = r.full_text.clone();
-                    output_cap_partial_reasoning = r.reasoning.clone();
-                    self.attest_current_model_message(state, &mut reply);
-                    reply
-                });
-                let prompt = if assistant.is_some() {
+                let mut assistant = provider_retry_assistant(state, &r);
+                let prompt = if let Some(reply) = &mut assistant {
+                    self.attest_current_model_message(state, reply);
+                    output_cap_partial_text = std::mem::take(&mut r.full_text);
+                    output_cap_partial_reasoning = std::mem::take(&mut r.reasoning);
                     output_cap_continuation_prompt().to_owned()
+                } else if crate::turn::llm::client::text_has_actionable_content(&r.full_text)
+                    || r.provider_continuation.is_some()
+                {
+                    // A new attempt cannot continue an answer it cannot see.
+                    // Let normal output-limit settlement retain the physical reply.
+                    break r;
                 } else {
                     json!({
                         "schema": "output_cap_continuation.v1",
@@ -55020,6 +55024,40 @@ mod tests {
             .build();
 
         assert_eq!(host.turn_interaction_mode(), TurnInteractionMode::Prompt);
+    }
+
+    #[cfg(feature = "e2e-hooks")]
+    #[tokio::test]
+    async fn output_cap_preserves_unreplayable_answer_without_a_blind_retry() {
+        use crate::server::provider_test_support::{
+            ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
+            loop_state, server_host_builder,
+        };
+        let partial =
+            "x".repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize);
+        let gateway = ProviderGateway::start(vec![ProviderScript::new(
+            "partial answer exceeds one canonical segment",
+            |request| request.body["model"] == "capped-model",
+            vec![ProviderResponse::OpenAi(json!({
+                "choices":[{"index":0,"message":{"role":"assistant","content":partial},"finish_reason":"length"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}
+            }))],
+        )]).await;
+        let ledger = ProviderObservationsFixture::default();
+        let session = "session-capped";
+        let mut host =
+            server_host_builder(&gateway, &ledger, session, "openai", "capped-model", None).build();
+        let mut state = loop_state(session, Vec::new(), "Explain the result.");
+        let response = host.execute_turn(&mut state).await.unwrap();
+        assert_eq!(response.accum.full_text.len(), partial.len());
+        assert!(response.accum.full_text == partial);
+        assert!(state.interruption.is_some());
+        assert_eq!(
+            state.hooks.completion_settlement.output_cap_continuations,
+            0
+        );
+        gateway.assert_complete();
+        assert_eq!(gateway.requests.lock().await.len(), 1);
     }
 
     #[cfg(feature = "e2e-hooks")]
