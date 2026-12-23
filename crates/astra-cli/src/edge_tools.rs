@@ -1815,59 +1815,6 @@ impl ToolExecutor {
         }
     }
 
-    /// A sandbox grant permits access but does not serialize another checkout.
-    /// Inspect only authorized external targets, without invoking Git or reading its config.
-    fn file_edit_checkouts(
-        &self,
-        args: &Value,
-        execution_root: &std::path::Path,
-        additional_roots: &mut Vec<PathBuf>,
-    ) -> Result<std::collections::BTreeSet<PathBuf>, PathBuf> {
-        let mut roots = std::collections::BTreeSet::new();
-        let edits = args.get("edits").and_then(Value::as_array);
-        let paths = args.get("path").into_iter().chain(
-            edits
-                .into_iter()
-                .flatten()
-                .filter_map(|edit| edit.get("path")),
-        );
-        for path in paths.filter_map(Value::as_str) {
-            let Ok(target) = self
-                .resolve_checked_result(path)
-                .and_then(|path| self.bind_file_mutation_target(&path))
-            else {
-                continue; // The file tool owns path errors.
-            };
-            // Multi-file edits retain conservative all-root admission.
-            if edits.is_none() {
-                additional_roots.retain(|root| {
-                    target.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone()))
-                });
-            }
-            if target.starts_with(execution_root) || self.is_within_project_root(&target) {
-                continue;
-            }
-            for dir in target
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| self.is_within_sandbox_boundary(dir))
-            {
-                if roots.contains(dir) {
-                    break;
-                }
-                if dir
-                    .join(".git")
-                    .try_exists()
-                    .map_err(|_| dir.to_path_buf())?
-                {
-                    roots.insert(dir.to_path_buf());
-                    break;
-                }
-            }
-        }
-        Ok(roots)
-    }
-
     /// Retain explicitly added directories when bypass mode removes the
     /// active sandbox overlay for a turn.
     fn additional_workspace_paths(&self) -> Vec<PathBuf> {
@@ -5352,7 +5299,39 @@ impl ToolExecutor {
             && args.get("action").and_then(Value::as_str) == Some("exit")
             && (cfg!(target_os = "macos")
                 || args.get("exit_action").and_then(Value::as_str) != Some("remove"));
-        let mut edit_roots = std::collections::BTreeSet::new();
+        // Reject impossible removals under the transition guard, before either writer wait.
+        let removal = if name == "worktree"
+            && !keeping_worktree
+            && args["action"] == "exit"
+            && args["exit_action"] == "remove"
+        {
+            let Some(session) = self.get_worktree_session() else {
+                return EdgeToolRun::from_tool_result(
+                    astra_tools::ToolResult::error("Not in a worktree session".into())
+                        .with_execution_not_started(),
+                );
+            };
+            if let Err(reason) = session.check_removal_ownership() {
+                return EdgeToolRun::from_tool_result(
+                    astra_tools::ToolResult::error(reason.into()).with_execution_not_started(),
+                );
+            }
+            Some(session)
+        } else {
+            None
+        };
+        let edit_targets = if matches!(name, "write_file" | "str_replace") {
+            match self.file_edit_targets(args, &execution_root) {
+                Ok(targets) => Some(targets),
+                Err(error) => {
+                    return EdgeToolRun::from_tool_result(
+                        error.into_tool_result().with_execution_not_started(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let _workspace_mutation_lease = if name != "bash"
             && name != "run_script"
             && !keeping_worktree
@@ -5371,22 +5350,8 @@ impl ToolExecutor {
             } else {
                 self.additional_workspace_paths()
             };
-            if matches!(
-                name,
-                "write_file" | "str_replace" | "multi_edit" | "delete_file"
-            ) {
-                edit_roots =
-                    match self.file_edit_checkouts(args, &execution_root, &mut additional_roots) {
-                        Ok(roots) => roots,
-                        Err(path) => {
-                            use astra_tools::workspace_observation::WorkspaceLeaseFailure;
-                            return EdgeToolRun::from_tool_result(local_workspace_lease_failure(
-                                name,
-                                WorkspaceLeaseFailure::BindingUnavailable,
-                                &path,
-                            ));
-                        }
-                    };
+            if let Some(targets) = &edit_targets {
+                additional_roots.retain(|root| targets.touches(root));
             }
             match self
                 .acquire_local_workspace_lease(
@@ -5425,29 +5390,30 @@ impl ToolExecutor {
         // Extra sandbox paths carry attribution only. Take the actual writer
         // lease for other checkouts before publishing any part of an edit.
         let mut edit_leases = Vec::new();
-        if !edit_roots.is_empty()
-            && let Some(parent) = _workspace_mutation_lease.as_ref()
-        {
-            use astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_parent;
+        if let Some(targets) = &edit_targets {
+            use astra_tools::workspace_observation::{
+                acquire_workspace_mutation_lease_with_options,
+                acquire_workspace_mutation_lease_with_parent,
+            };
             // Bound the whole batch, including reverse-order contention.
             let limit = std::time::Instant::now() + std::time::Duration::from_millis(250);
             let deadline = invocation
                 .admission_deadline
                 .map_or(limit, |d| d.min(limit));
-            for root in edit_roots {
+            for root in targets.checkouts() {
                 let wait = deadline.saturating_duration_since(std::time::Instant::now());
-                match acquire_workspace_mutation_lease_with_parent(
-                    &root,
-                    parent,
-                    cancel_token,
-                    wait,
-                )
-                .await
-                {
+                let lease = if let Some(parent) = &_workspace_mutation_lease {
+                    acquire_workspace_mutation_lease_with_parent(root, parent, cancel_token, wait)
+                        .await
+                } else {
+                    // A script callback inherits only its outer writer's primary checkout.
+                    acquire_workspace_mutation_lease_with_options(root, cancel_token, wait).await
+                };
+                match lease {
                     Ok(lease) => edit_leases.push(lease),
                     Err(failure) => {
                         return EdgeToolRun::from_tool_result(local_workspace_lease_failure(
-                            name, failure, &root,
+                            name, failure, root,
                         ));
                     }
                 }
@@ -5456,12 +5422,7 @@ impl ToolExecutor {
         // Removing a linked checkout affects both the parent repository and
         // the checkout itself. An independent executor can own the latter,
         // so hold its existing cross-process lease until removal completes.
-        let _checkout_lease = if name == "worktree"
-            && !keeping_worktree
-            && args.get("action").and_then(Value::as_str) == Some("exit")
-            && args.get("exit_action").and_then(Value::as_str) == Some("remove")
-            && let Some(session) = self.get_worktree_session()
-        {
+        let _checkout_lease = if let Some(session) = removal {
             let checkout_lease = if let Some(parent) = _workspace_mutation_lease.as_ref() {
                 astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_parent(
                     &session.worktree_path,
@@ -5551,6 +5512,7 @@ impl ToolExecutor {
         // Redact after its poll returns so first-use regex setup does not run
         // inside the dispatch stack frame.
         let raw_output = Box::pin(self.execute_raw(
+            edit_targets.as_ref(),
             name,
             args,
             invocation,
@@ -5788,6 +5750,7 @@ impl ToolExecutor {
     #[allow(clippy::too_many_arguments)]
     async fn execute_raw(
         &self,
+        edit_targets: Option<&fs_tools::FileEditTargets>,
         name: &str,
         args: &Value,
         invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
@@ -5840,10 +5803,11 @@ impl ToolExecutor {
                     // delete=true routes to delete_file handler
                     let (output, applied, already_desired) =
                         if args.get("delete").and_then(Value::as_bool).unwrap_or(false) {
-                            let (output, applied) = self.delete_file_with_applied(args);
+                            let (output, applied) =
+                                self.delete_file_with_applied(edit_targets, args);
                             (output, applied, false)
                         } else {
-                            self.write_file_with_applied(args)
+                            self.write_file_with_applied(edit_targets, args)
                         };
                     let mut output = output;
                     if applied {
@@ -5903,9 +5867,9 @@ impl ToolExecutor {
                     // wrapper so both same-file and per-edit path batches
                     // share one contract.
                     if args.get("edits").and_then(Value::as_array).is_some() {
-                        facts.absorb_tool_result(self.str_replace_batch_result(&args))
+                        facts.absorb_tool_result(self.str_replace_batch_result(edit_targets, &args))
                     } else {
-                        let (result, applied) = self.str_replace_with_applied(&args);
+                        let (result, applied) = self.str_replace_with_applied(edit_targets, &args);
                         *source_is_error = Some(result.is_error);
                         *tool_result_fields = result.metadata;
                         if applied {
@@ -11245,9 +11209,12 @@ pub(crate) mod tests {
         let (work, executor) = temp_executor();
         let executor = executor.with_active_session_id("private-file-edits");
         let path = executor.effective_project_root().join("result.txt");
-        let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-            "path": "result.txt", "content": "18\n"
-        }));
+        let (_, applied, _) = executor.write_file_with_applied(
+            None,
+            &serde_json::json!({
+                "path": "result.txt", "content": "18\n"
+            }),
+        );
         assert!(applied);
         assert_eq!(std::fs::read(&path).unwrap(), b"18\n");
         {
@@ -11266,9 +11233,12 @@ pub(crate) mod tests {
 
         std::fs::write(&path, b"private preimage\n").unwrap();
         executor.read_file(&serde_json::json!({"path": "result.txt"}));
-        let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-            "path": "result.txt", "content": "private replacement\n"
-        }));
+        let (_, applied, _) = executor.write_file_with_applied(
+            None,
+            &serde_json::json!({
+                "path": "result.txt", "content": "private replacement\n"
+            }),
+        );
         assert!(applied);
         {
             let journal = executor.file_journal.lock_recover();
@@ -11284,9 +11254,12 @@ pub(crate) mod tests {
 
         unsafe { crate::test_utils::set_var_serial("ASTRA_JOURNAL_CONTENT_REDACT", "0") };
         let executor = ToolExecutor::new(work.path()).with_active_session_id("normal-file-edits");
-        let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-            "path": "normal.txt", "content": "normal content\n"
-        }));
+        let (_, applied, _) = executor.write_file_with_applied(
+            None,
+            &serde_json::json!({
+                "path": "normal.txt", "content": "normal content\n"
+            }),
+        );
         assert!(applied);
         let stored = checkpoints
             .path()
@@ -11333,9 +11306,12 @@ pub(crate) mod tests {
                         .with_shared_file_journal(shared.clone())
                 };
                 assert!(shared.lock_recover().persist_dir().is_none());
-                let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-                    "path": "private.txt", "content": "private content\n"
-                }));
+                let (_, applied, _) = executor.write_file_with_applied(
+                    None,
+                    &serde_json::json!({
+                        "path": "private.txt", "content": "private content\n"
+                    }),
+                );
                 assert!(applied);
                 let journal = shared.lock_recover();
                 assert_eq!(journal.len(), usize::from(prebound) + 1);

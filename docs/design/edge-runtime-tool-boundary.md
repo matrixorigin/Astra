@@ -727,11 +727,17 @@ verification uses a bounded workspace comparison.
 
 Selecting an existing checkout, including re-entering a kept checkout,
 allows only `exit_action=keep`. Discard permission applies only to a worktree
-created by the current selection. For direct file edits outside the active
-workspace, the CLI also acquires the writer lease of each identified external
-Git checkout before dispatching the edit. Contention stops the batch before
-publication. These leases coordinate participating Astra writers only.
-Shell-created worktrees remain under the caller's control.
+created by the current selection. The CLI rejects an ineligible removal before
+waiting for either writer lease.
+
+For typed file edits, each per-edit path overrides the batch default. The CLI
+binds the effective destinations before admission and acquires the writer
+leases of distinct Git checkouts, including nested worktrees. It checks the
+destination and checkout again when preparing each file. A changed binding or
+a busy checkout stops the batch before publication. Script tool callbacks
+inherit the primary writer and still coordinate additional checkouts.
+These leases coordinate participating Astra writers only. Shell-created
+worktrees remain under the caller's control.
 
 The session-selected worktree applies to file, search and shell tools across
 turns and local resume. If the saved checkout no longer belongs to the original

@@ -288,13 +288,24 @@ async fn kept_worktree_can_be_reentered_after_it_is_moved() {
         !read.is_error && read.output.contains("preserve me"),
         "{read:?}"
     );
+    let _held = astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
+        dir.path(),
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     for discard in [false, true] {
-        let refused = next
-            .execute_with_metadata(
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            next.execute_with_metadata(
                 "worktree",
                 &json!({"action":"exit","exit_action":"remove","discard_changes":discard}),
-            )
-            .await;
+            ),
+        )
+        .await
+        .expect("keep-only selection must not wait for a writer");
+        assert!(refused.output.contains("exit_action=keep"), "{refused:?}");
         assert!(
             refused.is_error && next.in_worktree_session(),
             "{refused:?}"
@@ -2080,21 +2091,77 @@ async fn a_session_rooted_in_an_existing_manual_worktree_uses_that_root_consiste
 }
 
 #[tokio::test]
-async fn external_worktree_edits_respect_the_target_writer_before_any_publication() {
+async fn checkout_contention_stops_the_entire_batch_before_publication() {
+    for nested_checkout in [false, true] {
+        let root = init_temp_git_repo();
+        let other = if nested_checkout {
+            let dir = tempfile::tempdir_in(root.path()).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(root.path())
+                    .args(["worktree", "add", "--detach"])
+                    .arg(dir.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+            dir
+        } else {
+            init_temp_git_repo()
+        };
+        let exe = ToolExecutor::new(root.path());
+        let nested = other.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        let foreign = nested.join("other.txt");
+        let local = root.path().join("local.txt");
+        for path in [&local, &foreign] {
+            std::fs::write(path, "original\n").unwrap();
+            let read = exe
+                .execute_with_metadata("read_file", &json!({"path":path}))
+                .await;
+            assert!(!read.is_error, "{read:?}");
+        }
+        let held =
+            astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
+                other.path(),
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let args = json!({"edits":[
+            {"path":local,"old_str":"original","new_str":"updated"},
+            {"path":foreign,"old_str":"original","new_str":"updated"}
+        ]});
+        let refused = exe.execute_with_metadata("str_replace", &args).await;
+        assert!(refused.is_error, "{refused:?}");
+        let fields = refused.tool_result_fields.as_ref().unwrap();
+        assert_eq!(fields["execution_started"], false);
+        assert_eq!(fields["retryable"], true);
+        for path in [&local, &foreign] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+        }
+        drop(held);
+        let applied = exe.execute_with_metadata("str_replace", &args).await;
+        assert!(!applied.is_error, "{applied:?}");
+        for path in [&local, &foreign] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "updated\n");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn script_write_inherits_only_the_primary_checkout_lease() {
+    if !astra_tools::run_script::python3_available() || !astra_sandbox::process_scope_available() {
+        return;
+    }
     let root = init_temp_git_repo();
     let other = init_temp_git_repo();
     let exe = ToolExecutor::new(root.path());
-    let nested = other.path().join("src");
-    std::fs::create_dir(&nested).unwrap();
-    let foreign = nested.join("other.txt");
-    let local = root.path().join("local.txt");
-    for path in [&local, &foreign] {
-        std::fs::write(path, "original\n").unwrap();
-        let read = exe
-            .execute_with_metadata("read_file", &json!({"path":path}))
-            .await;
-        assert!(!read.is_error, "{read:?}");
-    }
+    let foreign = other.path().join("new.txt");
+    let args = json!({"script":format!("from astra_tools import write_file\nprint(write_file({}, 'new'))", json!(foreign))});
     let held = astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
         other.path(),
         None,
@@ -2102,24 +2169,71 @@ async fn external_worktree_edits_respect_the_target_writer_before_any_publicatio
     )
     .await
     .unwrap();
-    let args = json!({"edits":[
-        {"path":local,"old_str":"original","new_str":"updated"},
-        {"path":foreign,"old_str":"original","new_str":"updated"}
-    ]});
-    let refused = exe.execute_with_metadata("str_replace", &args).await;
-    assert!(refused.is_error, "{refused:?}");
-    let fields = refused.tool_result_fields.as_ref().unwrap();
-    assert_eq!(fields["execution_started"], false);
-    assert_eq!(fields["retryable"], true);
-    for path in [&local, &foreign] {
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
-    }
+    let refused = exe.execute_with_metadata("run_script", &args).await;
+    assert!(!foreign.exists(), "{refused:?}");
     drop(held);
-    let applied = exe.execute_with_metadata("str_replace", &args).await;
+    let applied = exe.execute_with_metadata("run_script", &args).await;
     assert!(!applied.is_error, "{applied:?}");
-    for path in [&local, &foreign] {
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "updated\n");
+    assert_eq!(std::fs::read_to_string(foreign).unwrap().trim(), "new");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn edit_rejects_alias_retargeted_while_waiting_for_workspace_recovery() {
+    use astra_tools::workspace_observation::mark_workspace_observation_unsettled;
+    let root = init_temp_git_repo();
+    let other = init_temp_git_repo();
+    let exe = ToolExecutor::new(root.path());
+    let alias = root.path().join("selected.txt");
+    let foreign = other.path().join("tracked.txt");
+    std::os::unix::fs::symlink(root.path().join("tracked.txt"), &alias).unwrap();
+    assert!(mark_workspace_observation_unsettled(root.path()));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    exe.set_ask_user_request_tx(Some(tx));
+    let args = json!({"path":alias, "old_str":"committed","new_str":"changed"});
+    let change_alias = async {
+        let prompt = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&foreign, &alias).unwrap();
+        answer_workspace_recovery(prompt, "It has stopped");
+    };
+    let (result, ()) = tokio::join!(
+        exe.execute_with_metadata("str_replace", &args),
+        change_alias
+    );
+    assert!(
+        result.is_error && result.output.contains("binding changed"),
+        "{result:?}"
+    );
+    for file in [root.path().join("tracked.txt"), foreign] {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "committed\n");
     }
+}
+
+#[tokio::test]
+async fn overridden_batch_default_does_not_lock_an_unused_checkout() {
+    let root = init_temp_git_repo();
+    let other = init_temp_git_repo();
+    let exe = ToolExecutor::new(root.path());
+    let local = root.path().join("tracked.txt");
+    let read = exe
+        .execute_with_metadata("read_file", &json!({"path":local}))
+        .await;
+    assert!(!read.is_error);
+    let _held = astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
+        other.path(),
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let args = json!({"path":other.path().join("tracked.txt"),"edits":[{"path":local,"old_str":"committed","new_str":"edited"}]});
+    let result = exe.execute_with_metadata("str_replace", &args).await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(std::fs::read_to_string(local).unwrap(), "edited\n");
 }
 
 #[tokio::test]

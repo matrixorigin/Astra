@@ -11,6 +11,99 @@ use astra_tools::fs_ops::{
 use astra_turn_core::file_edit_journal::EditType;
 use serde_json::{Value, json};
 
+/// Bound before waiting for writers. Recheck the same spelling and checkout
+/// when preparing each preimage, then keep the existing publication checks.
+pub(super) struct FileEditTargets {
+    primary: PathBuf,
+    files: std::collections::BTreeMap<String, (PathBuf, Option<PathBuf>)>,
+}
+
+impl FileEditTargets {
+    pub(super) fn checkouts(&self) -> std::collections::BTreeSet<&Path> {
+        self.files
+            .values()
+            .filter_map(|(_, root)| root.as_deref())
+            .collect()
+    }
+
+    pub(super) fn touches(&self, root: &Path) -> bool {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+        self.files
+            .values()
+            .any(|(target, _)| target.starts_with(&root))
+    }
+}
+
+impl ToolExecutor {
+    fn edit_checkout(&self, target: &Path, primary: &Path) -> Result<Option<PathBuf>, FsLeafError> {
+        for dir in target.ancestors().skip(1) {
+            if dir == primary
+                || (!dir.starts_with(primary) && !self.is_within_sandbox_boundary(dir))
+            {
+                break;
+            }
+            if dir.join(".git").try_exists().map_err(|e| {
+                FsLeafError::io(
+                    &e,
+                    format!("Cannot inspect checkout {}: {e}", dir.display()),
+                )
+            })? {
+                return Ok(Some(dir.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn file_edit_targets(
+        &self,
+        args: &Value,
+        root: &Path,
+    ) -> Result<FileEditTargets, FsLeafError> {
+        let primary = root
+            .canonicalize()
+            .map_err(|e| FsLeafError::io(&e, format!("Cannot bind workspace: {e}")))?;
+        let top = args.get("path").and_then(Value::as_str);
+        let edits = args.get("edits").and_then(Value::as_array);
+        let paths = top.filter(|_| edits.is_none()).into_iter().chain(
+            edits
+                .into_iter()
+                .flatten()
+                .filter_map(|edit| astra_tools::fs_ops::effective_edit_path(edit, top)),
+        );
+        let mut files = std::collections::BTreeMap::new();
+        for spelling in paths {
+            if files.contains_key(spelling) {
+                continue;
+            }
+            let path = self.resolve_checked_result(spelling)?;
+            let target = self.bind_file_mutation_target(&path)?;
+            let checkout = self.edit_checkout(&target, &primary)?;
+            files.insert(spelling.to_owned(), (target, checkout));
+        }
+        Ok(FileEditTargets { primary, files })
+    }
+
+    fn admitted_edit_target(
+        &self,
+        admission: Option<&FileEditTargets>,
+        spelling: &str,
+        path: &Path,
+    ) -> Result<PathBuf, FsLeafError> {
+        let target = self.bind_file_mutation_target(path)?;
+        if let Some(admission) = admission {
+            let checkout = self.edit_checkout(&target, &admission.primary)?;
+            if !admission
+                .files
+                .get(spelling)
+                .is_some_and(|(file, root)| file == &target && *root == checkout)
+            {
+                return Err(format!("Error: File target binding changed for {spelling}; re-read the file before editing").into());
+            }
+        }
+        Ok(target)
+    }
+}
+
 /// CLI handlers that interpret their typed `path` through the native
 /// filesystem resolver. Both dispatch and permission use this selection.
 pub(super) enum NativePathTool {
@@ -700,7 +793,7 @@ impl ToolExecutor {
 
     /// Returns JSON with structured result for reliable parsing.
     pub(crate) fn write_file(&self, args: &Value) -> String {
-        self.write_file_with_applied(args).0
+        self.write_file_with_applied(None, args).0
     }
 
     /// Execute a direct file write and retain the owner-side commit fact.
@@ -708,15 +801,20 @@ impl ToolExecutor {
     /// The Edge transport must not reconstruct this from the display body or
     /// a scan of unrelated workspace contents. `applied` is true only when
     /// the successful commit changed the target bytes.
-    pub(crate) fn write_file_with_applied(&self, args: &Value) -> (String, bool, bool) {
+    pub(super) fn write_file_with_applied(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+    ) -> (String, bool, bool) {
         let mut applied = false;
         let mut already_desired = false;
-        let output = self.write_file_impl(args, &mut applied, &mut already_desired);
+        let output = self.write_file_impl(admission, args, &mut applied, &mut already_desired);
         (output, applied, already_desired)
     }
 
     fn write_file_impl(
         &self,
+        admission: Option<&FileEditTargets>,
         args: &Value,
         applied: &mut bool,
         already_desired: &mut bool,
@@ -736,7 +834,7 @@ impl ToolExecutor {
             None => return json!({ "success": false, "error": "missing 'content'" }).to_string(),
         };
 
-        let target = match self.bind_file_mutation_target(&path) {
+        let target = match self.admitted_edit_target(admission, path_arg, &path) {
             Ok(target) => target,
             Err(error) => {
                 return json!({"success": false, "error": error.into_string_output()}).to_string();
@@ -845,20 +943,29 @@ impl ToolExecutor {
     }
 
     pub(crate) fn str_replace(&self, args: &Value) -> String {
-        self.str_replace_with_applied(args).0.output
+        self.str_replace_with_applied(None, args).0.output
     }
 
     /// Execute a direct replacement and retain its owner-side commit fact.
-    pub(crate) fn str_replace_with_applied(&self, args: &Value) -> (astra_tools::ToolResult, bool) {
+    pub(super) fn str_replace_with_applied(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+    ) -> (astra_tools::ToolResult, bool) {
         let mut applied = false;
-        let result = match self.str_replace_impl(args, &mut applied) {
+        let result = match self.str_replace_impl(admission, args, &mut applied) {
             Ok(output) => astra_tools::ToolResult::text(output),
             Err(error) => error.into_tool_result(),
         };
         (result, applied)
     }
 
-    fn str_replace_impl(&self, args: &Value, applied: &mut bool) -> Result<String, FsLeafError> {
+    fn str_replace_impl(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+        applied: &mut bool,
+    ) -> Result<String, FsLeafError> {
         astra_tools::fs_ops::validate_str_replace_args(args).map_err(FsLeafError::Shared)?;
         let path_arg = args["path"].as_str().expect("validated single-edit path");
         let path = self.resolve_checked_result(path_arg)?;
@@ -871,7 +978,7 @@ impl ToolExecutor {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let target = self.bind_file_mutation_target(&path)?;
+        let target = self.admitted_edit_target(admission, path_arg, &path)?;
         let original_bytes = read_regular_file(&target)
             .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
         let content = std::str::from_utf8(&original_bytes)
@@ -996,23 +1103,32 @@ impl ToolExecutor {
     }
 
     pub(crate) fn delete_file(&self, args: &Value) -> String {
-        self.delete_file_with_applied(args).0
+        self.delete_file_with_applied(None, args).0
     }
 
     /// Execute a direct deletion and retain its owner-side commit fact.
-    pub(crate) fn delete_file_with_applied(&self, args: &Value) -> (String, bool) {
+    pub(super) fn delete_file_with_applied(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+    ) -> (String, bool) {
         let mut applied = false;
-        let output = self.delete_file_impl(args, &mut applied);
+        let output = self.delete_file_impl(admission, args, &mut applied);
         (output, applied)
     }
 
-    fn delete_file_impl(&self, args: &Value, applied: &mut bool) -> String {
-        let path = match args.get("path").and_then(Value::as_str) {
-            Some(p) => match self.resolve_checked(p) {
-                Ok(safe) => safe,
-                Err(e) => return e,
-            },
-            None => return "Error: missing 'path'".to_string(),
+    fn delete_file_impl(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+        applied: &mut bool,
+    ) -> String {
+        let Some(spelling) = args.get("path").and_then(Value::as_str) else {
+            return "Error: missing 'path'".to_string();
+        };
+        let path = match self.resolve_checked(spelling) {
+            Ok(path) => path,
+            Err(error) => return error,
         };
 
         // Safety: refuse .git/ contents
@@ -1035,6 +1151,9 @@ impl ToolExecutor {
             Ok(parent) => parent,
             Err(error) => return format!("Error: Cannot bind file directory: {error}"),
         };
+        if let Err(error) = self.admitted_edit_target(admission, spelling, &path) {
+            return error.into_string_output();
+        }
         let before_content = match read_regular_file(&path) {
             Ok(content) => content,
             Err(error) => return format!("Error reading file before delete: {error}"),
@@ -1413,7 +1532,11 @@ impl ToolExecutor {
 
     /// Project each committed file into CLI undo/cache state, including the
     /// committed prefix when a later file fails publication.
-    pub(crate) fn str_replace_batch_result(&self, args: &Value) -> astra_tools::ToolResult {
+    pub(super) fn str_replace_batch_result(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+    ) -> astra_tools::ToolResult {
         let top_path = args.get("path").and_then(Value::as_str);
         let edits = match args.get("edits").and_then(Value::as_array) {
             Some(e) => e,
@@ -1429,7 +1552,7 @@ impl ToolExecutor {
                 .iter()
                 .all(|edit| edit.get("path").and_then(Value::as_str).is_none())
         {
-            let (result, applied) = self.multi_edit_with_applied(args);
+            let (result, applied) = self.multi_edit_with_applied(admission, args);
             return if applied {
                 result.with_workspace_mutation_applied()
             } else {
@@ -1448,7 +1571,7 @@ impl ToolExecutor {
                 Ok(path) => path,
                 Err(error) => return error.into_tool_result(),
             };
-            let target = match self.bind_file_mutation_target(&path) {
+            let target = match self.admitted_edit_target(admission, &spelling, &path) {
                 Ok(target) => target,
                 Err(error) => return error.into_tool_result(),
             };
@@ -1512,19 +1635,28 @@ impl ToolExecutor {
     }
 
     pub(crate) fn multi_edit(&self, args: &Value) -> String {
-        self.multi_edit_with_applied(args).0.output
+        self.multi_edit_with_applied(None, args).0.output
     }
 
-    fn multi_edit_with_applied(&self, args: &Value) -> (astra_tools::ToolResult, bool) {
+    fn multi_edit_with_applied(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+    ) -> (astra_tools::ToolResult, bool) {
         let mut applied = false;
-        let result = match self.multi_edit_impl(args, &mut applied) {
+        let result = match self.multi_edit_impl(admission, args, &mut applied) {
             Ok(output) => astra_tools::ToolResult::text(output),
             Err(error) => error.into_tool_result(),
         };
         (result, applied)
     }
 
-    fn multi_edit_impl(&self, args: &Value, applied: &mut bool) -> Result<String, FsLeafError> {
+    fn multi_edit_impl(
+        &self,
+        admission: Option<&FileEditTargets>,
+        args: &Value,
+        applied: &mut bool,
+    ) -> Result<String, FsLeafError> {
         let path_arg = match args.get("path").and_then(Value::as_str) {
             Some(p) => p,
             None => return Err("Error: missing 'path'".to_string().into()),
@@ -1542,7 +1674,7 @@ impl ToolExecutor {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let target = self.bind_file_mutation_target(&path)?;
+        let target = self.admitted_edit_target(admission, path_arg, &path)?;
         let original_bytes = read_regular_file(&target)
             .map_err(|e| FsLeafError::io(&e, format!("Error reading file: {e}")))?;
         let content = std::str::from_utf8(&original_bytes)
@@ -3687,10 +3819,13 @@ mod tests {
         let path = dir.path().join("main.rs");
         let exe = test_executor_in(dir.path());
         let created = "fn   main( ){let   value=1;}\n";
-        let (write, applied, already_desired) = exe.write_file_with_applied(&json!({
-            "path": "main.rs",
-            "content": "fn   main( ){let   value=1;}\r\n"
-        }));
+        let (write, applied, already_desired) = exe.write_file_with_applied(
+            None,
+            &json!({
+                "path": "main.rs",
+                "content": "fn   main( ){let   value=1;}\r\n"
+            }),
+        );
         let write: Value = serde_json::from_str(&write).unwrap();
         assert_eq!(write["success"], true);
         assert!(applied);
@@ -3705,22 +3840,28 @@ mod tests {
                 .contains(created.trim_end())
         );
 
-        let (replace, applied) = exe.str_replace_with_applied(&json!({
-            "path": "main.rs", "old_str": "value=1", "new_str": "value=2"
-        }));
+        let (replace, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "main.rs", "old_str": "value=1", "new_str": "value=2"
+            }),
+        );
         let replaced = "fn   main( ){let   value=2;}\n";
         assert!(!replace.is_error, "{}", replace.output);
         assert!(applied);
         assert_eq!(std::fs::read(&path).unwrap(), replaced.as_bytes());
         assert!(replace.output.contains(replaced.trim_end()));
 
-        let (batch, applied) = exe.multi_edit_with_applied(&json!({
-            "path": "main.rs",
-            "edits": [
-                {"old_str": "value=2", "new_str": "value=3"},
-                {"old_str": "main", "new_str": "entry"}
-            ]
-        }));
+        let (batch, applied) = exe.multi_edit_with_applied(
+            None,
+            &json!({
+                "path": "main.rs",
+                "edits": [
+                    {"old_str": "value=2", "new_str": "value=3"},
+                    {"old_str": "main", "new_str": "entry"}
+                ]
+            }),
+        );
         let batched = "fn   entry( ){let   value=3;}\n";
         assert!(!batch.is_error, "{}", batch.output);
         assert!(applied);
@@ -3764,7 +3905,7 @@ mod tests {
             .unwrap()
             .clear_allowed_paths();
         let args = json!({"path": path, "content": "alpha\r\n"});
-        let (denied, applied, converged) = exe.write_file_with_applied(&args);
+        let (denied, applied, converged) = exe.write_file_with_applied(None, &args);
         assert_eq!(
             serde_json::from_str::<Value>(&denied).unwrap()["success"],
             false
@@ -3772,19 +3913,25 @@ mod tests {
         assert!(!applied && !converged);
         assert!(!path.exists());
         exe.expand_sandbox_path(outside).unwrap();
-        let (write, applied, converged) = exe.write_file_with_applied(&args);
+        let (write, applied, converged) = exe.write_file_with_applied(None, &args);
         assert_eq!(
             serde_json::from_str::<Value>(&write).unwrap()["success"],
             true
         );
         assert!(applied && !converged);
-        let (replace, applied) = exe.str_replace_with_applied(&json!({
-            "path": path, "old_str": "alpha", "new_str": "beta"
-        }));
+        let (replace, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": path, "old_str": "alpha", "new_str": "beta"
+            }),
+        );
         assert!(!replace.is_error && applied, "{}", replace.output);
-        let (batch, applied) = exe.multi_edit_with_applied(&json!({
-            "path": path, "edits": [{"old_str": "beta", "new_str": "gamma"}]
-        }));
+        let (batch, applied) = exe.multi_edit_with_applied(
+            None,
+            &json!({
+                "path": path, "edits": [{"old_str": "beta", "new_str": "gamma"}]
+            }),
+        );
         assert!(!batch.is_error && applied, "{}", batch.output);
         assert_eq!(std::fs::read(path).unwrap(), b"gamma\n");
     }
@@ -4098,22 +4245,31 @@ mod tests {
             astra_runtime::tool_sandbox::SandboxPolicy::permissive(dir.path()),
         );
         exe.read_file(&json!({"path": "edit.rs"}));
-        let (write, applied, converged) = exe.write_file_with_applied(&json!({
-            "path": "edit.rs", "content": "alpha\r\n"
-        }));
+        let (write, applied, converged) = exe.write_file_with_applied(
+            None,
+            &json!({
+                "path": "edit.rs", "content": "alpha\r\n"
+            }),
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&write).unwrap()["success"],
             true
         );
         assert!(applied && !converged);
         assert_eq!(std::fs::read(&target).unwrap(), b"alpha\n");
-        let (replace, applied) = exe.str_replace_with_applied(&json!({
-            "path": "edit.rs", "old_str": "alpha", "new_str": "beta"
-        }));
+        let (replace, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "edit.rs", "old_str": "alpha", "new_str": "beta"
+            }),
+        );
         assert!(!replace.is_error && applied, "{}", replace.output);
-        let (batch, applied) = exe.multi_edit_with_applied(&json!({
-            "path": "edit.rs", "edits": [{"old_str": "beta", "new_str": "gamma"}]
-        }));
+        let (batch, applied) = exe.multi_edit_with_applied(
+            None,
+            &json!({
+                "path": "edit.rs", "edits": [{"old_str": "beta", "new_str": "gamma"}]
+            }),
+        );
         assert!(!batch.is_error && applied, "{}", batch.output);
         assert_eq!(std::fs::read(&target).unwrap(), b"gamma\n");
         assert_eq!(std::fs::read_link(&alias).unwrap(), target);
@@ -4144,14 +4300,20 @@ mod tests {
         let checkpoint = exe.file_journal_checkpoint();
         for dry_run in [false, true] {
             let results = [
-                exe.str_replace_with_applied(&json!({
-                    "path": "edit.txt", "old_str": "alpha", "new_str": "beta",
-                    "dry_run": dry_run
-                })),
-                exe.multi_edit_with_applied(&json!({
-                    "path": "edit.txt", "edits": [{"old_str": "alpha", "new_str": "gamma"}],
-                    "dry_run": dry_run
-                })),
+                exe.str_replace_with_applied(
+                    None,
+                    &json!({
+                        "path": "edit.txt", "old_str": "alpha", "new_str": "beta",
+                        "dry_run": dry_run
+                    }),
+                ),
+                exe.multi_edit_with_applied(
+                    None,
+                    &json!({
+                        "path": "edit.txt", "edits": [{"old_str": "alpha", "new_str": "gamma"}],
+                        "dry_run": dry_run
+                    }),
+                ),
             ];
             for (result, applied) in results {
                 assert!(result.is_error && !applied, "{}", result.output);
@@ -4167,9 +4329,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = test_executor_in(dir.path());
         let checkpoint = exe.file_journal_checkpoint();
-        let (result, applied, converged) = exe.write_file_with_applied(&json!({
-            "path": ".", "content": "replacement"
-        }));
+        let (result, applied, converged) = exe.write_file_with_applied(
+            None,
+            &json!({
+                "path": ".", "content": "replacement"
+            }),
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&result).unwrap()["success"],
             false
@@ -4228,45 +4393,63 @@ mod tests {
         let exe = test_executor_in(dir.path());
         let checkpoint = exe.file_journal_checkpoint();
 
-        let (write, applied, already_desired) = exe.write_file_with_applied(&json!({
-            "path": "main.rs", "content": source
-        }));
+        let (write, applied, already_desired) = exe.write_file_with_applied(
+            None,
+            &json!({
+                "path": "main.rs", "content": source
+            }),
+        );
         let write: Value = serde_json::from_str(&write).unwrap();
         assert_eq!(write["state"], "already_desired");
         assert!(!applied);
         assert!(already_desired);
         exe.read_file(&json!({"path": "main.rs"}));
-        let (preview, applied) = exe.str_replace_with_applied(&json!({
-            "path": "main.rs", "old_str": "value=1", "new_str": "value=2", "dry_run": true
-        }));
+        let (preview, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "main.rs", "old_str": "value=1", "new_str": "value=2", "dry_run": true
+            }),
+        );
         assert!(!preview.is_error, "{}", preview.output);
         assert!(!applied);
         assert!(preview.output.contains("[DRY RUN]"));
         assert!(preview.output.contains("fn   main( ){let   value=2;}"));
-        let (preview, applied) = exe.multi_edit_with_applied(&json!({
-            "path": "main.rs", "dry_run": true,
-            "edits": [{"old_str": "value=1", "new_str": "value=2"}]
-        }));
+        let (preview, applied) = exe.multi_edit_with_applied(
+            None,
+            &json!({
+                "path": "main.rs", "dry_run": true,
+                "edits": [{"old_str": "value=1", "new_str": "value=2"}]
+            }),
+        );
         assert!(!preview.is_error, "{}", preview.output);
         assert!(!applied);
         assert!(preview.output.contains("[DRY RUN]"));
-        let (noop, applied) = exe.str_replace_with_applied(&json!({
-            "path": "main.rs", "old_str": "value=1", "new_str": "value=1"
-        }));
+        let (noop, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "main.rs", "old_str": "value=1", "new_str": "value=1"
+            }),
+        );
         assert!(noop.is_error);
         assert!(!applied);
-        let (normalized_noop, applied) = exe.str_replace_with_applied(&json!({
-            "path": "main.rs", "old_str": "\n", "new_str": "\r\n"
-        }));
+        let (normalized_noop, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "main.rs", "old_str": "\n", "new_str": "\r\n"
+            }),
+        );
         assert!(normalized_noop.is_error);
         assert!(!applied);
-        let (cancelled_batch, applied) = exe.multi_edit_with_applied(&json!({
-            "path": "main.rs",
-            "edits": [
-                {"old_str": "value=1", "new_str": "value=2"},
-                {"old_str": "value=2", "new_str": "value=1"}
-            ]
-        }));
+        let (cancelled_batch, applied) = exe.multi_edit_with_applied(
+            None,
+            &json!({
+                "path": "main.rs",
+                "edits": [
+                    {"old_str": "value=1", "new_str": "value=2"},
+                    {"old_str": "value=2", "new_str": "value=1"}
+                ]
+            }),
+        );
         assert!(cancelled_batch.is_error);
         assert!(!applied);
         assert_eq!(std::fs::read(path).unwrap(), source.as_bytes());
@@ -4311,12 +4494,15 @@ mod tests {
         std::fs::write(tmpdir.path().join("test.txt"), "before\n").unwrap();
         let exe = ToolExecutor::new(tmpdir.path());
 
-        let (result, applied) = exe.str_replace_with_applied(&json!({
-            "path": "test.txt",
-            "old_str": "before",
-            "new_str": "after",
-            "dry_run": true
-        }));
+        let (result, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "test.txt",
+                "old_str": "before",
+                "new_str": "after",
+                "dry_run": true
+            }),
+        );
 
         assert!(!result.is_error);
         assert!(!applied);
@@ -4328,11 +4514,14 @@ mod tests {
         std::fs::write(tmpdir.path().join("test.txt"), "same\n").unwrap();
         let exe = ToolExecutor::new(tmpdir.path());
 
-        let (result, applied) = exe.str_replace_with_applied(&json!({
-            "path": "test.txt",
-            "old_str": "same",
-            "new_str": "same"
-        }));
+        let (result, applied) = exe.str_replace_with_applied(
+            None,
+            &json!({
+                "path": "test.txt",
+                "old_str": "same",
+                "new_str": "same"
+            }),
+        );
 
         assert!(result.is_error);
         assert!(!applied);
@@ -4530,10 +4719,13 @@ mod tests {
         let exe = ToolExecutor::new(tmpdir.path());
         exe.read_file(&json!({"path": "code.rs"}));
 
-        let result = exe.str_replace_batch_result(&json!({
-            "path": "code.rs",
-            "edits": [{"old_str": "missing", "new_str": "replacement"}]
-        }));
+        let result = exe.str_replace_batch_result(
+            None,
+            &json!({
+                "path": "code.rs",
+                "edits": [{"old_str": "missing", "new_str": "replacement"}]
+            }),
+        );
 
         assert!(result.is_error);
         assert_eq!(
@@ -4580,12 +4772,12 @@ mod tests {
             ]
         });
         let checkpoint = exe.file_journal_checkpoint();
-        let unread = exe.str_replace_batch_result(&args);
+        let unread = exe.str_replace_batch_result(None, &args);
         assert!(unread.is_error && unread.output.contains("has not been read"));
         exe.read_file(&json!({"path": "a.txt"}));
         exe.read_file(&json!({"path": "b.txt"}));
         std::fs::write(&b, "external delta").unwrap();
-        let stale = exe.str_replace_batch_result(&args);
+        let stale = exe.str_replace_batch_result(None, &args);
         assert!(stale.is_error && stale.output.contains("modified since last read"));
         assert_eq!(std::fs::read(&a).unwrap(), b"alpha beta");
         assert_eq!(std::fs::read(&b).unwrap(), b"external delta");
@@ -4593,7 +4785,7 @@ mod tests {
         std::fs::write(&b, "gamma delta").unwrap();
         exe.read_file(&json!({"path": "b.txt"}));
 
-        let result = exe.str_replace_batch_result(&args).output;
+        let result = exe.str_replace_batch_result(None, &args).output;
 
         assert!(
             result.contains("Successfully applied edits to 2 file(s)"),
@@ -4625,12 +4817,15 @@ mod tests {
         exe.read_file(&json!({"path": "b.txt"}));
 
         let result = exe
-            .str_replace_batch_result(&json!({
-                "edits": [
-                    {"path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
-                    {"path": "b.txt", "old_str": "missing", "new_str": "MISSING"}
-                ]
-            }))
+            .str_replace_batch_result(
+                None,
+                &json!({
+                    "edits": [
+                        {"path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
+                        {"path": "b.txt", "old_str": "missing", "new_str": "MISSING"}
+                    ]
+                }),
+            )
             .output;
 
         assert!(
@@ -4660,12 +4855,15 @@ mod tests {
         std::fs::set_permissions(&b, readonly).unwrap();
 
         let _result = exe
-            .str_replace_batch_result(&json!({
-                "edits": [
-                    {"path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
-                    {"path": "b.txt", "old_str": "gamma", "new_str": "GAMMA"}
-                ]
-            }))
+            .str_replace_batch_result(
+                None,
+                &json!({
+                    "edits": [
+                        {"path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"},
+                        {"path": "b.txt", "old_str": "gamma", "new_str": "GAMMA"}
+                    ]
+                }),
+            )
             .output;
 
         let mut writable = std::fs::metadata(&b).unwrap().permissions();
@@ -4684,11 +4882,14 @@ mod tests {
         let exe = ToolExecutor::new(tmpdir.path().to_path_buf());
 
         let result = exe
-            .str_replace_batch_result(&json!({
-                "edits": [
-                    {"old_str": "alpha", "new_str": "ALPHA"}
-                ]
-            }))
+            .str_replace_batch_result(
+                None,
+                &json!({
+                    "edits": [
+                        {"old_str": "alpha", "new_str": "ALPHA"}
+                    ]
+                }),
+            )
             .output;
 
         assert!(

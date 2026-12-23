@@ -2667,6 +2667,14 @@ async fn multi_path_edit(
     }
 }
 
+/// Resolve each edit's effective path without copying the replacement bodies.
+pub fn effective_edit_path<'a>(edit: &'a Value, top_path: Option<&'a str>) -> Option<&'a str> {
+    edit.get("path")
+        .and_then(Value::as_str)
+        .or(top_path)
+        .filter(|p| !p.trim().is_empty())
+}
+
 /// Partition a multi-file `edits` array into per-file groups.
 ///
 /// Each edit entry may carry an optional `path`; entries without `path`
@@ -2678,8 +2686,7 @@ pub fn partition_edits_by_path(
 ) -> Result<Vec<(String, Vec<Value>)>, String> {
     let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
     for (index, edit) in edits.iter().enumerate() {
-        let edit_path = edit.get("path").and_then(Value::as_str).or(top_path);
-        let Some(path) = edit_path.filter(|p| !p.trim().is_empty()) else {
+        let Some(path) = effective_edit_path(edit, top_path) else {
             return Err(format!(
                 "Error: str_replace edit[{index}] is missing 'path'. Provide top-level path for a same-file batch, or path inside every edit for multi-file batch mode."
             ));

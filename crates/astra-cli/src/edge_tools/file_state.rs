@@ -123,17 +123,6 @@ fn insert_delivered_line_range(
 impl ToolExecutor {
     // ─── File state helpers ──────────────────────────────────────────────────
 
-    fn project_root_aliases(&self) -> Vec<PathBuf> {
-        let root = self.effective_project_root();
-        let mut aliases = vec![root.clone()];
-        if let Ok(canonical) = root.canonicalize()
-            && !aliases.iter().any(|existing| existing == &canonical)
-        {
-            aliases.push(canonical);
-        }
-        aliases
-    }
-
     pub(super) fn file_state_key(&self, path: &Path) -> PathBuf {
         if let Ok(canonical) = path.canonicalize() {
             return canonical;
@@ -177,12 +166,6 @@ impl ToolExecutor {
             .unwrap_or(path)
             .display()
             .to_string()
-    }
-
-    pub(super) fn is_within_project_root(&self, path: &Path) -> bool {
-        self.project_root_aliases()
-            .iter()
-            .any(|root| path.starts_with(root))
     }
 
     pub(super) fn is_within_sandbox_boundary(&self, path: &Path) -> bool {

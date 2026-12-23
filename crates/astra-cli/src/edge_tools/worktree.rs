@@ -106,6 +106,17 @@ pub struct WorktreeSession {
     pub(crate) recovery_error: Option<String>,
 }
 
+impl WorktreeSession {
+    pub(super) fn check_removal_ownership(&self) -> Result<(), &'static str> {
+        if self.original_head_commit.is_none() {
+            return Err(
+                "This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.",
+            );
+        }
+        Ok(())
+    }
+}
+
 fn validate_saved_worktree(
     project_root: &Path,
     original_root: &Path,
@@ -915,9 +926,8 @@ impl ToolExecutor {
             )));
         }
 
-        // Selection grants a working directory, not ownership of its lifetime.
-        if action == "remove" && session.original_head_commit.is_none() {
-            return Err("This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.".into());
+        if action == "remove" {
+            session.check_removal_ownership()?;
         }
         if action == "remove" && !workspace_safe_for_cleanup(&session.worktree_path) {
             return Err("A previous command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
