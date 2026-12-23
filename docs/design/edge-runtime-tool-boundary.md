@@ -354,10 +354,12 @@ a narrow scope or inspect a smaller source. Content-mode grep accepts
 `after_context_lines` override their respective sides, including with zero.
 Each effective request is capped at 10 with a notice when reduced. `offset` skips
 result lines and `head_limit` selects the page size (default 100). Zero removes
-the page limit without changing capture or delivery bounds. Partial samples
-call out missing context and unavailable paging.
-It keeps a bounded
-window around a match before applying the shared result budget. Both external
+the page limit without changing capture or delivery bounds. For both `grep`
+and `glob`, the executor fits whole records into a page of up to 10,000 bytes.
+The model budget includes room for the continuation offset and warnings so
+readers can page directly without artifact access. The offset counts records
+actually shown. Partial samples identify missing context or unavailable paging.
+Grep keeps a bounded window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
 notice. If the display matcher cannot locate a native match, grep keeps the

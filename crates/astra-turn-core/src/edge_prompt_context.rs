@@ -349,7 +349,9 @@ fn visible_environment_home<'a>(
 pub fn build_volatile_environment_context(project_root: &Path) -> String {
     let mut lines = Vec::new();
     let Ok(output) = std::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        // Resolve locally cached remote defaults in the existing subprocess.
+        // No network access and no assumption about the remote or branch name.
+        .args(["rev-parse", "--abbrev-ref", "HEAD", "--remotes=*/HEAD"])
         .current_dir(project_root)
         .output()
     else {
@@ -358,10 +360,13 @@ pub fn build_volatile_environment_context(project_root: &Path) -> String {
     let Ok(branch) = String::from_utf8(output.stdout) else {
         return String::new();
     };
-    let branch = branch.trim();
-    if branch.is_empty() {
+    let mut refs = branch.lines();
+    let Some(branch) = refs
+        .next()
+        .filter(|branch| !branch.is_empty() && output.status.success())
+    else {
         return String::new();
-    }
+    };
 
     let dirty = std::process::Command::new("git")
         .args(["status", "--porcelain", "--untracked-files=no"])
@@ -373,6 +378,16 @@ pub fn build_volatile_environment_context(project_root: &Path) -> String {
         .unwrap_or(false);
     let status = if dirty { " (dirty)" } else { "" };
     lines.push(format!("- Git branch: {branch}{status}"));
+    let defaults = refs
+        .filter(|name| name.len() <= 256)
+        .take(4)
+        .collect::<Vec<_>>();
+    if !defaults.is_empty() {
+        lines.push(format!(
+            "- Remote HEADs (local snapshot): {}",
+            defaults.join(", ")
+        ));
+    }
 
     if dirty {
         let staged = git_diff_summary(project_root, true).unwrap_or_default();
@@ -728,6 +743,29 @@ mod tests {
         assert_eq!(
             visible_environment_home(None, Some("/developer/home"), None),
             Some("/developer/home")
+        );
+    }
+
+    #[test]
+    fn git_context_distinguishes_the_checked_out_branch_from_cached_remote_defaults() {
+        let repo = init_recent_commits_repo(false);
+        let root = repo.path();
+        run_git(root, &["checkout", "-q", "-b", "feature"]);
+        assert!(!build_volatile_environment_context(root).contains("Remote HEADs"));
+        run_git(root, &["update-ref", "refs/remotes/team/trunk", "HEAD"]);
+        run_git(
+            root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/team/HEAD",
+                "refs/remotes/team/trunk",
+            ],
+        );
+        let context = build_volatile_environment_context(root);
+        assert!(context.contains("Git branch: feature\n"), "{context}");
+        assert!(
+            context.contains("Remote HEADs (local snapshot): team/trunk"),
+            "{context}"
         );
     }
 

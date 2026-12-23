@@ -647,15 +647,15 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
     );
     if tool_visible(tool_names, "tool_search") {
         body.push_str(
-            "         - Absent fields/actions: Tool Availability Protocol; select via `tool_search(names=[\"NAME\"])`, then `invoke_tool`. Reuse contracts in scope; reselect if stale or lost. Runtime revalidates access; selection never adds schemas to `tools[]`.\n",
+            "- Absent fields/actions: Tool Availability Protocol; select via `tool_search(names=[\"NAME\"])`, then `invoke_tool`. Reuse contracts in scope; reselect if stale or lost. Runtime revalidates access; selection never adds schemas to `tools[]`.\n",
         );
     } else {
         body.push_str(
-            "         - If a needed structured tool is not visible, use a permitted visible alternative or report the missing capability.\n",
+            "- If a needed structured tool is not visible, use a permitted visible alternative or report the missing capability.\n",
         );
     }
     if tool_visible(tool_names, "bash") {
-        body.push_str("         - A clean checkout does not establish ownership. Use a fresh isolated workspace for temporary edits. Restore only your own unchanged edits. Clean up scratch resources you created when safe, or report what remains. Preserve the tested command's exit status when formatting output.\n");
+        body.push_str("- A clean checkout does not establish ownership. Use a fresh isolated workspace for temporary edits. Restore only your own unchanged edits. Clean up scratch resources you created when safe, or report what remains. Preserve the tested command's exit status when formatting output.\n");
     }
     let agent_visible = tool_visible(tool_names, "agent");
     let agent_fanout_visible = tool_visible(tool_names, "agent_fanout");
@@ -671,28 +671,28 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             (false, false) => unreachable!("task guidance requires an agent surface"),
         };
         body.push_str(&format!(
-            "         - `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
+            "- `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
         ));
         body.push_str(concat!(
-            "         - Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
+            "- Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Match requested depth (light for quick checks). Built-in explore/code-review have no shell. Give same-executor children accessible source ranges and revisions or sourced facts. Keep review conclusions independent. Omit suggested verdicts. Check counterevidence. Avoid polling.\n",
+            " Match requested depth. Built-in explore/code-review have no shell. Give same-executor children accessible source ranges and revisions. Verify the base and share relevant hunks. Keep review conclusions independent. Check counterevidence. Avoid polling.\n",
         ));
     }
     if agent_visible {
         body.push_str(
-            "         - Delegation: when the user asks for a child using defaults or a known selector, the inputs are ready and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
+            "- Delegate when the user asks for a child using defaults or a known selector. If inputs are ready and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Internal `attach_result`: share up to 16 KiB by unique tool name in the prior batch. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
-            "         - If blocked, send launch/reply and `agent(action=\"wait\")` together. Wait takes no agent_id. Otherwise do independent requested work. `send_message` requires `to` (parent or ID) and `message`. Ask via message_type=question. Reply with `message_type=answer` and the incoming `request_id`. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
+            "- If blocked, send launch/reply and `agent(action=\"wait\")` together. Wait takes no agent_id. Otherwise do independent requested work. `send_message` requires `to` (parent or ID) and `message`. Ask via message_type=question. Reply with `message_type=answer` and the incoming `request_id`. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
         );
     }
     if tool_visible(tool_names, "grep") {
-        body.push_str("         - Prefer structured grep(path, pattern, context_lines) and page with head_limit/offset. Piping to head can interrupt upstream commands. No matches is normal.\n");
+        body.push_str("- Prefer structured grep(path, pattern, context_lines) and page with head_limit/offset. Piping to head can interrupt upstream commands. No matches is normal.\n");
     }
     if tool_visible(tool_names, "bash") {
         body.push_str(
-            "         - `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash. Check for implicit writes. For deletion, act only on verified targets; skip uncertain ones. Separate independent reads and checks. Report only verified effects.\n",
+            "- `tools[]` limits structured calls, not executables available through `bash`. Explicitly requested local programs may use authorized Bash. Check for implicit writes. For deletion, act only on verified targets; skip uncertain ones. Separate independent reads and checks. Report only verified effects.\n",
         );
     }
     body.push_str(&tool_precedence_section(tool_names));

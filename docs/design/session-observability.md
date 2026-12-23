@@ -239,6 +239,13 @@ exit can lose diagnostics that have not yet been flushed.
 Compaction-cascade alerts describe the onset of sustained pressure; repeated
 feedback within the same cascade does not emit the same alert every round.
 Compactions recorded during feedback are evaluated with that feedback snapshot.
+Round TTFT measures the first text or reasoning update on the same cumulative
+provider clock as round duration. A completed non-streamed text response uses
+the provider completion time. Request preparation, local tool work and waits
+between provider attempts remain separate. The text journal digest shows
+observed child input by cache bucket, output tokens and cumulative model time.
+Parallel child durations can overlap and cannot be added to parent wall time.
+
 Delegation-group events are not sub-runs. Child model-round token observations
 are reported separately from qualified terminal totals; neither they nor
 model-returned tool requests establish billing or tool execution. Digest tool

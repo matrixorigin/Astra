@@ -1070,8 +1070,7 @@ pub fn tool_output_limit() -> usize {
 pub fn per_tool_output_limit(tool_name: &str) -> usize {
     let base = tool_output_limit();
     match tool_name {
-        "grep" => base.min(10_000),
-        "glob" => base.min(100_000),
+        "grep" | "glob" => base.min(astra_core::runtime_limits::SEARCH_PAGE_BYTES),
         "find_definition" | "find_references" => base.min(15_000),
         _ => base,
     }

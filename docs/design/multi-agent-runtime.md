@@ -322,5 +322,23 @@ agent-recovery operation.
 The `agent` list receipt identifies the requesting parent run at the top level
 and the originating parent run on each row. Its in-memory view can omit
 earlier children. Previously delivered terminal notices remain evidence,
-including partial work and failures. For read-only agents without shell
-access, supply a bounded diff or other evidence they cannot fetch directly.
+including partial work and failures.
+
+### Sharing a result with a child
+
+For an internal `agent` spawn, a parent can set `attach_result` to the name
+of a tool that returned a single result in its immediately preceding batch.
+For example, a parent with shell access can inspect a focused diff and set
+`attach_result` to `bash` for either or both read-only reviewers. It should
+identify the revisions in the brief. The local workspace snapshot includes
+cached remote default branches when available. These are hints and may be stale.
+
+Admission resolves the name against the current run's trailing tool messages
+before delegation. The original provider call stays intact for replay.
+The child receives the displayed text and its advisories as untrusted evidence
+(up to 16 KiB). It gains no access to the parent's history, artifacts or shell.
+A missing, ambiguous, oversized or foreign result rejects the launch with
+guidance to supply a focused excerpt. A preview remains a preview.
+The attachment is optional and does not apply to external collaborators.
+A child can request missing evidence using `agent(action="send_message")` with
+`to=parent` and `message_type=question`.

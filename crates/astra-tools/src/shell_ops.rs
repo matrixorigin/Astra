@@ -2164,15 +2164,10 @@ async fn grep_at_authorized_path_with_rg(
         return search_process_result(message, exit_code, timed_out, cancelled);
     }
     let paged_lines = &lines[offset..];
-    let was_truncated_by_limit = paged_lines.len() > page_size;
     let output_limit = per_tool_output_limit("grep").min(ctx.sandbox.max_output_bytes);
-    let mut pre_truncate_text = String::new();
     let display_regex = std::cell::OnceCell::new();
     let mut scopes = std::collections::HashMap::new();
-    for (index, record) in paged_lines.iter().take(page_size).enumerate() {
-        if index > 0 {
-            pre_truncate_text.push('\n');
-        }
+    let rows = paged_lines.iter().take(page_size).map(|record| {
         let rendered = render_grep_result_line(record, output_mode);
         let mut line = if rendered.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
             rendered.into_owned()
@@ -2184,16 +2179,15 @@ async fn grep_at_authorized_path_with_rg(
         };
         if scope_context
             && output_mode == SearchOutputMode::Content
-            && pre_truncate_text.len() + line.len() < output_limit
+            && line.len() < output_limit
             && let Some(scope) = grep_match_scope(record, workspace_root, &mut scopes)
         {
             let end = line.find('\n').unwrap_or(line.len());
             line.insert_str(end, &format!("  // in {scope}"));
         }
-        pre_truncate_text.push_str(&line);
-    }
-    let was_truncated_by_output_limit = pre_truncate_text.len() > output_limit;
-    let mut result_text = truncate_output(pre_truncate_text, output_limit);
+        line
+    });
+    let (mut result_text, shown) = render_search_page(rows, output_limit);
 
     if cancelled {
         if !result_text.is_empty() {
@@ -2213,13 +2207,8 @@ async fn grep_at_authorized_path_with_rg(
         }
     }
 
-    if !partial_index
-        && was_truncated_by_limit
-        && let Some(limit) = effective_limit
-    {
-        result_text.push_str(&format!(
-            "\n\n[Results limited to {limit} lines. Use 'offset' to paginate or 'head_limit: 0' to remove the page limit.]"
-        ));
+    if !partial_index && !cancelled && !timed_out && shown < paged_lines.len() {
+        append_search_continuation(&mut result_text, "lines", offset, shown);
     }
     if context_limited && !partial_index {
         result_text.push_str(&format!(
@@ -2239,11 +2228,6 @@ async fn grep_at_authorized_path_with_rg(
         } else {
             "\n\n[grep backend output capped before pagination. Narrow 'path' or 'include' for complete results.]"
         });
-    }
-    if was_truncated_by_output_limit {
-        result_text.push_str(
-            "\n\n[grep results truncated to the tool output limit. Narrow 'path' or lower 'head_limit' for complete output.]",
-        );
     }
     if !stderr.trim().is_empty() {
         result_text.push_str(&format!(
@@ -2812,19 +2796,12 @@ async fn glob_with_rg(
         Some(value) => Some(value),
         None => Some(GLOB_DEFAULT_HEAD_LIMIT),
     };
-    let (visible_files, was_truncated_by_limit) = if let Some(limit) = effective_limit {
-        if paged_files.len() > limit {
-            (&paged_files[..limit], true)
-        } else {
-            (paged_files, false)
-        }
-    } else {
-        (paged_files, false)
-    };
-
-    let pre_truncate_text = visible_files.join("\n");
-    let was_truncated_by_output_limit = pre_truncate_text.len() > per_tool_output_limit("glob");
-    let mut result_text = truncate_output(pre_truncate_text, per_tool_output_limit("glob"));
+    let (mut result_text, shown) = render_search_page(
+        paged_files
+            .iter()
+            .take(effective_limit.unwrap_or(usize::MAX)),
+        per_tool_output_limit("glob").min(ctx.sandbox.max_output_bytes),
+    );
 
     if cancelled {
         result_text.push_str(
@@ -2835,25 +2812,14 @@ async fn glob_with_rg(
             "\n\n[glob timed out after 15s — showing partial results. Narrow the search with 'path' or a more specific pattern.]",
         );
     } else {
-        result_text.push_str(&format!(
-            "\n(showing {} of {} files)",
-            visible_files.len(),
-            total_files
-        ));
+        result_text.push_str(&format!("\n(showing {} of {} files)", shown, total_files));
     }
-    if was_truncated_by_limit && let Some(limit) = effective_limit {
-        result_text.push_str(&format!(
-            "\n\n[Results limited to {limit} files. Use 'offset' to paginate or 'head_limit: 0' for unlimited.]"
-        ));
+    if !cancelled && !timed_out && shown < paged_files.len() {
+        append_search_continuation(&mut result_text, "files", offset, shown);
     }
     if stdout_capped {
         result_text.push_str(
             "\n\n[glob backend output capped before pagination. Narrow 'path' or use a more specific pattern for complete results.]",
-        );
-    }
-    if was_truncated_by_output_limit {
-        result_text.push_str(
-            "\n\n[glob results truncated to the tool output limit. Narrow 'path' or lower 'head_limit' for complete output.]",
         );
     }
     if !stderr.trim().is_empty() {
@@ -4530,6 +4496,51 @@ fn looks_like_rg_regex_error(stderr: &str) -> bool {
     lower.contains("regex parse error")
         || lower.contains("error parsing regex")
         || lower.contains("pcre2")
+}
+
+/// Offsets count source records, not rendered lines (a match can carry
+/// context). Never advance past a record cut by a byte or redaction limit.
+fn render_search_page(
+    rows: impl Iterator<Item = impl AsRef<str>>,
+    limit: usize,
+) -> (String, usize) {
+    let mut text = String::new();
+    let mut shown = 0;
+    for row in rows {
+        let row = row.as_ref();
+        if shown > 0 {
+            if text.len() + 1 + row.len() > limit {
+                break;
+            }
+            text.push('\n');
+        }
+        text.push_str(row);
+        if text.len() > limit {
+            break;
+        }
+        shown += 1;
+    }
+    let (safe, _) = astra_text_utils::credential_redaction::redact_credentials_for_display(&text);
+    if safe.len() > limit {
+        // Redaction markers can expand the page. The truncated suffix no
+        // longer has a reliable row count, so do not offer a skip offset.
+        return (
+            astra_text_utils::credential_redaction::truncate_redacted_output(safe, limit),
+            0,
+        );
+    }
+    (safe, shown)
+}
+
+fn append_search_continuation(text: &mut String, unit: &str, offset: usize, shown: usize) {
+    if shown == 0 {
+        text.push_str("\n\n[Output limit exceeded. Narrow the search.]");
+    } else {
+        text.push_str(&format!(
+            "\n\n[Results limited to {shown} {unit}. Continue with offset={}.]",
+            offset.saturating_add(shown)
+        ));
+    }
 }
 
 fn format_search_warning(stderr: &str) -> String {

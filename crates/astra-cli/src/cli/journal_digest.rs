@@ -3678,6 +3678,14 @@ pub fn print_text(d: &JournalDigest) {
             a.subrun_total_provider_input_tokens,
             a.subrun_count
         );
+        stdout_println!(
+            "  observed child work: fresh={} cache_read={} cache_write={} output={} cumulative_model_ms={}",
+            a.subrun_total_tokens_in,
+            a.subrun_total_cache_read_tokens,
+            a.subrun_total_cache_creation_tokens,
+            a.subrun_total_tokens_out,
+            a.subrun_total_duration_ms
+        );
     }
     stdout_println!("\n  {}", "Averages (per root attempt)".bold().magenta());
     stdout_println!(

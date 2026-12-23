@@ -1016,11 +1016,18 @@ const METRIC_LLM_MAIN_ATTEMPT_TOKENS_TOTAL: &str = "astra_llm_main_attempt_token
 /// every model tool batch while preserving one policy source of truth.
 static BUILTIN_TOOL_CONTRACTS: OnceLock<astra_runtime_env::ToolRegistry> = OnceLock::new();
 
-fn observed_ttft_ms(
-    first_stream_update_ms: Option<u64>,
-    first_visible_text_ms: Option<u64>,
-) -> Option<u64> {
-    first_stream_update_ms.or(first_visible_text_ms)
+/// The round duration sums provider attempts, excluding preparation, retry
+/// backoff and local work. Measure the first update on that same clock.
+fn record_provider_timing(
+    elapsed_ms: &mut u64,
+    first_update_ms: &mut Option<u64>,
+    attempt_ms: u64,
+    attempt_first_update_ms: Option<u64>,
+) {
+    if let Some(offset) = attempt_first_update_ms {
+        first_update_ms.get_or_insert(elapsed_ms.saturating_add(offset));
+    }
+    *elapsed_ms = elapsed_ms.saturating_add(attempt_ms);
 }
 
 /// Whether a root run that owns a canonical Work graph may perform this call
@@ -7990,7 +7997,7 @@ impl ServerAgenticLoopHost {
         // including deferred carriers, before any delivery or tool side effect.
         let restricted = interaction_scoped_tool_restrictions(self.turn_interaction_mode());
         let mut admitted = Vec::with_capacity(admission.admitted.len());
-        for invocation in std::mem::take(&mut admission.admitted) {
+        for mut invocation in std::mem::take(&mut admission.admitted) {
             let name = astra_turn_core::tool::args::shape::tool_call_name(
                 invocation.logical_target_call(),
             )
@@ -7999,6 +8006,16 @@ impl ServerAgenticLoopHost {
                 admission.rejected.push(crate::turn::agentic_loop::host::RejectedToolCall {
                     invocation,
                     result: "The current permission interaction mode does not allow this user prompt; the tool was not executed.".into(),
+                });
+            } else if name == "agent"
+                && let Err(error) =
+                    invocation.bind_spawn_result(&state.messages, state.current_run_id.as_deref())
+            {
+                admission.rejected.push(crate::turn::agentic_loop::host::RejectedToolCall {
+                    invocation,
+                    result: json!({
+                        "status":"rejected", "executed":false, "error_kind":"invalid_arguments", "error":error
+                    }).to_string(),
                 });
             } else {
                 admitted.push(invocation);
@@ -21665,8 +21682,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         let mut physical_attempt_usage_reported = false;
         let mut streamed_text = String::new();
         let mut streamed_reasoning = String::new();
-        let mut first_stream_update_turn_ms: Option<u64> = None;
-        let mut first_visible_text_turn_ms: Option<u64> = None;
+        let mut provider_elapsed_ms = 0;
+        let mut ttft_ms = None;
         // The provider client owns the final metadata-stripping projection;
         // canonical tool results remain intact for budget and recovery logic.
         let mut llm_messages = canonical_llm_messages;
@@ -22043,7 +22060,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 }));
             }
             let mut attempt_first_stream_update_ms: Option<u64> = None;
-            let mut attempt_first_visible_text_ms: Option<u64> = None;
             state.pending_provider_continuation=None;
             state.pending_anthropic_replay_blocks = None;
             let r = {
@@ -22070,9 +22086,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 attempt_first_stream_update_ms.get_or_insert_with(|| {
                                     llm_round_start.elapsed().as_millis() as u64
                                 });
-                                first_stream_update_turn_ms.get_or_insert_with(|| {
-                                    turn_started.elapsed().as_millis() as u64
-                                });
                             }
                             attempt_text.push_str(&content);
                             if buffer_root_text_for_active_work {
@@ -22082,12 +22095,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 action_window_updates.push((self.current_model_item_id.clone(), LlmStreamUpdate::Text(content.clone())));
                                 if has_visible_text {
                                     self.terminal_handoff_window.close();
-                                    attempt_first_visible_text_ms.get_or_insert_with(|| {
-                                        llm_round_start.elapsed().as_millis() as u64
-                                    });
-                                    first_visible_text_turn_ms.get_or_insert_with(|| {
-                                        turn_started.elapsed().as_millis() as u64
-                                    });
                                     self.replay_action_window_updates(
                                         std::mem::take(&mut action_window_updates),
                                         &mut streamed_text,
@@ -22095,14 +22102,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                     );
                                 }
                                 return;
-                            }
-                            if has_visible_text {
-                                attempt_first_visible_text_ms.get_or_insert_with(|| {
-                                    llm_round_start.elapsed().as_millis() as u64
-                                });
-                                first_visible_text_turn_ms.get_or_insert_with(|| {
-                                    turn_started.elapsed().as_millis() as u64
-                                });
                             }
                             if streamed_text.starts_with(&attempt_text) {
                                 return;
@@ -22127,9 +22126,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                             if !content.is_empty() {
                                 attempt_first_stream_update_ms.get_or_insert_with(|| {
                                     llm_round_start.elapsed().as_millis() as u64
-                                });
-                                first_stream_update_turn_ms.get_or_insert_with(|| {
-                                    turn_started.elapsed().as_millis() as u64
                                 });
                             }
                             attempt_reasoning.push_str(&content);
@@ -22236,6 +22232,14 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 provider_result
             };
             let llm_round_latency_ms = llm_round_start.elapsed().as_millis() as u64;
+            if r.is_ok() || provider_observer.dispatched() {
+                record_provider_timing(
+                    &mut provider_elapsed_ms,
+                    &mut ttft_ms,
+                    llm_round_latency_ms,
+                    attempt_first_stream_update_ms,
+                );
+            }
             let provider_attempts = provider_observer.facts();
             for attempt in &provider_attempts {
                 observed_input_tokens = observed_input_tokens.saturating_add(attempt.observed_input_tokens());
@@ -23228,8 +23232,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             );
         }
         if !suppress_source_projection && !result.full_text.is_empty() {
-            first_visible_text_turn_ms
-                .get_or_insert_with(|| turn_started.elapsed().as_millis() as u64);
+            // A non-streamed response first becomes available on completion.
+            ttft_ms.get_or_insert(provider_elapsed_ms);
         }
         self.record_terminal_control_outcome(&terminal_control_outcome);
 
@@ -23285,10 +23289,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         self.emit_progress_event(logical_request_usage_event(physical_attempt_usage, &result, qualified_attempt_usage));
 
         // ── 5. Build turn result ────────────────────────────────────────
-        let ttft_ms = observed_ttft_ms(
-            first_stream_update_turn_ms,
-            first_visible_text_turn_ms,
-        );
         // A scheduler dispatch replaces a tool-free provider reply. Its
         // private replay items cannot authenticate the host-created call.
         if scheduler_dispatched.is_none() {
@@ -31997,10 +31997,13 @@ mod tests {
     }
 
     #[test]
-    fn ttft_prefers_the_first_stream_update_including_reasoning() {
-        assert_eq!(observed_ttft_ms(Some(240), Some(900)), Some(240));
-        assert_eq!(observed_ttft_ms(None, Some(900)), Some(900));
-        assert_eq!(observed_ttft_ms(None, None), None);
+    fn ttft_and_duration_share_the_provider_clock_across_attempts() {
+        let (mut elapsed, mut first) = (0, None);
+        record_provider_timing(&mut elapsed, &mut first, 120, None);
+        assert_eq!(first, None);
+        record_provider_timing(&mut elapsed, &mut first, 556, Some(240));
+        record_provider_timing(&mut elapsed, &mut first, 900, Some(20));
+        assert_eq!((elapsed, first), (1576, Some(360)));
     }
 
     #[test]
@@ -36792,6 +36795,95 @@ mod tests {
         executor
     }
 
+    #[test]
+    fn spawn_shares_only_the_selected_visible_result_and_preserves_provider_replay() {
+        use crate::turn::agentic::tool_interception::{
+            admit_tool_calls, validate_tool_call_admission_partition,
+        };
+        use astra_turn_core::tool::args::shape::parse_tool_call_arguments;
+
+        let host = test_host_builder("user", "session").build();
+        let mut state = create_test_state();
+        state.current_run_id = Some("parent".into());
+        let result = json!({"role":"tool","tool_call_id":"a","_tool_name":"bash",
+            "_astra_tool_result_run_id":"parent","content":"-before\n+after",
+            "_astra_tool_result_advisories":["partial output"],"_private":"never forward"});
+        let other = json!({"role":"tool","tool_call_id":"b","_tool_name":"grep",
+            "_astra_tool_result_run_id":"parent","content":"unrelated result"});
+        let spawn = json!({"action":"spawn","description":"Compare","prompt":"Check behavior",
+            "agent_type":"code-review","attach_result":"bash"});
+        let call = json!({"id":"child","type":"function","function":{
+            "name":"agent","arguments":spawn.to_string()}});
+        let mut sibling = call.clone();
+        sibling["id"] = json!("sibling");
+        let calls = &[call.clone(), sibling];
+        let mut admit = |messages: Vec<Value>| {
+            state.messages = messages;
+            let admission = host.canonicalize_tool_admission_for_state(
+                &state,
+                admit_tool_calls(calls, Some("tool_calls")),
+            );
+            validate_tool_call_admission_partition(calls, &admission).unwrap();
+            admission
+        };
+        let admitted = admit(vec![result.clone(), other.clone()]);
+        let logical = admitted
+            .admitted
+            .iter()
+            .map(|call| call.logical_target_call().clone())
+            .collect::<Vec<_>>();
+        assert!(primary_explicit_parallel_children(&logical));
+        let invocation = &admitted.admitted[0];
+        assert_eq!(invocation.physical_provider_call(), &call);
+        let resolved = parse_tool_call_arguments(invocation.logical_target_call()).unwrap();
+        let brief =
+            crate::orchestration::agent_tool::canonical_delegation_slot_briefs("agent", &resolved)
+                .unwrap()
+                .remove(0);
+        assert!(brief.prompt.starts_with("Check behavior"));
+        assert!(brief.prompt.contains("+after") && brief.prompt.contains("partial output"));
+        assert!(!brief.prompt.contains("unrelated") && !brief.prompt.contains("never forward"));
+        for extra in [
+            json!({"execution":{"tool":"external"}}),
+            json!({"collaborator_id":"existing"}),
+            json!({"action":"wait"}),
+            json!({"prompt":" "}),
+        ] {
+            let mut args = spawn.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut external = call.clone();
+            external["function"]["arguments"] = json!(args.to_string());
+            let mut invocation =
+                astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
+                    external,
+                );
+            assert!(
+                invocation
+                    .bind_spawn_result(std::slice::from_ref(&result), Some("parent"))
+                    .is_err()
+            );
+        }
+        let mut foreign = result.clone();
+        foreign["_astra_tool_result_run_id"] = json!("different-run");
+        let mut large = result.clone();
+        large["content"] = json!("x".repeat(16 * 1024 + 1));
+        for messages in [
+            vec![result.clone(), result.clone()],
+            vec![result, json!({"role":"assistant"}), other],
+            vec![foreign],
+            vec![large],
+        ] {
+            let rejected = admit(messages);
+            assert!(rejected.admitted.is_empty());
+            assert_eq!(rejected.rejected.len(), 2);
+            let error: Value = serde_json::from_str(&rejected.rejected[0].result).unwrap();
+            assert_eq!(error["executed"], false);
+            assert!(error["error"].as_str().unwrap().contains("attach_result"));
+        }
+    }
+
     #[tokio::test]
     async fn normal_edge_root_exposes_spawn_and_keeps_full_agent_discoverable() {
         let mut host = test_host_builder("u-agent-discovery", "s-agent-discovery")
@@ -36820,6 +36912,15 @@ mod tests {
                 .pointer("/function/parameters/properties/timeout_ms")
                 .is_some()
         );
+        astra_tools::schemas::validate_tool_arguments_against_schema(
+            "agent",
+            &json!({
+                "action":"spawn", "prompt":"Check behavior", "description":"Compare",
+                "agent_type":"code-review", "attach_result":"bash"
+            }),
+            resident,
+        )
+        .unwrap();
         assert!(!host.current_deferred_tool_names.contains("agent"));
         let result = executor
             .execute_with_metadata("tool_search", &json!({"names":["agent"]}))

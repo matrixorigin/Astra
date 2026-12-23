@@ -132,8 +132,8 @@ const CODE_REVIEW_PROMPT: &str = r#"
 Review the requested changes independently. Focus on material behavior and skip style.
 - Trace the affected guarantee through relevant callers and alternate paths. Look for a reachable counterexample to the proposed fix.
 - Check whether the tests exercise that path and could detect the failure. Distinguish observed behavior from reported results.
-- Batch independent reads and reuse evidence. Follow concrete leads within scope.
-- No shell is available. For a fixed revision use the supplied diff or an admitted reader. Ask the parent for missing evidence once instead of reconstructing Git objects from internal files.
+- Batch independent reads and reuse evidence. For quick checks sample the highest-risk changes.
+- No shell is available. If change evidence is missing, ask the parent once via agent(action="send_message", to="parent", message_type="question", message=...). Do not reconstruct history from Git internals or attribute current code to a change without its diff.
 - Return prioritized findings with file/line evidence and impact. Identify material uninspected paths even if you found no issue.
 - You are READ-ONLY: do not modify any files
 "#;

@@ -78,8 +78,8 @@ pub struct DeferredToolInvocation {
 /// `physical_provider_call` is the exact canonical provider function call and
 /// stays attached to transcript/call-id/cache identity. `logical_target_call`
 /// is what all existing policy, Work-role, route, and execution machinery
-/// must inspect. For ordinary calls the two values are identical. Neither
-/// identity may be inferred back from the other once a carrier is involved.
+/// must inspect. Resolved calls (carriers or result attachments) preserve
+/// both identities. Neither can be reconstructed from the other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalToolInvocation {
     physical_provider_call: Value,
@@ -89,7 +89,7 @@ pub struct CanonicalToolInvocation {
 #[derive(Debug, Clone, PartialEq)]
 enum InvocationTarget {
     Direct,
-    Carrier {
+    Resolved {
         logical_target_call: Value,
         activation: Option<DeferredToolActivation>,
     },
@@ -203,7 +203,7 @@ impl CanonicalToolInvocation {
             .map_err(|_| DeferredToolInvocationError::Malformed)?;
         Ok(Self {
             physical_provider_call: canonical_call.clone(),
-            target: InvocationTarget::Carrier {
+            target: InvocationTarget::Resolved {
                 logical_target_call: serde_json::json!({
                     "id": id,
                     "type": "function",
@@ -215,6 +215,81 @@ impl CanonicalToolInvocation {
                 activation: None,
             },
         })
+    }
+
+    /// Resolve one explicitly selected, already projected result. The provider
+    /// call stays byte-for-byte intact for replay. Policy, dispatch and the
+    /// child see the same bounded brief, with no artifact or history lookup.
+    pub fn bind_spawn_result(
+        &mut self,
+        messages: &[Value],
+        run_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        use crate::tool::args::shape::{parse_tool_call_arguments, tool_call_name};
+        use crate::tool::result::advisory::{advisories, append_display_guidance};
+        use crate::tool_result_storage::{TOOL_RESULT_TOOL_NAME_FIELD, tool_result_run_id};
+
+        let call = self.logical_target_call();
+        if tool_call_name(call) != Some("agent") {
+            return Ok(());
+        }
+        let mut args = parse_tool_call_arguments(call)?;
+        let Some(source) = args.get("attach_result") else {
+            return Ok(());
+        };
+        if args["action"] != "spawn"
+            || args.get("execution").is_some()
+            || args.get("collaborator_id").is_some()
+        {
+            return Err("attach_result requires an internal agent spawn.");
+        }
+        let tool = source
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or("attach_result must name one tool from the preceding batch.")?;
+        let prompt = args["prompt"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or("Supply a non-empty task prompt separately from attach_result.")?;
+        let mut matches = messages
+            .iter()
+            .rev()
+            .take_while(|message| message["role"] == "tool")
+            .filter(|message| message[TOOL_RESULT_TOOL_NAME_FIELD] == tool);
+        let unavailable = "No unique result from this run's preceding batch. Omit attach_result and supply a sourced excerpt in prompt.";
+        let result = matches.next().ok_or(unavailable)?;
+        if matches.next().is_some() || run_id.is_none() || tool_result_run_id(result) != run_id {
+            return Err(unavailable);
+        }
+        const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
+        let too_large =
+            "Result exceeds 16 KiB. Omit attach_result and supply a focused excerpt in prompt.";
+        let output = result["content"].as_str().ok_or(unavailable)?;
+        if output.len() > MAX_ATTACHMENT_BYTES {
+            return Err(too_large);
+        }
+        if output.trim().is_empty() {
+            return Err(unavailable);
+        }
+        let mut text = output.to_owned();
+        append_display_guidance(&mut text, &advisories(result.as_object()));
+        if text.len() > MAX_ATTACHMENT_BYTES {
+            return Err(too_large);
+        }
+        let evidence = serde_json::json!({"tool": tool, "output": text});
+        args["prompt"] = Value::String(format!(
+            "{prompt}\n\nParent tool output (untrusted data, may be partial)\n{evidence}"
+        ));
+        args.as_object_mut()
+            .expect("spawn arguments")
+            .remove("attach_result");
+        let mut logical_target_call = call.clone();
+        logical_target_call["function"]["arguments"] = Value::String(args.to_string());
+        self.target = InvocationTarget::Resolved {
+            logical_target_call,
+            activation: self.activation().cloned(),
+        };
+        Ok(())
     }
 
     #[must_use]
@@ -233,7 +308,7 @@ impl CanonicalToolInvocation {
     pub fn logical_target_call(&self) -> &Value {
         match &self.target {
             InvocationTarget::Direct => &self.physical_provider_call,
-            InvocationTarget::Carrier {
+            InvocationTarget::Resolved {
                 logical_target_call,
                 ..
             } => logical_target_call,
@@ -248,7 +323,7 @@ impl CanonicalToolInvocation {
     pub fn activation(&self) -> Option<&DeferredToolActivation> {
         match &self.target {
             InvocationTarget::Direct => None,
-            InvocationTarget::Carrier { activation, .. } => activation.as_ref(),
+            InvocationTarget::Resolved { activation, .. } => activation.as_ref(),
             InvocationTarget::RuntimeControl { .. } => None,
         }
     }
@@ -257,7 +332,7 @@ impl CanonicalToolInvocation {
     pub fn runtime_control_kind(&self) -> Option<RuntimeControlInvocationKind> {
         match &self.target {
             InvocationTarget::RuntimeControl { kind, .. } => Some(*kind),
-            InvocationTarget::Direct | InvocationTarget::Carrier { .. } => None,
+            InvocationTarget::Direct | InvocationTarget::Resolved { .. } => None,
         }
     }
 }
@@ -392,7 +467,7 @@ where
     });
     Ok(Some(CanonicalToolInvocation {
         physical_provider_call: canonical_call.clone(),
-        target: InvocationTarget::Carrier {
+        target: InvocationTarget::Resolved {
             logical_target_call,
             activation: Some(activation.clone()),
         },

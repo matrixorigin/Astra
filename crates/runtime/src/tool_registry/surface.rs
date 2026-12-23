@@ -415,6 +415,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "agent_type",
                 "description",
                 "prompt",
+                "attach_result",
                 "requested_model_policy",
                 // Reasoning is a first-class child execution control. Keep it
                 // on the resident spawn contract so ordinary language such as
