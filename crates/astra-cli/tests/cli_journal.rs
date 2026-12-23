@@ -1419,6 +1419,49 @@ fn conflicting_invocation_dispositions_remain_unconfirmed() {
         assert!(output.status.success(), "{args:?}: {output:?}");
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
+    // Runtime-only calls fill gaps in the Edge list only when every identity
+    // and final bucket agrees. Superseded proposals never reached admission.
+    let edge = call("edge", "executed");
+    let mut server = call("server", "executed");
+    server["name"] = json!("agent");
+    let superseded = json!({"type":"llm_round","ts":"t1","session_id":sid,"turn":1,"round":0,
+        "producer_scope":{"run_id":"run"},"tool_calls_returned":1,
+        "metadata":{"finish_reason":"superseded_by_runtime_input"}});
+    let terminal = json!({"type":"turn","ts":"t3","session_id":sid,"turn":1,
+        "producer_scope":{"run_id":"run"},"llm_rounds":2,"tool_count":2,"tool_calls":[edge],
+        "tool_outcomes":{"requested":2,"executed":2,"succeeded":2,"failed":0,
+            "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0}});
+    let mut child = call("child", "executed");
+    child["invocation_identity"]["run_id"] = json!("subrun");
+    child["ok"] = json!(false);
+    let child_round = json!({"type":"llm_round","ts":"t2","session_id":sid,"turn":1,"round":0,
+        "producer_scope":{"run_id":"subrun","agent_id":"worker"},"tool_calls_returned":1,"tool_calls":[child]});
+    let child_error = json!({"type":"tool_call_error","ts":"t2","session_id":sid,"turn":1,
+        "producer_scope":{"run_id":"subrun"},"tool_calls":[child]});
+    for (records, complete) in [
+        (json!([server, edge]), true),
+        (json!([server, server]), false),
+        (json!([edge, call("b", "rejected")]), false),
+    ] {
+        let round = json!({"type":"llm_round","ts":"t2","session_id":sid,"turn":1,"round":1,
+            "producer_scope":{"run_id":"run"},"tool_calls_returned":2,"tool_calls":records});
+        std::fs::write(
+            &path,
+            format!("{superseded}\n{round}\n{child_round}\n{child_error}\n{terminal}\n"),
+        )
+        .unwrap();
+        let digest = parse(&["digest", sid, "--format", "json"]);
+        let totals = &digest["aggregates"];
+        assert_eq!(totals["observed_root_tool_requests"], 3);
+        assert_eq!(totals["superseded_root_tool_requests"], 1);
+        assert_eq!(totals["root_tool_counts_complete"], complete);
+        assert_eq!(totals["root_tool_totals_complete"], complete);
+        assert_eq!(
+            totals["avg_tool_calls_per_round"],
+            json!(complete.then_some(1.0))
+        );
+    }
+
     for kind in ["turn", "turn_error"] {
         let event = json!({"type":kind,"ts":"t","session_id":sid,"turn":1,
             "producer_scope":{"run_id":"run"},"tool_count":0,"tool_outcomes":summary,
@@ -1997,7 +2040,10 @@ fn conflicting_invocation_dispositions_remain_unconfirmed() {
     let mut second_guard = first_guard.clone();
     second_guard["turn"] = json!(2);
     second_guard["ts"] = json!("t2");
-    std::fs::write(&path, format!("{first_guard}\n{second_guard}\n")).unwrap();
+    let audit = json!({"type":"permission_audit","ts":"t0","session_id":sid,
+        "producer_scope":{"run_id":"run"},"metadata":{"kind":"evaluated","decision":"deny",
+        "source":{"step":"safety_middleware"},"correlation_id":"a","request_key":{"tool":"bash"}}});
+    std::fs::write(&path, format!("{first_guard}\n{second_guard}\n{audit}\n")).unwrap();
     let digest = parse(&["digest", sid, "--format", "json", "--focus", "all"]);
     assert_eq!(
         digest["aggregates"]["observed_root_tool_failures"], 1,

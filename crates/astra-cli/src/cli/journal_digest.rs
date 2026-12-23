@@ -167,6 +167,8 @@ pub struct Aggregates {
     pub root_tool_totals_complete: bool,
     /// Model-returned requests are not evidence that a tool executed.
     pub observed_root_tool_requests: u64,
+    /// Model proposals discarded before tool admission.
+    pub superseded_root_tool_requests: u64,
     /// Number of distinct child runs observed from producer-scoped LLM rounds.
     pub subrun_count: usize,
     /// Sum of child-run LLM token input. Duration is cumulative work, not wall time.
@@ -794,21 +796,38 @@ fn classify_tool_error(error: &str) -> ErrorCategory {
     }
 }
 
-fn classify_tool_record(call: &session_journal::ToolCallRecord) -> ErrorCategory {
+/// Only a denied, correlated evaluation identifies which policy made the
+/// decision. The reason string can quote other tools or unrelated guards.
+fn safety_denial(event: &session_journal::JournalEvent) -> Option<(&str, &str, &str)> {
+    if event.event_type != JournalEventType::PermissionAudit {
+        return None;
+    }
+    let audit = event.metadata.as_ref()?;
+    if audit["kind"] != "evaluated"
+        || audit["decision"] != "deny"
+        || audit["source"]["step"] != "safety_middleware"
+    {
+        return None;
+    }
+    Some((
+        producer_run_id(event)?,
+        audit["correlation_id"].as_str()?,
+        audit["request_key"]["tool"].as_str()?,
+    ))
+}
+
+fn classify_tool_record(
+    call: &session_journal::ToolCallRecord,
+    guard_denied: bool,
+) -> ErrorCategory {
     if has_observed_shell_exit(call) {
         return ErrorCategory::ToolError;
     }
     // Only a typed denial establishes policy. Command output and sparse
     // copies of a receipt may quote any guard message.
     match call.error_kind {
-        Some(astra_core::ErrorKind::PolicyDenied) => {
-            let lower = effective_error_text(call).to_ascii_lowercase();
-            if lower.contains("safety guard") || lower.contains("shell_obfuscation") {
-                ErrorCategory::SafetyGuard
-            } else {
-                ErrorCategory::PermissionDenied
-            }
-        }
+        Some(astra_core::ErrorKind::PolicyDenied) if guard_denied => ErrorCategory::SafetyGuard,
+        Some(astra_core::ErrorKind::PolicyDenied) => ErrorCategory::PermissionDenied,
         Some(astra_core::ErrorKind::Cancelled) => ErrorCategory::Cancelled,
         Some(astra_core::ErrorKind::ToolOutcomeUnknown) => ErrorCategory::Unknown,
         Some(astra_core::ErrorKind::Unknown) | None
@@ -1280,6 +1299,7 @@ fn contributes_runtime_digest_detail(event_type: &JournalEventType) -> bool {
             | JournalEventType::PipelineCompactionAudit
             | JournalEventType::StallDetected
             | JournalEventType::InterruptionRecorded
+            | JournalEventType::PermissionAudit
             | JournalEventType::ToolCallError
             | JournalEventType::Error
     )
@@ -1480,6 +1500,10 @@ fn merge_attached_events(
     // comes from another authorized owner. Preserve the actual observations;
     // an event's type alone does not establish whether it contains tool facts.
     let includes = |event: &session_journal::JournalEvent| {
+        if event.event_type == JournalEventType::PermissionAudit {
+            // Do not copy and serialize every successful permission check.
+            return include(&event.event_type) && safety_denial(event).is_some();
+        }
         include(&event.event_type)
             || (is_child_producer(event)
                 && event
@@ -1766,7 +1790,21 @@ fn merge_attached_events(
     }
     let mut summary_tool_errors: Vec<_> = summary_tool_errors
         .into_iter()
-        .map(|sample| sample.event)
+        .map(|mut sample| {
+            // Audit records can follow a callback. Classify the bounded
+            // sample only after both authorized sources have been joined.
+            if sample.error_kind == Some(astra_core::ErrorKind::PolicyDenied)
+                && let Some(id) = &sample.identity
+                && let Some(tool) = sample.tool.as_deref()
+                && events
+                    .iter()
+                    .filter_map(safety_denial)
+                    .any(|key| key == (id.run_id.as_str(), id.invocation_id.as_str(), tool))
+            {
+                sample.event.detail["error_category"] = json!(ErrorCategory::SafetyGuard);
+            }
+            sample.event
+        })
         .collect();
     if omitted_tool_errors > 0 {
         summary_tool_errors.push(SideEvent {
@@ -1954,6 +1992,139 @@ fn read_attached_journal_sources_with_owners(
     Ok(sources)
 }
 
+const SUPERSEDED: &str = "superseded_by_runtime_input";
+
+/// Round records carry the producing agent and the full set of admitted calls.
+/// Join by canonical identity only, never by tool name, timestamp or provider ID.
+fn reconcile_round_details(events: &mut [session_journal::JournalEvent]) {
+    use super::journal_diff::call_key;
+    use std::collections::HashMap;
+
+    let mut children = HashMap::new();
+    let mut rounds = HashMap::new();
+    let mut projections = Vec::new();
+    for event in events {
+        if event.event_type == JournalEventType::LlmRound {
+            let Some((turn, run)) = event.turn.zip(producer_run_id(event)) else {
+                continue;
+            };
+            if is_child_producer(event) {
+                for call in event.tool_calls.iter().flatten() {
+                    if let Some(key) = call_key(event, call)
+                        && let Some(scope) = &event.producer_scope
+                    {
+                        children
+                            .entry((turn, key))
+                            .and_modify(|entry| *entry = None)
+                            .or_insert(Some(scope));
+                    }
+                }
+            } else {
+                rounds
+                    .entry((turn, run))
+                    .or_insert_with(Vec::new)
+                    .push(&*event);
+            }
+        } else if !is_child_producer(event)
+            && (is_root_terminal(event) || event.event_type == JournalEventType::ToolCallError)
+        {
+            projections.push(event);
+        }
+    }
+
+    for source in rounds.values_mut() {
+        source.sort_by_key(|round| round.round);
+    }
+    for event in projections {
+        let Some((turn, run)) = event.turn.zip(producer_run_id(event)) else {
+            continue;
+        };
+        let local = event.tool_calls.as_deref().unwrap_or_default();
+        if event.event_type == JournalEventType::ToolCallError {
+            // A pipeline error can carry only the run id. Inherit the scope
+            // of the exact child invocation that produced it.
+            if let [call] = local
+                && let Some(scope) = &event.producer_scope
+                && scope.agent_id.is_none()
+                && let Some(key) = call_key(event, call)
+                && let Some(&Some(child)) = children.get(&(turn, key))
+            {
+                event.producer_scope = Some(child.clone());
+            }
+            continue;
+        }
+
+        let run = run.to_owned();
+        if let Some(source) = rounds.get(&(turn, run.as_str())) {
+            complete_terminal_calls(event, source);
+        }
+    }
+}
+
+/// The CLI may only have Edge callbacks. Restore Server calls in round order
+/// when the callbacks form a consistent subsequence and every bucket agrees.
+fn complete_terminal_calls(
+    event: &mut session_journal::JournalEvent,
+    source: &[&session_journal::JournalEvent],
+) {
+    use super::journal_diff::call_key;
+    use session_journal::ToolOutcomeSummary;
+    use std::collections::HashSet;
+
+    let Some(ledger) = &event.tool_outcomes else {
+        return;
+    };
+    let local = event.tool_calls.as_deref().unwrap_or_default();
+    if ledger.requested as usize <= local.len() || !terminal_execution_consistent(event) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut remaining = local.iter().peekable();
+    let mut missing = Vec::new();
+    let calls = source
+        .iter()
+        .flat_map(|round| round.tool_calls.iter().flatten().map(|call| (*round, call)));
+    let valid = calls.enumerate().all(|(index, (round, call))| {
+        let Some(key) = call_key(round, call) else {
+            return false;
+        };
+        if round
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("finish_reason"))
+            .and_then(|v| v.as_str())
+            == Some(SUPERSEDED)
+            || !seen.insert(key)
+        {
+            return false;
+        }
+        if let Some(existing) = remaining.next_if(|c| call_key(event, c) == Some(key)) {
+            return existing.name == call.name
+                && existing.effective_disposition() == call.effective_disposition()
+                && tool_call_groups::observed_outcome(existing)
+                    == tool_call_groups::observed_outcome(call);
+        }
+        missing.push((index, call));
+        true
+    });
+    if !valid
+        || remaining.next().is_some()
+        || seen.len() != ledger.requested as usize
+        || ToolOutcomeSummary::from_records(local.iter().chain(missing.iter().map(|(_, c)| *c)))
+            != *ledger
+    {
+        return;
+    }
+    let mut local = event.tool_calls.take().unwrap_or_default().into_iter();
+    let mut complete = Vec::with_capacity(seen.len());
+    for (index, call) in missing {
+        complete.extend(local.by_ref().take(index - complete.len()));
+        complete.push(call.clone());
+    }
+    complete.extend(local);
+    event.tool_calls = Some(complete);
+}
+
 fn read_linked_digest_journals(
     session_id: &str,
     local_owner: &astra_services::OwnerScope,
@@ -2019,6 +2190,9 @@ fn read_linked_digest_journals(
         sample_tool_errors,
         false,
     );
+    if joined.conflicting_round_count == 0 && joined.conflicting_terminal_count == 0 {
+        reconcile_round_details(&mut events);
+    }
     Ok(LinkedDigestJournals {
         events,
         non_empty,
@@ -2228,7 +2402,7 @@ fn record_summary_tool_error(
                 "tool_truncated": tool.is_some_and(|tool| tool.trim().chars().nth(80).is_some()),
                 "disposition": disposition,
                 "error_kind": error_kind,
-                "error_category": call.map(classify_tool_record),
+                "error_category": call.map(|record| classify_tool_record(record, false)),
                 "observations_may_overlap": true,
                 "run_id_preview": run.map(|run| run.chars().take(80).collect::<String>()),
                 "run_id_truncated": run.is_some_and(|run| run.chars().nth(80).is_some()),
@@ -2359,11 +2533,14 @@ fn build_digest_with_owners(
     let mut root_tool_counts_complete = root_tool_totals_complete;
     let mut saw_root_terminal = false;
     let mut observed_root_tool_requests = 0u64;
+    let mut superseded_root_tool_requests = 0u64;
     let mut reported_root_tool_outcomes_unknown: u64 = 0;
     let mut reported_root_fresh_tool_calls: u64 = 0;
     let mut reported_root_noop_or_cached_tool_calls: u64 = 0;
     let mut observed_root_tool_failures: u64 = 0;
     let mut seen_root_failed_invocations = std::collections::HashSet::new();
+    let guard_denials: std::collections::HashSet<_> =
+        events.iter().filter_map(safety_denial).collect();
     let mut seen_guard_blocks = std::collections::HashSet::new();
     let mut seen_root_failure_details: std::collections::HashMap<
         &astra_turn_types::ToolInvocationIdentity,
@@ -2574,7 +2751,14 @@ fn build_digest_with_owners(
                 observed_root_tool_failures +=
                     u64::from(key.is_none_or(|key| seen_root_failed_invocations.insert(key)));
                 let error = effective_error_text(call);
-                let category = classify_tool_record(call);
+                let guard_denied = key.is_some_and(|id| {
+                    guard_denials.contains(&(
+                        id.run_id.as_str(),
+                        id.invocation_id.as_str(),
+                        call.name.as_str(),
+                    ))
+                });
+                let category = classify_tool_record(call, guard_denied);
                 if category == ErrorCategory::SafetyGuard
                     && key.is_none_or(|key| seen_guard_blocks.insert(key))
                 {
@@ -2683,9 +2867,15 @@ fn build_digest_with_owners(
                         .iter()
                         .all(|round| round.round.is_none_or(|index| index < count))
             });
-            let observed_requests = rounds.iter().fold(0u64, |sum, round| {
-                sum.saturating_add(u64::from(round.tool_calls_returned.unwrap_or(0)))
-            });
+            let mut observed_requests = 0u64;
+            for round in &rounds {
+                let requests = u64::from(round.tool_calls_returned.unwrap_or(0));
+                if round.finish_reason.as_deref() == Some(SUPERSEDED) {
+                    superseded_root_tool_requests += requests;
+                } else {
+                    observed_requests += requests;
+                }
+            }
             if observed_requests > 0 {
                 root_request_observations_consistent &= ev
                     .tool_outcomes
@@ -3280,6 +3470,7 @@ fn build_digest_with_owners(
             root_tool_counts_complete,
             root_tool_totals_complete,
             observed_root_tool_requests,
+            superseded_root_tool_requests,
             subrun_count: subrun_ids.len(),
             subrun_total_tokens_in,
             subrun_total_cache_read_tokens,
@@ -3462,9 +3653,10 @@ pub fn print_text(d: &JournalDigest) {
         );
     }
     stdout_println!(
-        "  observed_model_tool_requests: root={} children={} (not execution counts){}",
+        "  observed_model_tool_requests: root={} children={} (not execution counts) superseded_root={}{}",
         a.observed_root_tool_requests,
         a.observed_child_tool_requests,
+        a.superseded_root_tool_requests,
         if !a.root_tool_counts_complete || d.conflicting_round_count > 0 {
             " (partial; see conflicts/coverage)"
         } else {
@@ -5259,6 +5451,12 @@ mod tests {
         );
     }
 
+    fn guard_audit(run: &str) -> serde_json::Value {
+        serde_json::json!({"type":"permission_audit","ts":"t0","producer_scope":{"run_id":run},
+            "metadata":{"kind":"evaluated","decision":"deny","source":{"step":"safety_middleware"},
+                "request_key":{"tool":"bash"},"correlation_id":"call"}})
+    }
+
     #[test]
     fn digest_surfaces_failed_tool_calls_with_categories() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5272,29 +5470,23 @@ mod tests {
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
         assert_eq!(d.aggregates.observed_root_tool_failures, 4);
-        assert_eq!(d.aggregates.safety_guard_blocks, 1);
+        // Even a typed policy rejection can quote a guard name. Without
+        // a matching evaluation both remain ordinary policy denials.
+        assert_eq!(d.aggregates.safety_guard_blocks, 0);
         assert_eq!(d.failed_tool_calls.len(), 4);
-
-        let safety = d
+        let denied: Vec<_> = d
             .failed_tool_calls
             .iter()
-            .find(|f| f.error_category == ErrorCategory::SafetyGuard)
-            .expect("safety_guard entry");
-        assert_eq!(safety.tool, "bash");
-        assert_eq!(safety.seq, 1);
-        assert!(safety.error_preview.contains("shell_obfuscation"));
+            .filter(|f| f.error_category == ErrorCategory::PermissionDenied)
+            .collect();
+        assert_eq!(denied.len(), 2);
+        assert_eq!(denied[0].seq, 1);
+        assert!(denied[0].error_preview.contains("shell_obfuscation"));
         assert_eq!(
-            safety.args_preview.as_deref(),
+            denied[0].args_preview.as_deref(),
             Some("node -e \"const x = hi\"")
         );
-
-        let perm = d
-            .failed_tool_calls
-            .iter()
-            .find(|f| f.error_category == ErrorCategory::PermissionDenied)
-            .expect("permission_denied entry");
-        assert_eq!(perm.tool, "bash");
-        assert!(perm.error_preview.contains("Dangerous command"));
+        assert!(denied[1].error_preview.contains("Dangerous command"));
         let cancelled: Vec<_> = d
             .failed_tool_calls
             .iter()
@@ -5394,7 +5586,7 @@ mod tests {
             }
             write_test_journal(
                 journal_path_for_test(sid),
-                format!("{error}\n{anchor}\n{terminal}\n"),
+                format!("{error}\n{anchor}\n{terminal}\n{}\n", guard_audit("run-a")),
             )
             .unwrap();
             let digest = build_digest(sid, DigestFocus::All).unwrap();
@@ -5465,10 +5657,13 @@ mod tests {
             let terminal = serde_json::json!({"type":"turn", "ts":"t2",
                 "session_id":sid, "turn":1, "producer_scope":{"run_id":"run"},
                 "tool_calls":[if reverse { typed.clone() } else { policy.clone() }]});
-            write_test_journal(journal_path_for_test(sid), format!("{error}\n{terminal}\n"))
-                .unwrap();
+            write_test_journal(
+                journal_path_for_test(sid),
+                format!("{}\n{error}\n{terminal}\n", guard_audit("other-run")),
+            )
+            .unwrap();
             let digest = build_digest(sid, DigestFocus::All).unwrap();
-            assert_eq!(digest.aggregates.safety_guard_blocks, 1);
+            assert_eq!(digest.aggregates.safety_guard_blocks, 0);
             let side = digest
                 .other_errors
                 .iter()
@@ -5851,10 +6046,16 @@ mod tests {
         let _g = JournalDirGuard::new(tmp.path());
 
         let sid = "test-summary-sgb-00000000-0000-0000-0000-000000000013";
-        write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
+        let turn = serde_json::json!({"type":"turn","ts":"t1","turn":1,
+            "producer_scope":{"run_id":"run"}, "tool_calls":[{"name":"bash","ok":false,"ms":0,
+            "disposition":"rejected","error_kind":"policy_denied","error":"denied","tool_call_id":"call",
+            "invocation_identity":{"user_id":"owner","session_id":sid,"run_id":"run",
+                "turn_chain_id":"chain","invocation_id":"call"}}]});
+        write_test_journal(
+            journal_path_for_test(sid),
+            format!("{}\n{turn}\n", guard_audit("run")),
         )
-        .expect("write journal");
+        .unwrap();
 
         let d = build_digest(sid, DigestFocus::Summary).expect("digest");
         // safety_guard_blocks must be counted even in Summary focus

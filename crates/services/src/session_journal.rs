@@ -1268,7 +1268,7 @@ pub struct ToolOutcomeSummary {
 }
 
 impl ToolOutcomeSummary {
-    pub fn from_records(records: &[ToolCallRecord]) -> Self {
+    pub fn from_records<'a>(records: impl IntoIterator<Item = &'a ToolCallRecord>) -> Self {
         let mut summary = Self::default();
         for record in records {
             summary.requested = summary.requested.saturating_add(1);

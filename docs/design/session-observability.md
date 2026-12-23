@@ -191,6 +191,12 @@ root terminal zero is authoritative for the root; it does not establish child
 usage or executions. Missing
 scalars contribute no known executions. Digest's outcome counts may also include
 rejected or reused requests, so they need not equal tree's execution count.
+The digest separates model proposals superseded before admission from actual
+executions. When a terminal only has Edge details, it can recover missing Server
+calls from the same turn and run if unique invocation identities, local records
+and every ledger bucket agree. A child error inherits its producer only from
+the same invocation. A safety guard count requires a typed policy denial and
+a matching middleware audit for that run, invocation and tool.
 For a root error terminal, digest also shows unresolved tool calls observed in
 rounds for the same turn and run. A settled receipt in either carrier can resolve
 the other carrier's unknown outcome for the same canonical invocation. When
