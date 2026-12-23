@@ -115,12 +115,11 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     lines(buffer).slice(buffer.baseY, buffer.baseY + terminal.rows);
   async function submitAndCheck(command, expected, label) {
     send({ input: '\x1b[200~' + command + '\x1b[201~\r' });
-    await waitFor(() => terminal.buffer.active.type === 'alternate' &&
-      visibleLines(terminal.buffer.alternate).some(line => line.includes(expected)) &&
-      lines(terminal.buffer.normal).some(line => line.includes(expected)));
+    await waitFor(() => terminal.buffer.active.type === 'normal' &&
+      visibleLines().some(line => line.includes(expected)));
     await settle();
-    assert(visibleLines(terminal.buffer.alternate).some(line => line.includes(expected)),
-      'committed output is not visible in the alternate screen: ' + label);
+    assert(visibleLines().some(line => line.includes(expected)),
+      'committed output is not visible in inline chat: ' + label);
     expectedNormalHistory.push(expected);
     check(label);
   }
@@ -151,6 +150,7 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     assert(!Buffer.concat(output).includes(Buffer.from('\x1b[3J')), 'resize purged native scrollback');
   }
   function check(label) {
+    assert.equal(terminal.buffer.active.type, 'normal', 'expected inline chat: ' + label);
     const all = lines();
     const visible = all.slice(terminal.buffer.active.baseY, terminal.buffer.active.baseY + terminal.rows);
     const footers = all.filter(line => line.includes('resize-model') && line.includes('Ask'));
@@ -164,12 +164,6 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
         'live composer border missing or duplicated: ' + context);
       assert.equal(all.filter(line => line.startsWith('╭')).length, 1,
         'composer border leaked into native scrollback: ' + context);
-      if (terminal.buffer.active.type === 'alternate') {
-        const normal = lines(terminal.buffer.normal);
-        assert(!normal.some(line => line.startsWith('╭') || line.includes('Message Astra') ||
-          (line.includes('resize-model') && line.includes('Ask'))),
-        'transient composer entered the normal buffer: ' + normal.join('\n'));
-      }
     }
     const tips = all.filter(line => line.includes('· Tip'));
     assert(!all.some(line => line.startsWith('  Ctrl+G agents · Ctrl+O transcript')),
@@ -207,15 +201,17 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       await waitFor(() => lines().some(line => line.includes('DRAFT_SENTINEL')));
       await settle();
     }
+    assert.equal(terminal.buffer.active.type, 'normal', 'ordinary chat must preserve native scrollback');
+    assert(visibleLines().some(line => line.includes('A S T R A')), 'startup banner missing');
     check('initial 100x30');
     if (commitHistory) {
       await submitAndCheck('/explain', 'Explain on', 'committed history visible at 100x30');
       for (const cols of [40, 30]) {
         await resize(cols, 24);
         await settle();
-        const text = visibleLines().join(' ').replace(/\s+/g, ' ');
+        const text = visibleLines().join('').replace(/\s+/g, ' ');
         assert(text.includes('Result · Explain on · report after each turn (html)'),
-          'narrow preview clipped the committed result: ' + text);
+          'native reflow clipped the committed result: ' + text);
         console.log('PASS', `wrapped committed history at ${cols}x24`);
       }
       await resize(73, 32);
@@ -298,7 +294,7 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       };
       const closeContext = async (label) => {
         send({ input: '\x1b' });
-        await waitFor(() => terminal.buffer.active.type === 'alternate' &&
+        await waitFor(() => terminal.buffer.active.type === 'normal' &&
           !visible().some(line => line.startsWith('╭─ /context ')) &&
           visible().some(line => line.includes('Message Astra')));
         await settle();
@@ -325,19 +321,19 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
         assert.equal(cursorReports, reportsBeforeLoss);
       }
       send({ input: '\x1b' });
-      await waitFor(() => terminal.buffer.active.type === 'alternate' &&
+      await waitFor(() => terminal.buffer.active.type === 'normal' &&
         visible().some(line => line.includes('Message Astra')));
       send({ input: '\x1b[200~DROPPED_REPLY_DRAFT\x1b[201~' });
       await waitFor(() => visible().some(line => line.includes('DROPPED_REPLY_DRAFT')));
       await settle();
-      assert.equal(cursorReports, reportsBeforeLoss, 'compact resize issued a cursor query');
+      assert(cursorReports > reportsBeforeLoss, 'inline recovery must request a cursor anchor');
       assert(normal().some(line => line.includes('RESIZE_HISTORY_SENTINEL')),
         'panel/resize journey erased previous normal-screen history');
       await resize(65, 22);
       send({ input: '\x1b[200~_AFTER_SECOND_RESIZE\x1b[201~' });
       await waitFor(() => liveDraft() === 'DROPPED_REPLY_DRAFT_AFTER_SECOND_RESIZE');
       await settle();
-      assert.equal(cursorReports, reportsBeforeLoss, 'second compact resize issued a cursor query');
+      assert.equal(cursorReports, reportsBeforeLoss + 1, 'overlapping cursor queries');
       assert.equal(liveDraft(), 'DROPPED_REPLY_DRAFT_AFTER_SECOND_RESIZE');
       checkHistory('second resize after panel round trip');
       return;
@@ -352,7 +348,7 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       if (rapid) snapshot('resize');
       if (drag) {
         // Match the issue's continuous drag without waiting for a full redraw
-        // between geometry changes. Owned-screen resize must not request CPR.
+        // between geometry changes.
         await delay(16);
         continue;
       }
@@ -388,7 +384,7 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     }
     if (rapid || drag) {
       await settle();
-      const label = drag ? 'continuous drag without cursor queries' :
+      const label = drag ? 'continuous drag' :
         displacedCursor ? 'rapid resize with cursor displacement' : 'rapid resize round trips';
       check(label);
       if (drag) {

@@ -37,6 +37,7 @@ pub(crate) struct TuiEventStream {
     pending: VecDeque<TuiEvent>,
     crossterm_stream: Option<EventStream>,
     resize_query: Option<tokio::task::JoinHandle<(EventStream, TuiEvent)>>,
+    resize_settle: Pin<Box<tokio::time::Sleep>>,
     size_check: tokio::time::Interval,
     observed_size: Option<(u16, u16)>,
     resize_pending: Arc<AtomicBool>,
@@ -55,6 +56,7 @@ impl TuiEventStream {
             pending: VecDeque::new(),
             crossterm_stream: Some(EventStream::new()),
             resize_query: None,
+            resize_settle: Box::pin(tokio::time::sleep(Duration::ZERO)),
             size_check: tokio::time::interval(Duration::from_millis(100)),
             observed_size: crossterm::terminal::size().ok(),
             resize_pending,
@@ -71,6 +73,11 @@ impl TuiEventStream {
     fn poll_crossterm_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<TuiEvent>> {
         loop {
             if let Some(query) = self.resize_query.as_mut() {
+                // Avoid painting a new full-width composer at every intermediate
+                // drag size. The query runs concurrently with this short window.
+                if self.resize_settle.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
                 match Pin::new(query).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok((stream, report))) => {
@@ -139,6 +146,9 @@ impl TuiEventStream {
         // Prevent a draw from changing screens before the input owner has
         // received the report, including resizes back to the original size.
         self.resize_pending.store(true, Ordering::Release);
+        self.resize_settle
+            .as_mut()
+            .reset(tokio::time::Instant::now() + Duration::from_millis(32));
         self.resize_query = Some(tokio::task::spawn_blocking(move || {
             let result = stream.pause().and_then(|()| read_resize_cursor());
             let (size, cursor, interrupted) = result.unwrap_or((size, None, false));

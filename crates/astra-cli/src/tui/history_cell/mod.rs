@@ -94,13 +94,6 @@ pub(crate) trait HistoryCell: Debug + Send + Sync + Any {
         None
     }
 
-    /// Whether preview projections may be memoised across frames for the same
-    /// cell `Arc`. Cells whose visibility depends on mutable external state
-    /// (such as account ownership) must return `false`.
-    fn cacheable_preview(&self) -> bool {
-        true
-    }
-
     /// Called on terminal resize. Default: no cache, `display_lines`
     /// handles width internally. Cells that memoise wrapped lines
     /// must invalidate that cache here.

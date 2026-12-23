@@ -154,45 +154,6 @@ impl UserCell {
         lines
     }
 
-    /// Keep one extra physical row so a clipped tail never shows a false
-    /// first-line prompt. Full scrollback and transcript still use all rows.
-    pub(crate) fn compact_lines(&self, width: u16, limit: usize) -> Vec<Line<'static>> {
-        use std::collections::VecDeque;
-        let clean = crate::tui::render::line_utils::sanitize_terminal_text(&self.text);
-        let mut tail = VecDeque::new();
-        for logical in clean.rsplit('\n') {
-            let remaining = limit.saturating_sub(tail.len());
-            if remaining == 0 {
-                break;
-            }
-            let mut rows = VecDeque::from([String::new()]);
-            let mut current = 0;
-            crate::tui::wrapping::walk_data_line(
-                logical,
-                Self::content_width(width),
-                |_, part, row, _| {
-                    if row != current {
-                        let next = if rows.len() == remaining {
-                            let mut reuse = rows.pop_front().unwrap();
-                            reuse.clear();
-                            reuse
-                        } else {
-                            String::new()
-                        };
-                        rows.push_back(next);
-                        current = row;
-                    }
-                    rows.back_mut().unwrap().push_str(part);
-                    true
-                },
-            );
-            for row in rows.into_iter().rev() {
-                tail.push_front(row);
-            }
-        }
-        self.format_rows(tail, width)
-    }
-
     /// Keep source line boundaries for terminal soft wrapping and copying.
     pub(crate) fn terminal_lines(&self, width: u16) -> Vec<Line<'static>> {
         let clean = crate::tui::render::line_utils::sanitize_terminal_text(&self.text);

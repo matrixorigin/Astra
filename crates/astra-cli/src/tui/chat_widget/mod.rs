@@ -1887,7 +1887,6 @@ pub(crate) struct ChatWidget {
     /// same identity across mid-turn user insertions and live -> settled.
     history_cell_ids: Vec<u64>,
     pub(super) local_history_slot: std::sync::Arc<tokio::sync::Semaphore>,
-    pub(super) compact_history_cache: std::sync::Mutex<super::draw::CompactHistoryCache>,
     active_cell: Option<Box<dyn HistoryCell>>,
     active_cell_id: Option<u64>,
     /// Late reasoning for the active answer's explicit model item. Keep the
@@ -1989,7 +1988,6 @@ impl ChatWidget {
             history: Vec::new(),
             history_cell_ids: Vec::new(),
             local_history_slot: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-            compact_history_cache: Default::default(),
             active_cell: None,
             active_cell_id: None,
             late_reasoning: None,

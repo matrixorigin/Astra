@@ -2,38 +2,35 @@
 
 ## Visual Layout
 
-The session has two terminal-owned regions. The normal screen preserves shell
-output and committed conversation history; the alternate screen contains every
-transient frame, including compact chat and primary workspaces.
-
-```text
-Normal screen                         Alternate screen (session-owned)
-┌──────────────────────────────┐      ┌──────────────────────────────┐
-│ pre-launch shell output      │      │ active reply / running tool  │
-│ committed HistoryCells       │      │ status / context rail        │
-│ written at history handoffs  │      │ composer + draft             │
-└──────────────────────────────┘      │ model / mode / workspace     │
-                                      └──────────────────────────────┘
 ```
-
-The alternate screen covers the normal screen while the session is active.
-Compact chat gives live output its natural height first, then uses leftover rows
-for a bounded tail of committed HistoryCells above the composer. Prepared
-assistant layouts are read without synchronous full-message layout or replacing
-the final scrollback cache; unprepared cells use a separate bounded live-layout
-preview. User messages retain a rolling tail of wrapped rows. Other committed
-previews share a bounded cache keyed by cell identity, width and theme. Tabs
-in fenced rows expand at eight-column stops even on short lines. Physical wrapping happens before tail clipping, and redundant trailing
-separators are removed so short viewports retain the latest nonempty result. An
-omission notice marks hidden earlier rows. Ctrl+O opens the searchable transcript.
-In attached sessions, L opens a separate snapshot of local history, including
-slash-command receipts and inline errors. A single worker per chat widget handles
-both initial layout and width changes. Pending resizes keep the latest width.
-Esc closes the result channel and returns to the durable transcript. A dismissed
-worker stops between cells and wakes the current view when it releases the slot.
-Committed cells cross to the normal screen only at bounded history handoffs
-and shutdown. Transient composer/footer rows never participate in normal-screen
-reflow.
+┌─────────────────────────────────────────────────────────────────┐
+│                    Terminal Scrollback                           │
+│  (committed HistoryCells flushed by ChatWidget; user can scroll  │
+│   up with the terminal's native scrollwheel)                     │
+│                                                                 │
+│  › user message                                                 │  ← UserCell
+│                                                                 │
+│  assistant response, streamed word by word, markdown-rendered   │  ← AssistantCell
+│  settled prose and code share a plain two-space gutter; no bar     │
+│                                                                 │
+│  • Ran bash (52ms)                                              │  ← ToolCell
+│    │ $ echo hello                                               │
+│    └ 1 line captured                                            │
+│                                                                 │
+│  ─ ⏱ 2.3s │ ⚡ 7.2k ↑7.1k ↓85 │ 🛠 2 │ Σ 12.5k · $0.014 ─        │  ← TurnSummaryCell
+│                                                                 │
+├─────────────────────────── Viewport ────────────────────────────┤
+│                                                                 │
+│  ▏ Live assistant reply or running tool                         │  ← Active cell
+│  • Working  18s · reported input 860 / output 148 tok · Bash │  ← StatusIndicator
+│                                                                 │     or the active
+│  ───────────────                                      95k / 800k │  ← Context rail
+│  › Message Astra                                                 │  ← Composer
+│                                                                  │
+│  sonnet-4.6  Ask                                ~/dir  ⎇ branch │  ← Status
+│                                                                 │
+└─────────────────────────────────────────────────────────────────┘
+```
 
 ## Core model
 
@@ -41,17 +38,16 @@ The compact chat canvas is a **HistoryCell** projection, but it is not the
 authoritative history for every workbench surface. The TUI has two explicit
 read paths:
 
-- `ChatWidget` owns the local live conversation projection and committed-cell
-  queue. `TerminalGuard` owns when those cells cross to the normal screen.
+- `ChatWidget` owns the local live conversation projection and terminal
+  scrollback.
 - Root and delegated transcript workspaces read the canonical ordered run
   transcript. While a root page is catching up, the current local cell is
   shown as a labelled local suffix; it is never merged into durable history by
   matching text.
 
-- **Committed cells** live in `history` and are immutable. They flush to the
-  normal screen exactly once (via `drain_new_committed`) at bounded history
-  handoffs and shutdown, and persist to
-  `~/.astra/transcripts/<session_id>.jsonl` via `HistoryCell::to_persist`.
+- **Committed cells** live in `history` and are immutable. They flush to
+  terminal scrollback exactly once (via `drain_new_committed`) and persist
+  to `~/.astra/transcripts/<session_id>.jsonl` via `HistoryCell::to_persist`.
 - **One live cell** at a time lives in `ChatWidget.active_cell`. It's
   rendered above the composer every frame by `display_lines(width)` — no
   cache, so terminal resize / theme changes are handled for free.
@@ -72,11 +68,11 @@ read paths:
 
 | Name | Description | Location |
 |------|-------------|----------|
-| **Normal screen** | Pre-launch shell output and committed HistoryCells, written only at history handoffs and shutdown. | Native terminal scrollback, preserved without `CSI 3 J` |
-| **Alternate viewport** | Session-owned region managed by ratatui. Compact chat is bottom-aligned; primary workspaces use the full screen. | Alternate screen |
-| **Active-cell area** | Live `HistoryCell` (streaming assistant, running tool, reasoning), with a slim semantic gutter. | Top of the compact viewport |
+| **Scrollback** | Terminal native scrollback above the viewport. Committed HistoryCells flushed here. | Top of screen, grows upward |
+| **Viewport** | Fixed-height region at screen bottom managed by ratatui. Active cell + bottom pane. | Bottom N rows |
+| **Active-cell area** | Live `HistoryCell` (streaming assistant, running tool, reasoning), with a slim semantic gutter. | Top of viewport |
 | **Turn indicator** | Stable turn label, whole-turn elapsed time, reported run token usage and optional current activity. Independent of the active-cell area. | Above the bottom pane while a turn is active |
-| **Bottom Pane** | Context rail + composer + status, or an overlay view (HelpView, TranscriptView, …). | Bottom of the alternate viewport |
+| **Bottom Pane** | Context rail + composer + status, or an overlay view (HelpView, TranscriptView, …). | Bottom of viewport |
 
 ### Bottom-pane components
 
@@ -107,19 +103,21 @@ keeps its own Enter action until a child is chosen. One action hint inside
 the menu shows the current key and its result. The status line remains below
 the menu.
 
-Compact chat and primary workspaces share the session-owned alternate screen.
-The normal screen keeps pre-launch shell output and committed conversation
-scrollback. Ready committed cells use a synchronized normal-screen handoff;
-remaining rows are appended in order on exit. No path purges native scrollback.
-The layout worker retains a compact suffix for overwide code in settled replies.
-At most 48 physical rows plus one omission sentinel are needed. Redrawing the
-preview never copies the original long code line. Native scrollback keeps it intact.
-The composer is redrawn from its `BottomPane` draft when a workspace closes.
-Alternate-screen resize needs dimensions only and never queries the cursor. If
-a committed-history handoff follows a normal-screen resize, the existing input
-owner reconciles that screen before any rows are written; transient frames stay
-on the alternate screen throughout. Glyph profiles provide ASCII fallbacks,
-and font selection remains under the terminal's control.
+Ctrl+O opens the transcript. For an attached session, L opens local history
+including command receipts, and Esc returns to the durable transcript.
+In tmux, narrowing the pane can move the previous input frame into scrollback
+before the resize notification arrives. During a resize sequence the inline
+viewport borrows spare rows for wrapping, up to half the pane height. The next
+committed output releases that space. Rows already in native scrollback are
+never purged to correct a stale frame.
+
+Primary workspaces use the alternate screen while the normal screen keeps
+conversation scrollback. The composer is redrawn from its draft when the
+workspace closes. The alternate screen resizes from dimensions alone. After
+a lost normal-screen cursor reply, the inline frame appends fresh rows after
+the physical bottom. The old frame may remain above the live composer.
+On exit, pending chat rows are appended in order. Glyph profiles provide ASCII
+fallbacks, and font selection remains under the terminal's control.
 The first visible assistant text uses the start time of its physical model
 item. The runtime assigns that clock when it opens an attempt before dispatch.
 Live text events, durable transcript payloads and local journals carry the
