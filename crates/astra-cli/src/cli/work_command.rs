@@ -2,7 +2,7 @@ use crate::cli::cli_config::cli_args::{
     WorkContinueArgs, WorkShowArgs, WorkStartArgs, WorkSubcommand,
 };
 use crate::cli::exit_code::ExitCode;
-use crate::cli::sse_utils::stream_sse_markdown;
+use crate::cli::work_stream::{WorkContinueOutcome, observe_work_stream};
 use astra_thin_client::work::WorkTaskDeclarationStateV2;
 use astra_thin_client::{
     ThinClient, WorkBranchAttachRequestV1, WorkBranchControlCommandV1,
@@ -11,8 +11,8 @@ use astra_thin_client::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::io::IsTerminal;
 
-const WORK_STREAM_ERROR_EVENTS: [&str; 2] = ["error", "run_error"];
 const WORK_TASK_GRAPH_MAX_PAGES: usize = 64;
 
 pub(crate) async fn execute_work_command(
@@ -318,6 +318,9 @@ async fn print_current_work(
         },
     )
     .await
+    .map_err(|error| {
+        format!("Work {work_id} turn completed, but refreshing the snapshot failed: {error}. Do not resubmit the turn.")
+    })
 }
 
 async fn run_work_turn(
@@ -341,66 +344,78 @@ async fn run_work_turn(
         .await
         .map_err(|error| format!("Unable to attach to Work {work_id}: {error}"))?;
     let attachment_id = required_str(&attachment, "/attachment_id", "attachment_id")?;
-    let response = api
-        .post_work_branch_turn(
-            token,
-            work_id,
-            branch_id,
-            &WorkTurnRequestV1 {
-                request_id: request_id("turn"),
-                attachment_id: attachment_id.to_string(),
-                message: message.to_string(),
-            },
-        )
-        .await;
-    // Only a successful stream establishes that this attachment took control.
-    // Earlier failures can occur on either side of the Server claim.
-    let (outcome, cleanup) = match response {
-        Ok(response) => {
-            let stream = stream_sse_markdown(response).await;
-            let outcome = if let Some(error) = stream.completion_error() {
-                Err(error)
-            } else if stream
-                .event_types
-                .iter()
-                .any(|event| WORK_STREAM_ERROR_EVENTS.contains(&event.as_str()))
-            {
-                Err("Work turn ended with a server-reported error".to_string())
-            } else {
-                Ok(())
-            };
-            (
-                outcome,
-                release_work_controller(api, token, work_id, branch_id, attachment_id).await,
-            )
+    let request = WorkTurnRequestV1 {
+        request_id: request_id("turn"),
+        attachment_id: attachment_id.to_string(),
+        message: message.to_string(),
+    };
+    let stream = api.work_branch_turn_stream(token, work_id, branch_id, &request);
+    // Pipes receive only the settled answer. A terminal can preview deltas,
+    // then print just the missing suffix or label a correction explicitly.
+    let mut preview = String::new();
+    let mut renderer = std::io::stdout().is_terminal().then(|| {
+        let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+        crate::cli::stream::streaming_md::StreamingMarkdown::new(width)
+    });
+    let reply = observe_work_stream(stream, false, |event, text| {
+        if let Some(md) = &mut renderer
+            && matches!(event, astra_thin_client::StreamEvent::TextDelta { .. })
+            && let Some(delta) = text.get(preview.len()..)
+        {
+            md.push(delta);
+            preview.push_str(delta);
         }
-        Err(error) => {
-            let rejected = matches!(&error, astra_thin_client::ThinClientError::Api {status, ..}
-                if status.is_client_error() && status.as_u16() != 408);
-            let error = if rejected {
-                format!("Work turn rejected: {error}")
-            } else {
-                format!("Work {work_id} turn unconfirmed: {error}. Check Work before retrying.")
-            };
-            let cleanup = match api
-                .delete_work_branch_attachment(token, work_id, branch_id, attachment_id)
-                .await
+    })
+    .await;
+    if let Some(md) = &mut renderer {
+        if let Some(rest) = reply.text.strip_prefix(&preview) {
+            md.push(rest);
+        } else {
+            md.push("\n\n**Final answer**\n\n");
+            md.push(&reply.text);
+        }
+        md.finish();
+        eprintln!();
+    } else if !reply.text.is_empty() {
+        eprintln!("{}", reply.text);
+    }
+
+    let cleanup = if reply.run_id.is_some() {
+        release_work_controller(api, token, work_id, branch_id, attachment_id).await
+    } else {
+        // The connection may have failed on either side of the controller claim.
+        match api
+            .delete_work_branch_attachment(token, work_id, branch_id, attachment_id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(astra_thin_client::ThinClientError::Api { status, .. })
+                if status == reqwest::StatusCode::CONFLICT =>
             {
-                Ok(()) => Ok(()),
-                Err(astra_thin_client::ThinClientError::Api { status, .. })
-                    if status == reqwest::StatusCode::CONFLICT =>
-                {
-                    release_work_controller(api, token, work_id, branch_id, attachment_id).await
-                }
-                Err(error) => Err(format!("Unable to detach Work attachment: {error}")),
-            };
-            (Err(error), cleanup)
+                release_work_controller(api, token, work_id, branch_id, attachment_id).await
+            }
+            Err(error) => Err(format!("Unable to detach Work attachment: {error}")),
         }
     };
-    match (outcome, cleanup) {
-        (Err(turn), Err(cleanup)) => Err(format!("{turn}; Work cleanup also failed: {cleanup}")),
-        (outcome, cleanup) => outcome.and(cleanup),
-    }
+    let outcome = match reply.outcome {
+        WorkContinueOutcome::Completed => {
+            return cleanup.map_err(|error| {
+                format!("Work {work_id} turn completed, but cleanup failed: {error}. Do not resubmit the turn.")
+            });
+        }
+        WorkContinueOutcome::Failed(reason) => format!("Work {work_id} turn failed: {reason}"),
+        WorkContinueOutcome::Rejected(reason) => reason,
+        WorkContinueOutcome::Cancelled => format!("Work {work_id} turn was cancelled."),
+        WorkContinueOutcome::Paused => format!("Work {work_id} is paused."),
+        WorkContinueOutcome::Waiting(reason) => format!("Work {work_id} is waiting: {reason}"),
+        WorkContinueOutcome::Unknown(reason) => {
+            format!("Work {work_id} turn unconfirmed: {reason}\nCheck Work before retrying.")
+        }
+    };
+    Err(match cleanup {
+        Ok(()) => outcome,
+        Err(error) => format!("{outcome} Work cleanup also failed: {error}"),
+    })
 }
 
 pub(crate) async fn release_work_controller(
@@ -833,7 +848,9 @@ mod tests {
         mount_work_response(
             server,
             message,
-            ResponseTemplate::new(200).set_body_string(stream_body),
+            ResponseTemplate::new(200).set_body_string(format!(
+                "data: {{\"type\":\"work_turn_started\",\"run_id\":\"root\"}}\n\n{stream_body}"
+            )),
         )
         .await;
     }
@@ -950,12 +967,34 @@ mod tests {
             let error = run_work_turn(&api, "token", "work-1", "branch-1", "Ship the feature")
                 .await
                 .expect_err("server failure must not become a successful Work turn");
-            let expected = if event_type == "error" {
-                "provider failed"
-            } else {
-                "Work turn ended with a server-reported error"
-            };
-            assert_eq!(error, expected);
+            assert!(error.contains("provider failed"), "{error}");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn work_turn_requires_confirmed_root_completion_and_releases_once() {
+        for (run, status, index, expected) in [
+            ("root", "failed", Some(2), "failed"),
+            ("root", "cancelled", Some(2), "cancelled"),
+            ("root", "paused", Some(2), "paused"),
+            ("child", "completed", Some(2), "unconfirmed"),
+            ("root", "completed", None, "unconfirmed"),
+        ] {
+            let server = MockServer::start().await;
+            let event = json!({"type":"run_finished","run_id":run,"owner_generation":1,
+                "status":status,"index":index});
+            mount_work_turn_fixture(
+                &server,
+                "goal",
+                &format!("data: {event}\n\ndata: [DONE]\n\n"),
+            )
+            .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
+                .await
+                .unwrap_err();
+            assert!(error.contains(expected), "{event}: {error}");
             server.verify().await;
         }
     }
@@ -1005,7 +1044,7 @@ Done when:
             goal,
             concat!(
                 "data: {\"type\":\"text_delta\",\"content\":\"Working.\"}\n\n",
-                "data: {\"type\":\"run_finished\",\"status\":\"completed\"}\n\n"
+                "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"index\":2,\"owner_generation\":1,\"status\":\"completed\"}\n\n"
             ),
         )
         .await;
@@ -1122,7 +1161,7 @@ Done when:
         mount_work_turn_fixture(
             &server,
             &expected,
-            "data: {\"type\":\"run_finished\",\"status\":\"completed\"}\n\n",
+            "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"index\":2,\"owner_generation\":1,\"status\":\"completed\"}\n\n",
         )
         .await;
         execute_work_command(command, "token", &api).await.unwrap();

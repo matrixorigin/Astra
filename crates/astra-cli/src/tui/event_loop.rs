@@ -26,6 +26,10 @@ use astra_turn_core::context_assembly_trace::ContextAssemblyTrace;
 use crossterm::style::Stylize;
 use tokio_stream::StreamExt;
 
+use crate::cli::work_stream::{WorkContinueOutcome, WorkReply, observe_work_stream};
+#[cfg(test)]
+use crate::cli::work_stream::{stream_event_run_id, work_stream_terminal_outcome};
+
 use super::app_event::{RestoreInputQueue, RestoreInputRequest, TuiAppEvent};
 use super::bottom_pane::view::BottomPaneViewAction;
 use super::bottom_pane::{
@@ -805,17 +809,6 @@ struct WorkExecutionSurface {
 }
 
 #[derive(Debug, Clone)]
-enum WorkContinueOutcome {
-    Completed,
-    Failed(String),
-    Waiting(String),
-    Paused,
-    Cancelled,
-    Unknown(String),
-    Rejected(String),
-}
-
-#[derive(Debug, Clone)]
 struct WorkContinueProgress {
     request_id: String,
     work_id: String,
@@ -914,124 +907,6 @@ fn required_work_attachment_id(attachment: &serde_json::Value) -> Result<String,
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
         .ok_or_else(|| "Work attachment response did not include attachment_id".to_string())
-}
-
-fn stream_event_run_id(event: &astra_thin_client::StreamEvent) -> Option<&str> {
-    use astra_thin_client::StreamEvent;
-    match event {
-        StreamEvent::RunStarted { run_id, .. }
-        | StreamEvent::RunPaused { run_id }
-        | StreamEvent::RunWaiting { run_id, .. }
-        | StreamEvent::RunResumed { run_id }
-        | StreamEvent::RunCancelled { run_id }
-        | StreamEvent::RunInterrupted { run_id, .. }
-        | StreamEvent::RunFinished { run_id, .. } => run_id.as_deref(),
-        // `run_error` carries the producer identity in its raw wire payload.
-        StreamEvent::RunError { raw, .. } | StreamEvent::Error { raw, .. } => {
-            raw.get("run_id").and_then(|value| value.as_str())
-        }
-        // Work streams announce their admitted root before the first physical
-        // `run_started`. The thin client keeps this forward-compatible event
-        // in `Other`; use it only for the explicit Work envelope so a child
-        // `agent_spawned` event can never become the root identity.
-        StreamEvent::Other { event_type, raw } if event_type == "work_turn_started" => {
-            raw.get("run_id").and_then(|value| value.as_str())
-        }
-        _ => None,
-    }
-}
-
-fn work_stream_terminal_outcome(
-    event: &astra_thin_client::StreamEvent,
-    root_run_id: Option<&str>,
-) -> Option<WorkContinueOutcome> {
-    use astra_thin_client::StreamEvent;
-    let root_lifecycle = match event {
-        StreamEvent::RunFinished { .. }
-        | StreamEvent::RunPaused { .. }
-        | StreamEvent::RunWaiting { .. }
-        | StreamEvent::RunCancelled { .. }
-        | StreamEvent::RunInterrupted { .. } => match root_run_id {
-            Some(root) => {
-                stream_event_run_id(event).is_some_and(|event_run_id| event_run_id == root)
-            }
-            None => false,
-        },
-        // Diagnostics do not settle an admitted Work. A definitive rejection
-        // before its root is known still closes the request normally.
-        StreamEvent::Error {
-            retryable: false,
-            code,
-            ..
-        } => {
-            (root_run_id.is_none() || code.as_deref() == Some("stream_observation_interrupted"))
-                && root_run_id
-                    .is_none_or(|root| stream_event_run_id(event).is_none_or(|id| id == root))
-        }
-        StreamEvent::TurnComplete { .. } | StreamEvent::Done { .. } => false,
-        _ => false,
-    };
-    if !root_lifecycle {
-        return None;
-    }
-    match event {
-        StreamEvent::Error {
-            message,
-            code,
-            retryable: false,
-            ..
-        } => Some(
-            if code.as_deref() == Some("stream_observation_interrupted") {
-                WorkContinueOutcome::Unknown(message.clone())
-            } else {
-                WorkContinueOutcome::Failed(match code {
-                    Some(code) if !code.trim().is_empty() => format!("{message} ({code})"),
-                    _ => message.clone(),
-                })
-            },
-        ),
-        StreamEvent::RunFinished {
-            owner_generation: None,
-            ..
-        } => None,
-        StreamEvent::RunFinished {
-            status: Some(status),
-            error,
-            ..
-        } => Some(match status.as_str() {
-            "completed" if error.is_none() => WorkContinueOutcome::Completed,
-            "completed" => WorkContinueOutcome::Failed(
-                error
-                    .clone()
-                    .unwrap_or_else(|| "Work reported completion with an error".to_string()),
-            ),
-            "delegated" => WorkContinueOutcome::Waiting("Execution was delegated".to_owned()),
-            "paused" => WorkContinueOutcome::Paused,
-            "cancelled" => WorkContinueOutcome::Cancelled,
-            status => WorkContinueOutcome::Failed(
-                error
-                    .clone()
-                    .unwrap_or_else(|| format!("Work run ended with status `{status}`")),
-            ),
-        }),
-        StreamEvent::RunFinished { status: None, .. } => Some(WorkContinueOutcome::Unknown(
-            "Work run ended without a terminal status".to_string(),
-        )),
-        StreamEvent::RunCancelled { .. } => Some(WorkContinueOutcome::Cancelled),
-        // The producer emits interruption before its paused receipt/projection.
-        StreamEvent::RunInterrupted { .. } => None,
-        StreamEvent::RunPaused { .. } => Some(WorkContinueOutcome::Paused),
-        StreamEvent::RunWaiting {
-            execution_live: Some(false),
-            ..
-        } => None,
-        StreamEvent::RunWaiting { reason, .. } => Some(WorkContinueOutcome::Waiting(
-            reason
-                .clone()
-                .unwrap_or_else(|| "Work is waiting for input".to_string()),
-        )),
-        _ => None,
-    }
 }
 
 fn work_stream_progress(
@@ -1144,191 +1019,38 @@ async fn execute_work_continue(
         attachment_id: attachment_id.clone(),
         message: request.message.to_owned(),
     };
-    let mut text = String::new();
-    let mut outcome = None;
-    let mut run_id = None;
-    let mut text_done_seen = false;
-    let mut next_text_progress = 256usize;
-    let mut text_progress_sent = false;
-    let mut stream = api.work_branch_turn_stream(&token, &work_id, &branch_id, &stream_request);
-    loop {
-        let Some(event) = futures_util::StreamExt::next(&mut stream).await else {
-            if matches!(
-                outcome,
-                Some(WorkContinueOutcome::Completed | WorkContinueOutcome::Paused)
-            ) {
-                outcome = Some(WorkContinueOutcome::Unknown(
-                    "The run ended, but its final response projection was not confirmed. Inspect the existing Work before retrying.".into()
-                ));
-            }
-            break;
-        };
-        let event = match event {
-            Ok(event) => event,
-            Err(error) => {
-                let interrupted = match error {
-                    astra_thin_client::ThinClientError::Api { status, body } => {
-                        let detail = crate::cli::cli_config::cli_utils::read_api_error(
-                            status.as_u16(),
-                            &body,
-                        );
-                        if !request.recovering
-                            && status.is_client_error()
-                            && status != reqwest::StatusCode::REQUEST_TIMEOUT
-                        {
-                            WorkContinueOutcome::Rejected(format!(
-                                "Work turn was not accepted: {detail}"
-                            ))
-                        } else {
-                            WorkContinueOutcome::Unknown(format!(
-                                "The Work response was inconclusive: {detail}; check the Work status before retrying"
-                            ))
-                        }
-                    }
-                    error => WorkContinueOutcome::Unknown(format!(
-                        "Work response was interrupted before completion: {error}"
-                    )),
-                };
-                outcome = Some(match (outcome, interrupted) {
-                    (
-                        Some(WorkContinueOutcome::Unknown(cause)),
-                        WorkContinueOutcome::Unknown(observation),
-                    ) => WorkContinueOutcome::Unknown(format!("{cause}\n{observation}")),
-                    (_, outcome) => outcome,
-                });
-                break;
-            }
-        };
-        if run_id.is_none()
-            && let astra_thin_client::StreamEvent::Other { event_type, raw } = &event
-            && event_type == "work_turn_started"
+    let mut next_text_progress = 0;
+    let stream = api.work_branch_turn_stream(token, &work_id, &branch_id, &stream_request);
+    let WorkReply {
+        text,
+        outcome,
+        run_id,
+    } = observe_work_stream(stream, request.recovering, |event, text| {
+        if matches!(event, astra_thin_client::StreamEvent::TextDelta { .. })
+            && text.len() >= next_text_progress
         {
-            run_id = raw
-                .get("run_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
+            let preview: String = text
+                .chars()
+                .filter(|character| !character.is_control() || *character == '\n')
+                .take(160)
+                .collect::<String>()
+                .replace('\n', " ");
+            publish_work_continue_progress(
+                progress_tx,
+                WorkContinueProgress {
+                    request_id: request.request_id.to_owned(),
+                    work_id: work_id.clone(),
+                    message: format!("Response · {preview}"),
+                },
+            );
+
+            next_text_progress = text.len().saturating_add(256);
         }
-        let matches_root = run_id
-            .as_deref()
-            .is_none_or(|root| stream_event_run_id(&event).is_none_or(|id| id == root));
-        match &event {
-            astra_thin_client::StreamEvent::TextDelta { content, .. } => {
-                if !text_done_seen {
-                    if let Some(content) = content.as_str() {
-                        text.push_str(content);
-                        if !text_progress_sent || text.len() >= next_text_progress {
-                            let preview: String = text
-                                .chars()
-                                .filter(|character| !character.is_control() || *character == '\n')
-                                .take(160)
-                                .collect::<String>()
-                                .replace('\n', " ");
-                            publish_work_continue_progress(
-                                progress_tx,
-                                WorkContinueProgress {
-                                    request_id: request.request_id.to_owned(),
-                                    work_id: work_id.clone(),
-                                    message: format!("Response · {preview}"),
-                                },
-                            );
-                            text_progress_sent = true;
-                            next_text_progress = next_text_progress.saturating_add(256);
-                        }
-                    }
-                }
-            }
-            astra_thin_client::StreamEvent::TextDone { full_text, .. } => {
-                if let Some(content) = full_text.as_str() {
-                    // `text_done` is the durable answer boundary. It may be
-                    // the only answer event in a replay, or it may correct a
-                    // provisional streamed prefix; never append it.
-                    text = content.to_owned();
-                    text_done_seen = true;
-                }
-            }
-            astra_thin_client::StreamEvent::TurnComplete {
-                assistant_text: Some(content),
-                raw,
-                ..
-            } if matches_root
-                && raw
-                    .get("continuation_owner")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("server")
-                && matches!(
-                    outcome,
-                    Some(WorkContinueOutcome::Completed | WorkContinueOutcome::Paused)
-                ) =>
-            {
-                text = content.clone();
-                text_done_seen = true;
-            }
-            _ => {}
-        }
-        if let Some(progress) = work_stream_progress(&event, &work_id, request.request_id) {
+        if let Some(progress) = work_stream_progress(event, &work_id, request.request_id) {
             publish_work_continue_progress(progress_tx, progress);
         }
-        if matches_root
-            && let astra_thin_client::StreamEvent::Error { message, raw, .. } = &event
-            && raw.get("error_kind").and_then(serde_json::Value::as_str)
-                == Some("contract_violation")
-            && matches!(
-                outcome,
-                Some(WorkContinueOutcome::Completed | WorkContinueOutcome::Paused)
-            )
-        {
-            outcome = Some(WorkContinueOutcome::Unknown(message.clone()));
-            break;
-        }
-        if matches_root {
-            match &event {
-                astra_thin_client::StreamEvent::RunError { message, .. }
-                | astra_thin_client::StreamEvent::Error { message, .. }
-                    if outcome.is_none() =>
-                {
-                    outcome = Some(WorkContinueOutcome::Unknown(message.clone()));
-                }
-                astra_thin_client::StreamEvent::TurnComplete { raw, .. }
-                    if raw
-                        .get("continuation_owner")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("server")
-                        && matches!(
-                            outcome,
-                            Some(WorkContinueOutcome::Completed | WorkContinueOutcome::Paused)
-                        ) =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if let Some(terminal) = work_stream_terminal_outcome(&event, run_id.as_deref()) {
-            let awaiting_projection = matches!(
-                &event,
-                astra_thin_client::StreamEvent::RunFinished { index: None, .. }
-            ) && matches!(
-                terminal,
-                WorkContinueOutcome::Completed | WorkContinueOutcome::Paused
-            );
-            outcome = Some(match (outcome, terminal) {
-                (
-                    Some(WorkContinueOutcome::Unknown(cause)),
-                    WorkContinueOutcome::Unknown(observation),
-                ) if cause != observation => {
-                    WorkContinueOutcome::Unknown(format!("{cause}\n{observation}"))
-                }
-                (_, terminal) => terminal,
-            });
-            if !awaiting_projection {
-                break;
-            }
-        }
-    }
-
-    let outcome = outcome.unwrap_or_else(|| {
-        WorkContinueOutcome::Unknown("Work response ended before completion".to_string())
-    });
+    })
+    .await;
     let mut cleanup_error = None;
     let terminal = !matches!(outcome, WorkContinueOutcome::Unknown(_));
     if terminal && !matches!(outcome, WorkContinueOutcome::Rejected(_)) {

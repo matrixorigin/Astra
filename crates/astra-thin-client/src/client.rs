@@ -1967,50 +1967,14 @@ impl ThinClient {
     /// classified lifecycle events as ordinary chat streaming. Work callers
     /// consume this stream as a projection only; SessionInfo/RunBound events
     /// must never be applied to the caller's ordinary Session UI.
-    pub fn work_branch_turn_stream(
-        &self,
-        token: &str,
-        work_id: &str,
-        branch_id: &str,
-        request: &WorkTurnRequestV1,
-    ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + '_ {
-        let path = match paths::work_branch_turns(work_id, branch_id) {
-            Some(path) => path,
-            None => {
-                return stream! {
-                    yield Err(ThinClientError::InvalidInput(
-                        "invalid work_id or branch_id".into(),
-                    ));
-                }
-                .boxed();
-            }
-        };
-        let url = match self.url(&path) {
-            Ok(url) => url,
-            Err(error) => {
-                return stream! {
-                    yield Err(error);
-                }
-                .boxed();
-            }
-        };
-        let token = token.to_owned();
-        let req = self.http_stream.post(url).json(request);
-        let fut = async move {
-            let mut headers = self.work_api_headers(&token).await?;
-            headers.insert(
-                header::ACCEPT,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            let response = req.headers(headers).send().await?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(ThinClientError::Api { status, body });
-            }
-            Ok(response)
-        };
-
+    pub fn work_branch_turn_stream<'a>(
+        &'a self,
+        token: &'a str,
+        work_id: &'a str,
+        branch_id: &'a str,
+        request: &'a WorkTurnRequestV1,
+    ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + 'a {
+        let fut = self.post_work_branch_turn(token, work_id, branch_id, request);
         stream! {
             let response = match fut.await {
                 Ok(response) => response,

@@ -2451,6 +2451,71 @@ async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
 }
 
 #[tokio::test]
+async fn local_work_continue_keeps_the_root_answer_when_cleanup_fails() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let branch = "/v1/works/work-1/branches/branch-1";
+    Mock::given(path("/v1/works/work-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overview":{"work_id":"work-1","goal":{"goal":"goal"},
+                "delivery_branch":{"work_id":"work-1","branch_id":"branch-1"}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for response in [
+        ResponseTemplate::new(201).set_body_json(serde_json::json!({"attachment_id":"writer"})),
+        ResponseTemplate::new(503),
+    ] {
+        Mock::given(path(format!("{branch}/attachments")))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let events = [
+        serde_json::json!({"type":"work_turn_started","run_id":"root"}),
+        serde_json::json!({"type":"run_error","run_id":"child","message":"child diagnostic"}),
+        serde_json::json!({"type":"text_delta","content":"provisional"}),
+        serde_json::json!({"type":"text_done","full_text":"settled answer"}),
+        serde_json::json!({"type":"run_finished","run_id":"root","index":8,"owner_generation":1,"status":"completed"}),
+    ];
+    let stream: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    Mock::given(path(format!("{branch}/turns")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+        .env_clear()
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+        .arg(format!("--api-url={}", server.uri()))
+        .args(["work", "continue", "work-1", "--use-goal"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(stderr.matches("settled answer").count(), 1, "{stderr}");
+    assert!(
+        !stderr.contains("provisional") && !stderr.contains("child diagnostic"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("turn completed") && stderr.contains("Do not resubmit"),
+        "{stderr}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn local_work_binding_lookup_is_read_only_even_without_history() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,

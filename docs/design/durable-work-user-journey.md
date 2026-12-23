@@ -502,6 +502,10 @@ even when no Controller writer lease exists.
   inspect Work before resubmitting. The CLI does not resend a turn. It detaches
   the observer or releases control if the Server has already claimed it, and
   reports cleanup failures alongside the submission error.
+  CLI and TUI use the same root run receipt and final answer. A child result
+  or an open HTTP stream cannot confirm completion. Incomplete turns exit
+  nonzero in the CLI. If cleanup or refresh fails after completion, the CLI
+  identifies the completed turn and warns against resubmission.
   Continuing uses the Work execution provider without the local workspace
   or permission flags and requires an explicit user command.
   Each Task Graph page must match the requested Work and branch. The CLI
