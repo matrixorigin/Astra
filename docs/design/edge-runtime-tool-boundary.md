@@ -693,8 +693,9 @@ The deferred `worktree(action=enter|exit)` tool owns session workspace switching
 on CLI and User Runner. It invokes the existing worktree lifecycle owner under
 the workspace writer lease. `enter` creates and selects a new
 worktree, or selects the existing linked worktree for the requested branch.
-Selecting an existing worktree does not take ownership of its branch; later
-removal of that checkout preserves the branch.
+Removing a newly created checkout always preserves Git branches, even when
+discarding changes. A branch name can be reused while the session is active.
+Use Git explicitly for branch cleanup.
 If supplied for an existing worktree, `start_point` must match its current
 commit. Bash `workdir` selects
 only one invocation's directory. Local CLI/User Runner calls can use an existing
@@ -733,8 +734,9 @@ waiting for either writer lease.
 For typed file edits, each per-edit path overrides the batch default. The CLI
 binds the effective destinations before admission and acquires the writer
 leases of distinct Git checkouts, including nested worktrees. It checks the
-destination and checkout again when preparing each file. A changed binding or
-a busy checkout stops the batch before publication. Script tool callbacks
+destination, existing parent and checkout identities again after the wait and
+before publication. A new file must still be absent. Replacing a directory
+at the same path or encountering a busy checkout stops the batch before publication. Script tool callbacks
 inherit the primary writer and still coordinate additional checkouts.
 These leases coordinate participating Astra writers only. Shell-created
 worktrees remain under the caller's control.

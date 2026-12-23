@@ -5311,7 +5311,7 @@ impl ToolExecutor {
                         .with_execution_not_started(),
                 );
             };
-            if let Err(reason) = session.check_removal_ownership() {
+            if let Err(reason) = session.removal_baseline() {
                 return EdgeToolRun::from_tool_result(
                     astra_tools::ToolResult::error(reason.into()).with_execution_not_started(),
                 );

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,29 +9,86 @@ use astra_tools::fs_ops::{
     normalize_read_file_line_range, open_regular_file, read_regular_file, read_regular_text,
     read_to_string_lossy, unified_diff_raw, validate_read_file_args,
 };
+use astra_tools::workspace_observation::WorkspacePathIdentity;
 use astra_turn_core::file_edit_journal::EditType;
 use serde_json::{Value, json};
+
+/// A spelling can resolve to the same path after a checkout or file was replaced.
+/// Capture metadata only. Never open an arbitrary leaf while waiting for writers.
+struct EditTarget {
+    path: PathBuf,
+    checkout: Option<PathBuf>,
+    leaf: Option<WorkspacePathIdentity>,
+    parent: WorkspacePathIdentity,
+}
+
+impl EditTarget {
+    fn capture(path: PathBuf, checkout: Option<PathBuf>) -> std::io::Result<Self> {
+        let leaf = match WorkspacePathIdentity::try_capture(path.clone()) {
+            Ok(id) => Some(id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        // A new file may also require new directories. Bind its nearest existing parent.
+        for dir in path.ancestors().skip(1) {
+            match WorkspacePathIdentity::try_capture(dir.to_owned()) {
+                Ok(parent) => {
+                    return Ok(Self {
+                        path,
+                        checkout,
+                        leaf,
+                        parent,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::other("no existing parent for edit"))
+    }
+
+    fn unchanged(&self) -> bool {
+        self.parent.is_unchanged()
+            && match &self.leaf {
+                Some(file) => file.is_unchanged(),
+                None => fs::symlink_metadata(&self.path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            }
+    }
+}
 
 /// Bound before waiting for writers. Recheck the same spelling and checkout
 /// when preparing each preimage, then keep the existing publication checks.
 pub(super) struct FileEditTargets {
     primary: PathBuf,
-    files: std::collections::BTreeMap<String, (PathBuf, Option<PathBuf>)>,
+    files: BTreeMap<String, EditTarget>,
+    checkouts: BTreeMap<PathBuf, WorkspacePathIdentity>,
 }
 
 impl FileEditTargets {
-    pub(super) fn checkouts(&self) -> std::collections::BTreeSet<&Path> {
-        self.files
-            .values()
-            .filter_map(|(_, root)| root.as_deref())
-            .collect()
+    pub(super) fn checkouts(&self) -> impl Iterator<Item = &Path> {
+        self.checkouts
+            .keys()
+            .filter(|path| **path != self.primary)
+            .map(PathBuf::as_path)
+    }
+
+    fn matches(&self, spelling: &str, target: &Path, checkout: Option<&Path>) -> bool {
+        let Some(file) = self.files.get(spelling) else {
+            return false;
+        };
+        file.path == target
+            && file.checkout.as_deref() == checkout
+            && file.unchanged()
+            && self
+                .checkouts
+                .get(checkout.unwrap_or(&self.primary))
+                .is_some_and(WorkspacePathIdentity::is_unchanged)
     }
 
     pub(super) fn touches(&self, root: &Path) -> bool {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-        self.files
-            .values()
-            .any(|(target, _)| target.starts_with(&root))
+        self.files.values().any(|file| file.path.starts_with(&root))
     }
 }
 
@@ -70,7 +128,8 @@ impl ToolExecutor {
                 .flatten()
                 .filter_map(|edit| astra_tools::fs_ops::effective_edit_path(edit, top)),
         );
-        let mut files = std::collections::BTreeMap::new();
+        let mut files = BTreeMap::new();
+        let mut checkouts = BTreeMap::new();
         for spelling in paths {
             if files.contains_key(spelling) {
                 continue;
@@ -78,9 +137,23 @@ impl ToolExecutor {
             let path = self.resolve_checked_result(spelling)?;
             let target = self.bind_file_mutation_target(&path)?;
             let checkout = self.edit_checkout(&target, &primary)?;
-            files.insert(spelling.to_owned(), (target, checkout));
+            let root = checkout.as_ref().unwrap_or(&primary);
+            if !checkouts.contains_key(root) {
+                let identity = WorkspacePathIdentity::try_capture(root.clone()).map_err(|e| {
+                    FsLeafError::io(&e, format!("Cannot bind checkout {}: {e}", root.display()))
+                })?;
+                checkouts.insert(root.clone(), identity);
+            }
+            let file = EditTarget::capture(target, checkout).map_err(|e| {
+                FsLeafError::io(&e, format!("Cannot bind edit target {spelling}: {e}"))
+            })?;
+            files.insert(spelling.to_owned(), file);
         }
-        Ok(FileEditTargets { primary, files })
+        Ok(FileEditTargets {
+            primary,
+            files,
+            checkouts,
+        })
     }
 
     fn admitted_edit_target(
@@ -92,11 +165,7 @@ impl ToolExecutor {
         let target = self.bind_file_mutation_target(path)?;
         if let Some(admission) = admission {
             let checkout = self.edit_checkout(&target, &admission.primary)?;
-            if !admission
-                .files
-                .get(spelling)
-                .is_some_and(|(file, root)| file == &target && *root == checkout)
-            {
+            if !admission.matches(spelling, &target, checkout.as_deref()) {
                 return Err(format!("Error: File target binding changed for {spelling}; re-read the file before editing").into());
             }
         }
@@ -404,19 +473,28 @@ impl ToolExecutor {
         Ok(target)
     }
 
+    fn verify_edit_target(
+        &self,
+        admission: Option<&FileEditTargets>,
+        spelling: &str,
+        path: &Path,
+        target: &Path,
+    ) -> Result<(), FsLeafError> {
+        if self.admitted_edit_target(admission, spelling, path)? != target {
+            return Err(format!(
+                "Error: File target binding changed for {spelling}; re-read the file before editing"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) fn verify_file_mutation_binding(
         &self,
         path: &Path,
         target: &Path,
     ) -> Result<(), FsLeafError> {
-        if self.bind_file_mutation_target(path)? != target {
-            return Err(format!(
-                "Error: File target binding changed for {}; re-read the file before editing",
-                path.display()
-            )
-            .into());
-        }
-        Ok(())
+        self.verify_edit_target(None, &path.to_string_lossy(), path, target)
     }
 
     fn record_committed_file_edit(
@@ -869,7 +947,8 @@ impl ToolExecutor {
         // The shared owner verifies the captured preimage even for an exact
         // no-op, before any journal entry or read-before-overwrite requirement.
         if prepared.is_already_desired() {
-            if let Err(error) = self.verify_file_mutation_binding(&path, prepared.path()) {
+            if let Err(error) = self.verify_edit_target(admission, path_arg, &path, prepared.path())
+            {
                 return json!({"success": false, "error": error.into_string_output()}).to_string();
             }
             let mut result = prepared.apply();
@@ -915,7 +994,7 @@ impl ToolExecutor {
             .original_content_bytes()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
 
-        if let Err(error) = self.verify_file_mutation_binding(&path, prepared.path()) {
+        if let Err(error) = self.verify_edit_target(admission, path_arg, &path, prepared.path()) {
             return json!({"success": false, "error": error.into_string_output()}).to_string();
         }
 
@@ -1036,7 +1115,7 @@ impl ToolExecutor {
         }
         self.check_staleness(&path)
             .map_err(|e| format!("Error: Pre-write staleness check failed: {e}"))?;
-        self.verify_file_mutation_binding(&path, prepared.path())?;
+        self.verify_edit_target(admission, path_arg, &path, prepared.path())?;
         let journal_prefix = if strategy == "exact" {
             "str_replace"
         } else if strategy == astra_tools::fuzzy_replacer::STRATEGY_QUOTE_NORMALIZED {
@@ -1615,7 +1694,9 @@ impl ToolExecutor {
             if let Err(error) = self.check_batch_staleness(&path, spelling) {
                 return astra_tools::ToolResult::error(error);
             }
-            if let Err(error) = self.verify_file_mutation_binding(&path, candidate.path()) {
+            if let Err(error) =
+                self.verify_edit_target(admission, spelling, &path, candidate.path())
+            {
                 return error.into_tool_result();
             }
         }
@@ -1704,7 +1785,7 @@ impl ToolExecutor {
             return Ok(unified_diff(&content, working, &path));
         }
 
-        self.verify_file_mutation_binding(&path, prepared.path())?;
+        self.verify_edit_target(admission, path_arg, &path, prepared.path())?;
 
         let journal_call_id = format!("batch_edit:{}", path.display());
         let publication =
@@ -4109,45 +4190,54 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cli_multi_path_rechecks_alias_after_all_preimages_are_captured() {
+    async fn cli_multi_path_rechecks_targets_after_all_preimages_are_captured() {
         use std::os::unix::fs::symlink;
-        let directory = tempfile::tempdir().unwrap();
-        let first = directory.path().join("first.txt");
-        let other = directory.path().join("other.txt");
-        let second = directory.path().join("second.txt");
-        let alias = directory.path().join("alias.txt");
-        for path in [&first, &other, &second] {
-            std::fs::write(path, "before\n").unwrap();
+        for replace_leaf in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let first = directory.path().join("first.txt");
+            let other = directory.path().join("other.txt");
+            let second = directory.path().join("second.txt");
+            let alias = directory.path().join("alias.txt");
+            for path in [&first, &other, &second] {
+                std::fs::write(path, "before\n").unwrap();
+            }
+            symlink(&first, &alias).unwrap();
+            let executor = test_executor_in(directory.path());
+            for path in [&first, &other, &second] {
+                assert!(executor.read_file(&json!({"path":path})).contains("before"));
+            }
+            let replacement = other.clone();
+            let original = first.clone();
+            AFTER_BATCH_CAPTURE.set(Some(Box::new(move || {
+                if replace_leaf {
+                    let fresh = original.with_extension("replacement");
+                    std::fs::copy(&original, &fresh).unwrap();
+                    std::fs::rename(fresh, original).unwrap();
+                } else {
+                    std::fs::remove_file(&alias).unwrap();
+                    symlink(replacement, alias).unwrap();
+                }
+            })));
+            let outcome = executor
+                .execute_with_metadata(
+                    "str_replace",
+                    &json!({"edits":[
+                        {"path":"alias.txt","old_str":"before","new_str":"after"},
+                        {"path":"second.txt","old_str":"before","new_str":"after"}
+                    ]}),
+                )
+                .await;
+            assert!(outcome.is_error, "{}", outcome.output);
+            assert!(
+                outcome.output.contains("binding changed"),
+                "{}",
+                outcome.output
+            );
+            for path in [&first, &other, &second] {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "before\n");
+            }
+            assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 0);
         }
-        symlink(&first, &alias).unwrap();
-        let executor = test_executor_in(directory.path());
-        for path in [&first, &other, &second] {
-            assert!(executor.read_file(&json!({"path":path})).contains("before"));
-        }
-        let replacement = other.clone();
-        AFTER_BATCH_CAPTURE.set(Some(Box::new(move || {
-            std::fs::remove_file(&alias).unwrap();
-            symlink(replacement, alias).unwrap();
-        })));
-        let outcome = executor
-            .execute_with_metadata(
-                "str_replace",
-                &json!({"edits":[
-                    {"path":"alias.txt","old_str":"before","new_str":"after"},
-                    {"path":"second.txt","old_str":"before","new_str":"after"}
-                ]}),
-            )
-            .await;
-        assert!(outcome.is_error, "{}", outcome.output);
-        assert!(
-            outcome.output.contains("binding changed"),
-            "{}",
-            outcome.output
-        );
-        for path in [&first, &other, &second] {
-            assert_eq!(std::fs::read_to_string(path).unwrap(), "before\n");
-        }
-        assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 0);
     }
 
     #[cfg(unix)]

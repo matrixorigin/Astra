@@ -107,13 +107,10 @@ pub struct WorktreeSession {
 }
 
 impl WorktreeSession {
-    pub(super) fn check_removal_ownership(&self) -> Result<(), &'static str> {
-        if self.original_head_commit.is_none() {
-            return Err(
-                "This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.",
-            );
-        }
-        Ok(())
+    pub(super) fn removal_baseline(&self) -> Result<&str, &'static str> {
+        self.original_head_commit.as_deref().ok_or(
+            "This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.",
+        )
     }
 }
 
@@ -269,8 +266,7 @@ pub(crate) struct WorktreeSessionOwner {
 /// Returns (changed_files, commits). Used by `exit_worktree` to warn before discarding work.
 fn count_worktree_changes(
     worktree_path: &Path,
-    original_head: Option<&str>,
-    branch: &str,
+    base: &str,
 ) -> Result<(usize, usize), WorktreeError> {
     // A directory entry is enough to establish that untracked work exists.
     let status = astra_tools::git_gix::inspect_bound_git_worktree(
@@ -299,50 +295,20 @@ fn count_worktree_changes(
         .count();
 
     // Treat any history change as user work, including a reset to an ancestor.
-    let commits = if let Some(base) = original_head {
-        let output = astra_tools::git_gix::inspect_bound_git_worktree(
-            worktree_path,
-            &["rev-list", "--count", &format!("{base}...HEAD")],
-        )?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(astra_tools::git_gix::GitProcessError::Exit(
-                "failed to inspect commits in the exact bound worktree".to_string(),
-            )
-            .into());
-        }
-        let head_changes: usize = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .map_err(|_| "git returned an invalid structural commit count".to_string())?;
-        // HEAD can be detached or moved independently of the branch that
-        // cleanup would delete. Inspect that exact ref too.
-        let branch_ref = format!("refs/heads/{branch}^{{commit}}");
-        let branch_head = astra_tools::git_gix::inspect_bound_git_worktree(
-            worktree_path,
-            &["rev-parse", "--verify", "--end-of-options", &branch_ref],
-        )?;
-        if !branch_head.status.success()
-            || !branch_head.stderr.is_empty()
-            || String::from_utf8_lossy(&branch_head.stdout).trim() != base
-        {
-            head_changes.max(1)
-        } else {
-            head_changes
-        }
-    } else {
-        // A selected branch is preserved, but detached or switched HEAD may
-        // contain commits that removing the checkout would abandon.
-        let repo = gix::open(worktree_path).map_err(|error| error.to_string())?;
-        let expected_branch = format!("refs/heads/{branch}");
-        let on_preserved_branch = repo
-            .head_name()
-            .ok()
-            .flatten()
-            .is_some_and(|head| head.to_string() == expected_branch)
-            && repo.head_id().is_ok();
-        usize::from(!on_preserved_branch)
-    };
-
+    let output = astra_tools::git_gix::inspect_bound_git_worktree(
+        worktree_path,
+        &["rev-list", "--count", &format!("{base}...HEAD")],
+    )?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(astra_tools::git_gix::GitProcessError::Exit(
+            "failed to inspect commits in the exact bound worktree".to_string(),
+        )
+        .into());
+    }
+    let commits: usize = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| "git returned an invalid structural commit count".to_string())?;
     Ok((changed_files, commits))
 }
 
@@ -926,57 +892,53 @@ impl ToolExecutor {
             )));
         }
 
-        if action == "remove" {
-            session.check_removal_ownership()?;
-        }
-        if action == "remove" && !workspace_safe_for_cleanup(&session.worktree_path) {
-            return Err("A previous command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
-        }
-
-        // Only an unconfirmed removal needs to inspect local work. Explicit
-        // discard must also work when the checkout is too large or damaged to
-        // inspect, provided its process ownership is settled.
-        if action == "remove" && !discard_changes {
-            let (changed_files, commits) = count_worktree_changes(
-                &session.worktree_path,
-                session.original_head_commit.as_deref(),
-                &session.branch_name,
-            )?;
-            if !workspace_safe_for_cleanup(&session.worktree_path) {
-                return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
-            }
-            if changed_files > 0 || commits > 0 {
-                let mut parts = Vec::new();
-                if changed_files > 0 {
-                    parts.push(format!("{} uncommitted path(s)", changed_files));
-                }
-                if commits > 0 {
-                    parts.push(format!(
-                        "{} changed commit(s) in {}",
-                        commits, session.branch_name
-                    ));
-                }
-                return Err((format!(
-                    "Worktree has {}. Set discard_changes=true to confirm removal, or use action='keep' to preserve.",
-                    parts.join(" and ")
-                )).into());
-            }
-            ensure_worktree_index_is_visible(&session.worktree_path)?;
-            if !workspace_safe_for_cleanup(&session.worktree_path) {
-                return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
-            }
-        }
-
         let worktree_path_str = session.worktree_path.display().to_string();
-        let branch_name = session.branch_name.clone();
         let original_root = session.original_root.clone();
-        let branch_warning = if action == "remove" {
-            let prepare = || {
+        if action == "remove" {
+            let base = session.removal_baseline()?;
+            if !workspace_safe_for_cleanup(&session.worktree_path) {
+                return Err("A previous command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
+            }
+
+            // Only an unconfirmed removal needs to inspect local work. Explicit
+            // discard must also work when the checkout is too large or damaged to
+            // inspect, provided its process ownership is settled.
+            if !discard_changes {
+                let repo = gix::open(&session.worktree_path).map_err(|e| e.to_string())?;
+                let head = repo.head_name().map_err(|e| e.to_string())?;
+                if head.as_ref().map(ToString::to_string).as_deref()
+                    != Some(&format!("refs/heads/{}", session.branch_name))
+                {
+                    return Err("The worktree changed branches or has a detached HEAD. Use exit_action=keep to preserve it, or explicitly confirm removal with discard_changes=true.".into());
+                }
+                let (changed_files, commits) =
+                    count_worktree_changes(&session.worktree_path, base)?;
+                if !workspace_safe_for_cleanup(&session.worktree_path) {
+                    return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
+                }
+                if changed_files > 0 || commits > 0 {
+                    let mut parts = Vec::new();
+                    if changed_files > 0 {
+                        parts.push(format!("{} uncommitted path(s)", changed_files));
+                    }
+                    if commits > 0 {
+                        parts.push(format!("{commits} changed commit(s) since checkout"));
+                    }
+                    return Err(format!(
+                        "Worktree has {}. Set discard_changes=true to confirm removal, or use exit_action=keep to preserve it.",
+                        parts.join(" and ")
+                    ).into());
+                }
+                ensure_worktree_index_is_visible(&session.worktree_path)?;
+                if !workspace_safe_for_cleanup(&session.worktree_path) {
+                    return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
+                }
+            }
+
+            // Branch names are reusable. Checkout cleanup never owns a ref deletion.
+            let mut remove_command =
                 astra_tools::git_gix::prepare_bound_git_command(&original_root)
-                    .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)
-            };
-            let mut remove_command = prepare()?;
-            let mut delete_branch_command = prepare()?;
+                    .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)?;
             remove_command.args(["worktree", "remove"]);
             if discard_changes {
                 remove_command.arg("--force");
@@ -992,20 +954,7 @@ impl ToolExecutor {
                 ))
                 .into());
             }
-            match delete_branch_command
-                .args(["branch", "-D", &branch_name])
-                .output()
-            {
-                Ok(out) if out.status.success() => String::new(),
-                Ok(out) => format!(
-                    " Branch cleanup failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-                Err(error) => format!(" Branch cleanup failed: {error}"),
-            }
-        } else {
-            String::new()
-        };
+        }
         // Only forget the session once removal succeeded (or keep was selected)
         // and the session's durable selection has been updated.
         self.persist_selected_worktree(None, &session.original_root)?;
@@ -1024,17 +973,13 @@ impl ToolExecutor {
             };
 
             Ok(format!(
-                "✓ Exited and removed worktree at {}.{} Session restored to {}{}",
-                worktree_path_str,
-                discard_note,
-                original_root.display(),
-                branch_warning
+                "✓ Exited and removed worktree at {worktree_path_str}.{discard_note} No branches deleted. Session restored to {}",
+                original_root.display()
             ))
         } else {
             Ok(format!(
-                "✓ Exited worktree. Work preserved at {} on branch {}. Session restored to {}",
+                "✓ Exited worktree. Work preserved at {}. Session restored to {}",
                 worktree_path_str,
-                branch_name,
                 original_root.display()
             ))
         }
@@ -1221,7 +1166,7 @@ mod tests {
         for index in 0..100 {
             std::fs::write(untracked.join(index.to_string()), "local work\n").unwrap();
         }
-        let (files, _) = count_worktree_changes(repo.path(), None, "unused").unwrap();
+        let (files, _) = count_worktree_changes(repo.path(), "HEAD").unwrap();
         assert_eq!(
             files, 1,
             "untracked directories must stay visible without expanding each file"

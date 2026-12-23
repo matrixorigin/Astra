@@ -2179,37 +2179,74 @@ async fn script_write_inherits_only_the_primary_checkout_lease() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn edit_rejects_alias_retargeted_while_waiting_for_workspace_recovery() {
+async fn edits_reject_replaced_objects_during_workspace_recovery() {
     use astra_tools::workspace_observation::mark_workspace_observation_unsettled;
-    let root = init_temp_git_repo();
-    let other = init_temp_git_repo();
-    let exe = ToolExecutor::new(root.path());
-    let alias = root.path().join("selected.txt");
-    let foreign = other.path().join("tracked.txt");
-    std::os::unix::fs::symlink(root.path().join("tracked.txt"), &alias).unwrap();
-    assert!(mark_workspace_observation_unsettled(root.path()));
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    exe.set_ask_user_request_tx(Some(tx));
-    let args = json!({"path":alias, "old_str":"committed","new_str":"changed"});
-    let change_alias = async {
-        let prompt = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        std::fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(&foreign, &alias).unwrap();
-        answer_workspace_recovery(prompt, "It has stopped");
-    };
-    let (result, ()) = tokio::join!(
-        exe.execute_with_metadata("str_replace", &args),
-        change_alias
-    );
-    assert!(
-        result.is_error && result.output.contains("binding changed"),
-        "{result:?}"
-    );
-    for file in [root.path().join("tracked.txt"), foreign] {
-        assert_eq!(std::fs::read_to_string(file).unwrap(), "committed\n");
+    enum Change {
+        Alias,
+        Checkout,
+        ParentOfNewFile,
+        Leaf,
+    }
+    for change in [
+        Change::Alias,
+        Change::Checkout,
+        Change::ParentOfNewFile,
+        Change::Leaf,
+    ] {
+        let root = init_temp_git_repo();
+        let other = init_temp_git_repo();
+        let replacement = init_temp_git_repo();
+        let exe = ToolExecutor::new(root.path());
+        let original = other.path().join("tracked.txt");
+        let alias = root.path().join("selected.txt");
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+        let parent = other.path().join("nested");
+        std::fs::create_dir(&parent).unwrap();
+        let new_file = parent.join("new.txt");
+        let (tool, args) = match change {
+            Change::ParentOfNewFile => ("write_file", json!({"path":new_file,"content":"changed"})),
+            _ => (
+                "str_replace",
+                json!({"path":alias,"old_str":"committed","new_str":"changed"}),
+            ),
+        };
+        assert!(mark_workspace_observation_unsettled(root.path()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        exe.set_ask_user_request_tx(Some(tx));
+        let replace = async {
+            let prompt = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match change {
+                Change::Alias => {
+                    std::fs::remove_file(&alias).unwrap();
+                    std::os::unix::fs::symlink(replacement.path().join("tracked.txt"), &alias)
+                        .unwrap();
+                }
+                Change::ParentOfNewFile => {
+                    std::fs::rename(&parent, other.path().join("previous")).unwrap();
+                    std::fs::create_dir(&parent).unwrap();
+                }
+                Change::Checkout => {
+                    std::fs::rename(other.path(), root.path().join("previous")).unwrap();
+                    std::fs::rename(replacement.path(), other.path()).unwrap();
+                }
+                Change::Leaf => {
+                    std::fs::rename(replacement.path().join("tracked.txt"), &original).unwrap();
+                }
+            }
+            answer_workspace_recovery(prompt, "It has stopped");
+        };
+        let (result, ()) = tokio::join!(exe.execute_with_metadata(tool, &args), replace);
+        assert!(
+            result.is_error && result.output.contains("binding changed"),
+            "{result:?}"
+        );
+        assert!(!new_file.exists());
+        for file in [&original, &alias] {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "committed\n");
+        }
     }
 }
 
@@ -2383,6 +2420,62 @@ async fn session_worktree_checks_out_requested_commit_and_cleans_against_it() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
         "newer\n"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn removal_preserves_a_reused_branch_and_its_commit() {
+    let repo = init_temp_git_repo();
+    let exe = ToolExecutor::new(repo.path());
+    let entered = exe
+        .execute_with_metadata("worktree", &json!({"action":"enter","branch":"old-topic"}))
+        .await;
+    assert!(!entered.is_error, "{entered:?}");
+    let selected = exe.get_worktree_session().unwrap().worktree_path;
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&selected)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["branch", "-m", "new-topic"]);
+    let commit = git(&[
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        "HEAD",
+        "-m",
+        "separate user work",
+    ]);
+    git(&["branch", "old-topic", &commit]);
+    let removed = exe
+        .execute_with_metadata(
+            "worktree",
+            &json!({"action":"exit","exit_action":"remove","discard_changes":true}),
+        )
+        .await;
+    let preserved = std::process::Command::new("git")
+        .args(["show-ref", "--verify", "refs/heads/old-topic"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    if selected.exists() {
+        remove_preserved_test_worktree(repo.path(), &selected);
+    }
+    if has_authoritative_worktree_owner() {
+        assert!(!removed.is_error, "{removed:?}");
+    }
+    assert!(preserved.status.success(), "{removed:?}");
+    assert_eq!(
+        String::from_utf8(preserved.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next(),
+        Some(commit.as_str())
     );
 }
 
