@@ -308,10 +308,8 @@ fn provider_tool_call_facts(tool_calls: &[Value]) -> (u32, Vec<String>) {
     )
 }
 
-/// A failed or deferred call in the same provider batch must be visible before
-/// an optional wait or automatic completion. Reused and suppressed calls can
-/// still represent successful observations. A delivered command result can
-/// also report a failed or inconclusive execution independently of delivery.
+/// Surface a failed or deferred sibling before parking on an optional wait.
+/// A successful observation can still be insufficient to certify completion.
 fn settled_round_has_failed_call(settled_tool_calls: &[ToolCallRecord]) -> bool {
     settled_tool_calls.iter().any(|record| {
         matches!(
@@ -319,10 +317,11 @@ fn settled_round_has_failed_call(settled_tool_calls: &[ToolCallRecord]) -> bool 
             astra_services::session_journal::ToolCallDisposition::Rejected
                 | astra_services::session_journal::ToolCallDisposition::Deferred
         ) || !record.ok
-            || matches!(
-                record.result_class.as_deref(),
-                Some("test_failure" | "env_failure" | "execution_error" | "inconclusive")
-            )
+            || record.outcome_is_unknown()
+            || record
+                .result_class
+                .as_deref()
+                .is_some_and(astra_turn_core::evaluation::result_class_is_outcome_failure)
     })
 }
 
@@ -2115,7 +2114,14 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         .await;
         let mut journal_tool_calls = pre_execution_tool_calls;
         journal_tool_calls.extend(round_tool_calls.iter().cloned());
-        let settled_round_has_failure = settled_round_has_failed_call(&journal_tool_calls);
+        let batch_failed = settled_round_has_failed_call(&journal_tool_calls);
+        let blocks_completion = batch_failed
+            || journal_tool_calls.iter().any(|record| {
+                matches!(
+                    record.result_class.as_deref(),
+                    Some("inconclusive" | "running")
+                )
+            });
         state
             .tool_ledger_receipt
             .observe_round(&provider_tool_attempts, &journal_tool_calls);
@@ -2313,7 +2319,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // a producer version advance resets the counter for that work unit.
         // A successful sibling or an older deferred completion cannot settle a
         // failure the model has not seen yet.
-        if settled_round_has_failure {
+        if blocks_completion {
             state
                 .hooks
                 .completion_settlement
@@ -2325,7 +2331,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
         }
 
-        let current_completion = if settled_round_has_failure {
+        let current_completion = if blocks_completion {
             None
         } else {
             host.stop_after_successful_tool_round(&round_tool_calls, &new_tool_results)
@@ -2369,7 +2375,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // consume the retained terminal template only after the next action has
         // settled the typed obligation; the following host round may legitimately
         // return no descriptor at all.
-        if !settled_round_has_failure
+        if !blocks_completion
             && state
                 .hooks
                 .completion_settlement
@@ -2646,7 +2652,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             })
             .min_by_key(|receipt| receipt.timeout_ms);
         if let Some(wait) = admitted_wait {
-            if !settled_round_has_failure {
+            if !batch_failed {
                 return Ok(TurnToolPhaseControl::WaitForInput(
                     super::host::RuntimeInputWait::from_observation(Some(wait))
                         .map_err(|error| error.to_string())?,
@@ -4356,6 +4362,7 @@ mod tests {
         use astra_services::session_journal::ToolCallDisposition;
 
         for (disposition, ok, needs_followup) in [
+            (ToolCallDisposition::Unknown, true, true),
             (ToolCallDisposition::Deferred, true, true),
             (ToolCallDisposition::Rejected, false, true),
             (ToolCallDisposition::Executed, false, true),
@@ -4377,7 +4384,8 @@ mod tests {
     fn delivered_command_failure_requires_followup_but_domain_answers_do_not() {
         for (class, needs_followup) in [
             ("test_failure", true),
-            ("inconclusive", true),
+            ("inconclusive", false),
+            ("running", false),
             ("env_failure", true),
             ("execution_error", true),
             ("success", false),

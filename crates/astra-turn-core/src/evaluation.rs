@@ -96,7 +96,8 @@ pub fn tool_outcome_requires_terminal_attention(
     !crate::tool::categories::registry().is_read_only_for_recovery(&record.name, args.as_ref())
 }
 
-fn result_class_is_outcome_failure(class: &str) -> bool {
+/// A confirmed failure, distinct from a pending or inconclusive observation.
+pub fn result_class_is_outcome_failure(class: &str) -> bool {
     matches!(
         class,
         "test_failure"

@@ -58,6 +58,12 @@ identity. Descendant admission uses that chain and the current execution-owner
 generation while retaining the original human requirement provenance; child
 prompt text cannot replace either authority.
 
+A failed, rejected or deferred sibling is surfaced before an optional wait.
+A successful observation with inconclusive evidence or a running task can
+share a batch with an explicit wait. Neither authorizes automatic completion.
+Wait admission still binds the parent run and invocation, and the original
+deadline and cancellation apply.
+
 Wait guidance applies while required children remain pending. After their
 terminal outcomes have been observed, the parent uses those outcomes to finish
 the request. Waiting for future input is appropriate only when the request

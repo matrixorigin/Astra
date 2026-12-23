@@ -28,22 +28,6 @@ const MAX_CACHED_FILE_BYTES: usize = 256 * 1024;
 /// When exceeded, cached content is evicted from the oldest entries first,
 /// keeping metadata intact for staleness tracking.
 const MAX_TOTAL_CACHED_BYTES: usize = 8 * 1024 * 1024;
-/// Bound per-file pagination history. If a file has more disjoint pages than
-/// this, coverage tracking stops adding new intervals rather than growing
-/// memory with model-controlled requests.
-const MAX_DELIVERED_LINE_RANGES: usize = 32;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DeliveredLineRange {
-    pub(super) start: u64,
-    pub(super) end: u64,
-}
-
-impl DeliveredLineRange {
-    fn overlaps(self, other: Self) -> bool {
-        self.start <= other.end && other.start <= self.end
-    }
-}
 
 /// Tracks the last-read state of a file for staleness detection and caching.
 #[derive(Default)]
@@ -60,9 +44,6 @@ pub(crate) struct FileState {
     /// write.  A changed digest clears it, so a partial view of a new file
     /// cannot be used to authorize an overwrite.
     pub(super) full_content_known: bool,
-    /// Bounded union of source line intervals actually returned for the
-    /// current content digest. Partial/truncated lines are never included.
-    pub(super) delivered_line_ranges: Vec<DeliveredLineRange>,
     /// Cached full file content. Stored on reads/writes when the full content
     /// is available and fits within `MAX_CACHED_FILE_BYTES`. Serves subsequent
     /// reads without disk I/O when mtime is unchanged. Cached bytes are still
@@ -94,30 +75,6 @@ fn next_recorded_order() -> u64 {
 
 fn content_sha256(content: &[u8]) -> [u8; 32] {
     Sha256::digest(content).into()
-}
-
-fn insert_delivered_line_range(
-    ranges: &mut Vec<DeliveredLineRange>,
-    mut inserted: DeliveredLineRange,
-) {
-    let mut index = 0;
-    while index < ranges.len() {
-        let existing = ranges[index];
-        let disjoint = existing.end.saturating_add(1) < inserted.start
-            || inserted.end.saturating_add(1) < existing.start;
-        if disjoint {
-            index += 1;
-            continue;
-        }
-        inserted.start = inserted.start.min(existing.start);
-        inserted.end = inserted.end.max(existing.end);
-        ranges.remove(index);
-    }
-    if ranges.len() == MAX_DELIVERED_LINE_RANGES {
-        return;
-    }
-    ranges.push(inserted);
-    ranges.sort_unstable_by_key(|range| range.start);
 }
 
 impl ToolExecutor {
@@ -195,17 +152,11 @@ impl ToolExecutor {
 
     #[cfg(test)]
     fn record_read(&self, path: &Path, is_partial: bool) {
-        self.record_read_impl(
-            path,
-            is_partial,
-            file_content_sha256(path).unwrap(),
-            None,
-            None,
-        );
+        self.record_read_impl(path, is_partial, file_content_sha256(path).unwrap(), None);
     }
 
     pub(super) fn record_read_bytes(&self, path: &Path, bytes: &[u8]) {
-        self.record_read_impl(path, false, content_sha256(bytes), None, None);
+        self.record_read_impl(path, false, content_sha256(bytes), None);
     }
 
     /// Shell completion must not reopen paths or resolve aliases. Store only
@@ -230,27 +181,12 @@ impl ToolExecutor {
     /// subsequent reads without disk I/O. Content is only cached if it fits
     /// within the per-file size limit (`MAX_CACHED_FILE_BYTES`).
     pub(super) fn record_read_cached(&self, path: &Path, is_partial: bool, content: String) {
-        self.record_read_with_delivery_range_cached(path, is_partial, content, None);
-    }
-
-    /// Record a ranged read and return whether any successfully delivered
-    /// source line overlapped an earlier delivered interval for the same file
-    /// content. Disjoint pages therefore do not trigger a redundant-read
-    /// warning.
-    pub(super) fn record_read_with_delivery_range_cached(
-        &self,
-        path: &Path,
-        is_partial: bool,
-        content: String,
-        delivered_range: Option<DeliveredLineRange>,
-    ) -> bool {
         self.record_read_impl(
             path,
             is_partial,
             content_sha256(content.as_bytes()),
             Some(content),
-            delivered_range,
-        )
+        );
     }
 
     fn record_read_impl(
@@ -259,36 +195,16 @@ impl ToolExecutor {
         is_partial: bool,
         digest: [u8; 32],
         content: Option<String>,
-        delivered_range: Option<DeliveredLineRange>,
-    ) -> bool {
+    ) {
         let ts = Self::file_mtime_ms(path);
         // Bind evidence to the captured bytes, never a later read of the path.
         let content_sha256 = Some(digest);
         let cached_content = content.filter(|c| c.len() <= MAX_CACHED_FILE_BYTES);
         let key = self.file_state_key(path);
-        let mut overlapped = false;
         if let Ok(mut state) = self.file_state.lock() {
             let prev = state.get(&key);
             let same_content =
                 prev.is_some_and(|previous| previous.content_sha256 == content_sha256);
-            let mut delivered_line_ranges = if same_content {
-                prev.map(|previous| previous.delivered_line_ranges.clone())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            // Capturing the full preimage establishes edit freshness, not
-            // numbered-line delivery. Only the renderer knows which complete
-            // source lines survived its outline, redaction and output budget.
-            if let Some(delivered_range) =
-                delivered_range.filter(|range| range.start > 0 && range.end >= range.start)
-            {
-                overlapped = same_content
-                    && delivered_line_ranges
-                        .iter()
-                        .any(|previous| previous.overlaps(delivered_range));
-                insert_delivered_line_range(&mut delivered_line_ranges, delivered_range);
-            }
             let full_content_known = !is_partial
                 || (same_content && prev.is_some_and(|previous| previous.full_content_known));
             state.insert(
@@ -298,7 +214,6 @@ impl ToolExecutor {
                     recorded_order: next_recorded_order(),
                     from_read: true,
                     full_content_known,
-                    delivered_line_ranges,
                     cached_content,
                     content_sha256,
                     shell_outputs: Vec::new(),
@@ -306,7 +221,6 @@ impl ToolExecutor {
             );
             enforce_limits(&mut state);
         }
-        overlapped
     }
 
     fn record_write_impl(&self, path: &Path, content: Option<&str>, complete: bool) {
@@ -334,7 +248,6 @@ impl ToolExecutor {
                     recorded_order: next_recorded_order(),
                     from_read: false,
                     full_content_known: complete && content_sha256.is_some(),
-                    delivered_line_ranges: Vec::new(),
                     cached_content,
                     content_sha256,
                     shell_outputs: Vec::new(),
@@ -541,7 +454,6 @@ fn enforce_limits(state: &mut HashMap<PathBuf, FileState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::DeliveredLineRange;
     use crate::lock_recovery::LockRecovery;
 
     async fn check_shell_batch_preview(executor: &super::ToolExecutor, cwd: &str, target: &str) {
@@ -863,95 +775,6 @@ mod tests {
         assert_eq!(
             exe.get_cached_content(&file).as_deref(),
             Some("fn cached() {}\n")
-        );
-    }
-
-    #[test]
-    fn captured_preimage_does_not_imply_numbered_line_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sample.txt");
-        let content = "first\nsecond\n";
-        std::fs::write(&path, content).unwrap();
-        let executor = crate::edge_tools::ToolExecutor::new(dir.path());
-        executor.record_read_cached(&path, false, content.into());
-        let key = executor.file_state_key(&path);
-        {
-            let state = executor.file_state.lock().unwrap();
-            assert!(
-                state[&key].full_content_known,
-                "freshness authority is preserved"
-            );
-            assert!(state[&key].delivered_line_ranges.is_empty());
-        }
-        assert!(!executor.record_read_with_delivery_range_cached(
-            &path,
-            true,
-            content.into(),
-            Some(DeliveredLineRange { start: 1, end: 1 })
-        ));
-        assert!(executor.record_read_with_delivery_range_cached(
-            &path,
-            true,
-            content.into(),
-            Some(DeliveredLineRange { start: 1, end: 1 })
-        ));
-    }
-
-    #[test]
-    fn delivered_line_coverage_is_bounded_and_resets_when_content_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("paged.txt");
-        let original = (1..=200)
-            .map(|line| format!("line {line}\n"))
-            .collect::<String>();
-        std::fs::write(&file, &original).unwrap();
-        let exe = crate::edge_tools::ToolExecutor::new(dir.path());
-
-        for (start, end) in [(1, 76), (77, 145), (146, 186)] {
-            assert!(!exe.record_read_with_delivery_range_cached(
-                &file,
-                true,
-                original.clone(),
-                Some(DeliveredLineRange { start, end }),
-            ));
-        }
-        assert!(exe.record_read_with_delivery_range_cached(
-            &file,
-            true,
-            original.clone(),
-            Some(DeliveredLineRange {
-                start: 180,
-                end: 190
-            }),
-        ));
-
-        let key = exe.file_state_key(&file);
-        assert_eq!(
-            exe.file_state
-                .lock_recover()
-                .get(&key)
-                .unwrap()
-                .delivered_line_ranges,
-            vec![DeliveredLineRange { start: 1, end: 190 }],
-            "overlapping intervals should coalesce instead of accumulating"
-        );
-
-        let changed = "new version\nsecond line\n".to_string();
-        std::fs::write(&file, &changed).unwrap();
-        assert!(!exe.record_read_with_delivery_range_cached(
-            &file,
-            true,
-            changed,
-            Some(DeliveredLineRange { start: 1, end: 2 }),
-        ));
-        assert_eq!(
-            exe.file_state
-                .lock_recover()
-                .get(&key)
-                .unwrap()
-                .delivered_line_ranges,
-            vec![DeliveredLineRange { start: 1, end: 2 }],
-            "old line coverage must not carry across a new content digest"
         );
     }
 

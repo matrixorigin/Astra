@@ -17420,7 +17420,7 @@ mod parallel_execution_tests {
         #[tokio::test]
         async fn input_wait_runs_post_turn_once_without_bypassing_explicit_wait_or_child_custody() {
             use std::sync::atomic::Ordering;
-            for tool_round in [false, true] {
+            for (tool_round, with_observation) in [(false, false), (true, false), (true, true)] {
                 let mut state = make_state();
                 state.current_run_id = Some("questioner".into());
                 state.loop_entry = LoopEntry::IterationBoundary {
@@ -17479,12 +17479,25 @@ mod parallel_execution_tests {
                     args.as_object_mut().unwrap().remove("_tool_call_id");
                     let mut tool = make_edge_tool_with_args("agent", args, &output);
                     tool.tool_result_fields = Some(crate::turn::agentic_loop::host::tests::control_plane_runtime_environment_fields());
-                    edge_tool_result(vec![tool], 10, 5, None)
+                    let mut batch = Vec::new();
+                    if with_observation {
+                        let mut read = make_edge_tool_with_args(
+                            "bash",
+                            json!({"command":"printf a; printf b"}),
+                            "ab",
+                        );
+                        let fields = read.tool_result_fields.as_mut().unwrap();
+                        fields.insert("result_class".into(), json!("inconclusive"));
+                        fields.insert("exit_semantics".into(), json!("success"));
+                        batch.push(read);
+                    }
+                    batch.push(tool);
+                    edge_tool_result(batch, 10, 5, None)
                 } else {
                     text_result("intermediate result", 10, 5, None)
                 };
                 let mut host = MockHost::new(vec![first, text_result("must not run", 10, 5, None)])
-                    .with_valid_tools(&["agent"]);
+                    .with_valid_tools(&["agent", "bash"]);
                 if !tool_round {
                     let owner =
                         crate::orchestration::FanoutParentAdmission::consumed_direct_child_for_test(
@@ -17523,7 +17536,7 @@ mod parallel_execution_tests {
                 }
                 let calls_at_wait = calls.load(Ordering::SeqCst);
                 cancellation.cancel();
-                let (outcome, _) = tokio::time::timeout(Duration::from_secs(1), task)
+                let (outcome, state) = tokio::time::timeout(Duration::from_secs(1), task)
                     .await
                     .unwrap()
                     .unwrap();
@@ -17533,6 +17546,17 @@ mod parallel_execution_tests {
                     "PostTurn recovery cannot bypass explicit wait or child custody"
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
+                if with_observation {
+                    let read = state
+                        .stall
+                        .tool_call_records
+                        .iter()
+                        .find(|record| record.name == "bash")
+                        .expect("sibling observation");
+                    assert!(read.ok);
+                    assert_eq!(read.result_class.as_deref(), Some("inconclusive"));
+                    assert!(!astra_turn_core::evaluation::tool_outcome_is_positive_success(read));
+                }
                 let trace = trace.read().unwrap();
                 assert_eq!(
                     trace.records_at_point(HookPoint::PostTurn).len(),

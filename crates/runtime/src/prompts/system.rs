@@ -675,14 +675,14 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
         ));
         body.push_str(concat!(
-            "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
+            "         - Split independent scopes. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Split scopes. Share accessible references or send missing evidence inline. Share limits, completed checks and pending work with same-executor children, not review conclusions. Batch updates and avoid polling.\n",
+            " Match each brief to its tools. Built-in explore/code-review have no shell. Supply accessible source ranges and revisions or concise attributed facts. Share limits and completed checks with same-executor children. Keep review conclusions independent. Batch updates and avoid polling.\n",
         ));
     }
     if agent_visible {
         body.push_str(
-            "         - Delegation: when the user asks for a child using defaults or a known selector and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
+            "         - Delegation: when the user asks for a child using defaults or a known selector, the inputs are ready and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
             "         - If blocked, send launch/reply and `agent(action=\"wait\")` together. Wait takes no agent_id. Otherwise do independent requested work. `send_message` requires `to` (parent or ID) and `message`. Ask via message_type=question. Reply with `message_type=answer` and the incoming `request_id`. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",
@@ -1412,7 +1412,8 @@ mod tests {
         ));
         assert!(prompt.contains("the first native call is `agent(action=\"spawn\", ...)`"));
         assert!(prompt.contains("when the user asks for a child"));
-        assert!(prompt.contains("Launch before child-specific checks"));
+        assert!(prompt.contains("explore/code-review have no shell"));
+        assert!(prompt.contains("accessible source ranges and revisions"));
         assert!(prompt.contains("Preserve user-assigned model/task pairs"));
         assert!(prompt.contains(astra_tools::agent_parent_scope_guidance!()));
         assert!(prompt.contains("runtime model/status receipts, not child self-report"));
@@ -1476,7 +1477,8 @@ mod tests {
         assert!(p_deferred_diag.contains("reselect if stale or lost"));
         assert!(!p_deferred_diag.contains("same-executor children"));
         let parent = tool_conditional_section(&["agent", "bash"]);
-        assert!(parent.contains("same-executor children, not review conclusions"));
+        assert!(parent.contains("same-executor children"));
+        assert!(parent.contains("Keep review conclusions independent"));
         assert!(!parent.contains("reselect if stale or lost"));
         assert!(p_deferred_diag.contains("Self-Diagnosis"));
         assert!(p_deferred_diag.contains("tool_search(names=[\"introspect\"])"));

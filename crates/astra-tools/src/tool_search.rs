@@ -114,23 +114,14 @@ pub fn tool_search_result(schemas: &[Value], args: &Value) -> crate::ToolResult 
         }
     }
 
-    let (outcome, message) = if valid_schemas.is_empty() {
-        (
-            "empty_surface",
-            Some("No tools are searchable in this turn."),
-        )
+    let outcome = if valid_schemas.is_empty() {
+        "empty_surface"
     } else if missing.is_empty() {
-        ("ok", None)
+        "ok"
     } else if found.is_empty() {
-        (
-            "not_found",
-            Some("These tools are not available in this turn. Check the listed names."),
-        )
+        "not_found"
     } else {
-        (
-            "partial",
-            Some("Only the matched tools are available. Check the missing names."),
-        )
+        "partial"
     };
     let mut result = json!({
         "mode": "select",
@@ -143,8 +134,12 @@ pub fn tool_search_result(schemas: &[Value], args: &Value) -> crate::ToolResult 
         "ambiguous": ambiguous,
         "total_tools": valid_schemas.len()
     });
-    if let Some(message) = message {
-        result["message"] = json!(message);
+    if !missing.is_empty() {
+        // This catalog only establishes activation. A missing name can
+        // already be callable directly on the current provider surface.
+        result["message"] = json!(
+            "Missing names were not selected. Call tools already in tools[] directly. Other missing names cannot be activated here."
+        );
     }
     if !found.is_empty() {
         result["invocation"] = json!(
@@ -554,7 +549,7 @@ mod tests {
         assert!(
             parsed["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("not available in this turn")),
+                .is_some_and(|message| message.contains("tools[] directly")),
             "{parsed}"
         );
         assert!(
@@ -791,6 +786,13 @@ mod tests {
         assert_eq!(field_strings(&parsed, "missing"), strings(&["grep"]));
         assert_eq!(parsed["status"].as_str(), Some("completed"));
         assert_eq!(parsed["selection_status"].as_str(), Some("partial"));
+        assert!(
+            parsed["message"]
+                .as_str()
+                .unwrap()
+                .contains("tools[] directly")
+        );
+        assert_eq!(field_strings(&parsed, "resolved"), strings(&["bash"]));
     }
 
     #[test]
@@ -805,7 +807,7 @@ mod tests {
         assert!(
             selected["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("No tools are searchable")),
+                .is_some_and(|message| message.contains("cannot be activated here")),
             "{selected}"
         );
         assert!(
@@ -1200,6 +1202,10 @@ mod tests {
                         || normalized.contains("exact child output")
                 );
                 assert!(guidance.contains("parent") && guidance.contains("model/status receipts"));
+                assert!(
+                    guidance.contains("accessible references")
+                        && guidance.contains("sourced facts")
+                );
                 assert!(brief.get("x-astra-discovery-summary").is_none());
                 let reasoning = if selected["name"] == "agent" {
                     vec![&parameters["reasoning"]]

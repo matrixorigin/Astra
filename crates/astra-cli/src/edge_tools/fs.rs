@@ -792,17 +792,7 @@ impl ToolExecutor {
                     )
                 && expanded.len() <= safe_bytes
             {
-                let delivered_range =
-                    (total_lines > 0).then_some(super::file_state::DeliveredLineRange {
-                        start: 1,
-                        end: total_lines as u64,
-                    });
-                let _ = self.record_read_with_delivery_range_cached(
-                    &path,
-                    redacted,
-                    raw_content,
-                    delivered_range,
-                );
+                self.record_read_cached(&path, redacted, raw_content);
                 return Ok(expanded);
             }
             expanded_view = Some((expanded_content, redacted));
@@ -838,35 +828,12 @@ impl ToolExecutor {
             output_chars,
             output_bytes,
         );
-        let delivered_range =
-            (delivery.complete_lines > 0).then(|| super::file_state::DeliveredLineRange {
-                start: start as u64,
-                end: (start + delivery.complete_lines - 1) as u64,
-            });
-        let overlap = self.record_read_with_delivery_range_cached(
+        self.record_read_cached(
             &path,
             redacted || has_range || delivery.complete_lines < total_lines,
             raw_content,
-            delivered_range,
         );
-        let mut output = delivery.output;
-        push_suffix_if_fits(
-            &mut output,
-            &Self::read_warning_for(overlap),
-            safe_chars,
-            safe_bytes,
-        );
-        Ok(output)
-    }
-
-    fn read_warning_for(overlaps_prior_delivery: bool) -> String {
-        if overlaps_prior_delivery {
-            "\n\nNote: This executor previously produced overlapping numbered lines for the same captured file content. \
-             Earlier output may have been compacted or not delivered; reread when needed."
-                .to_string()
-        } else {
-            String::new()
-        }
+        Ok(delivery.output)
     }
 
     /// Returns JSON with structured result for reliable parsing.
@@ -2047,19 +2014,6 @@ fn read_capped_to_string_lossy(path: &Path, max_bytes: usize) -> std::io::Result
     }
 }
 
-// ─── Line numbers ───────────────────────────────────────────────────────────
-
-fn push_suffix_if_fits(output: &mut String, suffix: &str, max_chars: usize, max_bytes: usize) {
-    if suffix.is_empty() {
-        return;
-    }
-    if output.chars().count() + suffix.chars().count() <= max_chars
-        && output.len() + suffix.len() <= max_bytes
-    {
-        output.push_str(suffix);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::ToolExecutor;
@@ -2935,228 +2889,20 @@ mod tests {
     // ── Read observations preserve legitimate repeated and ranged reads ─────
 
     #[test]
-    fn read_file_disjoint_pagination_does_not_claim_redundant_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("big.txt");
-        let mut f = std::fs::File::create(&file_path).unwrap();
-        for i in 0..3000 {
-            writeln!(f, "line {i}: {}", "x".repeat(30)).unwrap();
-        }
-        drop(f);
-
-        let executor = test_executor_in(dir.path());
-        // Three disjoint pages are useful pagination, even when they exceed
-        // the old count-based warning threshold.
-        for start in [1, 20] {
-            let out = executor.read_file(&serde_json::json!({
-                "path": "big.txt",
-                "start_line": start,
-                "end_line": start + 5
-            }));
-            assert!(
-                !out.contains("previously produced overlapping numbered lines"),
-                "disjoint pages must not be called redundant"
-            );
-        }
-        let third = executor.read_file(&serde_json::json!({
-            "path": "big.txt",
-            "start_line": 40,
-            "end_line": 45
-        }));
-        assert!(
-            !third.contains("previously produced overlapping numbered lines"),
-            "third disjoint page must not warn, got: {}",
-            &third[third.len().saturating_sub(200)..]
-        );
-    }
-
-    #[test]
-    fn repeated_full_reads_preserve_content_without_count_based_instructions() {
+    fn shared_executor_replays_source_without_inferring_another_readers_context() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("observations.txt");
         std::fs::write(&path, "first observation\n").unwrap();
         let executor = test_executor_in(dir.path());
-        for index in 0..6 {
-            let output = executor.read_file(&serde_json::json!({"path": "observations.txt"}));
-            assert!(output.contains("first observation"));
-            if index > 0 {
-                assert!(output.contains("Earlier output may have been compacted or not delivered"));
-            }
-        }
+        let args = json!({"path":"observations.txt"});
+        let first = executor.read_file(&args);
+        assert!(first.contains("first observation"));
+        assert_eq!(executor.read_file(&args), first);
         std::fs::write(&path, "changed observation\n").unwrap();
-        let changed = executor.read_file(&serde_json::json!({"path": "observations.txt"}));
+        let changed = executor.read_file(&args);
         assert!(changed.contains("changed observation"));
-        assert!(!changed.contains("previously produced overlapping numbered lines"));
+        assert_eq!(executor.read_file(&args), changed);
     }
-
-    #[test]
-    fn read_file_warns_only_when_a_successfully_delivered_range_overlaps() {
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("big.txt");
-        let mut f = std::fs::File::create(&file_path).unwrap();
-        for i in 0..3000 {
-            writeln!(f, "line {i}: {}", "x".repeat(30)).unwrap();
-        }
-        drop(f);
-
-        let executor = test_executor_in(dir.path());
-        for (start, end) in [(1, 40), (41, 80), (75, 100)] {
-            let output = executor.read_file(&serde_json::json!({
-                "path": "big.txt",
-                "start_line": start,
-                "end_line": end
-            }));
-            if start == 75 {
-                assert!(
-                    output.contains("line 99:"),
-                    "new range content must remain available"
-                );
-                assert!(output.contains("reread when needed"));
-                assert!(
-                    output.contains("previously produced overlapping numbered lines"),
-                    "an actual overlap should be called out, got: {output}"
-                );
-            } else {
-                assert!(
-                    !output.contains("previously produced overlapping numbered lines"),
-                    "disjoint pages should not warn, got: {output}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn read_file_tracks_full_and_auto_expanded_content_as_delivered_ranges() {
-        let dir = tempfile::tempdir().unwrap();
-        let large_path = dir.path().join("large.txt");
-        let mut large_file = std::fs::File::create(&large_path).unwrap();
-        for line in 0..500 {
-            writeln!(large_file, "line {line}: {}", "x".repeat(80)).unwrap();
-        }
-        drop(large_file);
-
-        let small_path = dir.path().join("small.txt");
-        let mut small_file = std::fs::File::create(&small_path).unwrap();
-        for line in 0..100 {
-            writeln!(small_file, "line {line}: {}", "y".repeat(20)).unwrap();
-        }
-        drop(small_file);
-
-        let executor = test_executor_in(dir.path());
-        let full_read = executor.read_file(&serde_json::json!({"path": "large.txt"}));
-        assert!(full_read.contains("delivered through line"));
-        let repeated_large_range = executor.read_file(&serde_json::json!({
-            "path": "large.txt",
-            "start_line": 1,
-            "end_line": 40
-        }));
-        assert!(
-            repeated_large_range.contains("previously produced overlapping numbered lines"),
-            "a complete-line prefix delivered by a truncated full read counts as covered"
-        );
-
-        let first_small_range = executor.read_file(&serde_json::json!({
-            "path": "small.txt",
-            "start_line": 1,
-            "end_line": 5
-        }));
-        assert!(first_small_range.contains("Auto-expanded to full file"));
-        let small_state = executor.shared_file_state();
-        let small_key = executor.file_state_key(&small_path);
-        assert_eq!(
-            small_state
-                .lock()
-                .unwrap()
-                .get(&small_key)
-                .unwrap()
-                .delivered_line_ranges,
-            vec![crate::edge_tools::file_state::DeliveredLineRange { start: 1, end: 100 }],
-            "auto-expanded content must be retained as successfully delivered"
-        );
-    }
-
-    #[test]
-    fn full_reads_dont_increment_ranged_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let file_path = dir.path().join("big.txt");
-        // Must be >16KB to avoid auto-expand
-        let mut f = std::fs::File::create(&file_path).unwrap();
-        for i in 0..500 {
-            writeln!(f, "line {i}: {}", "x".repeat(80)).unwrap();
-        }
-        drop(f);
-
-        let executor = test_executor_in(dir.path());
-
-        // Three disjoint ranged reads are not redundant.
-        for start in [1, 20, 40] {
-            executor.read_file(&serde_json::json!({
-                "path": "big.txt", "start_line": start, "end_line": start + 5
-            }));
-        }
-        let fourth_ranged = executor.read_file(&serde_json::json!({
-            "path": "big.txt", "start_line": 60, "end_line": 65
-        }));
-        assert!(
-            !fourth_ranged.contains("previously produced overlapping numbered lines"),
-            "4th disjoint page must not trigger a redundant-read warning"
-        );
-        assert!(
-            !fourth_ranged.contains("read 4+ times"),
-            "ranged reads should not trigger full-read warning"
-        );
-    }
-
-    #[test]
-    fn disjoint_range_coverage_is_tracked_per_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let file_a = dir.path().join("a.txt");
-        let file_b = dir.path().join("b.txt");
-        // Files must be >16KB to avoid auto-expand upgrading ranged reads to full reads
-        let mut f = std::fs::File::create(&file_a).unwrap();
-        for i in 0..500 {
-            writeln!(f, "a line {i}: {}", "x".repeat(80)).unwrap();
-        }
-        drop(f);
-        let mut f = std::fs::File::create(&file_b).unwrap();
-        for i in 0..500 {
-            writeln!(f, "b line {i}: {}", "x".repeat(80)).unwrap();
-        }
-        drop(f);
-
-        let executor = test_executor_in(dir.path());
-        // 2 ranged reads of file a
-        for start in [1, 20] {
-            executor.read_file(&serde_json::json!({
-                "path": "a.txt", "start_line": start, "end_line": start + 5
-            }));
-        }
-        // 2 ranged reads of file b — should be independent
-        for start in [1, 20] {
-            executor.read_file(&serde_json::json!({
-                "path": "b.txt", "start_line": start, "end_line": start + 5
-            }));
-        }
-        // 3rd disjoint ranged read of file a — should not warn.
-        let third_a = executor.read_file(&serde_json::json!({
-            "path": "a.txt", "start_line": 40, "end_line": 45
-        }));
-        assert!(
-            !third_a.contains("previously produced overlapping numbered lines"),
-            "3rd disjoint ranged read of file a should not warn, got: {third_a}"
-        );
-        // A third disjoint page of file b remains useful pagination too.
-        let third_b = executor.read_file(&serde_json::json!({
-            "path": "b.txt", "start_line": 40, "end_line": 45
-        }));
-        assert!(
-            !third_b.contains("previously produced overlapping numbered lines")
-                && !third_b.contains("Use grep"),
-            "3rd disjoint ranged read of file b should not trigger a grep nudge"
-        );
-    }
-
-    // ── Repeated reads replay evidence from the content cache ───────────
 
     #[test]
     fn read_file_consecutive_identical_range_replays_content() {
@@ -3179,11 +2925,7 @@ mod tests {
         assert!(first.metadata.is_none());
 
         let second = executor.read_file_with_metadata(&args);
-        assert!(
-            second.output.contains("line 1"),
-            "second identical range should replay content: {}",
-            second.output
-        );
+        assert_eq!(second.output, first.output);
         assert!(!second.is_error);
         assert!(
             second.metadata.is_none(),

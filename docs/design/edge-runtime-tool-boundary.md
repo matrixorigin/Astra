@@ -111,7 +111,10 @@ source reads or `str_replace` with an exact anchor for a local change.
 positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and
 deduplication use the same ordered range while the original arguments remain
-available for audit.
+available for audit. The executor can cache source bytes and check freshness
+across requests. It does not infer which lines a particular model has seen
+from other reads on that executor. Identical reads return the same source
+under the same budget, including when several agents share the checkout.
 With `outline=true`, the same range selects declarations by their starting
 line. Parse the complete source to retain nesting and absolute line numbers.
 An empty selection reports no matches in that range. A paged outline keeps

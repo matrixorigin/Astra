@@ -91,11 +91,12 @@ Target resolution:
 | `commits:<N>`             | Freeze N identities with `git log --oneline -N`; inspect summaries, file maps and bounded hunks for each |
 | `pr:<number>` / PR URL    | `gh pr diff` if `gh` is installed and authenticated; otherwise ask for the diff |
 
-For a current-branch review, compare the merge base with the intended target.
-Use the PR's actual base when known, otherwise verify the destination default
-branch. The branch's push upstream may point back to itself. Freeze base and
-head commit IDs for all reviewers. If either moves, check the delta before
-reporting and identify the exact revisions covered.
+For a current branch, verify the PR base or destination default and its
+freshness before computing the merge base. The push upstream may be the
+feature branch itself. If only local evidence is available, state that limit.
+Freeze base and head IDs. Before reporting, recheck both and inspect any
+delta. If the recheck fails, name the revisions covered and distinguish
+working-tree observations from verified commit contents.
 
 For a commit, take file/add/delete totals from Git's canonical summary:
 `git show --shortstat --format= <sha>`. If a bounded file map needs `--numstat`,
@@ -116,7 +117,7 @@ monolithic diff. If only K of N are available, label the review partial before
 findings.
 
 If the user requests parallel reviews or multiple reviewers, start one fixed-size
-parallel reviewer group immediately after the status/stat/name map. On Astra,
+parallel reviewer group once the scope and shared evidence are ready. On Astra,
 call `agent_fanout` directly when visible. If deferred, load it once with
 `tool_search({"names":["agent_fanout"]})` and call it through `invoke_tool`.
 On another host, use its canonical parallel delegation capability. If unavailable,
@@ -126,9 +127,10 @@ of repeatedly polling or repeating the reviewers' work.
 Read-only reviewers may share immutable source. Use separate worktrees only when a
 reviewer may mutate files or reviewers need different refs.
 
-When independent review is required, hand off the frozen identities, owned scope
-and evidence locations, not copied diffs or file contents. The child reads its
-own evidence; the parent validates findings and investigates concrete gaps.
+Hand off the frozen IDs, distinct scopes and readable evidence. Read-only
+reviewers without a shell can inspect source locations and concise attributed
+hunks supplied in the brief. A revision ID alone cannot show them a diff.
+Avoid scratch copies in the checkout. Verify concrete gaps and disagreements.
 
 Keep review evidence bounded at the source. Prefer per-file hunks and exact line
 ranges over full repository/commit dumps. If a tool returns an artifact reference,
