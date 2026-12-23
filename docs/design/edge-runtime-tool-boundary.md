@@ -158,6 +158,10 @@ and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
 A blocking `task_output` wait can time out while the shell keeps running.
+Positive wait requests above 300,000 ms use the existing five-minute cap.
+The CLI reports the cap on oversized blocking requests. A shorter enclosing
+deadline still applies. For an inconclusive shell result, check captured
+output before claiming that every step succeeded.
 When a live handle still reports a running or stopping process, the CLI
 returns that status and available controls even if it has no output snapshot.
 This status-only observation supplies no output offset or completion receipt.
@@ -721,6 +725,14 @@ workspace before and after execution. A changed snapshot cannot identify the
 writer when another session or editor is active; only explicitly requested
 verification uses a bounded workspace comparison.
 
+Selecting an existing checkout, including re-entering a kept checkout,
+allows only `exit_action=keep`. Discard permission applies only to a worktree
+created by the current selection. For direct file edits outside the active
+workspace, the CLI also acquires the writer lease of each identified external
+Git checkout before dispatching the edit. Contention stops the batch before
+publication. These leases coordinate participating Astra writers only.
+Shell-created worktrees remain under the caller's control.
+
 The session-selected worktree applies to file, search and shell tools across
 turns and local resume. If the saved checkout no longer belongs to the original
 repository, local tools wait for the user to restore it or explicitly leave it;
@@ -840,6 +852,12 @@ workspace boundary. Both paths share search arguments, ignore rules, pagination,
 bounded output, timeout and caller-owned cancellation. The CLI supplies its
 pressure-scaled output budget through the existing execution context. It preserves source
 error and exit metadata instead of reinterpreting result text.
+
+Grep accepts nonnegative context requests and caps them at ten lines per side.
+When the match index fills, a default first page can return a labeled sample
+of already captured, filtered matches without surrounding context. It carries
+no rank or continuation guarantee. Explicit ordering, unlimited output, a nonzero offset or
+no usable sample still requires a narrower query.
 
 When the search fallback must enumerate files, it bounds the candidate list
 at 8 MiB. A larger or incomplete listing returns an actionable error instead

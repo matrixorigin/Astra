@@ -633,6 +633,7 @@ pub async fn handle_agent_list_action(args: &Value, ctx: Option<&AgentToolContex
             json!({
                 "agent_id": state.agent_id,
                 "run_id": state.run_id,
+                "parent_run_id": state.parent_run_id,
                 "description": state.description,
                 "status": status,
                 "activity": activity.map(|value| truncate_str_at_char_boundary(value, 160)),
@@ -654,7 +655,7 @@ pub async fn handle_agent_list_action(args: &Value, ctx: Option<&AgentToolContex
         "observed_at_ms": observed_at_ms,
         "agent_id": requested_id,
         "agents": agents,
-        "instruction": format!("An absent in-memory snapshot is unknown, not evidence of completion. {CHILD_OUTCOME_GUIDANCE}")
+        "instruction": format!("Missing from this live/recent list means unknown. Keep terminal notices from earlier turns, including failures. Do not poll for them. {CHILD_OUTCOME_GUIDANCE}")
     })
     .to_string()
 }
@@ -10057,6 +10058,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(later["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(later["agents"][0]["parent_run_id"], ctx.run_id);
+        assert_ne!(later["agents"][0]["parent_run_id"], later["parent_run_id"]);
 
         let unknown: Value = serde_json::from_str(
             &handle_agent_tool(

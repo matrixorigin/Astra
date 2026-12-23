@@ -339,13 +339,18 @@ fn memory_summary_distinguishes_empty_unavailable_and_budgeted_out() {
     prompt.memory_index.available = 1;
     assert!(memory_prompt_summary(&prompt).contains("No excerpts included"));
     prompt.memory_index.reused = true;
+    let mut omitted = MemoryInjection::from_excerpt("omitted", "profile", "omitted", 0.0);
+    omitted.tokens = 0;
+    prompt.repository_memories.push(omitted);
+    assert!(memory_prompt_summary(&prompt).contains("No excerpts included"));
     prompt
         .repository_memories
         .push(MemoryInjection::from_excerpt("p", "profile", "short", 0.0));
     prompt.memory_history.results = 2;
     prompt.memory_history.incomplete = true;
     let summary = memory_prompt_summary(&prompt);
-    assert!(summary.contains("Reused saved notes"));
+    assert!(summary.contains("Reused saved notes · 1 visible"));
+    assert!(summary.contains(&format!("{} tokens", prompt.repository_memories[1].tokens)));
     assert!(summary.contains("2 memory tool results in history"));
     assert!(summary.contains("Partial details"));
     prompt.compaction_memory.outcome = MemoryRetrievalOutcome::Complete;

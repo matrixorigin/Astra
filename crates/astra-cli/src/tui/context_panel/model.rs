@@ -927,13 +927,21 @@ pub(crate) fn organization_scope(prompt: &SystemPromptBreakdown) -> Option<Strin
 pub(crate) fn memory_prompt_summary(prompt: &SystemPromptBreakdown) -> String {
     use astra_turn_types::MemoryRetrievalOutcome::*;
     let index = &prompt.memory_index;
+    let (visible, tokens) = prompt
+        .admitted_memories()
+        .unwrap_or_default()
+        .iter()
+        .filter(|item| item.tokens > 0)
+        .fold((0usize, 0u64), |(count, sum), item| {
+            (count + 1, sum + u64::from(item.tokens))
+        });
     let mut summary = if let Some(scope) = organization_scope(prompt) {
         scope
     } else if let Some(issue) = &prompt.memory_opening_issue {
         issue.replace(char::is_control, " ")
     } else {
         match index.outcome {
-            NotAttempted if !prompt.repository_memories.is_empty() => "Saved excerpts included",
+            NotAttempted if visible > 0 => "Saved excerpts included",
             NotAttempted => "Index not checked",
             Invalidated => "Saved notes changed · Previous index discarded",
             Pending => "Index check still running",
@@ -941,14 +949,15 @@ pub(crate) fn memory_prompt_summary(prompt: &SystemPromptBreakdown) -> String {
             Partial => "Partial index",
             Complete if index.available == 0 && index.reused => "Reused index · No eligible notes",
             Complete if index.available == 0 => "Index checked · No eligible notes",
-            Complete if prompt.repository_memories.is_empty() => {
-                "Index available · No excerpts included"
-            }
+            Complete if visible == 0 => "Index available · No excerpts included",
             Complete if index.reused => "Reused saved notes",
             Complete => "Checked saved notes",
         }
         .to_owned()
     };
+    if visible > 0 {
+        summary.push_str(&format!(" · {visible} visible · {tokens} tokens"));
+    }
     let working = &prompt.compaction_memory;
     summary.push_str(match working.outcome {
         NotAttempted => "",
@@ -1009,7 +1018,8 @@ fn build_memory_focus(
     MemoryFocus {
         prompt_summary: prompt
             .filter(|p| {
-                p.memory_index.outcome.was_attempted()
+                !prompt_injected.is_empty()
+                    || p.memory_index.outcome.was_attempted()
                     || p.memory_organization.is_some()
                     || p.compaction_memory.outcome.was_attempted()
                     || p.memory_history.results > 0

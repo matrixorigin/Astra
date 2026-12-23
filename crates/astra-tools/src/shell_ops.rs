@@ -2084,7 +2084,7 @@ async fn grep_at_authorized_path_with_rg(
         multiline,
     };
 
-    let (lines, command_output) = match sorted_grep_page(
+    let (lines, command_output, partial_index) = match sorted_grep_page(
         ctx,
         program,
         &mut request,
@@ -2105,6 +2105,11 @@ async fn grep_at_authorized_path_with_rg(
         stdout_capped,
         ..
     } = command_output;
+    if partial_index
+        && (effective_limit.is_none() || args.get("sort_by").is_some() || lines.is_empty())
+    {
+        return grep_page_resource_limit();
+    }
     if offset >= lines.len() {
         let interrupted = timed_out || cancelled;
         let message = if lines.is_empty() || interrupted {
@@ -2169,12 +2174,27 @@ async fn grep_at_authorized_path_with_rg(
         }
     }
 
-    if was_truncated_by_limit && let Some(limit) = effective_limit {
+    if !partial_index
+        && was_truncated_by_limit
+        && let Some(limit) = effective_limit
+    {
         result_text.push_str(&format!(
             "\n\n[Results limited to {limit} lines. Use 'offset' to paginate or 'head_limit: 0' for unlimited.]"
         ));
     }
-    if stdout_capped {
+    if args
+        .get("context_lines")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > MAX_GREP_CONTEXT_LINES)
+        && !partial_index
+    {
+        result_text.push_str(&format!(
+            "\n\n[Context limited to {MAX_GREP_CONTEXT_LINES} lines per side.]"
+        ));
+    }
+    if partial_index {
+        result_text.insert_str(0, "[Partial grep sample: the match index exceeded its budget. Global order and offsets are unavailable. Narrow 'path' or 'include' for a complete search.]\n");
+    } else if stdout_capped {
         result_text.push_str(if directory_content {
             "\n\n[Sorted grep page capped at the capture budget. Use a smaller 'head_limit' and 'offset' to continue.]"
         } else {
@@ -2203,7 +2223,7 @@ async fn sorted_grep_page(
     prefer_rg: bool,
     sort_mode: SearchSortMode,
     page: std::ops::Range<usize>,
-) -> Result<(Vec<String>, ReadOnlyCommandOutput), ToolResult> {
+) -> Result<(Vec<String>, ReadOnlyCommandOutput, bool), ToolResult> {
     let cancel_token = ctx.cancel_token.as_deref();
     let (mut command_output, backend) =
         run_grep_with_preferred_backend_program(program, request, cancel_token, prefer_rg)
@@ -2215,6 +2235,7 @@ async fn sorted_grep_page(
         group.path.as_deref()
     });
     let mut lines: Vec<_> = groups.into_iter().flat_map(|group| group.lines).collect();
+    let mut partial_index = false;
     if let grep_capture::Projection::Index(cache) = &request.projection {
         let offset = page.start;
         let page_size = page.len();
@@ -2227,10 +2248,20 @@ async fn sorted_grep_page(
                     command_output.cancelled,
                 ));
             }
-            // The last file seen could outrank every retained file.
-            return Err(grep_page_resource_limit());
+            // Only a first-page sample can use a partial index. Reuse already
+            // filtered, redacted matches without replaying an incomplete scan.
+            if page.start != 0 {
+                return Err(grep_page_resource_limit());
+            }
+            partial_index = true;
         }
         let mut bodies = std::mem::take(&mut cache.lock().expect("grep cache lock").rows);
+        if partial_index {
+            lines.retain(|row| {
+                grep_capture::content_prefix(row)
+                    .is_some_and(|key| key.ends_with(':') && bodies.contains_key(key))
+            });
+        }
         let mut replay_paths = std::collections::BTreeSet::new();
         let mut used = 0;
         let mut end = offset.min(lines.len());
@@ -2321,7 +2352,7 @@ async fn sorted_grep_page(
             lines.truncate(delivered);
         }
     }
-    Ok((lines, command_output))
+    Ok((lines, command_output, partial_index))
 }
 
 fn unverified_grep_page() -> ToolResult {
@@ -6872,6 +6903,48 @@ printf 'probe.txt\0%s\n' '1:needle'
     }
 
     #[tokio::test]
+    async fn grep_partial_index_exposes_only_matches_without_claiming_rank_or_page() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let name = format!("{}.txt", "long".repeat(36));
+        std::fs::write(dir.path().join(name), "neighbor\nneedle\n".repeat(350)).unwrap();
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for strict in [
+                serde_json::json!({}),
+                serde_json::json!({"offset":1}),
+                serde_json::json!({"sort_by":"path"}),
+            ] {
+                let mut args = serde_json::json!({"pattern":"needle","path":".","context_lines":1,"head_limit":300});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(strict.as_object().unwrap().clone());
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", prefer_rg).await;
+                if strict == serde_json::json!({}) {
+                    assert!(
+                        !result.is_error && result.output.contains(":needle"),
+                        "{}",
+                        result.output
+                    );
+                    assert!(result.output.contains("Partial grep sample"));
+                    assert!(
+                        !result.output.contains("neighbor") && !result.output.contains("paginate")
+                    );
+                } else {
+                    assert!(
+                        result.is_error && result.output.contains("capture limit"),
+                        "{}",
+                        result.output
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn grep_context_lines_bound_neighboring_evidence_on_both_backends() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
@@ -6889,6 +6962,7 @@ printf 'probe.txt\0%s\n' '1:needle'
                     2..=5,
                 ),
                 (serde_json::json!({"context_lines":10}), 1..=6),
+                (serde_json::json!({"context_lines":20}), 1..=6),
             ] {
                 args["path"] = "sample.txt".into();
                 args["pattern"] = "needle".into();
@@ -6898,6 +6972,10 @@ printf 'probe.txt\0%s\n' '1:needle'
                 assert!(
                     !result.is_error && text.contains("sample.txt:3:needle"),
                     "{text}"
+                );
+                assert_eq!(
+                    text.contains("Context limited to 10"),
+                    args["context_lines"] == 20
                 );
                 for line in [1, 2, 4, 5, 6] {
                     assert_eq!(

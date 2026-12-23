@@ -2453,7 +2453,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "case_sensitive": {"type": "boolean", "description": "Case-sensitive search."},
                         "fixed_strings": {"type": "boolean", "description": "Treat pattern as a literal string."},
                         "max_matches": {"type": "integer", "description": "Max matches per file"},
-                        "context_lines": {"type": "integer", "minimum": 0, "maximum": crate::shell_ops::MAX_GREP_CONTEXT_LINES, "description": "Nearby lines before and after each match in content mode. Default 0."},
+                        "context_lines": {"type": "integer", "minimum": 0, "description": "Nearby lines before and after each match in content mode. Default 0, capped at 10 per side."},
                         "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content, files_with_matches, or count."}
                     },
                     "required": ["pattern"]
@@ -2592,7 +2592,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {"type": "string", "enum": ["enter", "exit"]},
                         "branch": {"type": "string", "description": "Branch to create or select in an existing linked worktree; required for enter."},
                         "start_point": {"type": "string", "minLength": 1, "description": "Optional commit or ref for a new branch; defaults to HEAD. For an existing worktree it must match its current commit."},
-                        "exit_action": {"type": "string", "enum": ["keep", "remove"], "description": "Keep or remove the worktree on exit; defaults to keep. Removal is unavailable on macOS and returns an error without exiting."},
+                        "exit_action": {"type": "string", "enum": ["keep", "remove"], "description": "Keep (default) or remove only a worktree created by this selection. Existing checkouts are keep-only. Removal is unavailable on macOS and returns an error without exiting."},
                         "discard_changes": {"type": "boolean", "description": "Allow discarding local work when exiting with remove, including when Git cannot verify it is clean; defaults to false."}
                     },
                     "required": ["action"],
@@ -3165,8 +3165,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "timeout_ms": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": 300000,
-                            "description": "Max ms to wait for a task event when block=true, or for the observation response when block=false. A timed-out observation does not stop the task. Default 30000, max 300000."
+                            "description": "Requested ms to wait for a task event when block=true, or for the observation response when block=false. A timed-out observation does not stop the task. Default 30000, capped at 300000."
                         }
                     },
                     "required": ["task_id"]
@@ -5157,6 +5156,22 @@ mod tests {
             )
             .is_err(),
             "the model cannot choose Work, item, or attempt identity"
+        );
+    }
+
+    #[test]
+    fn read_only_budget_hints_are_capped_without_rejecting_the_call() {
+        let wait = json!({"task_id":"job","block":true,"timeout_ms":420000});
+        validate_tool_arguments("task_output", &wait).unwrap();
+        assert_eq!(crate::tool_engine::task_output_timeout_ms(&wait), 300_000);
+        validate_tool_arguments("grep", &json!({"pattern":"needle","context_lines":20})).unwrap();
+        assert!(
+            validate_tool_arguments("grep", &json!({"pattern":"needle","context_lines":-1}))
+                .is_err()
+        );
+        assert!(
+            validate_tool_arguments("task_output", &json!({"task_id":"job","timeout_ms":0}))
+                .is_err()
         );
     }
 

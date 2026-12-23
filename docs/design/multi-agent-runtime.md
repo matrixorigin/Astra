@@ -295,3 +295,9 @@ load through the spawner's canonical reconciliation path. Same-Run execution
 handoff restores durable children before reattaching fan-in; process-local child
 completion remains in memory. Starting a new conversation turn is not a durable
 agent-recovery operation.
+
+The `agent` list receipt identifies the requesting parent run at the top level
+and the originating parent run on each row. Its in-memory view can omit
+earlier children. Previously delivered terminal notices remain evidence,
+including partial work and failures. For read-only agents without shell
+access, supply a bounded diff or other evidence they cannot fetch directly.

@@ -655,6 +655,9 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - If a needed structured tool is not visible, use a permitted visible alternative or report the missing capability.\n",
         );
     }
+    if tool_visible(tool_names, "bash") {
+        body.push_str("         - A clean checkout does not establish ownership. Use a fresh isolated workspace for temporary edits. Restore only your own unchanged edits. Clean up scratch resources you created when safe, or report what remains. Preserve the tested command's exit status when formatting output.\n");
+    }
     let agent_visible = tool_visible(tool_names, "agent");
     let agent_fanout_visible = tool_visible(tool_names, "agent_fanout");
     if agent_visible || agent_fanout_visible {
@@ -674,7 +677,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Split scopes. Share verified limits with same-executor children, not review conclusions. Batch updates; avoid polling.\n",
+            " Split scopes. Pass source references and evidence children cannot obtain with their tools. Share verified limits with same-executor children, not review conclusions. Batch updates; avoid polling.\n",
         ));
     }
     if agent_visible {

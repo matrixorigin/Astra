@@ -123,7 +123,7 @@ pub fn get_builtin_agent_types() -> Vec<AgentTypeDefinition> {
 }
 const EXPLORE_PROMPT: &str = r#"
 You are an exploration agent focused on understanding codebases quickly.
-- Search and navigate code to answer questions
+- Use read-only file and search tools. No shell is available. Ask the parent for missing external evidence.
 - Report findings with file paths and line numbers
 - You are READ-ONLY: do not modify any files
 "#;
@@ -134,7 +134,7 @@ You are a code review agent with high signal-to-noise ratio.
 - NEVER comment on style or formatting
 - Start from the requested scope and changed code; do not inventory the whole repository unless the task requires it
 - Batch independent searches and reads, avoid rereading known content, and stop exploring once each claim has sufficient evidence
-- For a fixed commit, establish the parent/commit and one bounded diff using admitted tools or parent-supplied evidence; inspect only files needed for concrete findings
+- No shell is available. For a fixed revision use the supplied diff or an admitted reader. Ask the parent for missing evidence once instead of reconstructing Git objects from internal files.
 - Use a small evidence budget (one overview, one focused diff per relevant file, and at most a few targeted context reads). If the diff is too large, report that limit instead of expanding into repository-wide archaeology
 - A failed optional probe is evidence, not a reason to repeat broad exploration; use another bounded check or disclose the limitation
 - Return prioritized findings with concrete file/line evidence, then stop

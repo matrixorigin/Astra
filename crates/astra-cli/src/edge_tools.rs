@@ -1815,6 +1815,59 @@ impl ToolExecutor {
         }
     }
 
+    /// A sandbox grant permits access but does not serialize another checkout.
+    /// Inspect only authorized external targets, without invoking Git or reading its config.
+    fn file_edit_checkouts(
+        &self,
+        args: &Value,
+        execution_root: &std::path::Path,
+        additional_roots: &mut Vec<PathBuf>,
+    ) -> Result<std::collections::BTreeSet<PathBuf>, PathBuf> {
+        let mut roots = std::collections::BTreeSet::new();
+        let edits = args.get("edits").and_then(Value::as_array);
+        let paths = args.get("path").into_iter().chain(
+            edits
+                .into_iter()
+                .flatten()
+                .filter_map(|edit| edit.get("path")),
+        );
+        for path in paths.filter_map(Value::as_str) {
+            let Ok(target) = self
+                .resolve_checked_result(path)
+                .and_then(|path| self.bind_file_mutation_target(&path))
+            else {
+                continue; // The file tool owns path errors.
+            };
+            // Multi-file edits retain conservative all-root admission.
+            if edits.is_none() {
+                additional_roots.retain(|root| {
+                    target.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone()))
+                });
+            }
+            if target.starts_with(execution_root) || self.is_within_project_root(&target) {
+                continue;
+            }
+            for dir in target
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| self.is_within_sandbox_boundary(dir))
+            {
+                if roots.contains(dir) {
+                    break;
+                }
+                if dir
+                    .join(".git")
+                    .try_exists()
+                    .map_err(|_| dir.to_path_buf())?
+                {
+                    roots.insert(dir.to_path_buf());
+                    break;
+                }
+            }
+        }
+        Ok(roots)
+    }
+
     /// Retain explicitly added directories when bypass mode removes the
     /// active sandbox overlay for a turn.
     fn additional_workspace_paths(&self) -> Vec<PathBuf> {
@@ -5059,6 +5112,18 @@ impl ToolExecutor {
                             .and_then(Value::as_bool)
                             == Some(true);
                     if let Some(result) = snapshot.as_mut() {
+                        if name == "task_output"
+                            && args.get("block").and_then(Value::as_bool) == Some(true)
+                        {
+                            let cap = astra_tools::tool_engine::task_output_timeout_ms(args);
+                            if args
+                                .get("timeout_ms")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|n| n > cap)
+                            {
+                                result.insert("timeout_cap_ms".into(), json!(cap));
+                            }
+                        }
                         if read_failed {
                             // The read error and the owner's current state are
                             // distinct facts; neither replaces the other.
@@ -5090,6 +5155,8 @@ impl ToolExecutor {
                         }
                         if unknown {
                             result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
+                        } else if context["execution"]["result_class"] == "inconclusive" {
+                            result.insert("execution_notice".into(), json!("Shell status alone cannot verify every step. Check the captured output before reporting success."));
                         }
                         if show_cleanup_notice {
                             result.insert(
@@ -5285,6 +5352,7 @@ impl ToolExecutor {
             && args.get("action").and_then(Value::as_str) == Some("exit")
             && (cfg!(target_os = "macos")
                 || args.get("exit_action").and_then(Value::as_str) != Some("remove"));
+        let mut edit_roots = std::collections::BTreeSet::new();
         let _workspace_mutation_lease = if name != "bash"
             && name != "run_script"
             && !keeping_worktree
@@ -5303,21 +5371,22 @@ impl ToolExecutor {
             } else {
                 self.additional_workspace_paths()
             };
-            // A single-file operation only needs the extra roots containing
-            // its actual target. Opaque or multi-file operations retain the
-            // conservative all-root admission.
             if matches!(
                 name,
                 "write_file" | "str_replace" | "multi_edit" | "delete_file"
-            ) && let Some(target) = args
-                .get("path")
-                .and_then(Value::as_str)
-                .and_then(|path| self.resolve_checked(path).ok())
-                .and_then(|path| self.bind_file_mutation_target(&path).ok())
-            {
-                additional_roots.retain(|root| {
-                    target.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone()))
-                });
+            ) {
+                edit_roots =
+                    match self.file_edit_checkouts(args, &execution_root, &mut additional_roots) {
+                        Ok(roots) => roots,
+                        Err(path) => {
+                            use astra_tools::workspace_observation::WorkspaceLeaseFailure;
+                            return EdgeToolRun::from_tool_result(local_workspace_lease_failure(
+                                name,
+                                WorkspaceLeaseFailure::BindingUnavailable,
+                                &path,
+                            ));
+                        }
+                    };
             }
             match self
                 .acquire_local_workspace_lease(
@@ -5353,6 +5422,37 @@ impl ToolExecutor {
         } else {
             None
         };
+        // Extra sandbox paths carry attribution only. Take the actual writer
+        // lease for other checkouts before publishing any part of an edit.
+        let mut edit_leases = Vec::new();
+        if !edit_roots.is_empty()
+            && let Some(parent) = _workspace_mutation_lease.as_ref()
+        {
+            use astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_parent;
+            // Bound the whole batch, including reverse-order contention.
+            let limit = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let deadline = invocation
+                .admission_deadline
+                .map_or(limit, |d| d.min(limit));
+            for root in edit_roots {
+                let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                match acquire_workspace_mutation_lease_with_parent(
+                    &root,
+                    parent,
+                    cancel_token,
+                    wait,
+                )
+                .await
+                {
+                    Ok(lease) => edit_leases.push(lease),
+                    Err(failure) => {
+                        return EdgeToolRun::from_tool_result(local_workspace_lease_failure(
+                            name, failure, &root,
+                        ));
+                    }
+                }
+            }
+        }
         // Removing a linked checkout affects both the parent repository and
         // the checkout itself. An independent executor can own the latter,
         // so hold its existing cross-process lease until removal completes.
@@ -5474,18 +5574,17 @@ impl ToolExecutor {
             is_error: source_is_error,
             sandbox_approval_scope,
         } = facts;
-        let coordination_integrity_valid = _workspace_mutation_lease.as_ref().is_none_or(
-            astra_tools::workspace_observation::WorkspaceObservationLease::coordination_integrity_valid,
-        ) && _recursive_writer_epoch
-            .as_ref()
-            .is_none_or(astra_tools::workspace_observation::WorkspaceWriterGuard::coordination_integrity_valid);
+        let writer_leases = || _workspace_mutation_lease.iter().chain(&edit_leases);
+        let coordination_integrity_valid = writer_leases()
+            .all(|lease| lease.coordination_integrity_valid())
+            && _recursive_writer_epoch
+                .as_ref()
+                .is_none_or(|writer| writer.coordination_integrity_valid());
         let receipt_authority_valid = coordination_integrity_valid
-            && _workspace_mutation_lease.as_ref().is_none_or(
-                astra_tools::workspace_observation::WorkspaceObservationLease::receipt_authority_valid,
-            )
-            && _recursive_writer_epoch.as_ref().is_none_or(
-                astra_tools::workspace_observation::WorkspaceWriterGuard::receipt_authority_valid,
-            );
+            && writer_leases().all(|lease| lease.receipt_authority_valid())
+            && _recursive_writer_epoch
+                .as_ref()
+                .is_none_or(|writer| writer.receipt_authority_valid());
         if nested_run_script_callback && let Some(fields) = tool_result_fields.as_mut() {
             fields.remove("workspace_mutation_applied");
             astra_tools::workspace_observation::discard_workspace_desired_state_convergence_marker(
@@ -5496,6 +5595,9 @@ impl ToolExecutor {
             fields.remove(astra_tools::workspace_observation::RECEIPT_FIELD);
         }
         if !coordination_integrity_valid {
+            for lease in &edit_leases {
+                lease.mark_unsettled();
+            }
             if let Some(lease) = &_workspace_mutation_lease {
                 lease.mark_unsettled();
             } else if let Some(writer) = &_recursive_writer_epoch {

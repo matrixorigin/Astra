@@ -288,7 +288,27 @@ async fn kept_worktree_can_be_reentered_after_it_is_moved() {
         !read.is_error && read.output.contains("preserve me"),
         "{read:?}"
     );
-    exit_and_clean_test_worktree(&next, dir.path(), &moved).await;
+    for discard in [false, true] {
+        let refused = next
+            .execute_with_metadata(
+                "worktree",
+                &json!({"action":"exit","exit_action":"remove","discard_changes":discard}),
+            )
+            .await;
+        assert!(
+            refused.is_error && next.in_worktree_session(),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("untracked.txt")).unwrap(),
+            "preserve me\n"
+        );
+    }
+    let kept = next
+        .execute_with_metadata("worktree", &json!({"action":"exit","exit_action":"keep"}))
+        .await;
+    assert!(!kept.is_error && moved.exists(), "{kept:?}");
+    remove_preserved_test_worktree(dir.path(), &moved);
     let branch = std::process::Command::new("git")
         .current_dir(dir.path())
         .args(["show-ref", "--verify", "refs/heads/kept/branch"])
@@ -1064,7 +1084,15 @@ async fn resumed_session_keeps_its_selected_worktree() {
     let other = ToolExecutor::new(repo.path()).with_active_session_id("other-session");
     let other_root = other.effective_project_root();
 
-    exit_and_clean_test_worktree(&first, repo.path(), &selected).await;
+    let kept = resumed
+        .execute_with_metadata("worktree", &json!({"action":"exit", "exit_action":"keep"}))
+        .await;
+    assert!(!kept.is_error, "{kept:?}");
+    assert_eq!(
+        std::fs::read_to_string(selected.join("tracked.txt")).unwrap(),
+        "worktree content\n"
+    );
+    remove_preserved_test_worktree(repo.path(), &selected);
     assert_eq!(resumed_root, selected);
     assert_eq!(other_root, repo.path());
     assert!(read.output.contains("worktree content"), "{read:?}");
@@ -2049,6 +2077,49 @@ async fn a_session_rooted_in_an_existing_manual_worktree_uses_that_root_consiste
     assert_eq!(exe.effective_project_root(), checkout);
 
     remove_preserved_test_worktree(repo.path(), &checkout);
+}
+
+#[tokio::test]
+async fn external_worktree_edits_respect_the_target_writer_before_any_publication() {
+    let root = init_temp_git_repo();
+    let other = init_temp_git_repo();
+    let exe = ToolExecutor::new(root.path());
+    let nested = other.path().join("src");
+    std::fs::create_dir(&nested).unwrap();
+    let foreign = nested.join("other.txt");
+    let local = root.path().join("local.txt");
+    for path in [&local, &foreign] {
+        std::fs::write(path, "original\n").unwrap();
+        let read = exe
+            .execute_with_metadata("read_file", &json!({"path":path}))
+            .await;
+        assert!(!read.is_error, "{read:?}");
+    }
+    let held = astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
+        other.path(),
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let args = json!({"edits":[
+        {"path":local,"old_str":"original","new_str":"updated"},
+        {"path":foreign,"old_str":"original","new_str":"updated"}
+    ]});
+    let refused = exe.execute_with_metadata("str_replace", &args).await;
+    assert!(refused.is_error, "{refused:?}");
+    let fields = refused.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["execution_started"], false);
+    assert_eq!(fields["retryable"], true);
+    for path in [&local, &foreign] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
+    }
+    drop(held);
+    let applied = exe.execute_with_metadata("str_replace", &args).await;
+    assert!(!applied.is_error, "{applied:?}");
+    for path in [&local, &foreign] {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "updated\n");
+    }
 }
 
 #[tokio::test]

@@ -915,6 +915,10 @@ impl ToolExecutor {
             )));
         }
 
+        // Selection grants a working directory, not ownership of its lifetime.
+        if action == "remove" && session.original_head_commit.is_none() {
+            return Err("This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.".into());
+        }
         if action == "remove" && !workspace_safe_for_cleanup(&session.worktree_path) {
             return Err("A previous command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
         }
@@ -956,26 +960,13 @@ impl ToolExecutor {
         let worktree_path_str = session.worktree_path.display().to_string();
         let branch_name = session.branch_name.clone();
         let original_root = session.original_root.clone();
-        let cleanup_commands = if action == "remove" {
-            Some((
+        let branch_warning = if action == "remove" {
+            let prepare = || {
                 astra_tools::git_gix::prepare_bound_git_command(&original_root)
-                    .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)?,
-                session
-                    .original_head_commit
-                    .as_ref()
-                    .map(|_| {
-                        astra_tools::git_gix::prepare_bound_git_command(&original_root)
-                            .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)
-                    })
-                    .transpose()?,
-            ))
-        } else {
-            None
-        };
-
-        let branch_warning = if let Some((mut remove_command, delete_branch_command)) =
-            cleanup_commands
-        {
+                    .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)
+            };
+            let mut remove_command = prepare()?;
+            let mut delete_branch_command = prepare()?;
             remove_command.args(["worktree", "remove"]);
             if discard_changes {
                 remove_command.arg("--force");
@@ -991,16 +982,16 @@ impl ToolExecutor {
                 ))
                 .into());
             }
-            match delete_branch_command {
-                Some(mut command) => match command.args(["branch", "-D", &branch_name]).output() {
-                    Ok(out) if out.status.success() => String::new(),
-                    Ok(out) => format!(
-                        " Branch cleanup failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                    Err(error) => format!(" Branch cleanup failed: {error}"),
-                },
-                None => format!(" Existing branch {branch_name} was preserved."),
+            match delete_branch_command
+                .args(["branch", "-D", &branch_name])
+                .output()
+            {
+                Ok(out) if out.status.success() => String::new(),
+                Ok(out) => format!(
+                    " Branch cleanup failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(error) => format!(" Branch cleanup failed: {error}"),
             }
         } else {
             String::new()
@@ -1064,6 +1055,7 @@ impl ToolExecutor {
                                 Value::String(session.branch_name.clone()),
                             ),
                             ("session_scoped".to_string(), Value::Bool(true)),
+                            ("created".to_string(), Value::Bool(created)),
                         ]);
                         if let Some(original_head_commit) = session.original_head_commit.as_ref() {
                             tool_result_fields.insert(
@@ -1074,7 +1066,7 @@ impl ToolExecutor {
                         super::ToolExecutionOutcome {
                             sandbox_approval_scope: None,
                             output: format!(
-                                "✓ Entered {}worktree\n  Branch: {}\n{}  Path: {}\n  Session is now working in the worktree. Use `worktree` action=`exit` to leave.",
+                                "✓ Entered {}worktree\n  Branch: {}\n{}  Path: {}\n  Use action=exit to leave. {}",
                                 if created { "" } else { "existing " },
                                 session.branch_name,
                                 session
@@ -1082,7 +1074,12 @@ impl ToolExecutor {
                                     .as_ref()
                                     .map(|head| format!("  Commit: {head}\n"))
                                     .unwrap_or_default(),
-                                session.worktree_path.display()
+                                session.worktree_path.display(),
+                                if created {
+                                    "Remove it after temporary work only when safe."
+                                } else {
+                                    "Existing checkout: exit_action=keep only."
+                                }
                             ),
                             tool_result_fields: Some(tool_result_fields),
                             is_error: false,

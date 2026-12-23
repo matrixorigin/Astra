@@ -182,7 +182,7 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
         let waited = call(
             &executor,
             "task_output",
-            json!({"task_id":running.id,"block":true,"timeout_ms":5000}),
+            json!({"task_id":running.id,"block":true,"timeout_ms":420000}),
         )
         .await;
         let terminal =
@@ -193,6 +193,14 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
             let execution = &waited.tool_result_fields.as_ref().unwrap()["task"]["execution"];
             assert_eq!(execution["exit_code"], 0);
             assert_eq!(execution["result_class"], "inconclusive");
+            let delivered: Value = serde_json::from_str(&waited.output).unwrap();
+            assert_eq!(delivered["timeout_cap_ms"], 300000);
+            assert!(
+                delivered["execution_notice"]
+                    .as_str()
+                    .unwrap()
+                    .contains("every step")
+            );
         }
         assert!(terminal.revision > running.revision);
         server.observe(&terminal);

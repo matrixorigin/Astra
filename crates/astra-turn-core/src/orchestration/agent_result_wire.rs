@@ -846,7 +846,7 @@ fn render_child_agent_result(mut body: Value) -> String {
 
 pub const CHILD_OUTCOME_GUIDANCE: &str = concat!(
     astra_tools::agent_parent_scope_guidance!(),
-    " Continue independent requested work. When blocked on children, use agent(action='wait') for new messages or results. Answer child questions with send_message and the incoming request_id. Report observed results; get_result/get_results can recover missing or truncated output. Waiting does not cancel children."
+    " When blocked on children, use agent(action='wait') for new messages or results. Answer child questions with send_message and the incoming request_id. Report observed results; get_result/get_results can recover missing or truncated output. Waiting does not cancel children."
 );
 
 pub const PENDING_CHILD_RUNTIME_WAIT_GUIDANCE: &str = "The child has not completed. Continue independent requested work, or use agent(action='wait') for new messages/results. Answer pending child questions before waiting. Do not claim an unobserved result.";
