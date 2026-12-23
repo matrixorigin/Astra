@@ -1186,7 +1186,7 @@ impl fmt::Debug for ToolCallRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Hash, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallDisposition {
     /// The executor ran and produced a success or failure outcome.
@@ -1491,7 +1491,7 @@ fn normalize_tool_call_records(records: Vec<ToolCallRecord>) -> Vec<ToolCallReco
 /// `JournalEvent::turn` is reserved for the root session turn. Child-local
 /// counters live here so consumers cannot join independent turn namespaces by
 /// comparing bare integers.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JournalProducerScope {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

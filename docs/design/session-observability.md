@@ -171,6 +171,8 @@ Pressure notices and mirrored step traces do not represent additional
 compactions. The digest shows the strategy, affected items and tokens freed
 when recorded. Its summary keeps separate bounded recent samples
 of tool failures, including child rounds, and conflicting terminal errors.
+The digest matches callbacks, rounds and terminal records by invocation,
+producer, outcome and full reason before taking the most recent four errors.
 Tool samples include names and explicit execution dispositions when known.
 Samples retain exact, bounded producer scope when available; inconsistent or
 oversized scope is marked as omitted. Omission counts identify truncation.
@@ -196,8 +198,10 @@ once per observed round, even if the run ends without a terminal. Conflicting
 finish reasons cannot establish supersession. Only execution evidence counts
 toward executed calls. When a terminal only has Edge details, it can recover missing Server
 calls from the same turn and run if unique invocation identities, local records
-and every ledger bucket agree. A child error inherits its producer only from
-the same invocation. A safety guard count requires a typed policy denial and
+and every ledger bucket agree. A conflicting round blocks reconstruction of
+that turn and run only. Both digest views resolve a child error's producer
+from the same invocation before sampling. Explicitly conflicting producers
+remain separate. A safety guard count requires a typed policy denial and
 a matching middleware audit for that run, invocation and tool.
 For a root error terminal, digest also shows unresolved tool calls observed in
 rounds for the same turn and run. A settled receipt in either carrier can resolve
