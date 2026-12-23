@@ -1,0 +1,406 @@
+//! Ordered, forward-only core schema migrations applied to an existing database.
+//!
+//! The canonical `CREATE TABLE` declarations in [`crate::storage`] define the
+//! final shape for a fresh database. Each entry in [`CORE_SCHEMA_MIGRATIONS`]
+//! moves a database published at the previous contract version to the next one,
+//! so an existing database is upgraded in place instead of being replaced.
+//!
+//! This module only resolves *what* must run. Execution, the bootstrap lease
+//! and the ledger live with the rest of schema bootstrap in `storage`.
+
+use sha2::Digest;
+
+/// The contract version that in-place upgrades start from. Databases published
+/// at an older contract predate the migration ledger and are not upgraded.
+pub const CORE_SCHEMA_BASELINE_VERSION: &str = "2026-12-16-v141";
+
+/// Migrations after [`CORE_SCHEMA_BASELINE_VERSION`], oldest first. The last
+/// entry's version must equal `storage::CORE_SCHEMA_CONTRACT_VERSION`; with no
+/// entries the baseline itself is the current contract.
+pub static CORE_SCHEMA_MIGRATIONS: &[CoreSchemaMigration] = &[];
+
+/// How a migration may run relative to live Server traffic.
+///
+/// MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`
+/// (COPY ALTER), and a COPY ALTER can fail while other sessions write the
+/// table. Such migrations are `Quiesce`: every writer must be stopped first and
+/// the operator must opt in before startup will run them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationMode {
+    Online,
+    Quiesce,
+}
+
+impl MigrationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Quiesce => "quiesce",
+        }
+    }
+}
+
+/// One idempotent change. Steps probe the live catalog and skip work that is
+/// already present, so a migration interrupted after some steps committed can
+/// be retried from the beginning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationStep {
+    /// Add `column` with the given SQL column definition when it is absent.
+    AddColumn {
+        table: &'static str,
+        column: &'static str,
+        definition: &'static str,
+    },
+    /// Drop `column` when it is present.
+    DropColumn {
+        table: &'static str,
+        column: &'static str,
+    },
+    /// Add a secondary index over a comma-separated column list when absent.
+    AddIndex {
+        table: &'static str,
+        index: &'static str,
+        columns: &'static str,
+    },
+    /// Drop a retired table when it is present.
+    DropTable { table: &'static str },
+    /// A statement that is safe to execute again, such as a guarded backfill.
+    Sql { statement: &'static str },
+}
+
+impl MigrationStep {
+    fn requires_quiesce(self) -> bool {
+        matches!(self, Self::AddColumn { .. } | Self::DropColumn { .. })
+    }
+
+    fn canonical(self) -> String {
+        match self {
+            Self::AddColumn {
+                table,
+                column,
+                definition,
+            } => format!("add_column\u{1f}{table}\u{1f}{column}\u{1f}{definition}"),
+            Self::DropColumn { table, column } => format!("drop_column\u{1f}{table}\u{1f}{column}"),
+            Self::AddIndex {
+                table,
+                index,
+                columns,
+            } => format!("add_index\u{1f}{table}\u{1f}{index}\u{1f}{columns}"),
+            Self::DropTable { table } => format!("drop_table\u{1f}{table}"),
+            Self::Sql { statement } => format!("sql\u{1f}{statement}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreSchemaMigration {
+    /// The contract version published once this migration has completed.
+    pub version: &'static str,
+    pub mode: MigrationMode,
+    pub steps: &'static [MigrationStep],
+}
+
+impl CoreSchemaMigration {
+    /// A stable digest of the migration definition. The ledger stores it so an
+    /// edited migration that has already run elsewhere is detected at startup.
+    pub fn checksum(&self) -> String {
+        let mut canonical = format!("{}\u{1e}{}", self.version, self.mode.as_str());
+        for step in self.steps {
+            canonical.push('\u{1e}');
+            canonical.push_str(&step.canonical());
+        }
+        format!("{:x}", sha2::Sha256::digest(canonical.as_bytes()))
+    }
+}
+
+/// The baseline plus the ordered migrations a binary knows.
+#[derive(Clone, Copy, Debug)]
+pub struct MigrationChain<'a> {
+    pub baseline: &'a str,
+    pub migrations: &'a [CoreSchemaMigration],
+}
+
+/// What startup must do for the persisted contract version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaPlan<'a> {
+    /// No completed contract: run the fresh bootstrap.
+    Fresh,
+    /// The database already matches this binary.
+    Current,
+    /// Apply these migrations in order, then complete bootstrap.
+    Upgrade(&'a [CoreSchemaMigration]),
+}
+
+pub fn core_schema_chain() -> MigrationChain<'static> {
+    MigrationChain {
+        baseline: CORE_SCHEMA_BASELINE_VERSION,
+        migrations: CORE_SCHEMA_MIGRATIONS,
+    }
+}
+
+impl<'a> MigrationChain<'a> {
+    /// The contract version a database reaches after every migration.
+    pub fn target(&self) -> &'a str {
+        self.migrations
+            .last()
+            .map_or(self.baseline, |migration| migration.version)
+    }
+
+    /// Reject chains that cannot be applied deterministically.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::from([self.baseline]);
+        for migration in self.migrations {
+            if !seen.insert(migration.version) {
+                return Err(format!(
+                    "core schema migration version {} appears more than once",
+                    migration.version
+                ));
+            }
+            if migration.steps.is_empty() {
+                return Err(format!(
+                    "core schema migration {} has no steps",
+                    migration.version
+                ));
+            }
+            if migration.mode == MigrationMode::Online
+                && migration.steps.iter().any(|step| step.requires_quiesce())
+            {
+                return Err(format!(
+                    "core schema migration {} adds or drops a column and must be declared quiesce",
+                    migration.version
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the persisted contract version to a plan. Versions outside the
+    /// chain are refused: they are either older than the baseline or were
+    /// written by a newer binary, and neither can be handled safely here.
+    pub fn plan(&self, persisted: Option<&str>) -> Result<SchemaPlan<'a>, String> {
+        let Some(persisted) = persisted else {
+            return Ok(SchemaPlan::Fresh);
+        };
+        if persisted == self.target() {
+            return Ok(SchemaPlan::Current);
+        }
+        if persisted == self.baseline {
+            return Ok(SchemaPlan::Upgrade(self.migrations));
+        }
+        if let Some(index) = self
+            .migrations
+            .iter()
+            .position(|migration| migration.version == persisted)
+        {
+            return Ok(SchemaPlan::Upgrade(&self.migrations[index + 1..]));
+        }
+        Err(format!(
+            "core schema contract {persisted} is not in this binary's migration chain \
+             (baseline {}, current {}). The database is older than the in-place upgrade \
+             baseline or was upgraded by a newer binary. Keep the database and deploy a \
+             binary whose migration chain contains {persisted}.",
+            self.baseline,
+            self.target()
+        ))
+    }
+
+    /// Check that every migration recorded in the ledger is one this binary
+    /// knows, with the definition it ran.
+    pub fn verify_ledger(&self, applied: &[(String, String)]) -> Result<(), String> {
+        for (version, checksum) in applied {
+            let Some(migration) = self
+                .migrations
+                .iter()
+                .find(|migration| migration.version == version.as_str())
+            else {
+                return Err(format!(
+                    "core schema ledger records migration {version}, which this binary does not define"
+                ));
+            };
+            if migration.checksum() != *checksum {
+                return Err(format!(
+                    "core schema migration {version} was changed after it was applied \
+                     (ledger checksum {checksum}, binary checksum {})",
+                    migration.checksum()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pending migrations that the operator must opt in to before they run.
+pub fn quiesce_versions(pending: &[CoreSchemaMigration]) -> Vec<&'static str> {
+    pending
+        .iter()
+        .filter(|migration| migration.mode == MigrationMode::Quiesce)
+        .map(|migration| migration.version)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADD: MigrationStep = MigrationStep::AddColumn {
+        table: "agent_sessions",
+        column: "example",
+        definition: "VARCHAR(16) NULL",
+    };
+    const INDEX: MigrationStep = MigrationStep::AddIndex {
+        table: "agent_sessions",
+        index: "idx_example",
+        columns: "user_id, example",
+    };
+    const M1: CoreSchemaMigration = CoreSchemaMigration {
+        version: "m1",
+        mode: MigrationMode::Quiesce,
+        steps: &[ADD],
+    };
+    const M2: CoreSchemaMigration = CoreSchemaMigration {
+        version: "m2",
+        mode: MigrationMode::Online,
+        steps: &[INDEX],
+    };
+    const CHAIN: MigrationChain<'static> = MigrationChain {
+        baseline: "base",
+        migrations: &[M1, M2],
+    };
+
+    #[test]
+    fn shipped_chain_is_valid_and_ends_at_the_current_contract() {
+        let chain = core_schema_chain();
+        chain.validate().unwrap();
+        assert_eq!(
+            chain.target(),
+            crate::storage::CORE_SCHEMA_CONTRACT_VERSION,
+            "the last migration must publish CORE_SCHEMA_CONTRACT_VERSION"
+        );
+    }
+
+    #[test]
+    fn plan_resolves_each_persisted_version() {
+        assert_eq!(CHAIN.plan(None).unwrap(), SchemaPlan::Fresh);
+        assert_eq!(CHAIN.plan(Some("m2")).unwrap(), SchemaPlan::Current);
+        assert_eq!(
+            CHAIN.plan(Some("base")).unwrap(),
+            SchemaPlan::Upgrade(&[M1, M2])
+        );
+        assert_eq!(CHAIN.plan(Some("m1")).unwrap(), SchemaPlan::Upgrade(&[M2]));
+    }
+
+    #[test]
+    fn plan_refuses_versions_outside_the_chain() {
+        for unknown in ["older-than-base", "m3-from-newer-binary"] {
+            let error = CHAIN.plan(Some(unknown)).unwrap_err();
+            assert!(error.contains(unknown), "{error}");
+            assert!(error.contains("baseline base"), "{error}");
+            assert!(error.contains("current m2"), "{error}");
+            assert!(error.contains("Keep the database"), "{error}");
+        }
+    }
+
+    #[test]
+    fn baseline_without_migrations_is_current() {
+        let chain = MigrationChain {
+            baseline: "base",
+            migrations: &[],
+        };
+        assert_eq!(chain.target(), "base");
+        assert_eq!(chain.plan(Some("base")).unwrap(), SchemaPlan::Current);
+    }
+
+    #[test]
+    fn validate_rejects_duplicates_empty_steps_and_online_column_rewrites() {
+        let duplicate = MigrationChain {
+            baseline: "base",
+            migrations: &[M1, M1],
+        };
+        assert!(duplicate.validate().unwrap_err().contains("more than once"));
+
+        let reuses_baseline = MigrationChain {
+            baseline: "m1",
+            migrations: &[M1],
+        };
+        assert!(
+            reuses_baseline
+                .validate()
+                .unwrap_err()
+                .contains("more than once")
+        );
+
+        let empty = MigrationChain {
+            baseline: "base",
+            migrations: &[CoreSchemaMigration {
+                version: "m1",
+                mode: MigrationMode::Online,
+                steps: &[],
+            }],
+        };
+        assert!(empty.validate().unwrap_err().contains("no steps"));
+
+        let online_rewrite = MigrationChain {
+            baseline: "base",
+            migrations: &[CoreSchemaMigration {
+                version: "m1",
+                mode: MigrationMode::Online,
+                steps: &[ADD],
+            }],
+        };
+        assert!(
+            online_rewrite
+                .validate()
+                .unwrap_err()
+                .contains("must be declared quiesce")
+        );
+
+        CHAIN.validate().unwrap();
+    }
+
+    #[test]
+    fn checksum_tracks_every_part_of_the_definition() {
+        let base = M1.checksum();
+        assert_eq!(base.len(), 64);
+        assert_eq!(base, M1.checksum(), "checksum must be deterministic");
+        let changed_version = CoreSchemaMigration {
+            version: "m9",
+            ..M1
+        };
+        let changed_mode = CoreSchemaMigration {
+            mode: MigrationMode::Online,
+            ..M1
+        };
+        let changed_step = CoreSchemaMigration {
+            steps: &[MigrationStep::AddColumn {
+                table: "agent_sessions",
+                column: "example",
+                definition: "VARCHAR(32) NULL",
+            }],
+            ..M1
+        };
+        for changed in [changed_version, changed_mode, changed_step] {
+            assert_ne!(changed.checksum(), base, "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn ledger_must_match_known_definitions() {
+        CHAIN
+            .verify_ledger(&[("m1".into(), M1.checksum())])
+            .unwrap();
+        let unknown = CHAIN
+            .verify_ledger(&[("m7".into(), M1.checksum())])
+            .unwrap_err();
+        assert!(unknown.contains("does not define"), "{unknown}");
+        let edited = CHAIN
+            .verify_ledger(&[("m1".into(), "0".repeat(64))])
+            .unwrap_err();
+        assert!(edited.contains("changed after it was applied"), "{edited}");
+    }
+
+    #[test]
+    fn only_quiesce_migrations_need_operator_opt_in() {
+        assert_eq!(quiesce_versions(&[M1, M2]), vec!["m1"]);
+        assert!(quiesce_versions(&[M2]).is_empty());
+    }
+}

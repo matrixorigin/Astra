@@ -45,9 +45,14 @@ legacy fallback decision paths.
 - Examine implementation, tests, and documentation separately. Test volume or a
   net deletion does not prove quality; challenge real boundaries and unhappy
   paths, and require workload evidence for concurrency or performance claims.
-- Astra is treated as a fresh system: do not request backward compatibility,
-  data migration, dual paths, or legacy shims unless the user explicitly changes
-  that requirement. Distinguish this from required current crash/retry recovery.
+- Astra is treated as a fresh system for APIs and runtime behavior: do not
+  request backward compatibility, dual paths, or legacy shims unless the user
+  explicitly changes that requirement. Distinguish this from required current
+  crash/retry recovery.
+- Schema changes are the exception: require a forward migration in
+  `crates/services/src/schema_migration.rs` for any change to an existing core
+  table or to `CORE_SCHEMA_CONTRACT_VERSION`, reject edits to shipped
+  migrations, and check that column rewrites are declared `Quiesce`.
 - A branch review stays local. Finding a related PR does not authorize posting
   a review there. A PR review preference applies only to a PR the user targets.
   Require authorization for publication, fixes, commits and pushes. Keep broader

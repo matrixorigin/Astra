@@ -803,7 +803,7 @@ fn char_literal() { let slash = '/'; }
         }
         self.assertTrue(retired.isdisjoint(self.tables))
         self.assertIn("runner_model_binding_publications", self.tables)
-        self.assertEqual(self.summary["unique_table_count"], 71)
+        self.assertEqual(self.summary["unique_table_count"], 72)
 
     def test_global_inventory_has_no_duplicate_table_names(self) -> None:
         self.assertEqual({}, self.summary["duplicate_table_names"])

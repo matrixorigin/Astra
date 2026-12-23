@@ -685,7 +685,13 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect_err("old completion marker must never enter bootstrap")
         .to_string();
-    assert!(error.contains("recreate the database"), "{error}");
+    assert!(
+        error.contains(
+            "core schema contract 2026-12-01-v135 is not in this binary's migration chain"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("Keep the database"), "{error}");
     let unchanged: String = sqlx::query_scalar(
         "SELECT contract_version FROM astra_schema_contracts WHERE component = 'astra-core'",
     )

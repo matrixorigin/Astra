@@ -670,21 +670,193 @@ impl Drop for CoreSchemaDatabaseLease {
     }
 }
 
-async fn core_schema_contract_is_current(pool: &sqlx::Pool<MySql>) -> Result<bool, sqlx::Error> {
-    let persisted = sqlx::query_scalar::<_, Option<String>>(
+async fn persisted_core_schema_contract(
+    pool: &sqlx::Pool<MySql>,
+) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
         "SELECT contract_version FROM astra_schema_contracts WHERE component = ?",
     )
     .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
     .fetch_optional(pool)
     .await?
-    .flatten();
-    match persisted {
-        None => Ok(false),
-        Some(version) if version == CORE_SCHEMA_CONTRACT_VERSION => Ok(true),
-        Some(version) => Err(sqlx::Error::Protocol(format!(
-            "unsupported core schema contract {version}; expected {CORE_SCHEMA_CONTRACT_VERSION}; recreate the database with the current schema"
-        ))),
+    .flatten())
+}
+
+/// Operator opt-in for migrations that rewrite tables. Set to `allow` only on
+/// a single Server after every other writer of the database has stopped.
+pub const QUIESCE_MIGRATIONS_ENV: &str = "ASTRA_SCHEMA_QUIESCE_MIGRATIONS";
+
+const CORE_SCHEMA_MIGRATIONS_TABLE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS astra_schema_migrations (
+    component VARCHAR(64) NOT NULL,
+    version VARCHAR(64) NOT NULL,
+    checksum CHAR(64) NOT NULL,
+    mode VARCHAR(16) NOT NULL,
+    applied_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (component, version)
+)";
+
+async fn apply_core_schema_migration_step(
+    pool: &sqlx::Pool<MySql>,
+    database: &str,
+    step: crate::schema_migration::MigrationStep,
+) -> Result<(), sqlx::Error> {
+    use crate::schema_migration::MigrationStep;
+
+    // Each statement runs on its own autocommit statement. MatrixOne executes
+    // column changes as COPY ALTER, and a later statement in the same
+    // transaction can still resolve the replaced table by its old name.
+    match step {
+        MigrationStep::AddColumn {
+            table,
+            column,
+            definition,
+        } => {
+            validate_schema_identifier(column, "matrixone column")?;
+            if !existing_table_columns(pool, database, table)
+                .await?
+                .contains(column)
+            {
+                query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}"
+                )))
+                .execute(pool)
+                .await?;
+            }
+        }
+        MigrationStep::DropColumn { table, column } => {
+            validate_schema_identifier(column, "matrixone column")?;
+            if existing_table_columns(pool, database, table)
+                .await?
+                .contains(column)
+            {
+                query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE `{table}` DROP COLUMN `{column}`"
+                )))
+                .execute(pool)
+                .await?;
+            }
+        }
+        MigrationStep::AddIndex {
+            table,
+            index,
+            columns,
+        } => {
+            let columns = columns
+                .split(',')
+                .map(str::trim)
+                .map(|column| {
+                    validate_schema_identifier(column, "matrixone index column")
+                        .map(|()| format!("`{column}`"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if existing_index_columns(pool, database, table, index)
+                .await?
+                .is_empty()
+            {
+                query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE `{table}` ADD INDEX `{index}` ({})",
+                    columns.join(", ")
+                )))
+                .execute(pool)
+                .await?;
+            }
+        }
+        MigrationStep::DropTable { table } => {
+            validate_schema_identifier(table, "matrixone table")?;
+            query(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS `{table}`"
+            )))
+            .execute(pool)
+            .await?;
+        }
+        MigrationStep::Sql { statement } => {
+            query(statement).execute(pool).await?;
+        }
     }
+    Ok(())
+}
+
+/// Bring a database published at an earlier contract up to the chain's
+/// target. Every migration's progress is published before the next one
+/// starts, so an interrupted upgrade resumes from the last completed step.
+async fn apply_core_schema_migrations(
+    pool: &sqlx::Pool<MySql>,
+    database: &str,
+    holder_id: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    pending: &[crate::schema_migration::CoreSchemaMigration],
+    allow_quiesce: bool,
+) -> Result<(), sqlx::Error> {
+    let quiesce = crate::schema_migration::quiesce_versions(pending);
+    if !quiesce.is_empty() && !allow_quiesce {
+        return Err(sqlx::Error::Protocol(format!(
+            "core schema migrations {} rewrite tables and need every Astra Server writer of this \
+             database stopped. Stop the other replicas, back up the database, then start one \
+             Server with {QUIESCE_MIGRATIONS_ENV}=allow",
+            quiesce.join(", ")
+        )));
+    }
+    query(CORE_SCHEMA_MIGRATIONS_TABLE_SQL)
+        .execute(pool)
+        .await?;
+    let applied =
+        query("SELECT version, checksum FROM astra_schema_migrations WHERE component = ?")
+            .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("version")?,
+                    row.try_get::<String, _>("checksum")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    chain
+        .verify_ledger(&applied)
+        .map_err(sqlx::Error::Protocol)?;
+
+    for migration in pending {
+        tracing::info!(
+            version = migration.version,
+            mode = migration.mode.as_str(),
+            steps = migration.steps.len(),
+            "applying core schema migration"
+        );
+        for step in migration.steps {
+            apply_core_schema_migration_step(pool, database, *step).await?;
+        }
+        let checksum = migration.checksum();
+        query(
+            "INSERT INTO astra_schema_migrations (component, version, checksum, mode)
+             VALUES (?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE checksum = checksum",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(migration.version)
+        .bind(&checksum)
+        .bind(migration.mode.as_str())
+        .execute(pool)
+        .await?;
+        let progressed = query(
+            "UPDATE astra_schema_contracts SET contract_version = ?
+             WHERE component = ? AND bootstrap_holder_id = ? AND bootstrap_expires_at > NOW(6)",
+        )
+        .bind(migration.version)
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(holder_id)
+        .execute(pool)
+        .await?;
+        if progressed.rows_affected() != 1 {
+            return Err(sqlx::Error::Protocol(format!(
+                "core schema bootstrap lost its lease after migration {}",
+                migration.version
+            )));
+        }
+        tracing::info!(version = migration.version, "core schema migration applied");
+    }
+    Ok(())
 }
 
 pub async fn load_core_schema_table_contracts(
@@ -2964,6 +3136,41 @@ pub async fn ensure_core_schema(
     settings: &MatrixOneSettings,
     bootstrap_catalog: &str,
 ) -> Result<(), sqlx::Error> {
+    let allow_quiesce = match std::env::var(QUIESCE_MIGRATIONS_ENV) {
+        Ok(value) if value == "allow" => true,
+        Ok(value) => {
+            return Err(sqlx::Error::Configuration(
+                format!("{QUIESCE_MIGRATIONS_ENV} must be unset or `allow`, got `{value}`").into(),
+            ));
+        }
+        Err(_) => false,
+    };
+    ensure_core_schema_with_migrations(
+        settings,
+        bootstrap_catalog,
+        crate::schema_migration::core_schema_chain(),
+        allow_quiesce,
+    )
+    .await
+}
+
+/// Bootstrap a fresh database or upgrade an existing one through `chain`.
+/// [`ensure_core_schema`] passes the shipped chain; tests pass their own to
+/// exercise upgrades before a real migration exists.
+#[doc(hidden)]
+pub async fn ensure_core_schema_with_migrations(
+    settings: &MatrixOneSettings,
+    bootstrap_catalog: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    allow_quiesce: bool,
+) -> Result<(), sqlx::Error> {
+    chain.validate().map_err(sqlx::Error::Protocol)?;
+    if chain.target() != CORE_SCHEMA_CONTRACT_VERSION {
+        return Err(sqlx::Error::Protocol(format!(
+            "core schema migration chain ends at {}, but this binary publishes {CORE_SCHEMA_CONTRACT_VERSION}",
+            chain.target()
+        )));
+    }
     // Tests and startup paths can race on schema bootstrap inside the same process.
     // Serialize schema setup so version markers and DDL stay idempotent.
     let _init_guard = CORE_SCHEMA_INIT_LOCK
@@ -3008,9 +3215,14 @@ pub async fn ensure_core_schema(
             );
         }
     };
-    let schema_result =
-        ensure_core_schema_while_leased(settings, pool.pool().clone(), database_lease.holder_id())
-            .await;
+    let schema_result = ensure_core_schema_while_leased(
+        settings,
+        pool.pool().clone(),
+        database_lease.holder_id(),
+        chain,
+        allow_quiesce,
+    )
+    .await;
     let release_result = database_lease.release().await;
     let lease_pool_release = lease_pool.release().await;
     let pool_release = pool.release().await;
@@ -3034,11 +3246,36 @@ async fn ensure_core_schema_while_leased(
     settings: &MatrixOneSettings,
     pool: sqlx::Pool<MySql>,
     holder_id: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    allow_quiesce: bool,
 ) -> Result<(), sqlx::Error> {
-    if core_schema_contract_is_current(&pool).await? {
-        let manifest = load_core_schema_table_contracts(&pool).await?;
-        verify_core_schema_catalog(&pool, &settings.database, &manifest).await?;
-        return verify_core_schema_shape(&pool, &settings.database).await;
+    use crate::schema_migration::SchemaPlan;
+
+    let persisted = persisted_core_schema_contract(&pool).await?;
+    match chain
+        .plan(persisted.as_deref())
+        .map_err(sqlx::Error::Protocol)?
+    {
+        SchemaPlan::Current => {
+            let manifest = load_core_schema_table_contracts(&pool).await?;
+            verify_core_schema_catalog(&pool, &settings.database, &manifest).await?;
+            return verify_core_schema_shape(&pool, &settings.database).await;
+        }
+        SchemaPlan::Fresh => {}
+        // After the migrations, the canonical CREATE declarations below add
+        // any new tables and the shape checks validate the upgraded result
+        // exactly as they validate a fresh database.
+        SchemaPlan::Upgrade(pending) => {
+            apply_core_schema_migrations(
+                &pool,
+                &settings.database,
+                holder_id,
+                chain,
+                pending,
+                allow_quiesce,
+            )
+            .await?;
+        }
     }
 
     // The executor observes the exact CREATE TABLE statements that bootstrap

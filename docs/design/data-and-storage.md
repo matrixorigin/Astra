@@ -251,12 +251,40 @@ and replays later records. Corruption in that replay range, including a torn
 final record, fails the read instead of presenting an older prefix as complete.
 Explicit history reads still inspect the older records superseded by the snapshot.
 
-Bootstrap supports a fresh database or the current schema contract. Canonical
-CREATE declarations define the complete table shape; startup validates it
-without ALTER-based upgrades, historical backfills, or retired-table cleanup.
-An older completion marker is rejected and requires a new database. Interrupted
-fresh bootstrap can retry under the existing database lease, with readiness
-published only after schema validation succeeds.
+Bootstrap supports a fresh database, the current schema contract, or an earlier
+contract on the in-place upgrade chain. Canonical CREATE declarations define the
+complete table shape of a fresh database. `crates/services/src/schema_migration.rs`
+declares the upgrade baseline (`2026-12-16-v141`) and the ordered, forward-only
+migrations after it; the last migration publishes `CORE_SCHEMA_CONTRACT_VERSION`.
+
+Under the existing database lease, startup reads the completion marker and:
+
+- runs the fresh bootstrap when no contract is published;
+- validates the catalog and shape when the contract is current;
+- applies the pending migrations in order when the contract is the baseline or
+  an earlier migration, then runs the canonical CREATE declarations for new
+  tables and the same shape validation as a fresh bootstrap;
+- refuses any other contract, which is older than the baseline or was written by
+  a newer binary, without changing the database.
+
+Migration steps (`AddColumn`, `DropColumn`, `AddIndex`, `DropTable`, `Sql`) probe
+the live catalog and skip work that is already present, and each runs as its own
+statement because MatrixOne executes column changes as COPY ALTER. After a
+migration completes, startup records its checksum in `astra_schema_migrations`
+and advances the completion marker, so an interrupted upgrade resumes from the
+last completed migration. A migration whose definition differs from its ledger
+checksum, or a ledger entry this binary does not know, stops startup.
+
+MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`, and a COPY
+ALTER can fail while other sessions write the table. Migrations with those steps
+must be declared `Quiesce`. Startup refuses pending `Quiesce` migrations unless
+`ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set; operators stop every other
+Server replica and back up the database first. `Online` migrations run during a
+normal start. Other replicas wait for the bootstrap lease while a migration runs.
+
+Databases published before the baseline are not upgraded. Interrupted fresh
+bootstrap can retry under the existing database lease, with readiness published
+only after schema validation succeeds.
 
 The standalone Agent configuration catalog and its CRUD service are retired.
 Edge registration, heartbeat, AgentBindings and Run execution retain their

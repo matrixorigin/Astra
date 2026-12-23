@@ -39,11 +39,20 @@ behavior. A small diff is not a systemic fix by itself.
 - Define defaults, explicit user choices, failure/recovery behavior, and acceptance
   criteria before a non-trivial implementation. Put requested product plans in
   `plans/`; label target behavior separately from what current code proves.
-- Treat Astra as a fresh system: no old-version compatibility, data migrations,
-  dual reads/writes, legacy parsers, or transitional shims unless the user
-  explicitly changes that requirement. Preserve the current MOI Gate contract
-  and its constraint tests; never weaken them to pass a change. This is not
-  permission to delete live data.
+- Treat Astra as a fresh system for APIs and runtime behavior: no old-version
+  compatibility, dual reads/writes, legacy parsers, or transitional shims unless
+  the user explicitly changes that requirement. Preserve the current MOI Gate
+  contract and its constraint tests; never weaken them to pass a change. This is
+  not permission to delete live data.
+- The core database schema is upgraded in place. A change to a canonical
+  `CREATE TABLE` declaration that alters an existing table, or a new
+  `CORE_SCHEMA_CONTRACT_VERSION`, must append a migration to
+  `crates/services/src/schema_migration.rs` that brings a database published at
+  the previous contract to the new shape. Do not edit a migration after it has
+  shipped, and do not ask operators to create a new database. On MatrixOne,
+  adding or dropping a column rewrites the table, so those migrations are
+  `Quiesce`; prefer a companion table or an existing JSON column for large
+  tables such as `agent_events`.
 - Consolidate or remove redundant implementations, tables, projections, and tests
   within the changed ownership boundary. Search callers and relevant recent main
   commits; do not expand into unrelated cleanup or optimize for lines deleted.
