@@ -609,6 +609,8 @@ pub(crate) enum WorkSubcommand {
     Start(WorkStartArgs),
     /// Show the current Goal, delivery state, and canonical Task Graph
     Show(WorkShowArgs),
+    /// Look up the Work and branch bound to a Session without resuming it
+    Binding { session_id: String },
     /// Continue a Work branch with guidance or a new constraint
     Continue(WorkContinueArgs),
 }

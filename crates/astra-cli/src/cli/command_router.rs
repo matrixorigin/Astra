@@ -2843,11 +2843,14 @@ async fn execute_cli_command_impl(
                         }
                     })?;
                 if local_work {
-                    use crate::cli::work_command::bind_work_session;
+                    use crate::cli::work_command::{bind_work_session, binding_error};
                     bound_work = Some(setup_await!(
-                        bind_work_session(api, &token, &session_id, &message),
-                        Err(format!(
-                            "Work binding interrupted for Session {session_id}. Binding is unconfirmed. No Chat turn was sent. Check this session before starting another Work."
+                        bind_work_session(api, profile.as_deref(), &token, &session_id, &message),
+                        Err(binding_error(
+                            api,
+                            profile.as_deref(),
+                            &session_id,
+                            "Interrupted during binding"
                         ))
                     )?);
                 }

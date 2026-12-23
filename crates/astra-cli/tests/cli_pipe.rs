@@ -2397,6 +2397,12 @@ async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
             error.contains(expected) && error.contains("No Chat turn was sent"),
             "{error}"
         );
+        if paused == Some(binding.as_str()) {
+            assert!(
+                error.contains(&format!("--api-url={} work binding {ID}", server.uri())),
+                "{error}"
+            );
+        }
         if matches!(paused, Some("/skills") | None) {
             assert!(
                 error.contains(" work show work-1 --branch branch-1"),
@@ -2445,6 +2451,55 @@ async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
 }
 
 #[tokio::test]
+async fn local_work_binding_lookup_is_read_only_even_without_history() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    for (status, expected) in [
+        (200, "Work work-1 · branch branch-1"),
+        (404, "No visible Work binding"),
+        (503, "Unable to verify Work binding"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/v1/works/session-bindings/session-1"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "schema_version":1,"work_id":"work-1","branch_id":"branch-1","graph_revision":7
+                })),
+            )
+            .expect(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .arg(format!("--api-url={}", server.uri()))
+            .args(["work", "binding", "session-1"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), status == 200, "{output:?}");
+        let stream = if status == 200 {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        assert!(
+            String::from_utf8_lossy(stream).contains(expected),
+            "{output:?}"
+        );
+    }
+    server.verify().await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn local_work_preflight_never_creates_an_unstartable_work() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
     let server = MockServer::start().await;
@@ -2465,9 +2520,22 @@ async fn local_work_preflight_never_creates_an_unstartable_work() {
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("project");
     std::fs::create_dir(&workspace).unwrap();
-    for (root, expected) in [
-        (std::path::PathBuf::from("state"), "absolute path"),
-        (home.path().join("state"), "missing_model_selection"),
+    for (root, credentials, expected) in [
+        (
+            std::path::PathBuf::from("state"),
+            home.path(),
+            "ASTRA_LOCAL_STATE_ROOT",
+        ),
+        (
+            home.path().join("state"),
+            std::path::Path::new("creds"),
+            "ASTRA_CLI_CREDENTIALS_DIR",
+        ),
+        (
+            home.path().join("state"),
+            home.path(),
+            "missing_model_selection",
+        ),
     ] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
             .env_clear()
@@ -2475,6 +2543,7 @@ async fn local_work_preflight_never_creates_an_unstartable_work() {
             .env("HOME", home.path())
             .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
             .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_CLI_CREDENTIALS_DIR", credentials)
             .env("ASTRA_LOCAL_STATE_ROOT", root)
             .args([
                 "work",

@@ -463,7 +463,7 @@ even when no Controller writer lease exists.
   model selection does. Before creating a Session, local Work checks the
   model context window and requires an authenticated owner for native collaborators. The first turn
   reuses the same Offering and window without a second catalog lookup.
-  If set, `ASTRA_LOCAL_STATE_ROOT` must be absolute so changing
+  If set, `HOME`, `ASTRA_LOCAL_STATE_ROOT` and `ASTRA_CLI_CREDENTIALS_DIR` must be absolute so changing
   workspace cannot move local state.
   Omitting both flags retains Server execution. Local Work never resumes an
   earlier conversation. Options can precede or
@@ -483,7 +483,10 @@ even when no Controller writer lease exists.
   must separately contain text. Together they must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
   the same Session and request ID. If binding is interrupted or remains unconfirmed, the CLI
-  reports the Session ID and stops before sending Chat. An interrupt during
+  stops before sending Chat and prints `astra work binding <SESSION_ID>`.
+  This read-only lookup reports the current Work and branch without requiring
+  Chat history. It does not confirm which request established the binding.
+  An interrupt during
   Session creation leaves creation unconfirmed. After binding, an interrupt
   during setup identifies the bound Session and states that Chat did not start.
   Before the first turn there may be no Session history to resume. The CLI

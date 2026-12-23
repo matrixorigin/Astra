@@ -22,6 +22,32 @@ pub(crate) async fn execute_work_command(
 ) -> Result<ExitCode, String> {
     match command {
         WorkSubcommand::Start(args) => start_work(api, token, args).await?,
+        WorkSubcommand::Binding { session_id } => {
+            let binding = match api.get_work_session_binding(token, &session_id).await {
+                Ok(binding) => binding,
+                Err(astra_thin_client::ThinClientError::Api { status, .. })
+                    if status == reqwest::StatusCode::NOT_FOUND =>
+                {
+                    return Err(format!(
+                        "No visible Work binding found for Session {session_id}. Check the server, profile and Session ID."
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Unable to verify Work binding for Session {session_id}: {error}"
+                    ));
+                }
+            };
+            let work = astra_services::work::WorkId::parse(&binding.work_id)
+                .map_err(|error| error.to_string())?;
+            let branch = astra_services::work::WorkBranchId::parse(&binding.branch_id)
+                .map_err(|error| error.to_string())?;
+            stdout_println!(
+                "Work {} · branch {} · Session {session_id}",
+                work.as_str(),
+                branch.as_str()
+            );
+        }
         WorkSubcommand::Show(args) => show_work(api, token, args).await?,
         WorkSubcommand::Continue(args) => continue_work(api, token, args).await?,
     }
@@ -73,9 +99,23 @@ pub(crate) fn resolve_local_work_start(
         ));
     }
     // Changing cwd must never move the process-owned settings or journals.
-    if astra_core::local_state::local_state_root_override().is_some_and(|root| !root.is_absolute())
-    {
-        return Err("ASTRA_LOCAL_STATE_ROOT must be an absolute path for local Work".into());
+    for (name, root) in [
+        (
+            "ASTRA_LOCAL_STATE_ROOT",
+            astra_core::local_state::local_state_root_override(),
+        ),
+        (
+            "ASTRA_CLI_CREDENTIALS_DIR",
+            std::env::var_os("ASTRA_CLI_CREDENTIALS_DIR").map(std::path::PathBuf::from),
+        ),
+        (
+            "HOME",
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+        ),
+    ] {
+        if root.is_some_and(|dir| !dir.is_absolute()) {
+            return Err(format!("{name} must be an absolute path for local Work"));
+        }
     }
     let permission_mode = args.permission_mode.clone().ok_or_else(|| {
         "local Work start requires an explicit --permission-mode (see work start --help)"
@@ -121,6 +161,30 @@ pub(crate) struct BoundWork {
     branch_id: String,
 }
 
+fn recovery_command(api: &ThinClient, profile: Option<&str>) -> (String, &'static str) {
+    let (cli, needs_endpoint) = crate::cli::cli_config::cli_utils::recovery_cli(api, profile);
+    let notice = if needs_endpoint {
+        "First set ASTRA_API_URL to the original server URL (sensitive details omitted).\n"
+    } else {
+        ""
+    };
+    (cli, notice)
+}
+
+pub(crate) fn binding_error(
+    api: &ThinClient,
+    profile: Option<&str>,
+    session_id: &str,
+    cause: &str,
+) -> String {
+    let (cli, notice) = recovery_command(api, profile);
+    format!(
+        "Start Work failed for Session {session_id}: {cause}. Binding is unconfirmed. No Chat turn was sent.\n\
+         {notice}Before starting another Work, check `{cli} work binding {}`.",
+        shell_words::quote(session_id)
+    )
+}
+
 impl BoundWork {
     pub(crate) fn before_chat_error(
         &self,
@@ -129,12 +193,7 @@ impl BoundWork {
         session_id: &str,
         cause: &str,
     ) -> String {
-        let (cli, needs_endpoint) = crate::cli::cli_config::cli_utils::recovery_cli(api, profile);
-        let notice = if needs_endpoint {
-            "First set ASTRA_API_URL to the original server URL (sensitive details omitted).\n"
-        } else {
-            ""
-        };
+        let (cli, notice) = recovery_command(api, profile);
         let Self { work_id, branch_id } = self;
         format!(
             "{cause}\nWork was bound to Session {session_id}. No Chat turn was sent.\n\
@@ -147,6 +206,7 @@ impl BoundWork {
 
 pub(crate) async fn bind_work_session(
     api: &ThinClient,
+    profile: Option<&str>,
     token: &str,
     session_id: &str,
     goal: &str,
@@ -169,11 +229,7 @@ pub(crate) async fn bind_work_session(
         _ => false,
     };
     let observation = if uncertain { bind().await } else { first };
-    let failure = |error: String| {
-        format!(
-            "Start Work failed for Session {session_id}: {error}. No Chat turn was sent. Check this session before starting another Work."
-        )
-    };
+    let failure = |error: String| binding_error(api, profile, session_id, &error);
     let observation = observation.map_err(|error| failure(error.to_string()))?;
     let (work_id, branch_id) = confirmed_binding(&observation, goal).map_err(failure)?;
     eprintln!("Work {work_id} · branch {branch_id} · Session {session_id}");
@@ -972,7 +1028,7 @@ Done when:
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
         let local = create_work_session(&api, "token", None).await.unwrap();
-        let bound = bind_work_session(&api, "token", &local, &options.goal)
+        let bound = bind_work_session(&api, None, "token", &local, &options.goal)
             .await
             .expect("Session-backed Work start");
         assert_eq!(local, "session-1");
@@ -1041,7 +1097,7 @@ Done when:
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
         let id = create_work_session(&api, "token", None).await.unwrap();
-        let error = bind_work_session(&api, "token", &id, &options.goal)
+        let error = bind_work_session(&api, None, "token", &id, &options.goal)
             .await
             .expect_err("binding failure must prevent Chat handoff");
         assert!(
@@ -1131,7 +1187,7 @@ Done when:
                 .mount(&server)
                 .await;
             let api = ThinClient::new(&server.uri(), None).unwrap();
-            let err = bind_work_session(&api, "token", "session-1", "Ship the feature")
+            let err = bind_work_session(&api, None, "token", "session-1", "Ship the feature")
                 .await
                 .unwrap_err();
             assert!(err.contains("No Chat turn was sent"));
@@ -1167,11 +1223,11 @@ Done when:
                 .await;
             let api = ThinClient::new(&server.uri(), None).unwrap();
             let id = create_work_session(&api, "token", None).await.unwrap();
-            let result = bind_work_session(&api, "token", &id, "Ship the feature").await;
+            let result = bind_work_session(&api, None, "token", &id, "Ship the feature").await;
             if recovered {
                 result.unwrap();
             } else {
-                assert!(result.unwrap_err().contains("Session session-1"));
+                assert!(result.unwrap_err().contains(" work binding session-1"));
             }
             let requests = server.received_requests().await.unwrap();
             assert_eq!(requests.len(), 3);
