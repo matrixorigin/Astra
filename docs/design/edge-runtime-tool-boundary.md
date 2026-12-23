@@ -738,6 +738,11 @@ the workspace writer lease. `enter` creates and selects a new
 worktree, or selects the existing linked worktree for the requested branch.
 Removing a newly created checkout always preserves Git branches, even when
 discarding changes. Re-entering a retained local branch creates a checkout at its current tip.
+Each new checkout gets a unique empty marker in its private Git administration
+directory. The session checks that marker on use, resume and before removal.
+Recreating the same branch and path cannot transfer removal authority. If proof
+is missing, including for older selections, leave with `exit_action=keep`.
+Selecting a pre-existing checkout creates no marker and never permits removal.
 Use Git explicitly for branch cleanup. For an existing branch, an explicit
 `start_point` must match its current commit. Bash `workdir` selects
 only one invocation's directory. Local CLI/User Runner calls can use an existing

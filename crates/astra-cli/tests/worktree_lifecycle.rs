@@ -160,9 +160,40 @@ async fn worktree_lifecycle(temp: &Path) {
         "refs/heads/clean"
     );
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
-    let removed = remove(&reopened, false).await;
+    // Reusing the branch and path must not transfer a previous selection's
+    // authority to discard the new checkout, even on inode-reusing filesystems.
+    git(&repo, &["worktree", "remove", path.to_str().unwrap()]);
+    let (replacement, new_path) = enter(&repo, "clean").await;
+    assert_eq!(new_path, path);
+    let unsaved = path.join("unsaved");
+    std::fs::write(&unsaved, "new work").unwrap();
+    let refused = remove(&reopened, true).await;
+    assert!(
+        refused.is_error && reopened.in_worktree_session(),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&unsaved).unwrap(), "new work");
+    let removed = remove(&replacement, true).await;
     assert!(!removed.is_error && !path.exists(), "{removed:?}");
     assert_eq!(git(&repo, &["rev-parse", "clean"]), tip);
+
+    // Model a recycled directory identity deterministically. Everything
+    // except the creation marker stays identical, including the inode.
+    let (owner, path) = enter(&repo, "lost-marker").await;
+    let admin = git(&path, &["rev-parse", "--absolute-git-dir"]);
+    let marker = std::fs::read_dir(admin.trim())
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("astra-checkout-")
+        })
+        .unwrap();
+    std::fs::remove_file(marker.path()).unwrap();
+    assert!(owner.exit_worktree("remove", true).is_err());
+    assert!(path.exists() && owner.in_worktree_session());
+    owner.exit_worktree("keep", false).unwrap();
 
     for (name, flag) in [
         ("assume", "--assume-unchanged"),

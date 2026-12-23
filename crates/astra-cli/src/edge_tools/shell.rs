@@ -5422,8 +5422,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn environment_background_rejects_weak_ownership_before_spawn() {
-        use std::os::unix::fs::MetadataExt;
-
         let _lock = ENVIRONMENT_BACKGROUND_TEST_LOCK.lock().await;
         let temp = crate::edge_tools::tests::worktree_tests::init_temp_git_repo();
         let selected = temp.path().join("selected");
@@ -5435,8 +5433,8 @@ mod tests {
             .unwrap();
         assert!(worktree.status.success(), "{worktree:?}");
         let repo = gix::open(&selected).unwrap();
-        let metadata = std::fs::metadata(repo.git_dir()).unwrap();
-        let git_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let git_identity =
+            crate::edge_tools::worktree::borrowed_checkout_identity(repo.git_dir()).unwrap();
         let old_auth = std::env::var_os(super::ENVIRONMENT_BACKGROUND_TASK_AUTH);
         let old_state = std::env::var_os("XDG_STATE_HOME");
         // SAFETY: this module serializes mutations of these test-only env vars.

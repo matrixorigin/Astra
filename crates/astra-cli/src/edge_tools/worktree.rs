@@ -100,7 +100,7 @@ pub struct WorktreeSession {
     pub original_root: PathBuf,
     /// Creation baseline for a new worktree; absent for a selected existing checkout.
     pub original_head_commit: Option<String>,
-    /// Identity of the checkout's own Git metadata directory.
+    /// Creation marker for a new checkout, directory identity for a borrowed one.
     pub(crate) git_identity: String,
     /// Set when a saved checkout cannot safely be rebound on resume.
     pub(crate) recovery_error: Option<String>,
@@ -108,9 +108,13 @@ pub struct WorktreeSession {
 
 impl WorktreeSession {
     pub(super) fn removal_baseline(&self) -> Result<&str, &'static str> {
-        self.original_head_commit.as_deref().ok_or(
+        let baseline = self.original_head_commit.as_deref().ok_or(
             "This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.",
-        )
+        )?;
+        if uuid::Uuid::parse_str(&self.git_identity).is_err() {
+            return Err("Checkout ownership is unverified. Use exit_action=keep to preserve it.");
+        }
+        Ok(baseline)
     }
 }
 
@@ -132,7 +136,7 @@ fn validate_saved_worktree(
     if !current.starts_with(&original) && !current.starts_with(&selected) {
         return Err("the current directory does not belong to the saved session workspace".into());
     }
-    let common_dir = |path: &Path| -> Result<PathBuf, String> {
+    let open = |path: &Path| -> Result<gix::Repository, String> {
         let repo = gix::open(path).map_err(|error| error.to_string())?;
         if repo
             .workdir()
@@ -142,17 +146,16 @@ fn validate_saved_worktree(
         {
             return Err("the saved checkout is no longer a Git worktree".into());
         }
-        repo.common_dir()
-            .canonicalize()
-            .map_err(|error| error.to_string())
+        Ok(repo)
     };
-    if common_dir(&original)? != common_dir(&selected)? {
+    let checkout = open(&selected)?;
+    let common =
+        |repo: &gix::Repository| repo.common_dir().canonicalize().map_err(|e| e.to_string());
+    if common(&open(&original)?)? != common(&checkout)? {
         return Err("the saved checkout no longer belongs to the original repository".into());
     }
-    if let Some(expected) = expected_identity
-        && (expected.is_empty() || worktree_identity(&selected)? != expected)
-    {
-        return Err("the saved checkout has been replaced".into());
+    if let Some(expected) = expected_identity {
+        check_checkout_identity(checkout.git_dir(), expected)?;
     }
     Ok(())
 }
@@ -172,27 +175,42 @@ fn validate_fixed_selected_worktree(root: &Path, session: &WorktreeSession) -> R
     {
         return Err("the saved checkout is no longer a Git worktree".into());
     }
-    if session.git_identity.is_empty() || worktree_identity(root)? != session.git_identity {
-        return Err("the saved checkout has been replaced".into());
+    check_checkout_identity(repo.git_dir(), &session.git_identity)
+}
+
+// Git removes the private administration directory when a worktree is removed.
+// A fresh checkout can reuse its inode immediately. Bind creation to a unique
+// empty entry there, without changing the index, refs or tracked files.
+fn checkout_marker(git_dir: &Path, id: uuid::Uuid) -> PathBuf {
+    git_dir.join(format!("astra-checkout-{id}"))
+}
+
+fn check_checkout_identity(git_dir: &Path, expected: &str) -> Result<(), String> {
+    let matches = if let Ok(id) = uuid::Uuid::parse_str(expected) {
+        checkout_marker(git_dir, id)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    } else {
+        borrowed_checkout_identity(git_dir).map_err(|e| e.to_string())? == expected
+    };
+    if !matches {
+        return Err("the saved checkout has been replaced or its identity is unavailable".into());
     }
     Ok(())
 }
 
-fn worktree_identity(path: &Path) -> Result<String, String> {
-    let repo = gix::open(path).map_err(|error| error.to_string())?;
-    let metadata = std::fs::metadata(repo.git_dir()).map_err(|error| error.to_string())?;
+// Selecting an existing checkout never writes into its Git metadata or grants removal.
+pub(super) fn borrowed_checkout_identity(git_dir: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(git_dir)?;
+    let created = metadata.created().ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+        Ok(format!("{}:{}:{created:?}", metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
     {
-        Ok(format!(
-            "{}:{:?}",
-            repo.git_dir().display(),
-            metadata.created().ok()
-        ))
+        Ok(format!("{}:{created:?}", git_dir.display()))
     }
 }
 
@@ -814,17 +832,25 @@ impl ToolExecutor {
             )
             .into());
         }
+        let git_identity = if original_head.is_some() {
+            let id = uuid::Uuid::new_v4();
+            std::fs::File::create_new(checkout_marker(checkout.git_dir(), id))
+                .map(|_| id.to_string())
+        } else {
+            borrowed_checkout_identity(checkout.git_dir())
+        }
+        .map_err(|error| {
+            WorktreeError::Domain(format!(
+                "Cannot identify the worktree: {error}. Worktree was kept at {}",
+                worktree_path.display()
+            ))
+        })?;
         let session = WorktreeSession {
             worktree_path: worktree_path.clone(),
             branch_name: branch.to_string(),
             original_root: project_root,
             original_head_commit: original_head,
-            git_identity: worktree_identity(&worktree_path).map_err(|error| {
-                WorktreeError::Domain(format!(
-                    "Cannot identify the worktree: {error}. Worktree was kept at {}",
-                    worktree_path.display()
-                ))
-            })?,
+            git_identity,
             recovery_error: None,
         };
 
@@ -972,6 +998,13 @@ impl ToolExecutor {
             if discard_changes {
                 remove_command.arg("--force");
             }
+            // Revalidate after inspection, including direct callers without a tool lease.
+            validate_saved_worktree(
+                &self.project_root,
+                &original_root,
+                &session.worktree_path,
+                Some(&session.git_identity),
+            )?;
             let removed = remove_command
                 .arg(&session.worktree_path)
                 .output()
