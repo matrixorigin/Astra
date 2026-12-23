@@ -3270,6 +3270,8 @@ pub(super) async fn post_work_branch_turn_handler(
         "work_id": work_id,
         "branch_id": branch_id,
         "run_id": stream.run_id,
+        // Only a live execution owns a subsequent server turn_complete.
+        "requires_turn_complete": stream.event_rx.is_some() && stream.attachment_completion.is_none(),
     });
     if let Some(event_rx) = stream.event_rx.take() {
         Ok(

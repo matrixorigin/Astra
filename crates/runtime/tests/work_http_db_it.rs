@@ -3856,6 +3856,7 @@ async fn work_turn_route_binds_server_runtime_without_exposing_internal_session(
 
     assert_eq!(turn_status, StatusCode::OK, "turn response: {raw}");
     assert_eq!(events[0]["type"], "work_turn_started");
+    assert_eq!(events[0]["requires_turn_complete"], false);
     assert_eq!(events[0]["schema_version"], 1);
     assert_eq!(events[0]["work_id"], work_id);
     assert_eq!(events[0]["branch_id"], branch_id);
@@ -4054,6 +4055,7 @@ async fn work_turn_route_uses_durable_edge_selection_without_server_override() {
     .await;
     assert_eq!(turn_status, StatusCode::OK, "turn: {raw}");
     assert_eq!(events[0]["type"], "work_turn_started");
+    assert_eq!(events[0]["requires_turn_complete"], false);
     assert_eq!(events[0]["work_id"], work_id);
     assert_eq!(events[0]["branch_id"], branch_id);
     for event in &events {

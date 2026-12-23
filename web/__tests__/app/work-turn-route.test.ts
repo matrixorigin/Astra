@@ -69,7 +69,7 @@ test("rejects an oversized declared body before reading or contacting the runtim
 
 test("streams the authenticated Server-owned turn without buffering it", async () => {
   const backend = new Response(
-    'data: {"type":"work_turn_started","schema_version":1,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n',
+    'data: {"type":"work_turn_started","requires_turn_complete":true,"schema_version":1,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n',
     { status: 200, headers: { "content-type": "text/event-stream" } },
   );
   const fetchResponse = vi.fn().mockResolvedValue(backend);

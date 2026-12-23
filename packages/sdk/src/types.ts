@@ -76,6 +76,7 @@ export type SessionInfoEvent = {
 
 export type WorkTurnStartedEventV1 = {
   type: "work_turn_started";
+  requires_turn_complete: boolean;
   schema_version: 1;
   work_id: string;
   branch_id: string;

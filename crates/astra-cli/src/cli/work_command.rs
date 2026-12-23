@@ -849,7 +849,7 @@ mod tests {
             server,
             message,
             ResponseTemplate::new(200).set_body_string(format!(
-                "data: {{\"type\":\"work_turn_started\",\"run_id\":\"root\"}}\n\n{stream_body}"
+                "data: {{\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":false,\"run_id\":\"root\"}}\n\n{stream_body}"
             )),
         )
         .await;
@@ -974,16 +974,15 @@ mod tests {
 
     #[tokio::test]
     async fn work_turn_requires_confirmed_root_completion_and_releases_once() {
-        for (run, status, index, expected) in [
-            ("root", "failed", Some(2), "failed"),
-            ("root", "cancelled", Some(2), "cancelled"),
-            ("root", "paused", Some(2), "paused"),
-            ("child", "completed", Some(2), "unconfirmed"),
-            ("root", "completed", None, "unconfirmed"),
+        for (run, status, expected) in [
+            ("root", "failed", "failed"),
+            ("root", "cancelled", "cancelled"),
+            ("root", "paused", "paused"),
+            ("child", "completed", "unconfirmed"),
         ] {
             let server = MockServer::start().await;
             let event = json!({"type":"run_finished","run_id":run,"owner_generation":1,
-                "status":status,"index":index});
+                "status":status,"index":2});
             mount_work_turn_fixture(
                 &server,
                 "goal",
@@ -995,6 +994,43 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.contains(expected), "{event}: {error}");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn work_failure_prefers_owner_cause_and_retains_root_diagnostics() {
+        for (detail, expected) in [
+            (json!({}), "quota exhausted"),
+            (
+                json!({"error_code":"context_needs_repair"}),
+                "context_needs_repair",
+            ),
+            (
+                json!({"error":"storage unavailable"}),
+                "storage unavailable",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let mut receipt = json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed"});
+            receipt
+                .as_object_mut()
+                .unwrap()
+                .extend(detail.as_object().unwrap().clone());
+            let body = [
+                json!({"type":"run_error","run_id":"root","message":"quota exhausted"}),
+                json!({"type":"run_error","run_id":"child","message":"unrelated"}),
+                receipt,
+            ]
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+            mount_work_turn_fixture(&server, "goal", &body).await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
+                .await
+                .unwrap_err();
+            assert_eq!(error, format!("Work work-1 turn failed: {expected}"));
             server.verify().await;
         }
     }

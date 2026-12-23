@@ -2157,11 +2157,21 @@ test("Task Graph boundary rejects torn cursors and malformed pages before use", 
   expect(fetchMock).not.toHaveBeenCalled();
 });
 
+test("Work receipts require the requested identity and an explicit completion contract", () => {
+  const expected = { workId: "work-1", branchId: "branch-1" };
+  const start = { type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
+  expect(() => decodeWorkTurnStreamEventV1(start, expected)).toThrow(TypeError);
+  const receipt = { ...start, requires_turn_complete: true };
+  expect(decodeWorkTurnStreamEventV1(receipt, expected)).toEqual(receipt);
+  expect(() => decodeWorkTurnStreamEventV1(receipt, { ...expected, branchId: "other" })).toThrow("identity");
+});
+
 test("continueWorkBranch sends one Work-only turn and validates its stream", async () => {
   const fetchMock = vi.fn().mockResolvedValue(
     streamResponse([
       {
         type: "work_turn_started",
+        requires_turn_complete: true,
         schema_version: 1,
         work_id: "work-1",
         branch_id: "branch-1",
@@ -2558,7 +2568,7 @@ test("execution client methods use no-store reads and sealed mutation bodies", a
 test("public Work continuation accepts the canonical projector fixture without losing its receipt", async () => {
   const fixture = JSON.parse(readSseFixture("work-turn-projection.json"));
   const projected = fixture.events as Array<Record<string, unknown>>;
-  const started = { type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
+  const started = { type: "work_turn_started", requires_turn_complete: false, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
   const fetch = vi.fn().mockResolvedValue(streamResponse([started, ...projected]));
   globalThis.fetch = fetch;
   const received: unknown[] = [];

@@ -2475,7 +2475,7 @@ async fn local_work_continue_keeps_the_root_answer_when_cleanup_fails() {
             .await;
     }
     let events = [
-        serde_json::json!({"type":"work_turn_started","run_id":"root"}),
+        serde_json::json!({"type":"work_turn_started","work_id":"work-1","branch_id":"branch-1","run_id":"root","requires_turn_complete":false}),
         serde_json::json!({"type":"run_error","run_id":"child","message":"child diagnostic"}),
         serde_json::json!({"type":"text_delta","content":"provisional"}),
         serde_json::json!({"type":"text_done","full_text":"settled answer"}),

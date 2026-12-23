@@ -1903,7 +1903,7 @@ export class AstraClient {
       }),
       onEvent: (event) => {
         try {
-          callbacks.onEvent(decodeWorkTurnStreamEventV1(event));
+          callbacks.onEvent(decodeWorkTurnStreamEventV1(event, { workId, branchId }));
         } catch {
           client.close();
           callbacks.onEvent({

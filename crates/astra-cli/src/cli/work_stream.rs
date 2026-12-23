@@ -44,54 +44,29 @@ pub(crate) fn stream_event_run_id(event: &StreamEvent) -> Option<&str> {
     }
 }
 
+fn diagnostic(message: &str, raw: &serde_json::Value) -> Option<String> {
+    let message = message.trim();
+    let code = raw["error_code"]
+        .as_str()
+        .or_else(|| raw["code"].as_str())
+        .filter(|code| !code.trim().is_empty());
+    match (message, code) {
+        ("", None) => None,
+        ("", Some(code)) => Some(code.to_owned()),
+        (_, Some(code)) if code != message => Some(format!("{message} ({code})")),
+        _ => Some(message.to_owned()),
+    }
+}
+
 pub(crate) fn work_stream_terminal_outcome(
     event: &StreamEvent,
     root_run_id: Option<&str>,
+    previous_error: Option<&str>,
 ) -> Option<WorkContinueOutcome> {
-    let root_lifecycle = match event {
-        StreamEvent::RunFinished { .. }
-        | StreamEvent::RunPaused { .. }
-        | StreamEvent::RunWaiting { .. }
-        | StreamEvent::RunCancelled { .. }
-        | StreamEvent::RunInterrupted { .. } => match root_run_id {
-            Some(root) => {
-                stream_event_run_id(event).is_some_and(|event_run_id| event_run_id == root)
-            }
-            None => false,
-        },
-        // Diagnostics do not settle an admitted Work. A definitive rejection
-        // before its root is known still closes the request normally.
-        StreamEvent::Error {
-            retryable: false,
-            code,
-            ..
-        } => {
-            (root_run_id.is_none() || code.as_deref() == Some("stream_observation_interrupted"))
-                && root_run_id
-                    .is_none_or(|root| stream_event_run_id(event).is_none_or(|id| id == root))
-        }
-        StreamEvent::TurnComplete { .. } | StreamEvent::Done { .. } => false,
-        _ => false,
-    };
-    if !root_lifecycle {
+    if stream_event_run_id(event)? != root_run_id? {
         return None;
     }
     match event {
-        StreamEvent::Error {
-            message,
-            code,
-            retryable: false,
-            ..
-        } => Some(
-            if code.as_deref() == Some("stream_observation_interrupted") {
-                WorkContinueOutcome::Unknown(message.clone())
-            } else {
-                WorkContinueOutcome::Failed(match code {
-                    Some(code) if !code.trim().is_empty() => format!("{message} ({code})"),
-                    _ => message.clone(),
-                })
-            },
-        ),
         StreamEvent::RunFinished {
             owner_generation: None,
             ..
@@ -99,23 +74,22 @@ pub(crate) fn work_stream_terminal_outcome(
         StreamEvent::RunFinished {
             status: Some(status),
             error,
+            raw,
             ..
-        } => Some(match status.as_str() {
-            "completed" if error.is_none() => WorkContinueOutcome::Completed,
-            "completed" => WorkContinueOutcome::Failed(
-                error
-                    .clone()
-                    .unwrap_or_else(|| "Work reported completion with an error".to_string()),
-            ),
-            "delegated" => WorkContinueOutcome::Waiting("Execution was delegated".to_owned()),
-            "paused" => WorkContinueOutcome::Paused,
-            "cancelled" => WorkContinueOutcome::Cancelled,
-            status => WorkContinueOutcome::Failed(
-                error
-                    .clone()
-                    .unwrap_or_else(|| format!("Work run ended with status `{status}`")),
-            ),
-        }),
+        } => {
+            let cause = diagnostic(error.as_deref().unwrap_or_default(), raw);
+            Some(match status.as_str() {
+                "completed" if cause.is_none() => WorkContinueOutcome::Completed,
+                "delegated" => WorkContinueOutcome::Waiting("Execution was delegated".to_owned()),
+                "paused" => WorkContinueOutcome::Paused,
+                "cancelled" => WorkContinueOutcome::Cancelled,
+                status => WorkContinueOutcome::Failed(
+                    cause
+                        .or_else(|| previous_error.map(str::to_owned))
+                        .unwrap_or_else(|| format!("Work run ended with status `{status}`")),
+                ),
+            })
+        }
         StreamEvent::RunFinished { status: None, .. } => Some(WorkContinueOutcome::Unknown(
             "Work run ended without a terminal status".to_string(),
         )),
@@ -142,20 +116,19 @@ pub(crate) async fn observe_work_stream(
     mut progress: impl FnMut(&StreamEvent, &str),
 ) -> WorkReply {
     let mut text = String::new();
-    let mut outcome = None;
     let mut run_id = None;
+    let mut requires_turn_complete = true;
     let mut text_done_seen = false;
-    loop {
+    let mut pending = None;
+    let mut last_error: Option<String> = None;
+    let outcome = loop {
         let Some(event) = futures_util::StreamExt::next(&mut stream).await else {
-            if matches!(
-                outcome,
-                Some(WorkContinueOutcome::Completed | WorkContinueOutcome::Paused)
-            ) {
-                outcome = Some(WorkContinueOutcome::Unknown(
-                    "The run ended, but its final response projection was not confirmed.".into(),
-                ));
-            }
-            break;
+            let reason = if pending.is_some() {
+                "The run ended, but its final response projection was not confirmed."
+            } else {
+                "Work response ended before completion"
+            };
+            break WorkContinueOutcome::Unknown(reason.into());
         };
         let event = match event {
             Ok(event) => event,
@@ -183,32 +156,19 @@ pub(crate) async fn observe_work_stream(
                         "Work response was interrupted before completion: {error}"
                     )),
                 };
-                outcome = Some(match (outcome, interrupted) {
-                    (
-                        Some(WorkContinueOutcome::Unknown(cause)),
-                        WorkContinueOutcome::Unknown(observation),
-                    ) => WorkContinueOutcome::Unknown(format!("{cause}\n{observation}")),
-                    (_, outcome) => outcome,
-                });
-                break;
+                break interrupted;
             }
         };
-        if run_id.is_none()
-            && let StreamEvent::Other { event_type, raw } = &event
+        if let StreamEvent::Other { event_type, raw } = &event
             && event_type == "work_turn_started"
         {
-            run_id = raw
-                .get("run_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
+            // ThinClient validates the envelope against the requested Work and branch.
+            run_id = stream_event_run_id(&event).map(str::to_owned);
+            requires_turn_complete = raw["requires_turn_complete"] == true;
+            continue;
         }
-        let matches_root = run_id
-            .as_deref()
-            .is_none_or(|root| stream_event_run_id(&event).is_none_or(|id| id == root));
-        let pending_projection = matches!(
-            outcome,
-            Some(WorkContinueOutcome::Completed | WorkContinueOutcome::Paused)
-        );
+        let matches_root =
+            stream_event_run_id(&event).is_none_or(|id| Some(id) == run_id.as_deref());
         match &event {
             StreamEvent::TextDelta { content, .. } => {
                 let Some(delta) = content.as_str().filter(|_| !text_done_seen) else {
@@ -228,59 +188,61 @@ pub(crate) async fn observe_work_stream(
                 raw,
                 ..
             } if matches_root
-                && pending_projection
                 && raw
                     .get("continuation_owner")
                     .and_then(serde_json::Value::as_str)
                     == Some("server") =>
             {
+                let Some(receipt) = pending.take() else {
+                    continue;
+                };
                 if let Some(answer) = assistant_text {
                     text.clone_from(answer);
                 }
-                break;
+                break receipt;
             }
-            StreamEvent::Error { message, raw, .. }
-                if matches_root
-                    && pending_projection
-                    && raw.get("error_kind").and_then(serde_json::Value::as_str)
-                        == Some("contract_violation") =>
+            StreamEvent::Error {
+                message, raw, code, ..
+            } if matches_root
+                && (code.as_deref() == Some("stream_observation_interrupted")
+                    || (pending.is_some() && raw["error_kind"] == "contract_violation")) =>
             {
-                outcome = Some(WorkContinueOutcome::Unknown(message.clone()));
-                break;
+                break WorkContinueOutcome::Unknown(message.clone());
             }
-            StreamEvent::RunError { message, .. } | StreamEvent::Error { message, .. }
-                if matches_root && outcome.is_none() =>
+            StreamEvent::RunError { message, raw, .. }
+            | StreamEvent::Error { message, raw, .. }
+                if matches_root && pending.is_none() =>
             {
-                outcome = Some(WorkContinueOutcome::Unknown(message.clone()));
+                if let Some(cause) = diagnostic(message, raw) {
+                    last_error = Some(cause);
+                }
             }
             _ => {}
         }
         progress(&event, &text);
-        if let Some(terminal) = work_stream_terminal_outcome(&event, run_id.as_deref()) {
-            let awaiting_projection =
-                matches!(&event, StreamEvent::RunFinished { index: None, .. })
-                    && matches!(
-                        terminal,
-                        WorkContinueOutcome::Completed | WorkContinueOutcome::Paused
-                    );
-            outcome = Some(match (outcome, terminal) {
-                (
-                    Some(WorkContinueOutcome::Unknown(cause)),
-                    WorkContinueOutcome::Unknown(observation),
-                ) if cause != observation => {
-                    WorkContinueOutcome::Unknown(format!("{cause}\n{observation}"))
-                }
-                (_, terminal) => terminal,
-            });
-            if !awaiting_projection {
-                break;
+        if pending.is_none()
+            && let Some(terminal) =
+                work_stream_terminal_outcome(&event, run_id.as_deref(), last_error.as_deref())
+        {
+            if requires_turn_complete
+                && matches!(event, StreamEvent::RunFinished { .. })
+                && matches!(
+                    terminal,
+                    WorkContinueOutcome::Completed | WorkContinueOutcome::Paused
+                )
+            {
+                pending = Some(terminal);
+            } else {
+                break terminal;
             }
         }
-    }
-
-    let outcome = outcome.unwrap_or_else(|| {
-        WorkContinueOutcome::Unknown("Work response ended before completion".to_string())
-    });
+    };
+    let outcome = match (outcome, last_error) {
+        (WorkContinueOutcome::Unknown(reason), Some(cause)) if cause != reason => {
+            WorkContinueOutcome::Unknown(format!("{cause}\n{reason}"))
+        }
+        (outcome, _) => outcome,
+    };
     WorkReply {
         run_id,
         text,

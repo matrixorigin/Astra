@@ -502,7 +502,12 @@ even when no Controller writer lease exists.
   inspect Work before resubmitting. The CLI does not resend a turn. It detaches
   the observer or releases control if the Server has already claimed it, and
   reports cleanup failures alongside the submission error.
-  CLI and TUI use the same root run receipt and final answer. A child result
+  CLI and TUI validate the initial `work_turn_started` against the requested
+  Work and branch before displaying content. Its nonempty `run_id` identifies
+  the root. Its required boolean `requires_turn_complete` tells the client
+  whether a completed or paused receipt still needs the Server's final answer.
+  Event indices only identify log positions. On failure the root receipt's
+  error or code takes precedence over earlier root diagnostics. A child result
   or an open HTTP stream cannot confirm completion. Incomplete turns exit
   nonzero in the CLI. If cleanup or refresh fails after completion, the CLI
   identifies the completed turn and warns against resubmission.

@@ -1974,18 +1974,32 @@ impl ThinClient {
         branch_id: &'a str,
         request: &'a WorkTurnRequestV1,
     ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + 'a {
-        let fut = self.post_work_branch_turn(token, work_id, branch_id, request);
-        stream! {
-            let response = match fut.await {
-                Ok(response) => response,
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
+        async_stream::try_stream! {
+            let response = self.post_work_branch_turn(token, work_id, branch_id, request).await?;
+            let mut frames = sse_response_frames(response, None);
+            let invalid = || ThinClientError::SseParse("Invalid or mismatched Work turn receipt".into());
+            let Some(RunStreamFrame::Event(start)) = frames.next().await.transpose()? else {
+                Err(invalid())?
             };
-            let mut events = classified_sse_response(response);
-            while let Some(event) = events.next().await {
-                yield event;
+            let root = start["run_id"].as_str()
+                .filter(|id| !id.is_empty() && id.trim() == *id && !id.chars().any(char::is_control))
+                .ok_or_else(invalid)?.to_owned();
+            if start["type"] != "work_turn_started" || start["work_id"] != work_id
+                || start["branch_id"] != branch_id || !start["requires_turn_complete"].is_boolean()
+            {
+                Err(invalid())?;
+            }
+            yield crate::protocol::classify_stream_event(start)?;
+            while let Some(frame) = frames.next().await {
+                let RunStreamFrame::Event(event) = frame? else { break };
+                match event["type"].as_str() {
+                    Some("work_turn_started") => Err(invalid())?,
+                    // Text events lose their producer ID during classification.
+                    Some("text_delta" | "text_done" | "turn_complete")
+                        if event.get("run_id").is_some_and(|id| id != &root) => continue,
+                    _ => {}
+                }
+                yield crate::protocol::classify_stream_event(event)?;
             }
         }
         .boxed()
@@ -4330,6 +4344,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_stream_validates_identity_before_exposing_content() {
+        let srv = MockServer::start().await;
+        let client = ThinClient::new(&srv.uri(), None).unwrap();
+        let request = WorkTurnRequestV1 {
+            request_id: "turn-1".into(),
+            attachment_id: "attachment-1".into(),
+            message: "Continue".into(),
+        };
+        for (key, value) in [
+            ("work_id", "other"),
+            ("branch_id", "other"),
+            ("run_id", " "),
+            ("requires_turn_complete", "false"),
+            ("type", "text_delta"),
+        ] {
+            let mut start = serde_json::json!({"type":"work_turn_started","work_id":"work-1",
+                "branch_id":"branch-1","run_id":"root","requires_turn_complete":false});
+            start[key] = value.into();
+            Mock::given(path("/v1/works/work-1/branches/branch-1/turns"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                    "data: {start}\n\ndata: {{\"type\":\"text_done\",\"full_text\":\"foreign\"}}\n\n"
+                )))
+                .up_to_n_times(1).expect(1).mount(&srv).await;
+            let events = client
+                .work_branch_turn_stream("token", "work-1", "branch-1", &request)
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                matches!(events.as_slice(), [Err(ThinClientError::SseParse(_))]),
+                "{key}: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn wiremock_work_branch_turn_stream_uses_work_contract_and_terminal_events() {
         for native in [false, true] {
             let srv = MockServer::start().await;
@@ -4351,6 +4400,8 @@ mod tests {
                     "message": "Continue the Work."
                 })))
                 .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
+                    "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"run_id\":\"root\",\"requires_turn_complete\":true}\n\n",
+                    "data: {\"type\":\"text_done\",\"run_id\":\"child\",\"full_text\":\"unrelated\"}\n\n",
                     "data: {\"type\":\"text_delta\",\"content\":\"continued\"}\n\n",
                     "data: {\"type\":\"turn_complete\",\"assistant_text\":\"continued\"}\n\n"
                 )))
@@ -4371,9 +4422,9 @@ mod tests {
                 client.work_branch_turn_stream("work-token", "work-1", "branch-1", &request),
             )
             .await;
-            assert_eq!(events.len(), 2);
-            assert!(matches!(events[0], Ok(StreamEvent::TextDelta { .. })));
-            assert!(matches!(events[1], Ok(StreamEvent::TurnComplete { .. })));
+            assert_eq!(events.len(), 3);
+            assert!(matches!(events[1], Ok(StreamEvent::TextDelta { .. })));
+            assert!(matches!(events[2], Ok(StreamEvent::TurnComplete { .. })));
         }
     }
 

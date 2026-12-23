@@ -164,7 +164,7 @@ test("shows hook configuration warnings and continues the same Work turn", async
   const client = streamHarness.instances[0]!;
   const message = "Hook configuration .astra/hooks.json at hooks[0].event: invalid event";
   act(() => {
-    client.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" });
+    client.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" });
     client.options.onEvent({ type: "warning", code: "hook_configuration", message });
     client.options.onEvent({ type: "text_delta", content: "answer" });
   });
@@ -281,6 +281,7 @@ test("submits one typed Work turn and applies only decoded visible text", async 
   act(() => {
     instance.options.onEvent({
       type: "work_turn_started",
+      requires_turn_complete: true,
       schema_version: 1,
       work_id: "work-1",
       branch_id: "branch-1",
@@ -671,6 +672,7 @@ test("answers a nested run approval using its own durable identity", async () =>
   act(() => {
     instance.options.onEvent({
       type: "work_turn_started",
+      requires_turn_complete: true,
       schema_version: 1,
       work_id: "work-1",
       branch_id: "branch-1",
@@ -704,7 +706,7 @@ test("Work polling replaces a resolved child approval after a disconnect", async
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     instance.options.onEvent({ type: "approval_required", run_id: "child-a", request_id: "old", tool: "bash", approval_kind: "protected_bash_write", display_label: "Resolved child" });
     instance.options.onStateChange("disconnected");
   });
@@ -721,7 +723,7 @@ test("a delayed resume cannot clear a newer approval from the same child", async
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     instance.options.onEvent({ type: "approval_required", run_id: "child", request_id: "old", tool: "bash", approval_kind: "protected_bash_write", display_label: "Old approval" });
   });
   fireEvent.click(screen.getByRole("button", { name: "Allow this request" }));
@@ -749,7 +751,7 @@ test("a superseded approval is cleared immediately and cannot be restored by an 
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const { onEvent } = streamHarness.instances[0]!.options;
   act(() => {
-    onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     onEvent({
       type: "approval_required", run_id: approval.run_id, request_id: approval.request_id,
       tool: approval.tool, approval_kind: approval.approval_kind, display_label: approval.display_label,
@@ -777,7 +779,7 @@ test("a poll started before a new approval cannot erase that approval", async ()
   fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Start" } });
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
-  act(() => instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" }));
+  act(() => instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" }));
   act(() => document.dispatchEvent(new Event("visibilitychange")));
   await waitFor(() => expect(refreshInteractions).toHaveBeenCalledOnce());
   act(() => instance.options.onEvent({ type: "approval_required", run_id: "child", request_id: "new", tool: "bash", approval_kind: "standard", display_label: "New approval" }));
@@ -836,7 +838,7 @@ test("keeps unsent answers separate across concurrent Work interactions", async 
   const a = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child-a", request_id: "a", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe A" }] } };
   const b = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child-b", request_id: "b", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe B" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child-a", request_id: "a", prompt: a.prompt });
   });
   const input = screen.getByPlaceholderText("Type your answer");
@@ -870,7 +872,7 @@ test.each(["live", "replayed"])("keeps a pending answer when the Work run pauses
   const instance = streamHarness.instances[0]!;
   const interaction = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child", request_id: "question", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe the change" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: mode === "live", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child", request_id: "question", prompt: interaction.prompt });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "unfinished answer" } });
@@ -893,7 +895,7 @@ test.each(["runtime", "unverified"] as const)("keeps a child answer when the roo
   const instance = streamHarness.instances[0]!;
   const interaction = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child", request_id: "question", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe the change" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child", request_id: "question", prompt: interaction.prompt });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "unfinished answer" } });
@@ -974,7 +976,7 @@ test("runtime cancellation removes the root question while a child remains recov
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "root", request_id: "question", prompt: { questions: [{ question: "Root question" }] } });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "root draft" } });
@@ -995,7 +997,7 @@ test("user cancellation clears a child interaction and its draft", async () => {
   const instance = streamHarness.instances[0]!;
   const interaction = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child", request_id: "question", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe the change" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child", request_id: "question", prompt: interaction.prompt });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "discarded answer" } });
@@ -1049,7 +1051,7 @@ test("keeps the current approval and picks up another waiting child from polling
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     for (const [runId, requestId, label] of [["child-a", "request-a", "First"], ["child-b", "request-b", "Second"]]) {
       instance.options.onEvent({ type: "approval_required", run_id: runId, request_id: requestId, tool: "bash", approval_kind: "protected_bash_write", display_label: label });
     }
@@ -1155,6 +1157,7 @@ test("keeps the root interaction card when a child run fails", () => {
   act(() => {
     instance.options.onEvent({
       type: "work_turn_started",
+      requires_turn_complete: true,
       schema_version: 1,
       work_id: "work-1",
       branch_id: "branch-1",
@@ -1229,7 +1232,7 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
   const first = streamHarness.instances[0]!;
 
   act(() => {
-    if (prior !== "5xx" && prior !== "408") first.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    if (prior !== "5xx" && prior !== "408") first.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     first.options.onEvent({ type: "text_delta", content: "Useful partial answer" });
     if (prior === "5xx" || prior === "408") {
       // Use the same HTTP decoder the public SSE client invokes.
@@ -1257,6 +1260,7 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
   );
   act(() => {
     const retry = streamHarness.instances[1]!;
+    retry.options.onEvent({ type: "work_turn_started", requires_turn_complete: false, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     retry.options.onEvent({ type: "text_done", full_text: "Durably saved answer" });
     retry.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, index: 12, status: "completed" });
   });
@@ -1571,6 +1575,12 @@ test("a definite pre-admission HTTP rejection releases the rejected request", as
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });
 
+const recovered = [
+  { type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1",
+    run_id: "run-1", requires_turn_complete: false },
+  ...workProjection.events,
+].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join("") + 'data: [DONE]\n\n';
+
 test.each(["live", "replay"])("the real Work stream consumes canonical producer facts through %s completion", async mode => {
   streamHarness.real = true;
   let source!: ReadableStreamDefaultController<Uint8Array>;
@@ -1582,7 +1592,7 @@ test.each(["live", "replay"])("the real Work stream consumes canonical producer 
   try {
     fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });
     fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
-    emit({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" },
+    emit({ type: "work_turn_started", requires_turn_complete: mode === "live", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" },
       ...workProjection.events.slice(0, -1),
       { type: "future_observation", status: "completed", graph_revision: 999 });
     await screen.findByText("Durably saved Work answer");
@@ -1590,7 +1600,7 @@ test.each(["live", "replay"])("the real Work stream consumes canonical producer 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(refresh).not.toHaveBeenCalled();
     const receipt: Record<string, unknown> = { ...workProjection.events.at(-1)! };
-    if (mode === "live") delete receipt.index;
+    if (mode === "replay") delete receipt.index;
     emit(receipt);
     if (mode === "live") {
       // The producer's live receipt must not release the request before projection.
@@ -1620,13 +1630,11 @@ test.each([
       else {
         sent = true;
         controller.enqueue(new TextEncoder().encode(
-          'data: {"type":"work_turn_started","schema_version":1,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n'
+          'data: {"type":"work_turn_started","requires_turn_complete":true,"schema_version":1,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n'
           + 'data: {"type":"text_delta","content":"Retained partial answer"}\n\n'));
       }
     },
   });
-  const recovered = workProjection.events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join("")
-    + 'data: [DONE]\n\n';
   const fetch = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(admitted ? new Response(first) : new Response("Gateway timeout", { status: 408 }))
     .mockResolvedValueOnce(new Response("gateway unavailable", { status }))
@@ -1719,8 +1727,6 @@ test.each(["takeover denial", "keep viewing"])("writer-conflict navigation prese
     branch_revision: 3, control_basis: { writer_epoch: 5, canonical_root_hash: null },
     created_at: "2026-08-01T00:00:00Z", completed_at: "2026-08-01T00:00:01Z",
   } });
-  const recovered = workProjection.events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join("")
-    + 'data: [DONE]\n\n';
   const fetch = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(new Response("Gateway timeout", { status: 408 }))
     .mockResolvedValueOnce(new Response(JSON.stringify({ code: "writer_conflict", category: "conflict",

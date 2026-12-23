@@ -2776,6 +2776,7 @@ function containsStructuralField(value: unknown, field: string): boolean {
  * projector owns runtime publication; do not duplicate its observation catalog. */
 export function decodeWorkTurnStreamEventV1(
   value: unknown,
+  expected?: { workId: string; branchId: string },
 ): WorkTurnStreamEvent {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("work_turn_event must be an object");
@@ -2787,14 +2788,18 @@ export function decodeWorkTurnStreamEventV1(
   if (type === "work_turn_started") {
     const object = exactObject(
       value,
-      ["type", "schema_version", "work_id", "branch_id", "run_id"],
+      ["type", "schema_version", "work_id", "branch_id", "run_id", "requires_turn_complete"],
       "work_turn_event",
     );
     if (object.schema_version !== 1) {
       throw new TypeError("work_turn_event.schema_version is unsupported");
     }
+    if (expected && (object.work_id !== expected.workId || object.branch_id !== expected.branchId)) {
+      throw new TypeError("Work turn identity mismatch");
+    }
     return {
       type: "work_turn_started",
+      requires_turn_complete: booleanValue(object.requires_turn_complete, "work_turn_event.requires_turn_complete"),
       schema_version: 1,
       work_id: resourceIdentity(object.work_id, "work_turn_event.work_id"),
       branch_id: resourceIdentity(object.branch_id, "work_turn_event.branch_id"),

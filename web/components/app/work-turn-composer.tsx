@@ -5,7 +5,6 @@ import {
   ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   SSEClient,
   isOwnedRunFinishedEvent,
-  requiresRunCompletionProjection,
   isRunFinalizationHint,
   isWorkTurnEventType,
   decodeWorkTurnStreamEventV1,
@@ -42,6 +41,7 @@ type PendingTurn = {
   requestId: string;
   message: string;
   mayHaveRun: boolean;
+  requiresTurnComplete?: boolean;
   completionStatus?: "completed" | "paused";
 };
 type TurnState = "idle" | "connecting" | "working" | "waiting" | "disconnected";
@@ -356,7 +356,7 @@ export function WorkTurnComposer({
   function handleEvent(raw: StreamEvent, recovering: boolean) {
     let event: WorkTurnStreamEvent;
     try {
-      event = decodeWorkTurnStreamEventV1(raw);
+      event = decodeWorkTurnStreamEventV1(raw, { workId, branchId });
     } catch {
       // Invalid observation cannot release custody of a possibly admitted
       // request. Stop this reader; an explicit reconnect keeps the same ID.
@@ -372,6 +372,8 @@ export function WorkTurnComposer({
         addToast(event.message, "warning");
         break;
       case isWorkTurnEventType(event, "work_turn_started"):
+        if (!pending.current) break;
+        pending.current.requiresTurnComplete = event.requires_turn_complete;
         rootRunId.current = event.run_id;
         setState("working");
         setError(null);
@@ -385,9 +387,11 @@ export function WorkTurnComposer({
         setError(null);
         break;
       case isWorkTurnEventType(event, "text_delta"):
+        if (eventRunId(event) && eventRunId(event) !== rootRunId.current) break;
         updateAssistant(event.content);
         break;
       case isWorkTurnEventType(event, "text_done"):
+        if (eventRunId(event) && eventRunId(event) !== rootRunId.current) break;
         updateAssistant(event.full_text, true);
         break;
       case isWorkTurnEventType(event, "run_waiting"):
@@ -494,7 +498,8 @@ export function WorkTurnComposer({
           rootRunId.current && event.run_id !== rootRunId.current) break;
         if (event.status === "failed" || event.status === "cancelled") {
           finishTurn(event.error || (event.status === "cancelled" ? "The Work run was cancelled." : "The Work run failed."), event.status, event.cancellation_origin);
-        } else if (!requiresRunCompletionProjection(event)) {
+        } else if (pending.current.requiresTurnComplete === false ||
+                   (event.status !== "completed" && event.status !== "paused")) {
           finishTurn(null, event.status);
         }
         // Retain the producer-owned status until the final response arrives.
@@ -553,6 +558,8 @@ export function WorkTurnComposer({
   function connect(turn: PendingTurn) {
     const recovering = turn.mayHaveRun;
     turn.mayHaveRun = true;
+    delete turn.completionStatus;
+    delete turn.requiresTurnComplete;
     stream.current?.close();
     setState("connecting");
     setError(null);
