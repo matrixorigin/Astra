@@ -2552,7 +2552,7 @@ impl PermissionManager {
         args: &serde_json::Value,
         mode: PermissionMode,
         read_only_execution: bool,
-        request: Option<(&str, &str)>,
+        request: Option<&astra_turn_core::sse_stream_host::ToolBatchRequest>,
     ) -> GateOutcome {
         let foreground_mode = self.mode;
         let (foreground, foreground_envelope) =
@@ -2574,13 +2574,13 @@ impl PermissionManager {
         };
         astra_turn_core::permission::audit::record_evaluated_envelope_for_session(
             request
-                .map(|(session, _)| session)
+                .map(|req| req.session_id.as_str())
                 .or_else(|| self.active_session_id()),
             name,
             args,
             &envelope,
-            request.map(|(_, id)| id),
-            None,
+            request.map(|req| req.request_id.as_str()),
+            request.map(|req| req.run_id.as_str()),
         );
         if let GateOutcome::Deny(reason) = &decision {
             self.record_rejection(name, reason);

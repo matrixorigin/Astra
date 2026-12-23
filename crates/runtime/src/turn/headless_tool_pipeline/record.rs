@@ -1062,6 +1062,7 @@ fn record_journal_error_summary(
         )
     {
         let mut summary = astra_tools::exit_semantics::process_exit_status(code);
+        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
         // Only quote the governed journal projection. Its leading preview can
         // be entirely occupied by stdout even when stderr explains the exit.
         if let Some(line) = record
@@ -1069,11 +1070,17 @@ fn record_journal_error_summary(
             .as_deref()
             .and_then(astra_turn_core::headless_tool_status_display::shell_diagnostic)
         {
-            summary.push_str(" · output: ");
-            summary.push_str(&line);
-            record.error = Some(summary.clone());
+            let diagnostic = format!(" · output: {line}");
+            record.error = Some(format!(
+                "{}{diagnostic}",
+                astra_tools::exit_semantics::process_exit_status(code)
+            ));
+            summary.extend(
+                diagnostic
+                    .chars()
+                    .take(200usize.saturating_sub(summary.chars().count())),
+            );
         }
-        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
         return summary;
     }
     execution

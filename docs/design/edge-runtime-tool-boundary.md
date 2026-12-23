@@ -151,8 +151,13 @@ under the existing retention budget or become unavailable after session close.
 When a different run queues independently executable work on the same stream,
 the CLI can release a retained foreground wait. The same rule applies when
 the work arrives in one read or during command preparation, including for
-child runs without foreground UI. A batch with multiple wait owners cannot
-be released as a group. The original command keeps its task ID, owner and
+child runs without foreground UI. The queued request must be independent of
+every waiting owner. Scheduler contention allows a new shell up to 150 ms
+from the start of its foreground wait to finish inline. Explicit yield,
+cancellation and user release still take priority. A detached shell reports
+a running result, which cannot resolve an earlier failed validation. A task
+ID alone may refer to retained output from a finished command.
+The original command keeps its task ID, owner and
 deadline. Each request still passes the ordinary approval
 and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
@@ -690,10 +695,12 @@ execution uses that provider's existing credential and isolation boundary; Serve
 credentials are never implicitly copied into a local shell.
 
 For a confirmed nonzero shell exit, the journal keeps the executor's status
-and can quote a bounded diagnostic from the governed result. The CLI prefers
-stderr over ordinary output. Output text cannot establish a policy rejection
+and can quote a bounded diagnostic from the governed result. Shell diagnostics use framed stderr and preserve exit hints. Ordinary stdout
+is not searched for failure keywords. Output text cannot establish a policy rejection
 or override the reported exit. A compound command's exit alone cannot establish
 the outcome of every step.
+CLI permission evaluations retain the invoking run as the journal producer
+and the request ID for joining execution receipts.
 
 The deferred `worktree(action=enter|exit)` tool owns session workspace switching
 on CLI and User Runner. It invokes the existing worktree lifecycle owner under

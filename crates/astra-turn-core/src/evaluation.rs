@@ -3486,6 +3486,18 @@ mod tests {
             assert!(!record.ok);
         }
         assert_eq!(count_unresolved_tool_outcome_failures(&[timeout, diff]), 1);
+        let running = ToolCallRecord {
+            name: "bash".into(),
+            ok: true,
+            args_full: validation.args_full.clone(),
+            result_class: Some("running".into()),
+            ..Default::default()
+        };
+        assert!(!tool_outcome_is_positive_success(&running));
+        assert_eq!(
+            count_unresolved_tool_outcome_failures(&[validation, running]),
+            1
+        );
     }
 
     #[test]

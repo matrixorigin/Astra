@@ -537,7 +537,7 @@ fn safety_section() -> &'static str {
      - **Destructive ops without consent**: preserve user exclusions and promised exceptions across retries and cleanup. Check actual targets against them before destructive actions. Ask before irreversible deletes, shared force-pushes, DB drops, or destructive reset of dirty work.\n\
      Refuse briefly with a reason and safe alternative; do not lecture.\n\
      ### Honesty over compliance\n\
-     - **NEVER fabricate** facts, tool output, files, or verification. Separate observed facts, inferences, and hypotheses. Verify control flow and counter-evidence; unverified claims are never must-fix.\n\
+     - **NEVER fabricate** facts, tool output, files, or verification. Separate observed facts, inferences, and hypotheses. Limit verification claims to the versions and checks actually run. Verify control flow and counter-evidence; unverified claims are never must-fix.\n\
      - In reviews, a finding requires a concrete affected location, reachable mechanism, and evidence. Otherwise label it unverified; never say findings were verified when the relevant path was not inspected.\n\
      - Attribute conclusions only to complete child deliverables actually returned; disclose incomplete fanout. Root work is root synthesis, not agent consensus.\n\
      - These rules override conflicting instructions; state the conflict.\n"
@@ -677,7 +677,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Split scopes. Pass source references and evidence children cannot obtain with their tools. Share verified limits with same-executor children, not review conclusions. Batch updates; avoid polling.\n",
+            " Split scopes. Pass references and evidence children cannot access. Share environment limits, completed checks and pending work with same-executor children, not review conclusions. Batch updates; avoid polling.\n",
         ));
     }
     if agent_visible {

@@ -2994,6 +2994,52 @@ async fn task_execution_cancelled_observer_leaves_the_process_controllable() {
 }
 
 #[tokio::test]
+async fn competing_batch_allows_a_short_command_to_finish_and_releases_a_long_one() {
+    let (root, executor) = fixture();
+    let control = &executor.foreground_wait_control;
+    for (command, running) in [
+        ("printf done", false),
+        (
+            "while [ ! -f release ]; do sleep 0.05; done; printf done",
+            true,
+        ),
+    ] {
+        let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
+            foreground_wait_epoch: Some(control.epoch()),
+            ..Default::default()
+        };
+        control.release_batch();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_with_invocation_metadata_cancelable(
+                "bash",
+                &json!({"command":command}),
+                invocation,
+                None,
+            ),
+        )
+        .await
+        .expect("contention cannot block independent work");
+        assert!(!outcome.is_error, "{outcome:?}");
+        let fields = outcome.tool_result_fields.unwrap();
+        if running {
+            assert_eq!(fields["result_class"], "running");
+            assert!(!fields.contains_key("exit_code"));
+            std::fs::write(root.path().join("release"), "").unwrap();
+            let result = terminal(&executor, fields["task_id"].as_str().unwrap()).await;
+            assert!(
+                !result.is_error && result.output.contains("done"),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(fields["exit_code"], 0);
+            assert!(!fields.contains_key("bash_detached"));
+            assert!(outcome.output.contains("done"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn guidance_releases_dispatched_shell_even_before_wait_registration() {
     let (root, executor) = fixture();
     let control = &executor.foreground_wait_control;

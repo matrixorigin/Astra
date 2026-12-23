@@ -5892,6 +5892,7 @@ impl CliSseEdgeHost<'_> {
                     None => {
                         astra_turn_core::permission::audit::record_cloud_pre_approval(
                             &request.session_id,
+                            &request.run_id,
                             request_id,
                             tool,
                             args,
@@ -6906,7 +6907,7 @@ impl CliSseEdgeHost<'_> {
                 &req.args,
                 &envelope,
                 Some(&req.request_id),
-                None,
+                Some(&req.run_id),
             );
             if let Some(manager) = self.perm_manager.as_deref_mut() {
                 manager.record_rejection(&req.tool, reason);
@@ -8335,6 +8336,11 @@ impl StreamRenderState {
         let mut description =
             self.format_tool_description_with_output(&req.tool, &req.args, Some((status, output)));
         if req.tool == "bash"
+            && !tool_result_status_is_failure(status)
+            && fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
+        {
+            description.insert_str(0, "Running in background · ");
+        } else if req.tool == "bash"
             && fields
                 .and_then(|f| f.get("rtk_filtered"))
                 .and_then(Value::as_bool)
@@ -10723,6 +10729,12 @@ mod tests {
             let audit = astra_services::session_journal::read_journal("readonly-session").unwrap();
             let decision = audit
                 .iter()
+                .filter(|entry| {
+                    entry
+                        .producer_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.run_id == "readonly-run")
+                })
                 .filter_map(|event| event.metadata.as_ref())
                 .rfind(|data| {
                     data["kind"] == "evaluated" && data["correlation_id"] == event["request_id"]
@@ -14724,7 +14736,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_rtk_indicator_uses_execution_metadata_only() {
+    async fn bash_indicators_use_execution_metadata_only() {
         let (fixture, _) = ParallelBatchFixture::new().await;
         let workspace = tempdir().unwrap();
         let mut host = fixture.host(workspace.path(), None);
@@ -14747,6 +14759,11 @@ mod tests {
                 serde_json::json!({"rtk_filtered":true}),
                 "[RTK] $ cargo test",
             ),
+            (
+                serde_json::json!({"bash_detached":true}),
+                "Running in background · $ cargo test",
+            ),
+            (serde_json::json!({"task_id":"retained"}), "$ cargo test"),
             (serde_json::json!({}), "$ cargo test"),
         ] {
             let events =

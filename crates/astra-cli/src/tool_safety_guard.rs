@@ -34,7 +34,7 @@ impl ToolSafetyGuard {
                 &request.args,
                 mode,
                 request.read_only_execution,
-                Some((&request.session_id, &request.request_id)),
+                Some(request),
             ),
             None if request.read_only_execution => {
                 Self::check_read_only_request(None, &request.tool, &request.args)

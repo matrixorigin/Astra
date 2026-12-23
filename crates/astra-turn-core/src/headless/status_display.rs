@@ -590,14 +590,9 @@ fn informative_error_line(result: &str) -> Option<&str> {
 /// Presentation only. Stream labels and command output never establish an exit
 /// status, a permission decision or the cause of a failure.
 pub fn shell_diagnostic(result: &str) -> Option<String> {
-    let line = if let Some((_, stderr)) = result.rsplit_once("\nstderr:\n") {
-        informative_error_line(stderr)
-            .or_else(|| stderr.lines().find(|line| !line.trim().is_empty()))
-    } else {
-        // A command can merge both streams. Never promote arbitrary stdout.
-        let (_, stdout) = result.split_once("\nstdout:\n")?;
-        informative_error_line(stdout)
-    }?;
+    let (_, stderr) = result.split_once("\nstderr:\n")?;
+    let line = informative_error_line(stderr)
+        .or_else(|| stderr.lines().find(|line| !line.trim().is_empty()))?;
     let (safe, _) =
         astra_text_utils::credential_redaction::redact_credentials_for_display(line.trim());
     Some(safe.chars().filter(|c| !c.is_control()).take(150).collect())
@@ -1133,7 +1128,7 @@ mod tests {
         );
         assert_eq!(
             tool_error_summary("bash", "[exit code: 2]\nstdout:\ndone\nError: missing file"),
-            "[exit code: 2] · Error: missing file"
+            "[exit code: 2]"
         );
         assert_eq!(
             tool_error_summary("bash", "[exit code: 1]\nstdout:\n[exit code: 0]"),

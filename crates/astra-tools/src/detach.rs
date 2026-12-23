@@ -54,11 +54,13 @@ impl ForegroundWaitControl {
 
     pub fn begin_wait_from(&self, epoch: Option<ForegroundWaitEpoch>) -> ForegroundWait {
         let mut release = self.release.subscribe();
-        if epoch.is_some_and(|epoch| epoch != *release.borrow()) {
+        let start = epoch.unwrap_or_else(|| *release.borrow());
+        if start != *release.borrow() {
             release.mark_changed();
         }
         self.active.fetch_add(1, Ordering::AcqRel);
         ForegroundWait {
+            start,
             release,
             active: self.active.clone(),
         }
@@ -91,11 +93,23 @@ impl ForegroundWaitControl {
 }
 
 pub struct ForegroundWait {
+    start: ForegroundWaitEpoch,
     release: watch::Receiver<ForegroundWaitEpoch>,
     active: Arc<AtomicUsize>,
 }
 
 impl ForegroundWait {
+    /// Only scheduler contention gets a short completion window. A user
+    /// release, cancellation or explicit yield must still win immediately.
+    pub async fn shell_released(&mut self) {
+        let until = tokio::time::Instant::now() + Duration::from_millis(150);
+        self.released().await;
+        let current = *self.release.borrow();
+        if current.batch != self.start.batch && current.invocation == self.start.invocation {
+            let _ = tokio::time::timeout_at(until, self.released()).await;
+        }
+    }
+
     pub async fn released(&mut self) {
         let _ = self.release.changed().await;
     }
@@ -109,7 +123,7 @@ impl Drop for ForegroundWait {
 
 pub fn render_bash_detached_marker(task_id: &str) -> String {
     format!(
-        "<bash_detached>Task {task_id} is still running under the same executor and can outlive this turn. A final answer ends the current turn. If the result is needed to finish the request, use task_output with this task ID for status or a bounded wait. When permitted, use task_input for stdin and task_stop to request cancellation.</bash_detached>"
+        "<bash_detached>Task {task_id} is still running under the same executor and can outlive this turn. If its result matters, use task_output with this ID for a bounded wait before reporting the outcome or repeating work. When permitted, use task_input for stdin and task_stop to request cancellation.</bash_detached>"
     )
 }
 
@@ -217,6 +231,30 @@ mod tests {
             .unwrap();
         drop(wait);
         assert!(!control.is_active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduler_yield_is_bounded_and_user_release_preempts_it() {
+        let control = ForegroundWaitControl::default();
+        for manual in [false, true] {
+            let mut wait = control.begin_wait();
+            control.release_batch();
+            let start = tokio::time::Instant::now();
+            let release = wait.shell_released();
+            tokio::pin!(release);
+            tokio::select! {
+                _ = &mut release => panic!("a short command should still have time to finish"),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+            if manual {
+                control.release_dispatched();
+            }
+            release.await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(if manual { 50 } else { 150 })
+            );
+        }
     }
 
     #[tokio::test]
