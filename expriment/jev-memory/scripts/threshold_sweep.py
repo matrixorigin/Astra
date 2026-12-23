@@ -16,8 +16,10 @@ def sweep(evidence, thresholds):
     for threshold in thresholds:
         tp = fp = fn = exact = 0
         for row in valid:
+            # Compare on the CLI's probability scale: 0.57 * 10000 rounds
+            # below 5700 in binary floating point and admits an exact tie.
             selected = {c["index"] for c in row["selection"]["candidates"]
-                        if c["probability_bps"] > threshold * 10000}
+                        if c["probability_bps"] / 10000 > threshold}
             expected = set(row["expected"])
             exact += selected == expected
             tp += len(selected & expected)
