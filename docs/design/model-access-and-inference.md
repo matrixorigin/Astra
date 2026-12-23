@@ -1736,7 +1736,10 @@ changes signed reasoning, discard the entire signed sequence and flat fallback
 together. Keep the sanitized public text, tool calls and their results.
 Tool admission reserves result space before execution. If only the extra
 Anthropic replay data exceeds the available segment or batch budget, omit
-it as a unit and log the loss. A complete terminal answer still counts as
+it as a unit and log the loss. Output-limit and Work retries apply the same
+segment and batch limits as terminal answers before attesting history. When
+only optional replay was present, dropping it leaves no assistant message.
+A complete terminal answer still counts as
 successful when only optional replay was omitted. Reject calls when the canonical group alone
 cannot fit.
 

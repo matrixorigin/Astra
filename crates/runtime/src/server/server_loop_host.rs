@@ -1538,7 +1538,7 @@ fn merge_output_cap_continuation(prefix: &str, continuation: &str) -> String {
     format!("{prefix}\n{continuation}")
 }
 
-fn provider_retry_assistant(result: &LlmCallResult) -> Value {
+fn provider_retry_assistant(state: &AgenticLoopState, result: &LlmCallResult) -> Option<Value> {
     let mut assistant = json!({
         "role": "assistant",
         "content": result.full_text,
@@ -1562,20 +1562,20 @@ fn provider_retry_assistant(result: &LlmCallResult) -> Value {
     if let Some(continuation) = &result.provider_continuation {
         assistant[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
     }
-    assistant
-}
-
-fn provider_retry_has_replayable_response(result: &LlmCallResult) -> bool {
-    crate::turn::llm::client::text_has_actionable_content(&result.full_text)
-        || result
-            .anthropic_replay_blocks
-            .as_deref()
-            .is_some_and(astra_core::model_wire::anthropic::validate_replay_blocks)
+    if !crate::turn::agentic_loop::finalization::fit_assistant_message(state, &mut assistant) {
+        tracing::warn!("Provider retry response exceeds canonical history budget");
+        return None;
+    }
+    let usable = crate::turn::llm::client::text_has_actionable_content(&result.full_text)
+        || assistant
+            .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+            .is_some()
         || result
             .provider_continuation
             .as_ref()
             .and_then(|continuation| continuation["items"].as_array())
-            .is_some_and(|items| !items.is_empty())
+            .is_some_and(|items| !items.is_empty());
+    usable.then_some(assistant)
 }
 
 fn output_cap_action_first_context() -> Option<Value> {
@@ -22665,9 +22665,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 &r.tool_calls,
                 canonical_work_establishment_retries,
             ) {
-                if !provider_retry_has_replayable_response(&r) {
-                    let error = reject_provider_completion_without_delivery(&r)
-                        .expect_err("a retry without replayable output has no delivery");
+                let Some(mut retry_assistant) = provider_retry_assistant(state, &r) else {
+                    let error = reject_provider_completion_without_delivery(&r).err().unwrap_or_else(|| astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::ContractViolation, "Work retry response exceeds the conversation history budget",
+                    ));
                     self.emit_progress_event(logical_request_usage_event(
                         physical_attempt_usage, &r, qualified_attempt_usage,
                     ));
@@ -22675,7 +22676,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         error, &r, physical_attempt_usage_reported.then_some(physical_attempt_usage),
                         qualified_attempt_usage,
                     ));
-                }
+                };
                 canonical_work_establishment_retries += 1;
                 state
                     .hooks
@@ -22698,7 +22699,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 "canonical Work retry authority is missing content",
                             )
                         })?;
-                let mut retry_assistant = provider_retry_assistant(&r);
                 self.attest_current_model_message(state, &mut retry_assistant);
                 llm_messages = Self::project_provider_retry(
                     state,
@@ -22733,10 +22733,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 && r.tool_calls.is_empty()
                 && output_cap_continuations < MAX_OUTPUT_CAP_CONTINUATIONS
             {
-                let assistant = provider_retry_has_replayable_response(&r).then(|| {
+                let assistant = provider_retry_assistant(state, &r).map(|mut reply| {
                     output_cap_partial_text = r.full_text.clone();
                     output_cap_partial_reasoning = r.reasoning.clone();
-                    let mut reply = provider_retry_assistant(&r);
                     self.attest_current_model_message(state, &mut reply);
                     reply
                 });
@@ -39814,12 +39813,18 @@ mod tests {
     #[test]
     fn output_cap_continuation_is_a_typed_append_only_authority() {
         let mut messages = vec![json!({"role":"user", "content":"finish the task"})];
-        messages.push(provider_retry_assistant(&LlmCallResult {
-            full_text: "partial result".to_string(),
-            reasoning: "captured reasoning".to_string(),
-            reasoning_signature: "captured signature".to_string(),
-            ..Default::default()
-        }));
+        messages.push(
+            provider_retry_assistant(
+                &create_test_state(),
+                &LlmCallResult {
+                    full_text: "partial result".to_string(),
+                    reasoning: "captured reasoning".to_string(),
+                    reasoning_signature: "captured signature".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         let capability = append_only_test_cache_capability();
         let (messages, frame) = ServerAgenticLoopHost::project_required_runtime_authority(
             messages.to_vec(),
@@ -39891,8 +39896,7 @@ mod tests {
                 result.reasoning_signature.clone_from(signature);
             }
             assert_eq!(result.lifecycle_finish_reason(), Some("length"));
-            assert!(provider_retry_has_replayable_response(&result));
-            let mut assistant = provider_retry_assistant(&result);
+            let mut assistant = provider_retry_assistant(&create_test_state(), &result).unwrap();
             attest(&scope, &mut assistant);
             let history = vec![
                 json!({"role":"user","content":"goal"}),
@@ -39914,12 +39918,26 @@ mod tests {
             }]),
             ..Default::default()
         };
-        assert!(!provider_retry_has_replayable_response(&incomplete));
-        assert!(
-            provider_retry_assistant(&incomplete)
-                .get(REPLAY_BLOCKS_KEY)
-                .is_none()
-        );
+        assert!(provider_retry_assistant(&create_test_state(), &incomplete).is_none());
+    }
+
+    #[test]
+    fn provider_retry_omits_oversized_replay_without_fabricating_an_empty_message() {
+        use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+        let state = create_test_state();
+        let mut result = LlmCallResult {
+            anthropic_replay_blocks: Some(vec![AnthropicReplayBlock::RedactedThinking {
+                data: "x".repeat(
+                    astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize,
+                ),
+            }]),
+            ..Default::default()
+        };
+        assert!(provider_retry_assistant(&state, &result).is_none());
+        result.full_text = "keep partial answer".into();
+        let retry = provider_retry_assistant(&state, &result).unwrap();
+        assert_eq!(retry["content"], result.full_text);
+        assert!(retry.get(REPLAY_BLOCKS_KEY).is_none());
     }
 
     #[test]
@@ -39934,8 +39952,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        assert!(provider_retry_has_replayable_response(&result));
-        let assistant = provider_retry_assistant(&result);
+        let assistant = provider_retry_assistant(&create_test_state(), &result).unwrap();
         for kind in [
             RuntimeAuthorityKind::OutputCapContinuation,
             RuntimeAuthorityKind::CanonicalWorkEstablishmentRetry,
@@ -39963,21 +39980,31 @@ mod tests {
                 item["type"] == "reasoning" && item["encrypted_content"] == "opaque"
             }));
         }
-        assert!(!provider_retry_has_replayable_response(&LlmCallResult {
-            reasoning: "incomplete reasoning only".into(),
-            finish_reason: Some("length".into()),
-            ..Default::default()
-        }));
+        assert!(
+            provider_retry_assistant(
+                &create_test_state(),
+                &LlmCallResult {
+                    reasoning: "incomplete reasoning only".into(),
+                    finish_reason: Some("length".into()),
+                    ..Default::default()
+                }
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn non_append_retry_uses_required_system_wire_without_append_canonical_frame() {
         let messages = vec![
             json!({"role":"user", "content":"finish the task"}),
-            provider_retry_assistant(&LlmCallResult {
-                full_text: "partial result".to_string(),
-                ..Default::default()
-            }),
+            provider_retry_assistant(
+                &create_test_state(),
+                &LlmCallResult {
+                    full_text: "partial result".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
         ];
         let capability = astra_turn_core::cache_placement::CacheCapability {
             protocol: astra_turn_core::cache_placement::CacheProtocol::OpenAiAutoPrefix,

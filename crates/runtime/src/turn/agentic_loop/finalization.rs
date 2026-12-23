@@ -700,7 +700,7 @@ pub(crate) fn terminal_context_omitted(message: &serde_json::Value) -> bool {
     message[OVERSIZED_TERMINAL_MARKER] == true
 }
 
-fn terminal_message_fits(state: &AgenticLoopState, message: &serde_json::Value) -> bool {
+fn assistant_message_fits(state: &AgenticLoopState, message: &serde_json::Value) -> bool {
     // A terminal answer is a separate segment, but it shares the same
     // commit frame as earlier tool results. Do not lose already-executed
     // actions because the model produced an uncommittable final message.
@@ -715,6 +715,30 @@ fn terminal_message_fits(state: &AgenticLoopState, message: &serde_json::Value) 
         .saturating_add(2048)
         <= astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_BATCH_BYTES;
     fits_segment && fits_batch
+}
+
+/// Retry and terminal messages share the same canonical segment and batch limits.
+/// Drop optional replay as a unit before committing or attesting the message.
+pub(crate) fn fit_assistant_message(
+    state: &AgenticLoopState,
+    message: &mut serde_json::Value,
+) -> bool {
+    if assistant_message_fits(state, message) {
+        return true;
+    }
+    let Some(object) = message.as_object_mut() else {
+        return false;
+    };
+    if object
+        .remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+        .is_none()
+    {
+        return false;
+    }
+    object.remove("reasoning_signature");
+    object.remove("reasoning_content");
+    tracing::warn!("Omitted oversized Anthropic replay from assistant history");
+    assistant_message_fits(state, message)
 }
 
 fn note_oversized_terminal(state: &mut AgenticLoopState) {
@@ -749,25 +773,19 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
         return;
     };
     let mut message = std::mem::take(&mut state.messages[index]);
-    if message[OVERSIZED_TERMINAL_MARKER] != true && !terminal_message_fits(state, &message) {
-        // Optional replay loss is not an execution interruption. Keep any
-        // independent interruption and required continuation evidence intact.
-        if let Some(object) = message.as_object_mut()
-            && object
-                .remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
-                .is_some()
-        {
-            object.remove("reasoning_signature");
-            object.remove("reasoning_content");
-            state.pending_anthropic_replay_blocks = None;
-            if terminal_message_fits(state, &message) {
-                tracing::warn!(
-                    "Omitted oversized Anthropic terminal replay; retained complete answer"
-                );
-                state.messages[index] = message;
-                return;
-            }
-        }
+    let had_replay = message
+        .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+        .is_some();
+    let fits =
+        message[OVERSIZED_TERMINAL_MARKER] == true || fit_assistant_message(state, &mut message);
+    if had_replay
+        && message
+            .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+            .is_none()
+    {
+        state.pending_anthropic_replay_blocks = None;
+    }
+    if !fits {
         note_oversized_terminal(state);
         state.pending_provider_continuation = None;
         state.pending_anthropic_replay_blocks = None;
@@ -792,13 +810,13 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
         if let Some(saved) = lost_reasoning {
             message[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
         }
-        if !terminal_message_fits(state, &message)
+        if !assistant_message_fits(state, &message)
             && let Some(object) = message.as_object_mut()
         {
             object.remove("reasoning_content");
         }
         message[OVERSIZED_TERMINAL_MARKER] = serde_json::json!(true);
-        if !terminal_message_fits(state, &message) {
+        if !assistant_message_fits(state, &message) {
             let mut bounded = serde_json::json!({"role":"assistant", "content":OVERSIZED_TERMINAL_CONTEXT, OVERSIZED_TERMINAL_MARKER:true});
             for field in [
                 astra_core::model_wire::responses::CONTINUATION_KEY,
