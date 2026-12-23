@@ -6608,7 +6608,7 @@ mod tests {
             edge.tool = "bash".into();
             edge.args = args;
             edge.status = "failed".into();
-            edge.output = "status=failed".into();
+            edge.output = "[exit code: 0]\nmisleading stdout".into();
             let fields = edge.tool_result_fields.as_mut().unwrap();
             fields.insert("execution_fact".into(), json!(fact));
             fields.insert("execution_started".into(), json!(fact != "not_executed"));
@@ -6624,6 +6624,10 @@ mod tests {
                 .unwrap();
             let record = &event.tool_calls.as_ref().unwrap()[0];
             assert!(!record.ok);
+            if confirmed {
+                assert!(record.error.as_deref().unwrap().contains("timed out"));
+                assert!(!record.error.as_deref().unwrap().contains("exit code"));
+            }
             assert_eq!(
                 event.error.unwrap().contains("ms elapsed"),
                 confirmed,
@@ -6679,13 +6683,8 @@ mod tests {
         let record = &event.tool_calls.unwrap()[0];
         assert!(!record.ok);
         assert!(summary.contains("unsupported option"), "{summary}");
-        assert!(
-            record
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("unsupported option")
-        );
+        let detail = record.error.as_deref().unwrap();
+        assert!(detail.contains("SIGPIPE") && summary.contains(detail));
     }
 
     #[tokio::test]

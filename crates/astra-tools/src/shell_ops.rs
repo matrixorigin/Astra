@@ -242,9 +242,10 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
             i += 1;
             continue;
         }
+        let program = t.rsplit('/').next().unwrap_or(t);
         if matches!(
-            t,
-            "sudo" | "time" | "nice" | "ionice" | "env" | "nohup" | "exec"
+            program,
+            "sudo" | "time" | "nice" | "ionice" | "env" | "nohup" | "exec" | "timeout"
         ) {
             i += 1;
             // Skip any flags that belong to the wrapper (e.g. `nice -n 10`,
@@ -252,8 +253,15 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
             // takes a value that doesn't start with `-` and isn't an env
             // assignment, skip that too.
             while i < tokens.len() && tokens[i].starts_with('-') {
-                let takes_value = matches!(tokens[i], "-n" | "-c" | "-p" | "-u" | "-i");
+                let flag = tokens[i];
                 i += 1;
+                if flag == "--" {
+                    break;
+                }
+                let takes_value = match program {
+                    "timeout" => matches!(flag, "-k" | "--kill-after" | "-s" | "--signal"),
+                    _ => matches!(flag, "-n" | "-c" | "-p" | "-u" | "-i"),
+                };
                 if takes_value
                     && i < tokens.len()
                     && !tokens[i].starts_with('-')
@@ -261,6 +269,22 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
                 {
                     i += 1;
                 }
+            }
+            // The wrapper enforces its own deadline. Only infer the workload
+            // behind it here. Explicit tool and server limits still apply.
+            if program == "timeout" {
+                let Some(duration) = tokens.get(i) else {
+                    return BashCommandClass::Unknown;
+                };
+                if !duration
+                    .strip_suffix(['s', 'm', 'h', 'd'])
+                    .unwrap_or(duration)
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n >= 0.0)
+                {
+                    return BashCommandClass::Unknown;
+                }
+                i += 1;
             }
             continue;
         }
@@ -275,7 +299,7 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
     if i >= tokens.len() {
         return BashCommandClass::Unknown;
     }
-    let prog = tokens[i];
+    let prog = tokens[i].rsplit('/').next().unwrap_or(tokens[i]);
     let sub = tokens.get(i + 1).copied().unwrap_or("");
     let rest = &tokens[i..];
 
@@ -9444,6 +9468,19 @@ exec sleep 15
         assert_eq!(classify_bash_command("sudo cargo build --release"), Package);
         assert_eq!(classify_bash_command("time cargo clippy"), Lint);
         assert_eq!(classify_bash_command("nice -n 10 cargo check"), Build);
+        for command in [
+            "timeout 300 cargo test 2>&1 | tail -30",
+            "time /usr/bin/timeout --foreground -k 5s 2m env MODE=ci go test ./...",
+            "timeout --signal TERM --kill-after=2s -- 0.5h /usr/bin/pytest",
+        ] {
+            assert_eq!(
+                workspace_edge_bash_timeout_secs(command),
+                600.0,
+                "{command}"
+            );
+        }
+        assert_eq!(classify_bash_command("timeout -k 5s"), Unknown);
+        assert_eq!(classify_bash_command("timeout invalid cargo test"), Unknown);
     }
 
     #[test]

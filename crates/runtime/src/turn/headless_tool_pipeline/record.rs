@@ -1050,16 +1050,9 @@ fn record_journal_error_summary(
     execution: &HeadlessResolvedExecution,
     record: &mut ToolCallRecord,
 ) -> String {
-    if confirmed_shell_timeout(execution, record.error_kind) && record.was_executed() {
-        return format!("command timed out ({} ms elapsed)", record.ms);
-    }
     let projection = record.result_full.as_deref().unwrap_or_default();
     if record.was_executed()
         && !record.outcome_is_unknown()
-        && matches!(
-            record.error_kind,
-            None | Some(astra_core::ErrorKind::Unknown)
-        )
         && let Some(mut summary) =
             astra_turn_core::headless_tool_status_display::shell_failure_summary(
                 &execution.name,
@@ -1067,15 +1060,16 @@ fn record_journal_error_summary(
                 execution.tool_result_fields.as_ref(),
             )
     {
-        record.error = Some(summary.clone());
-        if let Some(code) = astra_tools::exit_semantics::observed_failure_code(
-            execution.tool_result_fields.as_ref(),
-        ) {
-            astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
+        if confirmed_shell_timeout(execution, record.error_kind) {
+            summary.push_str(&format!(" ({} ms elapsed)", record.ms));
         }
+        record.error = Some(summary.clone());
         return summary;
     }
-    tool_error_summary(&execution.name, projection)
+    tool_error_summary(
+        &execution.name,
+        record.error.as_deref().unwrap_or(projection),
+    )
 }
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
@@ -1640,7 +1634,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .tool_call_records
             .push(journal_record_executed_tool_call(
                 execution.name.clone(),
-                is_err,
+                is_err.then(|| {
+                    let content = journal_result.content.as_str();
+                    if execution.is_edge_tool {
+                        astra_turn_core::headless_tool_status_display::callback_error_body(content)
+                    } else {
+                        content
+                    }
+                }),
                 executed_ms,
                 args_size,
                 journal_result.content.as_str(),

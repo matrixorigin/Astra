@@ -1277,6 +1277,8 @@ impl BackgroundTaskRegistry {
                     "side_effects_maybe",
                     "disposition",
                     "exit_code",
+                    "timed_out",
+                    "cancelled",
                     "exit_semantics",
                     "result_class",
                     "error_kind",

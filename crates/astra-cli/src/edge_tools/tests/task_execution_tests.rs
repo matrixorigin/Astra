@@ -3128,6 +3128,16 @@ async fn task_execution_release_keeps_one_task_and_original_deadline() {
     assert!(outcome.output.contains("same-pid:"), "{outcome:?}");
     let observation = call(&executor, "task_output", json!({"task_id":id})).await;
     let snapshot: Value = serde_json::from_str(&observation.output).unwrap();
+    assert!(!observation.is_error);
+    assert_eq!(snapshot["execution"]["timed_out"], true);
+    assert_eq!(
+        astra_turn_core::headless_tool_status_display::tool_result_summary(
+            "task_output",
+            &observation.output
+        )
+        .as_deref(),
+        Some("Task timed out")
+    );
     assert_eq!(snapshot["execution"]["error_kind"], "tool_timeout");
     assert!(
         snapshot["execution"]["error"]
