@@ -2091,6 +2091,75 @@ async fn a_session_rooted_in_an_existing_manual_worktree_uses_that_root_consiste
 }
 
 #[tokio::test]
+async fn subtree_edits_share_the_checkout_writer_without_expanding_file_access() {
+    let repo = init_temp_git_repo();
+    let other = tempfile::tempdir().unwrap();
+    let src = repo.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    for root in [other.path(), src.as_path()] {
+        let exe = ToolExecutor::new(root);
+        let mut policy = astra_runtime::tool_sandbox::SandboxPolicy::strict(root);
+        // The default temporary-directory grant would include the entire repo.
+        policy.clear_allowed_paths();
+        *exe.sandbox_policy.write().unwrap() = Some(policy);
+        if root != src {
+            exe.expand_sandbox_path(src.clone()).unwrap();
+        }
+        let writer = || {
+            astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
+                repo.path(),
+                None,
+                std::time::Duration::from_secs(5),
+            )
+        };
+        let held = writer().await.unwrap();
+        let file = src.join("new.txt");
+        let args = json!({"path":file,"content":"new"});
+        let refused = exe.execute_with_metadata("write_file", &args).await;
+        assert!(refused.is_error && !file.exists(), "{refused:?}");
+        let fields = refused.tool_result_fields.unwrap();
+        assert_eq!(fields["execution_started"], false);
+        assert_eq!(fields["retryable"], true);
+
+        drop(held);
+        let applied = exe.execute_with_metadata("write_file", &args).await;
+        assert!(!applied.is_error, "{applied:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "new");
+        let undo = if root == src {
+            json!({"scope":"file","path":"new.txt"})
+        } else {
+            json!({"scope":"current_turn"})
+        };
+        let held = writer().await.unwrap();
+        let refused = exe
+            .execute_with_metadata("rollback_file_edits", &undo)
+            .await;
+        assert!(refused.is_error && file.exists(), "{refused:?}");
+        assert_eq!(
+            refused.tool_result_fields.unwrap()["execution_started"],
+            false
+        );
+        drop(held);
+        let rolled_back = exe
+            .execute_with_metadata("rollback_file_edits", &undo)
+            .await;
+        assert!(!rolled_back.is_error && !file.exists(), "{rolled_back:?}");
+
+        let denied = exe
+            .execute_with_metadata(
+                "read_file",
+                &json!({"path":repo.path().join("tracked.txt")}),
+            )
+            .await;
+        assert!(denied.is_error, "{denied:?}");
+        assert_eq!(
+            denied.tool_result_fields.unwrap()["error_kind"],
+            crate::sandbox_retry::SANDBOX_DENIED_ERROR_KIND
+        );
+    }
+}
+
+#[tokio::test]
 async fn checkout_contention_stops_the_entire_batch_before_publication() {
     for nested_checkout in [false, true] {
         let root = init_temp_git_repo();
@@ -2145,8 +2214,29 @@ async fn checkout_contention_stops_the_entire_batch_before_publication() {
         drop(held);
         let applied = exe.execute_with_metadata("str_replace", &args).await;
         assert!(!applied.is_error, "{applied:?}");
+        let held =
+            astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_options(
+                other.path(),
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let undo = json!({"scope":"current_turn"});
+        let refused = exe
+            .execute_with_metadata("rollback_file_edits", &undo)
+            .await;
+        assert!(refused.is_error, "{refused:?}");
         for path in [&local, &foreign] {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "updated\n");
+        }
+        drop(held);
+        let rolled_back = exe
+            .execute_with_metadata("rollback_file_edits", &undo)
+            .await;
+        assert!(!rolled_back.is_error, "{rolled_back:?}");
+        for path in [&local, &foreign] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "original\n");
         }
     }
 }

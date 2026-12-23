@@ -61,7 +61,7 @@ impl EditTarget {
 /// when preparing each preimage, then keep the existing publication checks.
 pub(super) struct FileEditTargets {
     primary: PathBuf,
-    files: BTreeMap<String, EditTarget>,
+    files: BTreeMap<PathBuf, EditTarget>,
     checkouts: BTreeMap<PathBuf, WorkspacePathIdentity>,
 }
 
@@ -73,7 +73,26 @@ impl FileEditTargets {
             .map(PathBuf::as_path)
     }
 
-    fn matches(&self, spelling: &str, target: &Path, checkout: Option<&Path>) -> bool {
+    fn bind(&mut self, spelling: &Path, target: PathBuf) -> Result<(), FsLeafError> {
+        let checkout = edit_checkout(&target, &self.primary)?;
+        let root = checkout.as_ref().unwrap_or(&self.primary);
+        if !self.checkouts.contains_key(root) {
+            let identity = WorkspacePathIdentity::try_capture(root.clone()).map_err(|e| {
+                FsLeafError::io(&e, format!("Cannot bind checkout {}: {e}", root.display()))
+            })?;
+            self.checkouts.insert(root.clone(), identity);
+        }
+        let file = EditTarget::capture(target, checkout).map_err(|e| {
+            FsLeafError::io(
+                &e,
+                format!("Cannot bind edit target {}: {e}", spelling.display()),
+            )
+        })?;
+        self.files.insert(spelling.to_owned(), file);
+        Ok(())
+    }
+
+    fn matches(&self, spelling: &Path, target: &Path, checkout: Option<&Path>) -> bool {
         let Some(file) = self.files.get(spelling) else {
             return false;
         };
@@ -92,81 +111,96 @@ impl FileEditTargets {
     }
 }
 
-impl ToolExecutor {
-    fn edit_checkout(&self, target: &Path, primary: &Path) -> Result<Option<PathBuf>, FsLeafError> {
-        for dir in target.ancestors().skip(1) {
-            if dir == primary
-                || (!dir.starts_with(primary) && !self.is_within_sandbox_boundary(dir))
-            {
-                break;
-            }
-            if dir.join(".git").try_exists().map_err(|e| {
-                FsLeafError::io(
+/// The authorized target may be in a subtree of the checkout. Locate its
+/// writer by marker metadata alone, without following or reading .git.
+fn edit_checkout(target: &Path, primary: &Path) -> Result<Option<PathBuf>, FsLeafError> {
+    for dir in target.ancestors().skip(1) {
+        match fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => return Ok((dir != primary).then(|| dir.to_owned())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(FsLeafError::io(
                     &e,
-                    format!("Cannot inspect checkout {}: {e}", dir.display()),
-                )
-            })? {
-                return Ok(Some(dir.to_owned()));
+                    format!("Cannot identify checkout: {e}"),
+                ));
             }
         }
-        Ok(None)
     }
+    Ok(None)
+}
 
+fn rollback_scope(args: &Value) -> &str {
+    args.get("scope")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("path").map(|_| "file"))
+        .unwrap_or("current_turn")
+}
+
+impl ToolExecutor {
     pub(super) fn file_edit_targets(
         &self,
+        name: &str,
         args: &Value,
         root: &Path,
     ) -> Result<FileEditTargets, FsLeafError> {
         let primary = root
             .canonicalize()
             .map_err(|e| FsLeafError::io(&e, format!("Cannot bind workspace: {e}")))?;
+        let mut targets = FileEditTargets {
+            primary,
+            files: BTreeMap::new(),
+            checkouts: BTreeMap::new(),
+        };
+        if name == "rollback_file_edits" && rollback_scope(args) != "file" {
+            if let Some((turn, checkpoint)) = self.rollback_turn(args) {
+                let paths = self
+                    .file_journal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries()
+                    .filter(|entry| entry.turn_index == turn && entry.sequence >= checkpoint)
+                    .filter(|entry| entry.belongs_to_workspace(root))
+                    .map(|entry| entry.path.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                for path in paths {
+                    targets.bind(&path, self.bind_file_mutation_target(&path)?)?;
+                }
+            }
+            return Ok(targets);
+        }
         let top = args.get("path").and_then(Value::as_str);
-        let edits = args.get("edits").and_then(Value::as_array);
+        let edits = args
+            .get("edits")
+            .and_then(Value::as_array)
+            .filter(|_| name == "str_replace");
         let paths = top.filter(|_| edits.is_none()).into_iter().chain(
             edits
                 .into_iter()
                 .flatten()
                 .filter_map(|edit| astra_tools::fs_ops::effective_edit_path(edit, top)),
         );
-        let mut files = BTreeMap::new();
-        let mut checkouts = BTreeMap::new();
         for spelling in paths {
-            if files.contains_key(spelling) {
+            let key = Path::new(spelling);
+            if targets.files.contains_key(key) {
                 continue;
             }
             let path = self.resolve_checked_result(spelling)?;
-            let target = self.bind_file_mutation_target(&path)?;
-            let checkout = self.edit_checkout(&target, &primary)?;
-            let root = checkout.as_ref().unwrap_or(&primary);
-            if !checkouts.contains_key(root) {
-                let identity = WorkspacePathIdentity::try_capture(root.clone()).map_err(|e| {
-                    FsLeafError::io(&e, format!("Cannot bind checkout {}: {e}", root.display()))
-                })?;
-                checkouts.insert(root.clone(), identity);
-            }
-            let file = EditTarget::capture(target, checkout).map_err(|e| {
-                FsLeafError::io(&e, format!("Cannot bind edit target {spelling}: {e}"))
-            })?;
-            files.insert(spelling.to_owned(), file);
+            targets.bind(key, self.bind_file_mutation_target(&path)?)?;
         }
-        Ok(FileEditTargets {
-            primary,
-            files,
-            checkouts,
-        })
+        Ok(targets)
     }
 
     fn admitted_edit_target(
         &self,
         admission: Option<&FileEditTargets>,
-        spelling: &str,
+        spelling: impl AsRef<Path>,
         path: &Path,
     ) -> Result<PathBuf, FsLeafError> {
         let target = self.bind_file_mutation_target(path)?;
         if let Some(admission) = admission {
-            let checkout = self.edit_checkout(&target, &admission.primary)?;
-            if !admission.matches(spelling, &target, checkout.as_deref()) {
-                return Err(FsLeafError::binding_changed(spelling));
+            let checkout = edit_checkout(&target, &admission.primary)?;
+            if !admission.matches(spelling.as_ref(), &target, checkout.as_deref()) {
+                return Err(FsLeafError::binding_changed(spelling.as_ref().display()));
             }
         }
         Ok(target)
@@ -1327,48 +1361,20 @@ impl ToolExecutor {
         }
     }
 
-    async fn file_rollback_preflight(&self, args: &Value) -> Result<(), String> {
-        let scope = args
-            .get("scope")
-            .and_then(Value::as_str)
-            .or_else(|| args.get("path").map(|_| "file"))
-            .unwrap_or("current_turn");
-        if scope == "list" {
-            return Ok(());
-        }
-        let root = self.effective_project_root();
-        if matches!(scope, "turn" | "current_turn") {
-            let turn = if scope == "turn" {
-                args.get("turn_index")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32)
-            } else {
-                Some(
-                    self.journal_turn_index
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                )
-            };
-            if let Some(turn) = turn {
-                let checkpoint = args
-                    .get("file_after_sequence")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let journal = self
-                    .file_journal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if journal.entries().any(|entry| {
-                    entry.turn_index == turn
-                        && entry.sequence >= checkpoint
-                        && !entry.belongs_to_workspace(&root)
-                }) {
-                    return Err(
-                        "Some edits belong to another workspace; no files were rolled back.".into(),
-                    );
-                }
-            }
-        }
-        Ok(())
+    fn rollback_turn(&self, args: &Value) -> Option<(u32, u64)> {
+        let turn = match rollback_scope(args) {
+            "turn" => u32::try_from(args.get("turn_index")?.as_u64()?).ok()?,
+            "current_turn" => self
+                .journal_turn_index
+                .load(std::sync::atomic::Ordering::Relaxed),
+            _ => return None,
+        };
+        Some((
+            turn,
+            args.get("file_after_sequence")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ))
     }
 
     /// Rollback all file edits recorded since `checkpoint` within the
@@ -1399,7 +1405,7 @@ impl ToolExecutor {
         }
     }
 
-    pub(crate) async fn rollback_file_edits(&self, args: &Value) -> String {
+    pub(super) fn rollback_file_edits(&self, admission: &FileEditTargets, args: &Value) -> String {
         if args.get("after_sequence").is_some() {
             return json!({
                 "success": false,
@@ -1407,22 +1413,8 @@ impl ToolExecutor {
             })
             .to_string();
         }
-        let scope = args
-            .get("scope")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                if args.get("path").is_some() {
-                    Some("file")
-                } else {
-                    None
-                }
-            })
-            .unwrap_or("current_turn");
-
-        if let Err(error) = self.file_rollback_preflight(args).await {
-            return json!({"success":false, "scope":scope, "error":error}).to_string();
-        }
-
+        let scope = rollback_scope(args);
+        let root = self.effective_project_root();
         match scope {
             "list" => {
                 let summary = match self.file_journal.lock() {
@@ -1467,7 +1459,6 @@ impl ToolExecutor {
                 if !candidates.iter().any(|candidate| candidate == &aliased) {
                     candidates.push(aliased);
                 }
-                let root = self.effective_project_root();
                 let journal = self
                     .file_journal
                     .lock()
@@ -1483,6 +1474,10 @@ impl ToolExecutor {
                             undo_result = Err(std::io::Error::other(
                                 "This edit belongs to another workspace; no file was rolled back",
                             ));
+                        } else if let Err(error) =
+                            self.admitted_edit_target(Some(admission), raw_path, candidate)
+                        {
+                            return error.into_string_output();
                         } else {
                             undo_result = journal.undo_file(candidate);
                         }
@@ -1522,31 +1517,35 @@ impl ToolExecutor {
                 }
             }
             "turn" | "current_turn" => {
-                let turn_index = if scope == "turn" {
-                    match args.get("turn_index").and_then(Value::as_u64) {
-                        Some(turn_index) => turn_index as u32,
-                        None => {
-                            return json!({
-                                "success": false,
-                                "error": "missing 'turn_index' for scope=turn",
-                            })
-                            .to_string();
-                        }
+                let Some((turn_index, checkpoint)) = self.rollback_turn(args) else {
+                    return json!({"success":false, "error":"missing or invalid 'turn_index' for scope=turn"}).to_string();
+                };
+                // Validate the complete selection under the same journal guard
+                // used by undo. A new destination cannot inherit another lease.
+                let journal = self
+                    .file_journal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in journal
+                    .entries()
+                    .filter(|entry| entry.turn_index == turn_index && entry.sequence >= checkpoint)
+                {
+                    if !entry.belongs_to_workspace(&root)
+                        || !admission.files.contains_key(&entry.path)
+                    {
+                        return json!({
+                            "success":false, "scope":scope,
+                            "error":"The selected edits changed or belong to another workspace. No files were rolled back."
+                        }).to_string();
                     }
-                } else {
-                    self.journal_turn_index
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                };
-                let checkpoint = args
-                    .get("file_after_sequence")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let result = match self.file_journal.lock() {
-                    Ok(journal) => journal.undo_turn_since(turn_index, checkpoint),
-                    Err(poisoned) => poisoned
-                        .into_inner()
-                        .undo_turn_since(turn_index, checkpoint),
-                };
+                }
+                for path in admission.files.keys() {
+                    if let Err(error) = self.admitted_edit_target(Some(admission), path, path) {
+                        return error.into_string_output();
+                    }
+                }
+                let result = journal.undo_turn_since(turn_index, checkpoint);
+                drop(journal);
                 for path in &result.reverted {
                     self.refresh_rolled_back_file_state(path);
                 }
@@ -4444,10 +4443,13 @@ mod tests {
         assert!(!file.exists());
 
         let rollback = exe
-            .rollback_file_edits(&json!({
-                "scope": "file",
-                "path": "victim.txt"
-            }))
+            .execute(
+                "rollback_file_edits",
+                &json!({
+                    "scope": "file",
+                    "path": "victim.txt"
+                }),
+            )
             .await;
         let parsed: Value = serde_json::from_str(&rollback).unwrap();
         assert_eq!(parsed["success"], true, "rollback: {rollback}");

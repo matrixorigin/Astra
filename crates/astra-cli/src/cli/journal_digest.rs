@@ -852,6 +852,10 @@ fn richer_preview(current: &mut String, candidate: String) {
     }
 }
 
+fn round_finish_reason(ev: &session_journal::JournalEvent) -> Option<&str> {
+    ev.metadata.as_ref()?.get("finish_reason")?.as_str()
+}
+
 fn llm_round_row(ev: &session_journal::JournalEvent) -> LlmRoundRow {
     let meta = ev.metadata.as_ref();
     let scope = ev.producer_scope.as_ref();
@@ -865,10 +869,7 @@ fn llm_round_row(ev: &session_journal::JournalEvent) -> LlmRoundRow {
             .map(String::from),
         run_id: producer_run_id(ev).map(String::from),
         local_turn: scope.and_then(|scope| scope.local_turn),
-        finish_reason: meta
-            .and_then(|m| m.get("finish_reason"))
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        finish_reason: round_finish_reason(ev).map(String::from),
         tool_calls_returned: ev.tool_calls_returned,
         tokens_in: ev.tokens_in,
         cache_read_tokens: ev.cache_read_tokens,
@@ -1511,16 +1512,9 @@ fn merge_attached_events(
                     .as_ref()
                     .is_some_and(|calls| !calls.is_empty()))
     };
-    type RoundScope<'a> = (
-        bool,
-        Option<&'a str>,
-        Option<&'a str>,
-        Option<&'a str>,
-        Option<&'a str>,
-    );
-    let mut known_rounds: std::collections::BTreeMap<_, (_, Option<u32>, RoundScope<'_>)> =
-        std::collections::BTreeMap::new();
-    let mut conflicts = std::collections::BTreeSet::new();
+    use std::collections::btree_map::Entry;
+    let mut known_rounds = std::collections::BTreeMap::new();
+    let mut conflicts = std::collections::BTreeMap::new();
     fn compatible_scope<'a>(seen: &mut Option<&'a str>, incoming: Option<&'a str>) -> bool {
         match (*seen, incoming) {
             (Some(previous), Some(current)) => previous == current,
@@ -1551,44 +1545,37 @@ fn merge_attached_events(
                     .and_then(|m| m.get("source"))
                     .and_then(serde_json::Value::as_str),
             );
-            let facts = (
-                event.model.clone(),
-                llm_round_row(event),
-                event
-                    .producer_scope
-                    .as_ref()
-                    .and_then(|scope| scope.agent_id.clone()),
-                event
-                    .producer_scope
-                    .as_ref()
-                    .and_then(|scope| scope.parent_run_id.clone()),
-                metadata
-                    .and_then(|m| m.get("purpose"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-            );
-            if let Some((previous, count, seen)) = known_rounds.get_mut(&identity) {
-                if *previous != facts {
-                    conflicts.insert(identity.clone());
+            let facts = (event.model.as_deref(), llm_round_row(event), scope);
+            let mut entry = match known_rounds.entry(identity) {
+                Entry::Vacant(entry) => {
+                    entry.insert((facts, event.tool_calls_returned, scope));
+                    continue;
                 }
-                if *count != event.tool_calls_returned
-                    || seen.0 != scope.0
-                    || !compatible_scope(&mut seen.1, scope.1)
-                    || !compatible_scope(&mut seen.2, scope.2)
-                    || !compatible_scope(&mut seen.3, scope.3)
-                    || !compatible_scope(&mut seen.4, scope.4)
-                {
-                    *count = None;
-                }
-            } else {
-                known_rounds.insert(identity, (facts, event.tool_calls_returned, scope));
+                Entry::Occupied(entry) => entry,
+            };
+            let (previous, count, seen) = entry.get_mut();
+            if *count != event.tool_calls_returned
+                || seen.0 != scope.0
+                || !compatible_scope(&mut seen.1, scope.1)
+                || !compatible_scope(&mut seen.2, scope.2)
+                || !compatible_scope(&mut seen.3, scope.3)
+                || !compatible_scope(&mut seen.4, scope.4)
+            {
+                *count = None;
+            }
+            if *previous != facts {
+                // Timing can disagree while the finish reason is still known.
+                let disputed = previous.1.finish_reason != facts.1.finish_reason;
+                *conflicts.entry(entry.key().clone()).or_insert(false) |= disputed;
             }
         }
     }
     let agreed_requests: std::collections::BTreeMap<_, _> = known_rounds
         .into_iter()
         .filter_map(|(identity, (_, count, _))| {
-            conflicts.contains(&identity).then_some((identity, count))
+            conflicts
+                .contains_key(&identity)
+                .then_some((identity, count))
         })
         .collect();
     // Keep the conflicting request observations available without adding
@@ -1657,7 +1644,7 @@ fn merge_attached_events(
     let mut merged: Vec<session_journal::JournalEvent> = Vec::new();
     for mut event in primary {
         if let Some(identity) = round_identity(&event) {
-            if conflicts.contains(&identity) {
+            if let Some(&disputed_finish) = conflicts.get(&identity) {
                 // Keep one round even without call detail; a count agreed by
                 // every compatible carrier remains an observation, not an
                 // execution. Other carriers retain only scoped call facts.
@@ -1676,6 +1663,14 @@ fn merge_attached_events(
                     event.tokens_out = None;
                     event.cache_read_tokens = None;
                     event.cache_creation_tokens = None;
+                    if disputed_finish
+                        && let Some(meta) = event
+                            .metadata
+                            .as_mut()
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        meta.remove("finish_reason");
+                    }
                     event.tool_calls_returned = if first {
                         agreed_requests.get(&identity).copied().flatten()
                     } else {
@@ -2088,14 +2083,7 @@ fn complete_terminal_calls(
         let Some(key) = call_key(round, call) else {
             return false;
         };
-        if round
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("finish_reason"))
-            .and_then(|v| v.as_str())
-            == Some(SUPERSEDED)
-            || !seen.insert(key)
-        {
+        if round_finish_reason(round) == Some(SUPERSEDED) || !seen.insert(key) {
             return false;
         }
         if let Some(existing) = remaining.next_if(|c| call_key(event, c) == Some(key)) {
@@ -2579,6 +2567,13 @@ fn build_digest_with_owners(
     let mut llm_rounds_by_turn: std::collections::HashMap<u32, Vec<LlmRoundRow>> =
         std::collections::HashMap::new();
     for event in unique_llm_rounds(events.iter().filter(|event| !is_child_producer(event))) {
+        // The model's proposals and their supersession are round facts,
+        // including when an interruption leaves the attempt without a terminal.
+        let requests = u64::from(event.tool_calls_returned.unwrap_or(0));
+        observed_root_tool_requests += requests;
+        if round_finish_reason(event) == Some(SUPERSEDED) {
+            superseded_root_tool_requests += requests;
+        }
         if let Some(turn) = event.turn {
             llm_rounds_by_turn
                 .entry(turn)
@@ -2867,15 +2862,11 @@ fn build_digest_with_owners(
                         .iter()
                         .all(|round| round.round.is_none_or(|index| index < count))
             });
-            let mut observed_requests = 0u64;
-            for round in &rounds {
-                let requests = u64::from(round.tool_calls_returned.unwrap_or(0));
-                if round.finish_reason.as_deref() == Some(SUPERSEDED) {
-                    superseded_root_tool_requests += requests;
-                } else {
-                    observed_requests += requests;
-                }
-            }
+            let observed_requests: u64 = rounds
+                .iter()
+                .filter(|round| round.finish_reason.as_deref() != Some(SUPERSEDED))
+                .filter_map(|round| round.tool_calls_returned.map(u64::from))
+                .sum();
             if observed_requests > 0 {
                 root_request_observations_consistent &= ev
                     .tool_outcomes
@@ -3276,9 +3267,6 @@ fn build_digest_with_owners(
                     // Child evidence without its producer identity cannot be
                     // joined or counted as a complete child observation.
                     observed_child_round_buckets_complete = false;
-                } else {
-                    observed_root_tool_requests = observed_root_tool_requests
-                        .saturating_add(u64::from(ev.tool_calls_returned.unwrap_or(0)));
                 }
             }
             _ => {}

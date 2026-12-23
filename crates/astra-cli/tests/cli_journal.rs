@@ -735,6 +735,24 @@ fn replayed_and_conflicting_terminals_never_inflate_analysis() {
         "round":0,"producer_scope":{"run_id":"root-run"},"duration_ms":100,
         "tool_calls_returned":3,
         "metadata":{"source":"agentic_loop","finish_reason":"superseded_by_runtime_input"}});
+    // The run can stop before a terminal arrives. Replays still count once.
+    std::fs::write(&path, format!("{round}\n{round}\n")).unwrap();
+    let digest = parse(&["digest", sid, "--format", "json"]);
+    let totals = &digest["aggregates"];
+    assert_eq!(totals["observed_root_tool_requests"], 3);
+    assert_eq!(totals["superseded_root_tool_requests"], 3);
+    assert_eq!(totals["reported_root_tool_calls"], 0);
+    assert_eq!(totals["root_tool_totals_complete"], false);
+
+    let mut other = round.clone();
+    other["metadata"]["finish_reason"] = json!("tool_calls");
+    for content in [format!("{round}\n{other}\n"), format!("{other}\n{round}\n")] {
+        std::fs::write(&path, content).unwrap();
+        let digest = parse(&["digest", sid, "--format", "json"]);
+        assert_eq!(digest["aggregates"]["observed_root_tool_requests"], 3);
+        assert_eq!(digest["aggregates"]["superseded_root_tool_requests"], 0);
+    }
+
     let outcome = json!({"requested":3,"executed":0,"succeeded":0,"failed":0,
         "started_unknown":0,"unknown":0,"rejected":3,"reused":0,"suppressed":0,"deferred":0});
     let terminal = json!({"type":"turn","ts":"t2","session_id":sid,"turn":1,
@@ -746,6 +764,7 @@ fn replayed_and_conflicting_terminals_never_inflate_analysis() {
         let digest = parse(&["digest", sid, "--format", "json", "--focus", "all"]);
         assert_eq!(digest["conflicting_round_count"], u8::from(duration != 100));
         assert_eq!(digest["aggregates"]["observed_root_tool_requests"], 3);
+        assert_eq!(digest["aggregates"]["superseded_root_tool_requests"], 3);
         if duration != 100 {
             assert!(
                 digest["turns"][0]["llm_round_details"]

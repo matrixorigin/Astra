@@ -3798,6 +3798,9 @@ async fn task_observation_keeps_admitted_cap_and_absolute_cutoff() {
             .await;
         assert!(started.elapsed() < Duration::from_secs(1), "{outcome:?}");
         let fields = outcome.tool_result_fields.as_ref().unwrap();
+        if cap < 300_000 {
+            assert_eq!(fields["timeout_cap_ms"], cap);
+        }
         if outcome.is_error {
             assert_eq!(fields["error_kind"], "tool_timeout");
             assert_eq!(fields["stage"], "observation");

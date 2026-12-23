@@ -173,8 +173,9 @@ until attention, termination, release or deadline. Observing status never
 collects child results. A timeout or release leaves the task running.
 A read retains the status it sampled even if the producer finishes before
 the CLI attaches control information.
-Positive wait requests above 300,000 ms use the existing five-minute cap.
-The CLI reports the cap on oversized blocking requests. A shorter enclosing
+Blocking observations use the smaller of the five-minute cap and any
+admitted command limit. When a requested wait exceeds that cap, the CLI
+reports `timeout_cap_ms` for shell and delegated tasks. A shorter enclosing
 deadline still applies. For an inconclusive shell result, check captured
 output before claiming that every step succeeded.
 When a live handle still reports a running or stopping process, the CLI
@@ -770,13 +771,16 @@ allows only `exit_action=keep`. Discard permission applies only to a worktree
 created by the current selection. The CLI rejects an ineligible removal before
 waiting for either writer lease.
 
-For typed file edits, each per-edit path overrides the batch default. The CLI
-binds the effective destinations before admission and acquires the writer
-leases of distinct Git checkouts, including nested worktrees. It checks the
-destination, existing parent and checkout identities again after the wait and
-before publication. A new file must still be absent. Replacing a directory
-at the same path or encountering a busy checkout stops the batch before publication. Script tool callbacks
-inherit the primary writer and still coordinate additional checkouts.
+For typed file edits, each per-edit path overrides the batch default. File
+rollback uses the same admission checks for the selected journal entries.
+The CLI binds the authorized destinations before admission and acquires one writer
+lease per distinct checkout, including nested worktrees. A workspace or grant
+limited to a subdirectory still shares the containing checkout's writer.
+Looking up the nearest `.git` marker for coordination grants no file access.
+The CLI checks destination, parent and checkout identities after the wait and
+before publication. A new file must still be absent. A replaced directory or
+busy checkout stops the batch before publication. Script callbacks inherit
+the primary writer and still coordinate additional checkouts.
 These leases coordinate participating Astra writers only. Shell-created
 worktrees remain under the caller's control.
 

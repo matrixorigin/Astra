@@ -3636,7 +3636,6 @@ impl ToolExecutor {
             BgTaskOutputReadMode::Current
         };
         let max_bytes = astra_tools::tool_engine::task_output_window_bytes(args);
-        let timeout_ms = astra_tools::tool_engine::task_output_timeout_ms(args);
         let context_lines = args
             .get("context_lines")
             .and_then(Value::as_u64)
@@ -3646,9 +3645,10 @@ impl ToolExecutor {
         // Match task_input and task_stop: a retained shell handle is authoritative.
         // A caller-chosen fanout name must not shadow it or force journal replay.
         let shell = self.background_tasks.get(&task_id);
-        let timeout = Duration::from_millis(timeout_ms);
-        let deadline =
-            observation_deadline.unwrap_or_else(|| tokio::time::Instant::now() + timeout);
+        let deadline = observation_deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now()
+                + Duration::from_millis(astra_tools::tool_engine::task_output_timeout_ms(args))
+        });
         let mut wait = block.then(|| {
             self.foreground_wait_control
                 .begin_wait_from(foreground_wait_epoch)
@@ -4855,6 +4855,7 @@ impl ToolExecutor {
                 .flatten()
                 .and_then(|id| self.background_tasks.get(id));
             let mut fields = None;
+            let mut wait_cap_ms = None;
             let output = match name {
                 "task_output" => {
                     let now = std::time::Instant::now();
@@ -4876,6 +4877,14 @@ impl ToolExecutor {
                     }
                     let timeout_ms = astra_tools::tool_engine::task_output_timeout_ms(args)
                         .min(invocation.command_timeout_cap_ms.unwrap_or(u64::MAX));
+                    if args
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > timeout_ms)
+                        && astra_tools::tool_engine::task_output_waits(args)
+                    {
+                        wait_cap_ms = Some(timeout_ms);
+                    }
                     let requested_deadline = now + std::time::Duration::from_millis(timeout_ms);
                     let deadline = tokio::time::Instant::from_std(
                         invocation
@@ -4915,6 +4924,9 @@ impl ToolExecutor {
                             fields.insert("stage".into(), json!("observation"));
                             fields.insert("side_effects_maybe".into(), json!(false));
                             fields.insert("retryable".into(), json!(true));
+                            if let Some(cap) = wait_cap_ms {
+                                fields.insert("timeout_cap_ms".into(), json!(cap));
+                            }
                             if let Some(id) = task_id.as_deref() {
                                 fields.insert("task_id".into(), json!(id));
                             }
@@ -4933,11 +4945,13 @@ impl ToolExecutor {
                     Value::Object(object) => Some(object),
                     _ => None,
                 });
-            if let Some(fields) = fields {
+            if let Some(mut fields) = fields {
                 if let Some(result) = snapshot.as_mut()
-                    && let Some(wait_result) = fields.get("wait_result")
+                    && fields.contains_key("wait_result")
+                    && let Some(cap) = wait_cap_ms
                 {
-                    result.insert("wait_result".into(), wait_result.clone());
+                    result.insert("timeout_cap_ms".into(), json!(cap));
+                    fields.insert("timeout_cap_ms".into(), json!(cap));
                 }
                 outcome
                     .tool_result_fields
@@ -5004,16 +5018,6 @@ impl ToolExecutor {
                             .tool_result_fields
                             .get_or_insert_default()
                             .insert("result_class".into(), json!("inconclusive"));
-                    }
-                    if astra_tools::tool_engine::task_output_waits(args) {
-                        let cap = astra_tools::tool_engine::task_output_timeout_ms(args);
-                        if args
-                            .get("timeout_ms")
-                            .and_then(Value::as_u64)
-                            .is_some_and(|n| n > cap)
-                        {
-                            result.insert("timeout_cap_ms".into(), json!(cap));
-                        }
                     }
                     if read_failed {
                         // The read error and the owner's current state are
@@ -5253,8 +5257,8 @@ impl ToolExecutor {
         } else {
             None
         };
-        let edit_targets = if matches!(name, "write_file" | "str_replace") {
-            match self.file_edit_targets(args, &execution_root) {
+        let edit_targets = if matches!(name, "write_file" | "str_replace" | "rollback_file_edits") {
+            match self.file_edit_targets(name, args, &execution_root) {
                 Ok(targets) => Some(targets),
                 Err(error) => {
                     return EdgeToolRun::from_tool_result(
@@ -5276,9 +5280,8 @@ impl ToolExecutor {
                 || targeted_observer)
             && !nested_run_script_callback
         {
-            // Worktree operations acquire checkout leases below. File
-            // rollback acquires its target scopes separately after admission.
-            let mut additional_roots = if matches!(name, "worktree" | "rollback_file_edits") {
+            // Worktree operations acquire checkout leases below.
+            let mut additional_roots = if name == "worktree" {
                 Vec::new()
             } else {
                 self.additional_workspace_paths()
@@ -5882,7 +5885,17 @@ impl ToolExecutor {
                 | "rollback_session_state" => {
                     let result = match name {
                         "rollback_database_snapshots" => self.rollback_database_snapshots(args),
-                        "rollback_file_edits" => self.rollback_file_edits(args).await,
+                        "rollback_file_edits" => {
+                            let Some(targets) = edit_targets else {
+                                return facts.absorb_tool_result(
+                                    astra_tools::ToolResult::error(
+                                        "File rollback requires bound edit targets.".into(),
+                                    )
+                                    .with_execution_not_started(),
+                                );
+                            };
+                            self.rollback_file_edits(targets, args)
+                        }
                         _ => self.rollback_session_state(args).await,
                     };
                     if let Some(success) = serde_json::from_str::<Value>(&result)
@@ -9121,12 +9134,14 @@ pub(crate) mod tests {
         let snapshot = executor
             .execute_with_metadata(
                 "task_output",
-                &json!({"task_id":child,"block":false,"timeout_ms":2000}),
+                &json!({"task_id":child,"block":false,"timeout_ms":420000}),
             )
             .await;
         let fields = snapshot.tool_result_fields.unwrap();
         assert_eq!(fields["result_class"], "running");
         assert!(fields.get("wait_result").is_none());
+        assert!(fields.get("timeout_cap_ms").is_none());
+        assert!(!snapshot.output.contains("timeout_cap_ms"));
 
         let timeout = executor
             .execute_with_metadata(
@@ -9139,12 +9154,14 @@ pub(crate) mod tests {
         assert_eq!(fields["result_class"], "inconclusive");
         assert!(parent.has_pending_direct_children());
 
-        let args = json!({"task_id":child, "block":true, "timeout_ms":2000});
+        let args = json!({"task_id":child, "block":true, "timeout_ms":420000});
         let wait = executor.execute_with_metadata("task_output", &args);
         tokio::pin!(wait);
         assert!(futures_util::poll!(wait.as_mut()).is_pending());
         assert!(executor.foreground_wait_control.release());
         let released = wait.await;
+        let body: Value = serde_json::from_str(&released.output).unwrap();
+        assert_eq!(body["timeout_cap_ms"], 300000);
         assert_eq!(
             released.tool_result_fields.unwrap()["wait_result"],
             "released"
@@ -9155,7 +9172,10 @@ pub(crate) mod tests {
         release.add_permits(1);
         let settled = wait.await;
         assert!(!settled.is_error, "{settled:?}");
+        let body: Value = serde_json::from_str(&settled.output).unwrap();
+        assert_eq!(body["timeout_cap_ms"], 300000);
         let fields = settled.tool_result_fields.unwrap();
+        assert_eq!(fields["timeout_cap_ms"], 300000);
         assert_eq!(fields["wait_result"], "terminal");
         let observation = WorkUnitObservation::from_fields(&fields).unwrap();
         assert_eq!(observation.status, WorkUnitStatus::Completed);
