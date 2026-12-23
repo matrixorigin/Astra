@@ -2860,9 +2860,10 @@ async fn execute_cli_command_impl(
             } else {
                 session_routing.continuation_turn_inputs()?
             };
+            let binding = bound_work.as_ref().zip(session_id.as_deref());
             let interrupted_during_setup = || {
-                if let (Some(work), Some(id)) = (&bound_work, session_id.as_deref()) {
-                    return Err(work.interrupted_before_chat(id));
+                if let Some((work, id)) = binding {
+                    return Err(work.before_chat_error(id, "Interrupted during setup."));
                 }
                 interrupted_before_chat_admission(args.json, local_work)
             };
@@ -2914,7 +2915,11 @@ async fn execute_cli_command_impl(
                             one_shot_terminal_deadline,
                         ),
                         interrupted_during_setup()
-                    )?
+                    )
+                    .map_err(|cause| match binding {
+                        Some((work, id)) => work.before_chat_error(id, &cause),
+                        None => cause,
+                    })?
                 } else {
                     None
                 };

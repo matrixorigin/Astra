@@ -41,6 +41,10 @@ fn work_goal(args: &WorkStartArgs) -> Result<String, String> {
         goal.push_str("\n\nDone when:\n- ");
         goal.push_str(&args.done_when.join("\n- "));
     }
+    validated_goal(goal)
+}
+
+fn validated_goal(goal: String) -> Result<String, String> {
     astra_services::work::WorkGoal::parse(goal)
         .map(|goal| goal.as_str().to_owned())
         .map_err(|error| error.to_string())
@@ -118,12 +122,13 @@ pub(crate) struct BoundWork {
 }
 
 impl BoundWork {
-    pub(crate) fn interrupted_before_chat(&self, session_id: &str) -> String {
+    pub(crate) fn before_chat_error(&self, session_id: &str, cause: &str) -> String {
         let Self { work_id, branch_id } = self;
         format!(
-            "Interrupted after Work was bound to Session {session_id}. No Chat turn was sent.\n\
+            "{cause}\nWork was bound to Session {session_id}. No Chat turn was sent.\n\
              Inspect with `astra work show {work_id} --branch {branch_id}`.\n\
-             To continue with the Work execution provider (without local --workspace or --permission-mode), run `astra work continue {work_id} --branch {branch_id} Continue the original goal`."
+             Continuing uses the Work provider (Server by default), without local --workspace or --permission-mode.\n\
+             To send the full current goal, run `astra work continue {work_id} --branch {branch_id} --use-goal`."
         )
     }
 }
@@ -209,15 +214,22 @@ async fn continue_work(
     args: WorkContinueArgs,
 ) -> Result<(), String> {
     let observation = load_work(api, token, &args.work_id).await?;
-    let (_, branch_id) = work_identity(&observation, args.branch.as_deref())?;
-    run_work_turn(
-        api,
-        token,
-        &args.work_id,
-        branch_id,
-        &args.message.join(" "),
-    )
-    .await?;
+    let (branch_id, message) = if args.use_goal {
+        let (_, delivery) = work_identity(&observation, None)?;
+        if args
+            .branch
+            .as_deref()
+            .is_some_and(|branch| branch != delivery)
+        {
+            return Err("--use-goal requires the current delivery branch. Inspect the Work before continuing.".into());
+        }
+        let goal = required_str(&observation, "/overview/goal/goal", "Work goal")?;
+        (delivery, validated_goal(goal.to_owned())?)
+    } else {
+        let (_, branch) = work_identity(&observation, args.branch.as_deref())?;
+        (branch, args.message.join(" "))
+    };
+    run_work_turn(api, token, &args.work_id, branch_id, &message).await?;
     print_current_work(api, token, &args.work_id, branch_id, false).await
 }
 
@@ -821,6 +833,12 @@ mod tests {
     }
 
     async fn mount_work_snapshot(server: &MockServer, receipt: &Value, reads: u64) {
+        let mut graph = complete_graph();
+        graph.basis.goal = receipt["overview"]["goal"]["goal"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        graph.validate().unwrap();
         Mock::given(method("GET"))
             .and(path("/v1/works/work-1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
@@ -829,7 +847,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v1/works/work-1/branches/branch-1/task-graph"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(complete_graph()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(graph))
             .expect(1)
             .mount(server)
             .await;
@@ -910,11 +928,13 @@ Done when:
     #[tokio::test]
     async fn local_work_start_binds_session_for_chat_handoff() {
         let root = tempfile::tempdir().expect("workspace fixture");
+        let goal = format!("Run the tests for {}", "界".repeat(200));
+        let expected = format!("{goal}\n\nDone when:\n- All tests pass");
         let options = resolve_local_work_start(&WorkStartArgs {
             workspace: Some(root.path().to_path_buf()),
             permission_mode: Some("deny".into()),
             done_when: vec!["All tests pass".into()],
-            goal: vec!["Run".into(), "the".into(), "tests".into()],
+            goal: vec![goal],
         })
         .expect("local options");
         let server = MockServer::start().await;
@@ -931,7 +951,7 @@ Done when:
         Mock::given(method("POST"))
             .and(path("/v1/works/session-bindings/session-1"))
             .and(body_partial_json(json!({
-                "goal": "Run the tests\n\nDone when:\n- All tests pass"
+                "goal": expected
             })))
             .respond_with(ResponseTemplate::new(201).set_body_json(&receipt))
             .expect(1)
@@ -944,16 +964,15 @@ Done when:
             .await
             .expect("Session-backed Work start");
         assert_eq!(local, "session-1");
-        assert_eq!(
-            options.goal,
-            "Run the tests\n\nDone when:\n- All tests pass"
-        );
+        assert_eq!(options.goal, expected);
         assert_eq!(options.permission_mode, "deny");
 
         // Exercise the exact recovery command before any Chat history exists.
         use crate::cli::cli_config::cli_args::{Cli, Command};
         use clap::Parser;
-        let advice = bound.interrupted_before_chat(&local);
+        let advice = bound.before_chat_error(&local, "Native capacity unavailable");
+        assert!(advice.contains("Native capacity unavailable"));
+        assert!(!advice.contains(&expected));
         let command = advice
             .split('`')
             .find(|s| s.starts_with("astra work continue "))
@@ -967,7 +986,7 @@ Done when:
         mount_work_snapshot(&server, &receipt, 2).await;
         mount_work_turn_fixture(
             &server,
-            "Continue the original goal",
+            &expected,
             "data: {\"type\":\"run_finished\",\"status\":\"completed\"}\n\n",
         )
         .await;
@@ -1013,6 +1032,35 @@ Done when:
     }
 
     #[tokio::test]
+    async fn saved_goal_requires_a_current_delivery_branch_and_valid_goal_before_attach() {
+        for (branch, goal) in [("branch-2", "valid"), ("branch-1", " ")] {
+            let server = MockServer::start().await;
+            let mut receipt = observation();
+            receipt["overview"]["goal"]["goal"] = json!(goal);
+            Mock::given(method("GET"))
+                .and(path("/v1/works/work-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            continue_work(
+                &api,
+                "token",
+                WorkContinueArgs {
+                    work_id: "work-1".into(),
+                    branch: Some(branch.into()),
+                    use_goal: true,
+                    message: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn continue_rejects_another_works_receipt_before_attaching() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1028,6 +1076,7 @@ Done when:
             WorkContinueArgs {
                 work_id: "work-2".into(),
                 branch: None,
+                use_goal: false,
                 message: vec!["continue".into()],
             },
         )

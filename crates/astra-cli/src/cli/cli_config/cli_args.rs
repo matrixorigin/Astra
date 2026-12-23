@@ -648,8 +648,11 @@ pub(crate) struct WorkContinueArgs {
     /// Continue a non-delivery branch
     #[arg(long)]
     pub branch: Option<String>,
+    /// Send the full current Work goal to its delivery branch
+    #[arg(long, conflicts_with = "message")]
+    pub use_goal: bool,
     /// Guidance, correction, or additional constraint
-    #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+    #[arg(required_unless_present = "use_goal", num_args = 1.., trailing_var_arg = true)]
     pub message: Vec<String>,
 }
 
@@ -1686,6 +1689,17 @@ mod tests {
         };
         assert_eq!(continuation.branch.as_deref(), Some("branch-2"));
         assert_eq!(continuation.message, ["cancel", "the", "obsolete", "path"]);
+        assert!(!continuation.use_goal);
+        for extra in [&[][..], &["--use-goal", "different guidance"]] {
+            assert!(
+                Cli::try_parse_from(
+                    ["astra", "work", "continue", "work-1"]
+                        .into_iter()
+                        .chain(extra.iter().copied())
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

@@ -2284,16 +2284,17 @@ fn pipe_model_catalog() -> axum::Json<serde_json::Value> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
+async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
     use std::{process::Stdio, sync::Arc, time::Duration};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
     const ID: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
     let binding = format!("/v1/works/session-bindings/{ID}");
     for (paused, expected) in [
-        ("/models", "before creating the Work session"),
-        ("/sessions", "Session creation is unconfirmed"),
-        (binding.as_str(), "Binding is unconfirmed"),
-        ("/skills", "Work was bound"),
+        (Some("/models"), "before creating the Work session"),
+        (Some("/sessions"), "Session creation is unconfirmed"),
+        (Some(binding.as_str()), "Binding is unconfirmed"),
+        (Some("/skills"), "Work was bound"),
+        (None, "native collaborator capacity"),
     ] {
         let server = MockServer::start().await;
         let started = Arc::new(tokio::sync::Notify::new());
@@ -2308,10 +2309,13 @@ async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
                     "delivery_branch":{"work_id":"work-1","branch_id":"branch-1"}
                 }}),
             ),
-            ("/skills", serde_json::json!({})),
+            (
+                "/skills",
+                serde_json::json!({"skills":[],"total":0,"limit":100,"next_cursor":null}),
+            ),
         ] {
             let received = started.clone();
-            let delay = route == paused;
+            let delay = Some(route) == paused;
             Mock::given(path(route.to_owned()))
                 .respond_with(move |_: &wiremock::Request| {
                     if delay {
@@ -2330,13 +2334,34 @@ async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
             .mount(&server)
             .await;
         let home = tempfile::tempdir().unwrap();
-        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
-            .env_clear()
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
             .current_dir(home.path())
             .env("HOME", home.path())
             .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
-            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
-            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_API_URL", server.uri());
+        if paused.is_none() {
+            // Authenticated, but no local collaborator executable is available.
+            use astra_credentials::{CredentialStore, Profile};
+            CredentialStore::with_path(home.path().join(".astra/credentials.json"))
+                .mutate(|file| {
+                    file.profiles.insert(
+                        "personal".into(),
+                        Profile {
+                            account_id: Some("account-a".into()),
+                            access_token: Some("offline-fixture-token".into()),
+                            ..Default::default()
+                        },
+                    );
+                })
+                .unwrap();
+            cmd.args(["--profile", "personal"])
+                .env("PATH", home.path())
+                .env("ASTRA_NATIVE_COLLABORATORS", "1");
+        } else {
+            cmd.env("ASTRA_ACCESS_TOKEN", "offline-fixture-token");
+        }
+        let child = cmd
             .args([
                 "--model",
                 "mock-model",
@@ -2353,11 +2378,13 @@ async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
             .spawn()
             .unwrap();
         let timeout = Duration::from_secs(15);
-        tokio::time::timeout(timeout, started.notified())
-            .await
-            .expect(paused);
-        let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        if let Some(route) = paused {
+            tokio::time::timeout(timeout, started.notified())
+                .await
+                .expect(route);
+            let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        }
         let output = tokio::time::timeout(timeout, child.wait_with_output())
             .await
             .unwrap()
@@ -2368,13 +2395,13 @@ async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
             error.contains(expected) && error.contains("No Chat turn was sent"),
             "{error}"
         );
-        if paused == "/skills" {
+        if matches!(paused, Some("/skills") | None) {
             assert!(
                 error.contains("astra work show work-1 --branch branch-1"),
                 "{error}"
             );
             assert!(
-                error.contains("astra work continue work-1 --branch branch-1"),
+                error.contains("astra work continue work-1 --branch branch-1 --use-goal"),
                 "{error}"
             );
             assert!(
@@ -2383,7 +2410,7 @@ async fn local_work_sigint_reports_the_last_confirmed_side_effect() {
             );
             assert!(!error.contains("Resume this session"), "{error}");
         }
-        if !matches!(paused, "/models" | "/sessions") {
+        if !matches!(paused, Some("/models" | "/sessions")) {
             assert!(error.contains(ID), "{error}");
         } else {
             assert!(

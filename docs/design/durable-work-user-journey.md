@@ -487,7 +487,11 @@ even when no Controller writer lease exists.
   Session creation leaves creation unconfirmed. After binding, an interrupt
   during setup identifies the bound Session and states that Chat did not start.
   Before the first turn there may be no Session history to resume. The CLI
-  offers `work show` and `work continue` for the confirmed Work and branch.
+  offers `work show` and `work continue --use-goal` for the confirmed Work
+  and branch on interruption or local collaborator startup failure.
+  `--use-goal` sends the full current goal, including Done-when criteria,
+  from the existing Work read. It cannot be combined with guidance or
+  used on a non-delivery branch. Ordinary guidance is sent unchanged.
   Continuing uses the Work execution provider without the local workspace
   or permission flags and requires an explicit user command.
   Each Task Graph page must match the requested Work and branch. The CLI
