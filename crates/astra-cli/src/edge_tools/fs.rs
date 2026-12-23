@@ -1210,33 +1210,54 @@ impl ToolExecutor {
             Err(error) => return error,
         };
 
-        // Safety: refuse .git/ contents
+        let target = match self.admitted_edit_target(admission, spelling, &path) {
+            Ok(target) => target,
+            Err(error) => return error.into_string_output(),
+        };
+        // Deleting a directory entry cannot silently mean deleting its referent.
+        // Sandbox validation may already have resolved the user's spelling.
+        let requested = expand_home_path_arg(spelling)
+            .unwrap_or_else(|| self.effective_project_root().join(spelling));
         let rel_str = self.project_relative_display(&path);
-        if rel_str.starts_with(".git/") || rel_str.starts_with(".git\\") || rel_str == ".git" {
+        if requested
+            .iter()
+            .chain(target.iter())
+            .any(|part| part == ".git")
+        {
             return "Error: refusing to delete .git contents".to_string();
         }
-
-        // Refuse directories
-        if path.is_dir() {
-            return "Error: refusing to delete a directory. Use bash 'rm -r' if you really need this.".to_string();
-        }
-
-        if !path.exists() {
-            return format!("Error: file not found: {}", rel_str);
+        match target.metadata() {
+            Ok(meta) if meta.is_dir() => return "Error: refusing to delete a directory".into(),
+            Ok(meta) if !meta.is_file() => {
+                return "Error: refusing to delete a special file".into();
+            }
+            Ok(_) if requested.is_symlink() => {
+                return "Error: refusing to delete through a symbolic link. Specify the file directly.".into();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return format!("Error: file not found: {rel_str}");
+            }
+            Err(error) => return format!("Error reading file before delete: {error}"),
+            Ok(_) => {}
         }
 
         #[cfg(unix)]
-        let parent_binding = match astra_tools::fs_ops::capture_file_parent(&path) {
+        let parent_binding = match astra_tools::fs_ops::capture_file_parent(&target) {
             Ok(parent) => parent,
             Err(error) => return format!("Error: Cannot bind file directory: {error}"),
         };
-        if let Err(error) = self.admitted_edit_target(admission, spelling, &path) {
-            return error.into_string_output();
-        }
-        let before_content = match read_regular_file(&path) {
+        let before_content = match read_regular_file(&target) {
             Ok(content) => content,
             Err(error) => return format!("Error reading file before delete: {error}"),
         };
+        #[cfg(all(test, unix))]
+        if let Some(swap) = tests::AFTER_PREIMAGE_CAPTURE.take() {
+            swap();
+        }
+        if let Err(error) = self.verify_edit_target(admission, spelling, &requested, &target) {
+            return error.into_string_output();
+        }
+        let path = target;
         let turn_idx = self
             .journal_turn_index
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -1681,7 +1702,7 @@ impl ToolExecutor {
             candidates.push((spelling, candidate));
         }
         #[cfg(all(test, unix))]
-        if let Some(swap) = tests::AFTER_BATCH_CAPTURE.take() {
+        if let Some(swap) = tests::AFTER_PREIMAGE_CAPTURE.take() {
             swap();
         }
         // Candidate construction for the complete group precedes binding
@@ -4185,7 +4206,7 @@ mod tests {
 
     #[cfg(unix)]
     thread_local! {
-        pub(super) static AFTER_BATCH_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        pub(super) static AFTER_PREIMAGE_CAPTURE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     }
 
     #[cfg(unix)]
@@ -4208,7 +4229,7 @@ mod tests {
             }
             let replacement = other.clone();
             let original = first.clone();
-            AFTER_BATCH_CAPTURE.set(Some(Box::new(move || {
+            AFTER_PREIMAGE_CAPTURE.set(Some(Box::new(move || {
                 if replace_leaf {
                     let fresh = original.with_extension("replacement");
                     std::fs::copy(&original, &fresh).unwrap();
@@ -4671,6 +4692,42 @@ mod tests {
         assert_eq!(parsed["success"], true, "rollback: {rollback}");
         assert_eq!(parsed["edit_type"], "delete", "rollback: {rollback}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "restore me");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_rejects_links_and_same_content_replacements_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        let alias = dir.path().join("alias");
+        std::fs::write(&file, "original").unwrap();
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        let executor = test_executor_in(dir.path());
+        let delete = |path: &std::path::Path| json!({"path":path,"delete":true});
+        let result = executor
+            .execute_with_metadata("write_file", &delete(&alias))
+            .await;
+        assert!(
+            result.is_error && result.output.contains("symbolic link"),
+            "{result:?}"
+        );
+        assert!(alias.is_symlink());
+
+        let replacement = dir.path().join("replacement");
+        std::fs::copy(&file, &replacement).unwrap();
+        let previous = file.clone();
+        AFTER_PREIMAGE_CAPTURE.set(Some(Box::new(move || {
+            std::fs::rename(replacement, previous).unwrap();
+        })));
+        let result = executor
+            .execute_with_metadata("write_file", &delete(&file))
+            .await;
+        assert!(
+            result.is_error && result.output.contains("binding changed"),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+        assert_eq!(executor.file_journal.lock().unwrap().entries().count(), 0);
     }
 
     #[test]

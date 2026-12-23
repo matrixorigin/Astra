@@ -380,7 +380,10 @@ Bash command time is carried by the Server's `command_timeout_cap_ms` request
 metadata. The separate delivery deadline includes callback settlement time and
 must not extend the command budget. Missing or invalid command authority rejects
 a Bash request. Model arguments remain unchanged for approval, invocation identity
-and journal evidence; runtime controls are never injected into those arguments.
+and journal evidence. Runtime controls are never injected into those arguments.
+Default duration hints look through command wrappers such as `timeout` to
+identify the underlying workload. An explicit tool budget and the server cap
+still apply independently of the wrapper's own deadline.
 
 Ordinary shell execution uses the selected provider's permission, sandbox and
 process-coordination boundaries. Optional bounded observation is evidence, not
@@ -389,7 +392,9 @@ from started success, failure or cancellation; unavailable observation cannot
 turn either into a permission denial. A started command deadline carries typed
 `tool_timeout` evidence even after its process scope is settled. Cancellation,
 timeout and lost outcomes can leave partial effects and must not be replayed
-merely to obtain evidence.
+merely to obtain evidence. A successful `task_output` observation can describe
+a timed-out or cancelled command. Display and journal summaries use the typed
+process outcome even when stdout contains a conflicting exit-code string.
 
 Command output can establish a current state, including an already-satisfied
 request or an absent directory, without claiming this invocation changed it.
@@ -442,6 +447,11 @@ CLI same-file batches supply an authorized bound target and captured UTF-8
 preimage to the shared candidate owner. The physical target determines content
 normalization; the logical spelling is a display label. CLI publishes those
 candidate bytes exactly and records the committed bytes in its local journal.
+
+File deletion binds the parent and reads the preimage at the admitted target.
+It rejects a symbolic link in the final path component and rechecks the target
+before removal. Script callbacks recheck the selected workspace after acquiring
+additional checkout leases.
 
 The shared `fs_ops::Prepared*` owner stages files using exclusive sibling
 creation and checks the captured preimage immediately before publication.

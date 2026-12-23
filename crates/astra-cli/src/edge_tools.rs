@@ -5515,7 +5515,9 @@ impl ToolExecutor {
         };
         // Admission can wait for a prior command or a user's confirmation.
         // Recheck the selected checkout after that wait, before dispatch.
-        if (_workspace_mutation_lease.is_some() || _recursive_writer_epoch.is_some())
+        if (_workspace_mutation_lease.is_some()
+            || _recursive_writer_epoch.is_some()
+            || !edit_leases.is_empty())
             && let Some(error) = self.worktree_recovery_error(name, args)
         {
             return EdgeToolRun::from_tool_result(
