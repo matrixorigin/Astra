@@ -683,6 +683,44 @@ impl DatabaseRunStateStore {
         })
     }
 
+    /// The tail that a quiet root Run may settle from, or `None` when the Run
+    /// is not a quiet root Run or has interaction control history.
+    async fn quiet_terminal_tail_tx(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        user_id: &str,
+        run_id: &str,
+    ) -> Result<Option<i64>, String> {
+        let Some(tail) = sqlx::query_scalar::<_, i64>(
+            "SELECT last_event_idx FROM agent_runs
+             WHERE user_id = ? AND run_id = ? AND parent_run_id IS NULL AND work_id IS NULL",
+        )
+        .bind(user_id)
+        .bind(run_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let has_control = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM agent_run_events
+                 FORCE INDEX (idx_agent_run_events_control_type_idx)
+             WHERE user_id = ? AND run_id = ?
+               AND event_type IN ('user_intent', 'user_intent_applied', 'user_intent_returned',
+                 'approval_required', 'approval_resolved', 'ask_user_prompted', 'ask_user_resolved',
+                 'provider_interaction_required', 'provider_interaction_resolved')
+             LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(run_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some();
+        Ok((!has_control).then_some(tail))
+    }
+
     async fn claim_canonical_terminal_tx(
         &self,
         tx: &mut Transaction<'_, MySql>,
@@ -756,6 +794,23 @@ impl DatabaseRunStateStore {
         }
         let generation = i64::try_from(request.expected_owner_generation)
             .map_err(|_| "Run generation exceeds BIGINT")?;
+        // The quiet path proves "no interaction control history" with two
+        // point reads instead of a correlated anti-join in the UPDATE. MatrixOne
+        // estimates that anti-join at close to the whole table and escalates
+        // the UPDATE to an `agent_runs` table lock (#1746). Every control write
+        // advances `last_event_idx` in its transaction, so pinning the tail read
+        // here makes a concurrent control match no row; the caller then uses
+        // the locked control path.
+        let quiet_tail = match locked {
+            Some(_) => None,
+            None => match self
+                .quiet_terminal_tail_tx(tx, request.user_id, request.run_id)
+                .await?
+            {
+                Some(tail) => Some(tail),
+                None => return Ok(None),
+            },
+        };
         let prompt =
             i64::try_from(request.prompt_tokens).map_err(|_| "prompt usage exceeds BIGINT")?;
         let completion = i64::try_from(request.completion_tokens)
@@ -811,14 +866,10 @@ impl DatabaseRunStateStore {
             update
                 .push(" AND last_event_idx = ")
                 .push_bind(run.last_event_idx);
-        } else {
-            update.push(" AND parent_run_id IS NULL AND work_id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM agent_run_events control
-                    FORCE INDEX (idx_agent_run_events_control_type_idx)
-                    WHERE control.user_id = agent_runs.user_id AND control.run_id = agent_runs.run_id
-                      AND control.event_type IN ('user_intent', 'user_intent_applied', 'user_intent_returned',
-                        'approval_required', 'approval_resolved', 'ask_user_prompted', 'ask_user_resolved',
-                        'provider_interaction_required', 'provider_interaction_resolved'))");
+        } else if let Some(tail) = quiet_tail {
+            update
+                .push(" AND parent_run_id IS NULL AND work_id IS NULL AND last_event_idx = ")
+                .push_bind(tail);
         }
         let affected = update
             .build()
