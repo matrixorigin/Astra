@@ -345,21 +345,21 @@ impl Cli {
     /// Resolve conflicts before print or resume can take over command dispatch.
     pub(crate) fn validate_launch_options(&self) -> Result<(), String> {
         self.validate_external_message_shorthand()?;
+        if matches!(self.command, Some(Command::Work(_))) {
+            for (selected, flag) in [
+                (self.print, "--print"),
+                (self.continue_last, "--continue"),
+                (self.resume.is_some(), "--resume"),
+                (self.session_id.is_some(), "--session-id"),
+            ] {
+                if selected {
+                    return Err(format!("Remove {flag} to run a Work command."));
+                }
+            }
+        }
         let explicit_mode = match self.command.as_ref() {
             Some(Command::Chat(args)) => args.permission_mode.as_deref(),
             Some(Command::Work(WorkSubcommand::Start(args))) => {
-                for (selected, flag) in [
-                    (self.print, "--print"),
-                    (self.continue_last, "--continue"),
-                    (self.resume.is_some(), "--resume"),
-                    (self.session_id.is_some(), "--session-id"),
-                ] {
-                    if selected {
-                        return Err(format!(
-                            "Remove {flag} to start a new Work with `work start`."
-                        ));
-                    }
-                }
                 if args.goal.iter().all(|word| word.trim().is_empty()) {
                     return Err("work start requires a non-blank goal".into());
                 }
@@ -651,8 +651,8 @@ pub(crate) struct WorkContinueArgs {
     /// Send the full current Work goal to its delivery branch
     #[arg(long, conflicts_with = "message")]
     pub use_goal: bool,
-    /// Guidance, correction, or additional constraint
-    #[arg(required_unless_present = "use_goal", num_args = 1.., trailing_var_arg = true)]
+    /// Guidance, correction, or additional constraint. Use -- before literal option names.
+    #[arg(required_unless_present = "use_goal", num_args = 1..)]
     pub message: Vec<String>,
 }
 
@@ -1690,7 +1690,26 @@ mod tests {
         assert_eq!(continuation.branch.as_deref(), Some("branch-2"));
         assert_eq!(continuation.message, ["cancel", "the", "obsolete", "path"]);
         assert!(!continuation.use_goal);
-        for extra in [&[][..], &["--use-goal", "different guidance"]] {
+        let literal = Cli::try_parse_from([
+            "astra",
+            "work",
+            "continue",
+            "work-1",
+            "--",
+            "explain",
+            "--use-goal",
+        ])
+        .unwrap();
+        let Some(Command::Work(WorkSubcommand::Continue(literal))) = literal.command else {
+            panic!("expected typed Continue Work")
+        };
+        assert_eq!(literal.message, ["explain", "--use-goal"]);
+        assert!(!literal.use_goal);
+        for extra in [
+            &[][..],
+            &["--use-goal", "different guidance"],
+            &["different guidance", "--use-goal"],
+        ] {
             assert!(
                 Cli::try_parse_from(
                     ["astra", "work", "continue", "work-1"]

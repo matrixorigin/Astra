@@ -122,13 +122,25 @@ pub(crate) struct BoundWork {
 }
 
 impl BoundWork {
-    pub(crate) fn before_chat_error(&self, session_id: &str, cause: &str) -> String {
+    pub(crate) fn before_chat_error(
+        &self,
+        api: &ThinClient,
+        profile: Option<&str>,
+        session_id: &str,
+        cause: &str,
+    ) -> String {
+        let (cli, needs_endpoint) = crate::cli::cli_config::cli_utils::recovery_cli(api, profile);
+        let notice = if needs_endpoint {
+            "First set ASTRA_API_URL to the original server URL (sensitive details omitted).\n"
+        } else {
+            ""
+        };
         let Self { work_id, branch_id } = self;
         format!(
             "{cause}\nWork was bound to Session {session_id}. No Chat turn was sent.\n\
-             Inspect with `astra work show {work_id} --branch {branch_id}`.\n\
+             {notice}Inspect with `{cli} work show {work_id} --branch {branch_id}`.\n\
              Continuing uses the Work provider (Server by default), without local --workspace or --permission-mode.\n\
-             To send the full current goal, run `astra work continue {work_id} --branch {branch_id} --use-goal`."
+             To send the full current goal, run `{cli} work continue {work_id} --branch {branch_id} --use-goal`."
         )
     }
 }
@@ -970,17 +982,24 @@ Done when:
         // Exercise the exact recovery command before any Chat history exists.
         use crate::cli::cli_config::cli_args::{Cli, Command};
         use clap::Parser;
-        let advice = bound.before_chat_error(&local, "Native capacity unavailable");
+        let advice = bound.before_chat_error(
+            &api,
+            Some("qa space"),
+            &local,
+            "Native capacity unavailable",
+        );
         assert!(advice.contains("Native capacity unavailable"));
         assert!(!advice.contains(&expected));
         let command = advice
             .split('`')
-            .find(|s| s.starts_with("astra work continue "))
+            .find(|s| s.contains(" work continue "))
             .unwrap();
-        let Some(Command::Work(command)) = Cli::try_parse_from(command.split_whitespace())
-            .unwrap()
-            .command
-        else {
+        let cli = Cli::try_parse_from(shell_words::split(command).unwrap()).unwrap();
+        cli.validate_launch_options().unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("qa space"));
+        assert_eq!(cli.api_url.as_deref(), Some(server.uri().as_str()));
+        let api = ThinClient::new(cli.api_url.as_deref().unwrap(), None).unwrap();
+        let Some(Command::Work(command)) = cli.command else {
             panic!("expected a Work command");
         };
         mount_work_snapshot(&server, &receipt, 2).await;

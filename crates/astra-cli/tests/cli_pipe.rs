@@ -2339,7 +2339,9 @@ async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
             .current_dir(home.path())
             .env("HOME", home.path())
             .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
-            .env("ASTRA_API_URL", server.uri());
+            .env("ASTRA_API_URL", "http://127.0.0.1:1")
+            .arg("--api-url")
+            .arg(server.uri());
         if paused.is_none() {
             // Authenticated, but no local collaborator executable is available.
             use astra_credentials::{CredentialStore, Profile};
@@ -2397,11 +2399,11 @@ async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
         );
         if matches!(paused, Some("/skills") | None) {
             assert!(
-                error.contains("astra work show work-1 --branch branch-1"),
+                error.contains(" work show work-1 --branch branch-1"),
                 "{error}"
             );
             assert!(
-                error.contains("astra work continue work-1 --branch branch-1 --use-goal"),
+                error.contains(" work continue work-1 --branch branch-1 --use-goal"),
                 "{error}"
             );
             assert!(
@@ -2409,6 +2411,22 @@ async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
                 "{error}"
             );
             assert!(!error.contains("Resume this session"), "{error}");
+            let commands: Vec<_> = error
+                .split('`')
+                .filter(|part| part.starts_with("astra "))
+                .collect();
+            assert_eq!(commands.len(), 2, "{error}");
+            for command in commands {
+                let args = shell_words::split(command).unwrap();
+                assert!(
+                    args.contains(&format!("--api-url={}", server.uri())),
+                    "{error}"
+                );
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--profile=personal"),
+                    paused.is_none()
+                );
+            }
         }
         if !matches!(paused, Some("/models" | "/sessions")) {
             assert!(error.contains(ID), "{error}");
@@ -2657,14 +2675,20 @@ async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_se
         &["--resume", SESSION],
         &["--session-id", SESSION],
     ] {
-        let output = run(&[flags, &start, &["goal"]].concat()).await;
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.code() == Some(2)
-                && error.contains("work start")
-                && error.contains(flags[0]),
-            "{error}"
-        );
+        for command in [
+            [&start[..], &["goal"]].concat(),
+            vec!["work", "continue", "work-1", "--use-goal"],
+            vec!["work", "show", "work-1"],
+        ] {
+            let output = run(&[flags, &command].concat()).await;
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.code() == Some(2)
+                    && error.contains("Work command")
+                    && error.contains(flags[0]),
+                "{error}"
+            );
+        }
     }
     for route in [&start[..], &start[..2]] {
         for (goal, criterion, field) in [("  ", "passes", "goal"), ("build", "  ", "--done-when")] {

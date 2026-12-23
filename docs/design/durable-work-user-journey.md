@@ -478,7 +478,7 @@ even when no Controller writer lease exists.
   the file is skipped. Distinct sources retain project, knowledge, user order.
   Automatic instruction files over 64 KiB are skipped with a warning on stderr.
   Knowledge uses an 8 KiB excerpt. An explicit `--system-prompt @file` over 1 MiB returns an error.
-  Both local and Server Work start reject `--print`, `--resume`, `--continue`
+  All CLI Work subcommands reject `--print`, `--resume`, `--continue`
   and `--session-id` before dispatch. The goal and each `--done-when` criterion
   must separately contain text. Together they must fit the 16 KiB Work limit
   before Session creation. An uncertain binding response gets one retry with
@@ -489,9 +489,12 @@ even when no Controller writer lease exists.
   Before the first turn there may be no Session history to resume. The CLI
   offers `work show` and `work continue --use-goal` for the confirmed Work
   and branch on interruption or local collaborator startup failure.
+  Recovery commands retain the endpoint and explicit profile. For sensitive
+  endpoints the CLI asks the user to set `ASTRA_API_URL` before continuing.
   `--use-goal` sends the full current goal, including Done-when criteria,
   from the existing Work read. It cannot be combined with guidance or
-  used on a non-delivery branch. Ordinary guidance is sent unchanged.
+  used on a non-delivery branch. Options may precede or follow guidance.
+  Use `--` before literal guidance containing option names.
   Continuing uses the Work execution provider without the local workspace
   or permission flags and requires an explicit user command.
   Each Task Graph page must match the requested Work and branch. The CLI

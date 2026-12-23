@@ -2860,10 +2860,13 @@ async fn execute_cli_command_impl(
             } else {
                 session_routing.continuation_turn_inputs()?
             };
-            let binding = bound_work.as_ref().zip(session_id.as_deref());
+            let work_error = |cause: &str| {
+                let work = bound_work.as_ref()?;
+                Some(work.before_chat_error(api, profile.as_deref(), session_id.as_deref()?, cause))
+            };
             let interrupted_during_setup = || {
-                if let Some((work, id)) = binding {
-                    return Err(work.before_chat_error(id, "Interrupted during setup."));
+                if let Some(error) = work_error("Interrupted during setup.") {
+                    return Err(error);
                 }
                 interrupted_before_chat_admission(args.json, local_work)
             };
@@ -2916,10 +2919,7 @@ async fn execute_cli_command_impl(
                         ),
                         interrupted_during_setup()
                     )
-                    .map_err(|cause| match binding {
-                        Some((work, id)) => work.before_chat_error(id, &cause),
-                        None => cause,
-                    })?
+                    .map_err(|cause| work_error(&cause).unwrap_or(cause))?
                 } else {
                     None
                 };
