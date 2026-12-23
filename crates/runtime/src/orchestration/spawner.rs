@@ -4641,7 +4641,7 @@ impl DynamicAgentSpawner {
                     target: "fanout",
                     %agent_id,
                     run_id = %job.run_id,
-                    status = %Self::agent_status_trace_label(&status),
+                    status = %status.label(),
                     "durable cancellation protocol violation: Superseded must be terminal"
                 );
                 (false, None)
@@ -4651,7 +4651,7 @@ impl DynamicAgentSpawner {
                     target: "fanout",
                     %agent_id,
                     run_id = %job.run_id,
-                    status = %Self::agent_status_trace_label(&status),
+                    status = %status.label(),
                     "durable cancellation protocol violation: NotOwned must be non-terminal"
                 );
                 (false, None)
@@ -6498,7 +6498,7 @@ impl DynamicAgentSpawner {
             slot_id = identity.slot_id.as_deref().unwrap_or(""),
             agent_id = %state.agent_id,
             child_run_id = %state.run_id,
-            canonical_agent_status = %Self::agent_status_trace_label(&state.status),
+            canonical_agent_status = %state.status.label(),
             fanout_slot_status = %status.as_str(),
             terminal_reason = %terminal_reason_label,
             active_before,
@@ -10082,20 +10082,6 @@ impl DynamicAgentSpawner {
         }
     }
 
-    fn agent_status_trace_label(status: &AgentStatus) -> &'static str {
-        match status {
-            AgentStatus::Initializing => "initializing",
-            AgentStatus::Running { .. } => "running",
-            AgentStatus::Idle => "idle",
-            AgentStatus::Waiting { .. } => "waiting",
-            AgentStatus::Paused { .. } => "paused",
-            AgentStatus::Completed { .. } => "completed",
-            AgentStatus::Interrupted { .. } => "interrupted",
-            AgentStatus::Failed { .. } => "failed",
-            AgentStatus::Cancelled { .. } => "cancelled",
-        }
-    }
-
     pub(super) async fn prepare_agent_collection(
         &self,
         parent_run_id: &str,
@@ -10151,7 +10137,7 @@ impl DynamicAgentSpawner {
                 let mut metadata = serde_json::json!({
                     "child_agent_id": agent_id,
                     "child_run_id": child_run_id,
-                    "child_status": Self::agent_status_trace_label(child_status),
+                    "child_status": child_status.label(),
                 });
                 Self::merge_execution_metadata(&mut metadata, execution_metadata.as_ref());
                 event.metadata = metadata;
@@ -21846,10 +21832,7 @@ pub(crate) mod tests {
                 .await
                 .expect("child reaches a terminal status");
             let expected_status = if failed { "failed" } else { "completed" };
-            assert_eq!(
-                DynamicAgentSpawner::agent_status_trace_label(&status),
-                expected_status
-            );
+            assert_eq!(status.label(), expected_status);
 
             if retired {
                 for index in 0..MAX_FANOUT_GROUPS {

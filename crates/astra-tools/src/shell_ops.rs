@@ -2040,14 +2040,21 @@ async fn grep_at_authorized_path_with_rg(
         .get("word_match")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let context = |field: &str| {
-        args.get(field)
+    // Apply explicit side overrides before bounding and reporting the effective request.
+    let requested = |side: &str| {
+        args.get(side)
+            .or_else(|| args.get("context_lines"))
             .and_then(Value::as_u64)
-            .map(|lines| lines.min(MAX_GREP_CONTEXT_LINES) as usize)
     };
-    let context_lines = context("context_lines");
-    let before_context_lines = context("before_context_lines").or(context_lines);
-    let after_context_lines = context("after_context_lines").or(context_lines);
+    let before = requested("before_context_lines");
+    let after = requested("after_context_lines");
+    let context_limited = [before, after]
+        .into_iter()
+        .flatten()
+        .any(|n| n > MAX_GREP_CONTEXT_LINES);
+    let bounded = |n: u64| n.min(MAX_GREP_CONTEXT_LINES) as usize;
+    let before_context_lines = before.map(bounded);
+    let after_context_lines = after.map(bounded);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -2214,12 +2221,7 @@ async fn grep_at_authorized_path_with_rg(
             "\n\n[Results limited to {limit} lines. Use 'offset' to paginate or 'head_limit: 0' to remove the page limit.]"
         ));
     }
-    if args
-        .get("context_lines")
-        .and_then(Value::as_u64)
-        .is_some_and(|n| n > MAX_GREP_CONTEXT_LINES)
-        && !partial_index
-    {
+    if context_limited && !partial_index {
         result_text.push_str(&format!(
             "\n\n[Context limited to {MAX_GREP_CONTEXT_LINES} lines per side.]"
         ));
@@ -6996,15 +6998,27 @@ printf 'probe.txt\0%s\n' '1:needle'
             if prefer_rg && !ripgrep_available() {
                 continue;
             }
-            for (mut args, visible) in [
-                (serde_json::json!({}), 13..=13),
-                (serde_json::json!({"context_lines":1}), 12..=14),
+            for (mut args, visible, limited) in [
+                (serde_json::json!({}), 13..=13, false),
+                (serde_json::json!({"context_lines":1}), 12..=14, false),
                 (
                     serde_json::json!({"before_context_lines":1, "after_context_lines":2}),
                     12..=15,
+                    false,
                 ),
-                (serde_json::json!({"context_lines":10}), 3..=23),
-                (serde_json::json!({"context_lines":20}), 3..=23),
+                (serde_json::json!({"context_lines":10}), 3..=23, false),
+                (serde_json::json!({"context_lines":20}), 3..=23, true),
+                (serde_json::json!({"before_context_lines":11}), 3..=13, true),
+                (
+                    serde_json::json!({"context_lines":1, "after_context_lines":11}),
+                    12..=23,
+                    true,
+                ),
+                (
+                    serde_json::json!({"context_lines":20, "before_context_lines":2, "after_context_lines":0}),
+                    11..=13,
+                    false,
+                ),
             ] {
                 args["path"] = "sample.txt".into();
                 args["pattern"] = "needle".into();
@@ -7017,7 +7031,8 @@ printf 'probe.txt\0%s\n' '1:needle'
                 );
                 assert_eq!(
                     text.contains("Context limited to 10"),
-                    args["context_lines"] == 20
+                    limited,
+                    "{args}: {text}"
                 );
                 for line in (1..=25).filter(|&n| n != 13) {
                     assert_eq!(

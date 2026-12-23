@@ -345,7 +345,9 @@ The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
 a narrow scope or inspect a smaller source. Content-mode grep accepts
-`context_lines` per side, defaulting to 0 and capped at 10. `offset` skips
+`context_lines` per side, defaulting to 0. `before_context_lines` and
+`after_context_lines` override their respective sides, including with zero.
+Each effective request is capped at 10 with a notice when reduced. `offset` skips
 result lines and `head_limit` selects the page size (default 100). Zero removes
 the page limit without changing capture or delivery bounds. Partial samples
 call out missing context and unavailable paging.

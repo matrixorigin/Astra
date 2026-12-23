@@ -614,24 +614,13 @@ pub async fn handle_agent_list_action(args: &Value, ctx: Option<&AgentToolContex
     let agents: Vec<_> = states
         .into_iter()
         .map(|state| {
-            let (status, activity) = match &state.status {
-                AgentStatus::Initializing => ("initializing", None),
-                AgentStatus::Running { activity } => ("running", Some(activity.as_str())),
-                AgentStatus::Idle => ("idle", None),
-                AgentStatus::Waiting { reason } => ("waiting", Some(reason.as_str())),
-                AgentStatus::Paused { reason } => ("paused", Some(reason.as_str())),
-                AgentStatus::Completed { .. } => ("completed", None),
-                AgentStatus::Interrupted { .. } => ("interrupted", None),
-                AgentStatus::Failed { .. } => ("failed", None),
-                AgentStatus::Cancelled { .. } => ("cancelled", None),
-            };
             json!({
                 "agent_id": state.agent_id,
                 "run_id": state.run_id,
                 "parent_run_id": state.parent_run_id,
                 "description": state.description,
-                "status": status,
-                "activity": activity.map(|value| truncate_str_at_char_boundary(value, 160)),
+                "status": state.status.label(),
+                "activity": state.status.activity_preview(),
                 "terminal": state.status.is_terminal(),
                 "revision": state.work_revision,
                 "tool_calls": state.metrics.tool_calls,

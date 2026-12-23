@@ -51,7 +51,7 @@ fn record_direct_child_barrier<H: AgenticLoopHost>(
     started: Instant,
     source_tool_call_id: Option<&str>,
 ) {
-    let children = children.as_array().cloned().unwrap_or_default();
+    let children = children.as_array().map(Vec::as_slice).unwrap_or_default();
     let identities: Vec<_> = children
         .iter()
         .map(|child| {
@@ -863,10 +863,6 @@ pub(crate) async fn await_runtime_activity<H: AgenticLoopHost>(
                         deadline = authority_deadline;
                         continue 'waiting;
                     }
-                    state.push_volatile_payload(
-                        super::host::VolatileKind::RuntimeInputBoundary,
-                        serde_json::json!({"agent_wait": "timed_out", "children_cancelled": false}),
-                    );
                     break 'waiting "observation_timed_out";
                 };
                 // The whole input transaction, including DB ACK/poll I/O, is
@@ -934,17 +930,41 @@ pub(crate) async fn await_runtime_activity<H: AgenticLoopHost>(
             }
         }
     };
+    let pending = owner
+        .as_ref()
+        .map(|owner| owner.pending_direct_children())
+        .unwrap_or_default();
+    if outcome == "observation_timed_out" {
+        // Use the trace snapshot. Neither probe the children nor adopt a
+        // completion which raced the observation deadline.
+        let children: Vec<_> = pending
+            .iter()
+            .take(8)
+            .map(|child| {
+                serde_json::json!({
+                    "agent_id": child.agent_id,
+                    "status": child.status.label(),
+                    "activity": child.status.activity_preview(),
+                })
+            })
+            .collect();
+        state.push_volatile_payload(
+            super::host::VolatileKind::RuntimeInputBoundary,
+            serde_json::json!({
+                "agent_wait": "timed_out", "children_cancelled": false,
+                "tool_call_id": observation_request.map(|request| &request.tool_call_id),
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "pending_children": pending.len(), "children": children,
+                "pending_replies": state.messaging.question_correlations.pending(&run_id).len(),
+            }),
+        );
+    }
     record_direct_child_barrier(
         host,
         state,
         &run_id,
         outcome,
-        &serde_json::json!(
-            owner
-                .as_ref()
-                .map(|owner| owner.pending_direct_children())
-                .unwrap_or_default()
-        ),
+        &serde_json::json!(pending),
         started,
         observation_request.map(|request| request.tool_call_id.as_str()),
     );
@@ -7372,11 +7392,20 @@ mod tests {
         assert!(owner.has_pending_direct_children());
         assert_eq!(state.final_text, "existing candidate");
         assert!(state.final_text_streamed);
-        assert!(
-            serde_json::to_string(&state.volatile_pending)
-                .unwrap()
-                .contains("timed_out")
-        );
+        let wait = &state
+            .volatile_pending
+            .iter()
+            .find(|entry| entry.payload["agent_wait"] == "timed_out")
+            .unwrap()
+            .payload;
+        assert_eq!(wait["children_cancelled"], false);
+        assert_eq!(wait["tool_call_id"], "wait-call");
+        assert_eq!(wait["pending_children"], 1);
+        assert_eq!(wait["children"][0]["agent_id"], "child-agent");
+        assert_eq!(wait["children"][0]["status"], "running");
+        assert_eq!(wait["children"][0]["activity"], "working");
+        assert_eq!(wait["pending_replies"], 0);
+        assert!(wait["children"][0].get("result").is_none());
     }
 
     #[tokio::test]

@@ -674,9 +674,9 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
             "         - `task` is an agent type, not a callable tool name. {surface_guidance}; `start_work` tracks durable outcomes. Task controls are not Work. Preserve scope, whole-result format and alternatives; defer requested child choices only.\n"
         ));
         body.push_str(concat!(
-            "         - Split independent scopes. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
+            "         - Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Match briefs to tools. Built-in explore/code-review have no shell. Give accessible source ranges and revisions or attributed facts. Share checks and limits with same-executor children. Keep review conclusions independent. Omit suggested verdicts. Batch updates and avoid polling.\n",
+            " Match requested depth (light for quick checks). Built-in explore/code-review have no shell. Give same-executor children accessible source ranges and revisions or sourced facts. Keep review conclusions independent. Omit suggested verdicts. Check counterevidence. Avoid polling.\n",
         ));
     }
     if agent_visible {

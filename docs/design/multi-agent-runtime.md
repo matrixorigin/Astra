@@ -69,12 +69,26 @@ terminal outcomes have been observed, the parent uses those outcomes to finish
 the request. Waiting for future input is appropriate only when the request
 requires continued observation, not merely because a child was launched earlier.
 
+Delegated briefs carry the user's scope, requested depth, evidence sources and
+output constraints. Suggested leads are optional. A limited search alone cannot
+establish absence. Check material claims against counterevidence before synthesis.
+
+When an explicit observation times out, the parent receives the wait call ID,
+elapsed wait, pending reply count and direct child count with up to eight status
+and activity summaries. The count includes results awaiting adoption. The snapshot
+comes from the existing in-memory owner and does not consume results or cancel
+work. Only a successfully admitted wait on its own breaks the repeated-call
+streak. Failures and batches containing other tools remain observable.
+
 Model-authored child sizing (`complexity` and `initial_turns`) selects only an
 initial, renewable execution slice. It is not a user-owned hard limit: a parent
 model cannot stop a child after an arbitrary number of rounds. Explicit
 request/runtime limits and inherited wall-clock deadlines remain authoritative.
 The child must retain a path from a successful action to a truthful terminal
 answer while it is still making progress.
+When round activity is relevant, the advisory reports a lower bound rounded
+down to a power of two. The journal retains exact counts. Activity never
+establishes completion or mandates stopping.
 
 ## Child deadline ownership
 

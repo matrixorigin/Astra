@@ -2653,6 +2653,13 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             .min_by_key(|receipt| receipt.timeout_ms);
         if let Some(wait) = admitted_wait {
             if !batch_failed {
+                // A parked observation breaks an execution streak. Keep the
+                // round and its receipts, including any actual sibling work.
+                if attempted_tool_count == 1
+                    && let Some(signatures) = state.stall.turn_sigs.last_mut()
+                {
+                    signatures.clear();
+                }
                 return Ok(TurnToolPhaseControl::WaitForInput(
                     super::host::RuntimeInputWait::from_observation(Some(wait))
                         .map_err(|error| error.to_string())?,

@@ -160,6 +160,9 @@ impl HarnessKernel for StandardKernel {
             for violation in violations {
                 tracing::warn!(
                     verifier = v.name(),
+                    session_id = %record.session_id,
+                    turn = record.turn,
+                    point = ?record.point,
                     severity = ?violation.severity,
                     "harness violation: {}",
                     violation.message,

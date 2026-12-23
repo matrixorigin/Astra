@@ -17546,6 +17546,10 @@ mod parallel_execution_tests {
                     "PostTurn recovery cannot bypass explicit wait or child custody"
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
+                if tool_round {
+                    let signatures = state.stall.turn_sigs.last().expect("recorded tool round");
+                    assert_eq!(!signatures.is_empty(), with_observation);
+                }
                 if with_observation {
                     let read = state
                         .stall

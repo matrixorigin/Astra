@@ -21748,7 +21748,7 @@ fn spawn_system_prompt(config: &SpawnRunConfig) -> String {
         )
     } else {
         (
-            "Complete the entire delegated brief before returning. Treat every explicit operation, condition, and requested output as required. Do not return an intermediate result, partial checklist, plan, or first step as the terminal answer. Before finishing, verify that the response answers the full brief; if something remains incomplete, state exactly what remains and why.",
+            "Complete the entire delegated brief at the requested depth. Cover every required operation, condition and output. Treat suggested leads as optional. Stop when the requested outcome is supported. Do not return an intermediate result as final. Identify any remaining gap and its cause.",
             "",
         )
     };
@@ -21761,7 +21761,7 @@ fn spawn_system_prompt(config: &SpawnRunConfig) -> String {
     }
     prompt.push_str("\n\n");
     prompt.push_str(completion_contract);
-    prompt.push_str(" Follow the brief's output format over persona defaults. Return only the requested result and relevant evidence. Leave large logs in artifacts.");
+    prompt.push_str(" Follow the brief's output format over persona defaults. Use focused reads and structured search when available. A limited search cannot prove absence. Check contrary evidence before reporting a gap. Return the result and relevant evidence. Leave large logs in artifacts.");
     prompt.push_str(work_settlement);
     if config.parent_address.is_some()
         && config
