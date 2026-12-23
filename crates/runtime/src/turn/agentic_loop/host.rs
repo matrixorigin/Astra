@@ -17477,6 +17477,14 @@ mod parallel_execution_tests {
                     // The runtime binds identity after admission; a provider
                     // tool call must not supply this reserved argument itself.
                     args.as_object_mut().unwrap().remove("_tool_call_id");
+                    // Seed two matching attempts so the real PostTurn snapshot
+                    // would report repetition if this wait counted as execution.
+                    let prior = json!({"name":"agent","arguments":args});
+                    for _ in 0..2 {
+                        state
+                            .turn_guard
+                            .record_tool_calls(std::slice::from_ref(&prior));
+                    }
                     let mut tool = make_edge_tool_with_args("agent", args, &output);
                     tool.tool_result_fields = Some(crate::turn::agentic_loop::host::tests::control_plane_runtime_environment_fields());
                     let mut batch = Vec::new();
@@ -17566,6 +17574,10 @@ mod parallel_execution_tests {
                     trace.records_at_point(HookPoint::PostTurn).len(),
                     usize::from(tool_round)
                 );
+                for record in trace.records_at_point(HookPoint::PostTurn) {
+                    assert_eq!(record.snapshot.last_tool_called.is_some(), with_observation);
+                    assert_eq!(record.snapshot.consecutive_same_tool, 0);
+                }
                 assert_eq!(
                     trace.records_at_point(HookPoint::PostToolBatch).len(),
                     usize::from(tool_round)

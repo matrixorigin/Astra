@@ -166,7 +166,7 @@ impl ToolExecutor {
         if let Some(admission) = admission {
             let checkout = self.edit_checkout(&target, &admission.primary)?;
             if !admission.matches(spelling, &target, checkout.as_deref()) {
-                return Err(format!("Error: File target binding changed for {spelling}; re-read the file before editing").into());
+                return Err(FsLeafError::binding_changed(spelling));
             }
         }
         Ok(target)
@@ -285,6 +285,11 @@ pub(super) enum FsLeafError {
 }
 
 impl FsLeafError {
+    fn binding_changed(path: impl std::fmt::Display) -> Self {
+        format!("Error: File target binding changed for {path}; re-read the file before editing")
+            .into()
+    }
+
     /// Keep the OS failure at its owner; downstream recovery must not infer
     /// a missing resource or permission failure from the rendered message.
     fn io(error: &std::io::Error, output: String) -> Self {
@@ -477,16 +482,19 @@ impl ToolExecutor {
         &self,
         admission: Option<&FileEditTargets>,
         spelling: &str,
-        path: &Path,
         target: &Path,
-    ) -> Result<(), FsLeafError> {
-        if self.admitted_edit_target(admission, spelling, path)? != target {
-            return Err(format!(
-                "Error: File target binding changed for {spelling}; re-read the file before editing"
-            )
-            .into());
+    ) -> Result<PathBuf, FsLeafError> {
+        #[cfg(all(test, unix))]
+        if let Some(swap) = tests::AFTER_PREIMAGE_CAPTURE.take() {
+            swap();
         }
-        Ok(())
+        // The first sandbox lookup may have resolved an alias. Recheck the
+        // caller's spelling, including any directory aliases, at publication.
+        let path = self.resolve_checked_result(spelling)?;
+        if self.admitted_edit_target(admission, spelling, &path)? != target {
+            return Err(FsLeafError::binding_changed(spelling));
+        }
+        Ok(path)
     }
 
     pub(super) fn verify_file_mutation_binding(
@@ -494,7 +502,10 @@ impl ToolExecutor {
         path: &Path,
         target: &Path,
     ) -> Result<(), FsLeafError> {
-        self.verify_edit_target(None, &path.to_string_lossy(), path, target)
+        if self.bind_file_mutation_target(path)? != target {
+            return Err(FsLeafError::binding_changed(path.display()));
+        }
+        Ok(())
     }
 
     fn record_committed_file_edit(
@@ -914,8 +925,7 @@ impl ToolExecutor {
         // The shared owner verifies the captured preimage even for an exact
         // no-op, before any journal entry or read-before-overwrite requirement.
         if prepared.is_already_desired() {
-            if let Err(error) = self.verify_edit_target(admission, path_arg, &path, prepared.path())
-            {
+            if let Err(error) = self.verify_edit_target(admission, path_arg, prepared.path()) {
                 return json!({"success": false, "error": error.into_string_output()}).to_string();
             }
             let mut result = prepared.apply();
@@ -961,7 +971,7 @@ impl ToolExecutor {
             .original_content_bytes()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
 
-        if let Err(error) = self.verify_edit_target(admission, path_arg, &path, prepared.path()) {
+        if let Err(error) = self.verify_edit_target(admission, path_arg, prepared.path()) {
             return json!({"success": false, "error": error.into_string_output()}).to_string();
         }
 
@@ -1082,7 +1092,7 @@ impl ToolExecutor {
         }
         self.check_staleness(&path)
             .map_err(|e| format!("Error: Pre-write staleness check failed: {e}"))?;
-        self.verify_edit_target(admission, path_arg, &path, prepared.path())?;
+        self.verify_edit_target(admission, path_arg, prepared.path())?;
         let journal_prefix = if strategy == "exact" {
             "str_replace"
         } else if strategy == astra_tools::fuzzy_replacer::STRATEGY_QUOTE_NORMALIZED {
@@ -1217,11 +1227,7 @@ impl ToolExecutor {
             Ok(content) => content,
             Err(error) => return format!("Error reading file before delete: {error}"),
         };
-        #[cfg(all(test, unix))]
-        if let Some(swap) = tests::AFTER_PREIMAGE_CAPTURE.take() {
-            swap();
-        }
-        if let Err(error) = self.verify_edit_target(admission, spelling, &requested, &target) {
+        if let Err(error) = self.verify_edit_target(admission, spelling, &target) {
             return error.into_string_output();
         }
         let path = target;
@@ -1668,24 +1674,15 @@ impl ToolExecutor {
             };
             candidates.push((spelling, candidate));
         }
-        #[cfg(all(test, unix))]
-        if let Some(swap) = tests::AFTER_PREIMAGE_CAPTURE.take() {
-            swap();
-        }
         // Candidate construction for the complete group precedes binding
         // revalidation; preparation of a later file cannot hide alias changes.
         for (spelling, candidate) in &candidates {
-            let path = match self.resolve_checked_result(spelling) {
+            let path = match self.verify_edit_target(admission, spelling, candidate.path()) {
                 Ok(path) => path,
                 Err(error) => return error.into_tool_result(),
             };
             if let Err(error) = self.check_batch_staleness(&path, spelling) {
                 return astra_tools::ToolResult::error(error);
-            }
-            if let Err(error) =
-                self.verify_edit_target(admission, spelling, &path, candidate.path())
-            {
-                return error.into_tool_result();
             }
         }
         let prepared = match astra_tools::fs_ops::PreparedMultiPathEdit::from_authorized_edits(
@@ -1773,7 +1770,7 @@ impl ToolExecutor {
             return Ok(unified_diff(&content, working, &path));
         }
 
-        self.verify_edit_target(admission, path_arg, &path, prepared.path())?;
+        self.verify_edit_target(admission, path_arg, prepared.path())?;
 
         let journal_call_id = format!("batch_edit:{}", path.display());
         let publication =
@@ -3953,9 +3950,32 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cli_multi_path_rechecks_targets_after_all_preimages_are_captured() {
+    async fn edits_recheck_original_spelling_and_identity_after_preimage_capture() {
         use std::os::unix::fs::symlink;
-        for replace_leaf in [false, true] {
+        let edit = json!({"old_str":"before","new_str":"after"});
+        let batch = json!({"edits":[
+            {"path":"alias.txt","old_str":"before","new_str":"after"},
+            {"path":"second.txt","old_str":"before","new_str":"after"}
+        ]});
+        for (tool, args, replace_leaf) in [
+            (
+                "write_file",
+                json!({"path":"alias.txt","content":"after"}),
+                false,
+            ),
+            (
+                "str_replace",
+                json!({"path":"alias.txt","old_str":"before","new_str":"after"}),
+                false,
+            ),
+            (
+                "str_replace",
+                json!({"path":"alias.txt","edits":[edit]}),
+                false,
+            ),
+            ("str_replace", batch.clone(), false),
+            ("str_replace", batch, true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let first = directory.path().join("first.txt");
             let other = directory.path().join("other.txt");
@@ -3966,6 +3986,9 @@ mod tests {
             }
             symlink(&first, &alias).unwrap();
             let executor = test_executor_in(directory.path());
+            *executor.sandbox_policy.write().unwrap() = Some(
+                astra_runtime::tool_sandbox::SandboxPolicy::strict(directory.path()),
+            );
             for path in [&first, &other, &second] {
                 assert!(executor.read_file(&json!({"path":path})).contains("before"));
             }
@@ -3981,15 +4004,11 @@ mod tests {
                     symlink(replacement, alias).unwrap();
                 }
             })));
-            let outcome = executor
-                .execute_with_metadata(
-                    "str_replace",
-                    &json!({"edits":[
-                        {"path":"alias.txt","old_str":"before","new_str":"after"},
-                        {"path":"second.txt","old_str":"before","new_str":"after"}
-                    ]}),
-                )
-                .await;
+            let outcome = executor.execute_with_metadata(tool, &args).await;
+            assert!(
+                AFTER_PREIMAGE_CAPTURE.take().is_none(),
+                "{tool} never reached publication: {outcome:?}"
+            );
             assert!(outcome.is_error, "{}", outcome.output);
             assert!(
                 outcome.output.contains("binding changed"),

@@ -4650,7 +4650,9 @@ mod tests {
         let result: Value = serde_json::from_str(&outcome.output).unwrap();
         assert!(!result["terminal"].as_bool().unwrap());
         assert!(result.get("execution").is_none(), "{result}");
-        assert!(outcome.tool_result_fields.unwrap().get("task").is_none());
+        let fields = outcome.tool_result_fields.unwrap();
+        assert!(fields.get("task").is_none());
+        assert_eq!(fields["result_class"], "running");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

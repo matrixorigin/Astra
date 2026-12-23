@@ -7,7 +7,7 @@
 //! behavior.
 
 #[cfg(test)]
-use astra_turn_core::orchestration::agent_result_wire::AGENT_RESULT_CLASS_SUCCESS;
+use astra_turn_core::orchestration::agent_result_wire::agent_tool_structured_result_class;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,10 +32,10 @@ use astra_tools::agent_tool_contract::{
     has_malformed_tool_args,
 };
 use astra_turn_core::orchestration::agent_result_wire::{
+    AGENT_RESULT_CLASS_AGENT_INCOMPLETE, AGENT_RESULT_CLASS_RUNNING, AGENT_RESULT_CLASS_SUCCESS,
     CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_error_body,
-    agent_tool_normal_result_available, agent_tool_result_needs_recovery,
-    agent_tool_structured_result_class, decode_agent_tool_result, fanout_child_is_active,
-    fanout_item_needs_recovery, fanout_slot_status_is_recoverable_issue,
+    agent_tool_normal_result_available, agent_tool_result_needs_recovery, decode_agent_tool_result,
+    fanout_child_result_class, fanout_item_needs_recovery, fanout_slot_status_is_recoverable_issue,
     project_wait_for_agent_status, render_agent_tool_admission_error,
     render_agent_tool_admission_error_with_kind, render_agent_tool_error,
     render_unknown_agent_result,
@@ -2401,11 +2401,12 @@ async fn render_agent_fanout_results(
                 };
             let mut value = govern_fanout_child(value);
             // All live slots share the group's wait guidance.
-            let active = fanout_child_is_active(&value);
-            if active && let Some(child) = value.as_object_mut() {
+            let class = fanout_child_result_class(&value, !slot.status.is_terminal());
+            if class == AGENT_RESULT_CLASS_RUNNING
+                && let Some(child) = value.as_object_mut()
+            {
                 child.remove("hint");
             }
-            let needs_recovery = !active && agent_tool_result_needs_recovery(&value);
             let mut item = json!({
                 "slot_index": slot.slot_index,
                 "id": slot.slot_id,
@@ -2417,7 +2418,7 @@ async fn render_agent_fanout_results(
                 item["prepared_execution"] = execution.clone();
             }
             item["result"] = value;
-            if needs_recovery {
+            if class == AGENT_RESULT_CLASS_AGENT_INCOMPLETE {
                 let object = item.as_object_mut().expect("slot result item object");
                 object.insert(
                     "recovery".into(),
@@ -3135,10 +3136,10 @@ fn child_result_facts(
     let sample = visible.map_or("", |ch| ch.encode_utf8(&mut buf));
     let mut value = project_wait_for_agent_status(agent_id, status, Some(sample));
     value["result_family"] = json!(AgentToolResultFamily::ChildResult);
+    let class = fanout_child_result_class(&value, !slot_terminal);
     (
-        agent_tool_normal_result_available(&value),
-        (slot_terminal || !fanout_child_is_active(&value))
-            && agent_tool_result_needs_recovery(&value),
+        class == AGENT_RESULT_CLASS_SUCCESS,
+        class == AGENT_RESULT_CLASS_AGENT_INCOMPLETE,
         fanout_result_has_usable_partial(&value),
     )
 }
@@ -9516,6 +9517,11 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(live["active"], 2, "{live}");
+        let observation = crate::server::tool_execution_result::agent_tool_result_from_output(
+            "agent_fanout",
+            live.to_string(),
+        );
+        assert_eq!(observation.metadata.unwrap()["result_class"], "running");
         assert_eq!(live["fanout"]["collected"], 0);
         assert!(live.get("incomplete_results").is_none());
         assert!(!astra_turn_core::orchestration::agent_result_wire::agent_fanout_result_has_recoverable_issue(&live));

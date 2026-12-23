@@ -59,10 +59,13 @@ generation while retaining the original human requirement provenance; child
 prompt text cannot replace either authority.
 
 A failed, rejected or deferred sibling is surfaced before an optional wait.
-A successful observation with inconclusive evidence or a running task can
-share a batch with an explicit wait. Neither authorizes automatic completion.
-Wait admission still binds the parent run and invocation, and the original
-deadline and cancellation apply.
+An inconclusive observation or a running task can share a batch with an
+explicit wait. A live child or fanout page reports `running` unless it also
+reports a failure or inconsistent result. These observations cannot authorize
+automatic completion. A standalone admitted wait breaks the repetition streak
+in both loop diagnostics and harness snapshots. Mixed batches retain their
+execution history. Wait admission binds the parent run and invocation, and
+the original deadline and cancellation apply.
 
 Wait guidance applies while required children remain pending. After their
 terminal outcomes have been observed, the parent uses those outcomes to finish

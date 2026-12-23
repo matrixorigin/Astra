@@ -1427,6 +1427,19 @@ impl FanoutParentAdmission {
         true
     }
 
+    fn record_group_status(&self, group: &AgentFanoutGroupProjection) {
+        self.group_terminal
+            .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
+        // Slot rejection and cancellation can settle a group without a child
+        // completion. Wake observers of this parent in either case.
+        if group
+            .work_unit_status()
+            .requires_attention_or_terminal_wake()
+        {
+            self.direct_child_changed.notify_waiters();
+        }
+    }
+
     pub async fn wait_for_direct_children(&self) {
         self.wait_for_direct_child_condition(DirectChildWait::AllSettled)
             .await;
@@ -5371,6 +5384,85 @@ impl DynamicAgentSpawner {
             .cloned()
     }
 
+    /// Resolve a task-output address without collecting results. Only this
+    /// read accepts child aliases. Keep the original owner through the wait.
+    pub async fn observe_fanout_task(
+        &self,
+        current_parent: &Arc<FanoutParentAdmission>,
+        task_id: &str,
+        wait: bool,
+    ) -> Result<Option<AgentFanoutGroupProjection>, &'static str> {
+        let (parent, group) = if let Some(binding) = self
+            .resolve_session_fanout_result(current_parent, task_id)
+            .await?
+        {
+            binding
+        } else {
+            let groups = self.fanout_groups.read().await;
+            let mut aliases = groups.values().filter(|group| {
+                group.slots.iter().any(|slot| {
+                    slot.agent_id.as_deref() == Some(task_id)
+                        || slot.run_id.as_deref() == Some(task_id)
+                })
+            });
+            let Some(group) = aliases.next() else {
+                return Ok(None);
+            };
+            if aliases.next().is_some() {
+                return Err("Ambiguous fanout child task_id");
+            }
+            let run = group
+                .parent_run_id
+                .as_deref()
+                .ok_or("Missing fanout parent")?;
+            let owner = astra_core::sync_poison::recover_mutex_lock(&self.fanout_parents)
+                .get(run)
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or("Missing fanout owner")?;
+            (owner, group.clone())
+        };
+        if !wait
+            || group
+                .work_unit_status()
+                .requires_attention_or_terminal_wake()
+        {
+            return Ok(Some(group));
+        }
+        let run = parent.parent_run_id();
+        loop {
+            // Subscribe before sampling. Read by owner even if the bare ID
+            // is reused or the group retires while this call is parked.
+            let changed = parent.direct_child_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let groups = self.fanout_groups.read().await;
+            match groups
+                .get(&group.group_id)
+                .filter(|current| current.parent_run_id.as_deref() == Some(run))
+            {
+                Some(current)
+                    if current
+                        .work_unit_status()
+                        .requires_attention_or_terminal_wake() =>
+                {
+                    return Ok(Some(current.clone()));
+                }
+                Some(_) => {}
+                None => {
+                    return astra_core::sync_poison::recover_mutex_lock(&parent.state)
+                        .retired_group
+                        .as_ref()
+                        .filter(|current| current.group_id == group.group_id)
+                        .cloned()
+                        .map(Some)
+                        .ok_or("Fanout group unavailable during observation");
+                }
+            }
+            drop(groups);
+            changed.await;
+        }
+    }
+
     /// Result observation is session-scoped; admission and cancellation stay
     /// bound to the exact parent run. Retain the owner through an async read so
     /// an evicted terminal receipt and its cache cannot disappear mid-render.
@@ -6113,9 +6205,7 @@ impl DynamicAgentSpawner {
                 parent_state.result_generation = parent_state.result_generation.wrapping_add(1);
                 parent_state.terminal_result = None;
             }
-            parent
-                .group_terminal
-                .store(staged.is_terminal(), std::sync::atomic::Ordering::Release);
+            parent.record_group_status(&staged);
             groups.insert(identity.group_id.clone(), staged);
             if let (Some(index), Some(batch)) = (index.as_mut(), recovery) {
                 for state in batch.states {
@@ -6233,9 +6323,7 @@ impl DynamicAgentSpawner {
                 .map_err(SpawnError::InvalidInput)?;
             group.touch();
             self.invalidate_fanout_result(parent_run_id);
-            parent_admission
-                .group_terminal
-                .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
+            parent_admission.record_group_status(group);
             self.publish_fanout_group(group);
             return Err(SpawnError::ExecutionDeadlineElapsed);
         }
@@ -6253,9 +6341,7 @@ impl DynamicAgentSpawner {
         group.touch();
         self.invalidate_fanout_result(parent_run_id);
         index.insert(agent_id.to_string(), identity.group_id.clone());
-        parent_admission
-            .group_terminal
-            .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
+        parent_admission.record_group_status(group);
         self.publish_fanout_group(group);
         Ok(())
     }
@@ -6340,9 +6426,7 @@ impl DynamicAgentSpawner {
         drop(reservations);
         group.touch();
         self.invalidate_fanout_result(parent_run_id);
-        parent_admission
-            .group_terminal
-            .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
+        parent_admission.record_group_status(group);
         self.publish_fanout_group(group);
         Ok(())
     }
@@ -6483,9 +6567,7 @@ impl DynamicAgentSpawner {
         }
         let active_after = group.summary().active;
         group.touch();
-        parent
-            .group_terminal
-            .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
+        parent.record_group_status(group);
         self.publish_fanout_group(group);
         if !durable_authority {
             parent_state.result_generation = parent_state.result_generation.wrapping_add(1);
@@ -8630,9 +8712,7 @@ impl DynamicAgentSpawner {
                     }
                 }
                 group.touch();
-                parent_admission
-                    .group_terminal
-                    .store(group.is_terminal(), std::sync::atomic::Ordering::Release);
+                parent_admission.record_group_status(group);
                 self.publish_fanout_group(group);
                 self.invalidate_fanout_result(&parent_run_id);
             }
@@ -17634,7 +17714,9 @@ pub(crate) mod tests {
         input.fanout_target_count = Some(1);
         input.fanout_slot_index = Some(0);
 
-        let output = spawner.spawn(input, &make_bg_context()).await.unwrap();
+        let context = make_bg_context();
+        let parent = spawner.fanout_parent(&context.parent_run_id);
+        let output = spawner.spawn(input, &context).await.unwrap();
         let agent_id = match output {
             SpawnAgentOutput::Launched { agent_id, .. } => agent_id,
         };
@@ -17651,6 +17733,19 @@ pub(crate) mod tests {
         assert!(
             waiting.messaging_address.is_some(),
             "recoverable child must keep its original mailbox retirement authority"
+        );
+
+        let observed = tokio::time::timeout(
+            Duration::from_secs(2),
+            spawner.observe_fanout_task(&parent, &agent_id, true),
+        )
+        .await
+        .expect("an input request must wake a group wait")
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            observed.work_unit_status(),
+            astra_core::work_unit::WorkUnitStatus::WaitingForInput
         );
 
         let cancelled = spawner

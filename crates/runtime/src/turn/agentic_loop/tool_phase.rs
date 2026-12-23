@@ -2115,6 +2115,42 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         let mut journal_tool_calls = pre_execution_tool_calls;
         journal_tool_calls.extend(round_tool_calls.iter().cloned());
         let batch_failed = settled_round_has_failed_call(&journal_tool_calls);
+        let run_id = state.current_run_id.as_deref().unwrap_or_default();
+        let admitted_wait = round_tool_calls
+            .iter()
+            .filter(|record| record.ok && record.was_executed() && record.name == "agent")
+            .filter_map(|record| {
+                let args = serde_json::from_str::<Value>(record.authoritative_args_full()?).ok()?;
+                if astra_tools::agent_tool_contract::agent_action_from_args(&args).ok()?
+                    != astra_tools::agent_tool_contract::AgentAction::Wait
+                {
+                    return None;
+                }
+                let result =
+                    serde_json::from_str::<Value>(record.runtime_model_result_full.as_deref()?)
+                        .ok()?;
+                use astra_turn_core::orchestration::agent_result_wire::{
+                    AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
+                };
+                let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::Wait(receipt)) =
+                    decode_agent_tool_result(&result)?
+                else {
+                    return None;
+                };
+                (receipt.parent_run_id == run_id
+                    && record.tool_call_id.as_deref() == Some(receipt.tool_call_id.as_str()))
+                .then_some(receipt)
+            })
+            .min_by_key(|receipt| receipt.timeout_ms);
+        // Both the full round history and the guard's bounded window feed
+        // post-tool diagnostics. Only a standalone, admitted wait is idle.
+        if !batch_failed && attempted_tool_count == 1 && admitted_wait.is_some() {
+            for rounds in [&mut state.stall.turn_sigs, &mut state.turn_guard.tool_sigs] {
+                if let Some(signatures) = rounds.last_mut() {
+                    signatures.clear();
+                }
+            }
+        }
         let blocks_completion = batch_failed
             || journal_tool_calls.iter().any(|record| {
                 matches!(
@@ -2624,42 +2660,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
 
         // Message sending is asynchronous. Only an explicit observation asks
         // this batch to yield; canonical child-result adoption owns completion.
-        let run_id = state.current_run_id.as_deref().unwrap_or_default();
-        let admitted_wait = round_tool_calls
-            .iter()
-            .filter(|record| record.ok && record.was_executed() && record.name == "agent")
-            .filter_map(|record| {
-                let args = serde_json::from_str::<Value>(record.authoritative_args_full()?).ok()?;
-                if astra_tools::agent_tool_contract::agent_action_from_args(&args).ok()?
-                    != astra_tools::agent_tool_contract::AgentAction::Wait
-                {
-                    return None;
-                }
-                let result =
-                    serde_json::from_str::<Value>(record.runtime_model_result_full.as_deref()?)
-                        .ok()?;
-                use astra_turn_core::orchestration::agent_result_wire::{
-                    AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
-                };
-                let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::Wait(receipt)) =
-                    decode_agent_tool_result(&result)?
-                else {
-                    return None;
-                };
-                (receipt.parent_run_id == run_id
-                    && record.tool_call_id.as_deref() == Some(receipt.tool_call_id.as_str()))
-                .then_some(receipt)
-            })
-            .min_by_key(|receipt| receipt.timeout_ms);
         if let Some(wait) = admitted_wait {
             if !batch_failed {
-                // A parked observation breaks an execution streak. Keep the
-                // round and its receipts, including any actual sibling work.
-                if attempted_tool_count == 1
-                    && let Some(signatures) = state.stall.turn_sigs.last_mut()
-                {
-                    signatures.clear();
-                }
                 return Ok(TurnToolPhaseControl::WaitForInput(
                     super::host::RuntimeInputWait::from_observation(Some(wait))
                         .map_err(|error| error.to_string())?,
@@ -4393,6 +4395,8 @@ mod tests {
             ("test_failure", true),
             ("inconclusive", false),
             ("running", false),
+            ("agent_incomplete", true),
+            ("fanout_incomplete", true),
             ("env_failure", true),
             ("execution_error", true),
             ("success", false),

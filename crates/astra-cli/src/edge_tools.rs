@@ -1278,7 +1278,6 @@ fn format_unsampled_task_wait(
         })
         .to_string();
     }
-    fields.insert("result_class".into(), json!("inconclusive"));
     json!({"task_id":task_id, "wait_result":reason, "notice":notice}).to_string()
 }
 
@@ -3657,12 +3656,14 @@ impl ToolExecutor {
         if shell.is_none() && pattern.is_none() {
             // Resolving a journal alias can queue behind another reader. It is
             // part of the same observation as waiting for a live child.
+            let wait_for_group = block && !wake_on_output && requested_offset.is_none();
             let resolve = async {
                 let projection = self
                     .fanout_group_task_output_snapshot(
                         &task_id,
                         requested_offset.unwrap_or(0),
                         max_bytes,
+                        wait_for_group,
                     )
                     .await?;
                 if wake_on_output {
@@ -3707,6 +3708,7 @@ impl ToolExecutor {
                         &task_id,
                         requested_offset.unwrap_or(0),
                         read_mode,
+                        wait_for_group,
                         tool_result_fields,
                     );
                 }
@@ -3950,6 +3952,7 @@ impl ToolExecutor {
         task_id: &str,
         offset: u64,
         read_mode: BgTaskOutputReadMode,
+        block: bool,
         tool_result_fields: &mut Option<serde_json::Map<String, Value>>,
     ) -> String {
         // Journal evidence has no producer revision or live wake contract.
@@ -3958,14 +3961,28 @@ impl ToolExecutor {
         } else {
             BgTaskOutputReadMode::Historical
         };
-        let mut fields = background_task_output_result_fields(
-            &projection.group_id,
-            &projection.snapshot,
-            read_mode,
-            false,
-        );
+        let waiting = block && projection.live_revision.is_some();
+        let id = &projection.group_id;
+        let snapshot = &projection.snapshot;
+        let output = if waiting {
+            format_background_task_wait(
+                id,
+                offset,
+                snapshot,
+                read_mode,
+                "terminal",
+                tool_result_fields,
+            )
+        } else {
+            *tool_result_fields = Some(background_task_output_result_fields(
+                id, snapshot, read_mode, false,
+            ));
+            format_background_task_output(id, offset, snapshot, read_mode).to_string()
+        };
+        let fields = tool_result_fields.get_or_insert_default();
         if let Some(revision) = projection.live_revision {
             let observation_mode = match read_mode {
+                BgTaskOutputReadMode::Current if waiting => WorkUnitObservationMode::Wait,
                 BgTaskOutputReadMode::Current => WorkUnitObservationMode::Current,
                 BgTaskOutputReadMode::Historical => WorkUnitObservationMode::Historical,
             };
@@ -3978,20 +3995,10 @@ impl ToolExecutor {
             )
             .expect("fanout task projections have canonical identities and revisions")
             .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
-            observation.insert_into(&mut fields);
+            observation.insert_into(fields);
         }
-        fields.insert(
-            "requested_task_output_id".to_string(),
-            Value::String(task_id.to_string()),
-        );
-        *tool_result_fields = Some(fields);
-        format_background_task_output(
-            &projection.group_id,
-            offset,
-            &projection.snapshot,
-            read_mode,
-        )
-        .to_string()
+        fields.insert("requested_task_output_id".into(), json!(task_id));
+        output
     }
 
     async fn fanout_group_task_output_snapshot(
@@ -3999,53 +4006,27 @@ impl ToolExecutor {
         task_id: &str,
         offset: u64,
         max_bytes: usize,
+        wait: bool,
     ) -> Result<Option<FanoutTaskOutputProjection>, String> {
         let group = if let Some(ctx) = &self.spawn_context {
-            // A rejected identity is not permission to search the journal.
-            match ctx
-                .spawner
-                .resolve_session_fanout_result(&ctx.fanout_admission, task_id)
-                .await
+            // Only a genuine miss may fall through to historical evidence.
+            let group = ctx.spawner.observe_fanout_task(&ctx.fanout_admission, task_id, wait)
+                .await.map_err(|reason| {
+                    astra_turn_core::orchestration::agent_result_wire::render_agent_tool_error_with_kind(
+                        None, reason, Some(astra_core::ErrorKind::ContractViolation),
+                    )
+                })?;
+            if group.is_none()
+                && ctx
+                    .spawner
+                    .child_status_snapshot(&ctx.agent_id)
+                    .await
+                    .iter()
+                    .any(|state| state.agent_id == task_id)
             {
-                Err(reason) => {
-                    return Err(astra_turn_core::orchestration::agent_result_wire::render_agent_tool_error_with_kind(
-                        None,
-                        reason,
-                        Some(astra_core::ErrorKind::ContractViolation),
-                    ));
-                }
-                Ok(Some((_, group))) => Some(group),
-                Ok(None) => {
-                    let mut aliases =
-                        ctx.spawner
-                            .list_fanout_groups()
-                            .await
-                            .into_iter()
-                            .filter(|group| {
-                                group.slots.iter().any(|slot| {
-                                    slot.agent_id.as_deref() == Some(task_id)
-                                        || slot.run_id.as_deref() == Some(task_id)
-                                })
-                            });
-                    let group = aliases.next();
-                    if aliases.next().is_some() {
-                        return Ok(None);
-                    }
-                    // Live group aliases win, but an ordinary direct child is
-                    // authoritative over historical aliases and needs no I/O.
-                    if group.is_none()
-                        && ctx
-                            .spawner
-                            .child_status_snapshot(&ctx.agent_id)
-                            .await
-                            .iter()
-                            .any(|state| state.agent_id == task_id)
-                    {
-                        return Ok(None);
-                    }
-                    group
-                }
+                return Ok(None);
             }
+            group
         } else {
             None
         };
@@ -4968,6 +4949,21 @@ impl ToolExecutor {
                 .and_then(|result| result.get("status"))
                 .and_then(Value::as_str);
             let read_failed = matches!(observed, Some("output_missing" | "output_unavailable"));
+            // A sampled observation stands on its own, even if its owner
+            // finishes or is evicted before the optional enrichment below.
+            if name == "task_output" && !outcome.is_error {
+                let class = match observed.and_then(WorkUnitStatus::parse) {
+                    Some(WorkUnitStatus::Running | WorkUnitStatus::Stopping) => Some("running"),
+                    Some(WorkUnitStatus::Completed) => None,
+                    _ => Some("inconclusive"),
+                };
+                if let Some(class) = class {
+                    outcome
+                        .tool_result_fields
+                        .get_or_insert_default()
+                        .insert("result_class".into(), json!(class));
+                }
+            }
             let include_preview = name != "task_output" || read_failed;
             if let Some(id) = task_id.as_deref()
                 && let Some((mut context, observation)) =
@@ -4998,25 +4994,16 @@ impl ToolExecutor {
                             .and_then(|facts| facts.get("cleanup_unconfirmed"))
                             .and_then(Value::as_bool)
                             == Some(true);
-                    // The read succeeded. Never promote an unfinished or uncertain
-                    // command to successful execution, or fail the read on its behalf.
-                    if !outcome.is_error && !read_failed {
-                        let class = match context["status"].as_str() {
-                            _ if unknown || show_cleanup_notice => Some("inconclusive"),
-                            Some("running" | "stopping") => Some("running"),
-                            Some("completed")
-                                if context["execution"]["result_class"] != "inconclusive" =>
-                            {
-                                None
-                            }
-                            _ => Some("inconclusive"),
-                        };
-                        if let Some(class) = class {
-                            outcome
-                                .tool_result_fields
-                                .get_or_insert_default()
-                                .insert("result_class".into(), json!(class));
-                        }
+                    if !outcome.is_error
+                        && !read_failed
+                        && (unknown
+                            || show_cleanup_notice
+                            || context["execution"]["result_class"] == "inconclusive")
+                    {
+                        outcome
+                            .tool_result_fields
+                            .get_or_insert_default()
+                            .insert("result_class".into(), json!("inconclusive"));
                     }
                     if astra_tools::tool_engine::task_output_waits(args) {
                         let cap = astra_tools::tool_engine::task_output_timeout_ms(args);
@@ -7075,7 +7062,7 @@ pub(crate) mod tests {
 
     use super::{
         BgTaskOutputReadMode, BgTaskOutputSnapshot, BgTaskOutputStatus, ToolExecutor,
-        WorkUnitObservation, WorkUnitStatus, all_tool_schemas,
+        WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus, all_tool_schemas,
         background_task_output_result_fields, cli_tool_output_is_error,
         embedded_work_unit_observation, file_checkpoint_dir_for, format_background_task_error,
         format_background_task_output, format_background_task_stop_error,
@@ -9100,7 +9087,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn task_output_projects_fanout_group_when_registry_does_not_answer() {
-        let spawner = test_spawner();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let spawner = gated_test_spawner(release.clone());
         let ctx = fanout_test_context(spawner.clone());
         let parent = ctx.fanout_admission.clone();
         let executor = test_executor().with_spawn_context(ctx);
@@ -9124,12 +9112,58 @@ pub(crate) mod tests {
         let completed_value: serde_json::Value = serde_json::from_str(&completed).unwrap();
         assert!(!completed.contains("fanout-test-secret-987654321"));
         assert_eq!(completed_value["status"], "started", "{completed}");
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            spawner.wait_for_direct_children(&parent),
-        )
-        .await
-        .expect("fanout children must settle before reading terminal output");
+        // A group and its child alias share the same owner and wait contract.
+        let group = spawner
+            .fanout_group_for_parent_run_and_id("run-parent", "review-fanout")
+            .await
+            .unwrap();
+        let child = group.slots[0].agent_id.as_deref().unwrap();
+        let snapshot = executor
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":child,"block":false,"timeout_ms":2000}),
+            )
+            .await;
+        let fields = snapshot.tool_result_fields.unwrap();
+        assert_eq!(fields["result_class"], "running");
+        assert!(fields.get("wait_result").is_none());
+
+        let timeout = executor
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":"review-fanout","timeout_ms":20}),
+            )
+            .await;
+        let fields = timeout.tool_result_fields.unwrap();
+        assert_eq!(fields["wait_result"], "timeout");
+        assert_eq!(fields["result_class"], "inconclusive");
+        assert!(parent.has_pending_direct_children());
+
+        let args = json!({"task_id":child, "block":true, "timeout_ms":2000});
+        let wait = executor.execute_with_metadata("task_output", &args);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        assert!(executor.foreground_wait_control.release());
+        let released = wait.await;
+        assert_eq!(
+            released.tool_result_fields.unwrap()["wait_result"],
+            "released"
+        );
+        let wait = executor.execute_with_metadata("task_output", &args);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        release.add_permits(1);
+        let settled = wait.await;
+        assert!(!settled.is_error, "{settled:?}");
+        let fields = settled.tool_result_fields.unwrap();
+        assert_eq!(fields["wait_result"], "terminal");
+        let observation = WorkUnitObservation::from_fields(&fields).unwrap();
+        assert_eq!(observation.status, WorkUnitStatus::Completed);
+        assert_eq!(observation.mode, WorkUnitObservationMode::Wait);
+        assert!(
+            parent.has_pending_direct_children(),
+            "a status wait cannot collect results"
+        );
         let group = spawner
             .fanout_group_for_parent_run_and_id("run-parent", "review-fanout")
             .await

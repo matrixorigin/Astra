@@ -167,8 +167,12 @@ Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
 `task_output` returns a snapshot by default. `block=true` or a positive
 `timeout_ms` requests a bounded wait. Explicit `block=false`, pattern searches
-and historical reads keep snapshot semantics when given a timeout. A wait
-can time out while the shell keeps running.
+and historical reads keep snapshot semantics when given a timeout. A live
+fanout group and its child aliases wait on the same parent-run notification
+until attention, termination, release or deadline. Observing status never
+collects child results. A timeout or release leaves the task running.
+A read retains the status it sampled even if the producer finishes before
+the CLI attaches control information.
 Positive wait requests above 300,000 ms use the existing five-minute cap.
 The CLI reports the cap on oversized blocking requests. A shorter enclosing
 deadline still applies. For an inconclusive shell result, check captured
@@ -450,8 +454,10 @@ byte-length changes between edits. A failed preparation publishes no files.
 
 CLI same-file batches supply an authorized bound target and captured UTF-8
 preimage to the shared candidate owner. The physical target determines content
-normalization; the logical spelling is a display label. CLI publishes those
-candidate bytes exactly and records the committed bytes in its local journal.
+normalization. Before publishing a write or replacement, the CLI resolves
+the original path again under the current sandbox policy and checks the
+admitted target. For a multi-file edit this check follows preparation of
+all candidates. The CLI records the committed bytes in its local journal.
 
 File deletion binds the parent and reads the preimage at the admitted target.
 It rejects a symbolic link in the final path component and rechecks the target
