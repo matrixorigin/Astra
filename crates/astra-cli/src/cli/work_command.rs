@@ -352,37 +352,55 @@ async fn run_work_turn(
                 message: message.to_string(),
             },
         )
-        .await
-        .map_err(|error| format!("Unable to continue Work {work_id}: {error}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let _ = api
-            .delete_work_branch_attachment(token, work_id, branch_id, attachment_id)
-            .await;
-        return Err(format!("Work turn rejected ({status}): {body}"));
-    }
-    let result = stream_sse_markdown(response).await;
-    let release = release_work_controller(api, token, work_id, branch_id, attachment_id).await;
-    if let Err(release_error) = release {
-        if let Some(turn_error) = result.completion_error() {
-            return Err(format!(
-                "{turn_error}; controller release also failed: {release_error}"
-            ));
+        .await;
+    // Only a successful stream establishes that this attachment took control.
+    // Earlier failures can occur on either side of the Server claim.
+    let (outcome, cleanup) = match response {
+        Ok(response) => {
+            let stream = stream_sse_markdown(response).await;
+            let outcome = if let Some(error) = stream.completion_error() {
+                Err(error)
+            } else if stream
+                .event_types
+                .iter()
+                .any(|event| WORK_STREAM_ERROR_EVENTS.contains(&event.as_str()))
+            {
+                Err("Work turn ended with a server-reported error".to_string())
+            } else {
+                Ok(())
+            };
+            (
+                outcome,
+                release_work_controller(api, token, work_id, branch_id, attachment_id).await,
+            )
         }
-        return Err(release_error);
+        Err(error) => {
+            let rejected = matches!(&error, astra_thin_client::ThinClientError::Api {status, ..}
+                if status.is_client_error() && status.as_u16() != 408);
+            let error = if rejected {
+                format!("Work turn rejected: {error}")
+            } else {
+                format!("Work {work_id} turn unconfirmed: {error}. Check Work before retrying.")
+            };
+            let cleanup = match api
+                .delete_work_branch_attachment(token, work_id, branch_id, attachment_id)
+                .await
+            {
+                Ok(()) => Ok(()),
+                Err(astra_thin_client::ThinClientError::Api { status, .. })
+                    if status == reqwest::StatusCode::CONFLICT =>
+                {
+                    release_work_controller(api, token, work_id, branch_id, attachment_id).await
+                }
+                Err(error) => Err(format!("Unable to detach Work attachment: {error}")),
+            };
+            (Err(error), cleanup)
+        }
+    };
+    match (outcome, cleanup) {
+        (Err(turn), Err(cleanup)) => Err(format!("{turn}; Work cleanup also failed: {cleanup}")),
+        (outcome, cleanup) => outcome.and(cleanup),
     }
-    if let Some(error) = result.completion_error() {
-        return Err(error);
-    }
-    if result
-        .event_types
-        .iter()
-        .any(|event| WORK_STREAM_ERROR_EVENTS.contains(&event.as_str()))
-    {
-        return Err("Work turn ended with a server-reported error".to_string());
-    }
-    Ok(())
 }
 
 pub(crate) async fn release_work_controller(
@@ -812,6 +830,15 @@ mod tests {
     }
 
     async fn mount_work_turn_fixture(server: &MockServer, message: &str, stream_body: &str) {
+        mount_work_response(
+            server,
+            message,
+            ResponseTemplate::new(200).set_body_string(stream_body),
+        )
+        .await;
+    }
+
+    async fn mount_work_response(server: &MockServer, message: &str, response: ResponseTemplate) {
         Mock::given(method("POST"))
             .and(path("/v1/works/work-1/branches/branch-1/attachments"))
             .and(body_string_contains("\"request_id\":\"cli-attach-"))
@@ -827,7 +854,7 @@ mod tests {
                 "attachment_id": "attachment-1",
                 "message": message
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_string(stream_body))
+            .respond_with(response)
             .expect(1)
             .mount(server)
             .await;
@@ -875,6 +902,39 @@ mod tests {
                 .mount(server)
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn work_turn_lost_receipt_releases_claim_without_resubmission() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/v1/works/work-1/branches/branch-1/attachments/attachment-1",
+            ))
+            .respond_with(
+                ResponseTemplate::new(409).set_body_json(json!({"code":"attachment_in_use"})),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_work_response(
+            &server,
+            "goal",
+            ResponseTemplate::new(503).set_body_string("unavailable"),
+        )
+        .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("unconfirmed")
+                && error.contains("unavailable")
+                && !error.contains("cleanup"),
+            "{error}"
+        );
+        server.verify().await;
     }
 
     #[tokio::test]

@@ -497,7 +497,11 @@ even when no Controller writer lease exists.
   `--use-goal` sends the full current goal, including Done-when criteria,
   from the existing Work read. It cannot be combined with guidance or
   used on a non-delivery branch. Options may precede or follow guidance.
-  Use `--` before literal guidance containing option names.
+  Use `--` before literal guidance containing option names. The CLI and Server
+  reject blank guidance and messages over 256 KiB. If submission is unconfirmed,
+  inspect Work before resubmitting. The CLI does not resend a turn. It detaches
+  the observer or releases control if the Server has already claimed it, and
+  reports cleanup failures alongside the submission error.
   Continuing uses the Work execution provider without the local workspace
   or permission flags and requires an explicit user command.
   Each Task Graph page must match the requested Work and branch. The CLI

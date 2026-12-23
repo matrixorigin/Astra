@@ -1681,13 +1681,21 @@ impl ThinClient {
             header::ACCEPT,
             HeaderValue::from_static("text/event-stream"),
         );
-        Ok(self
+        let response = self
             .http_stream
             .post(self.url(&path)?)
             .headers(headers)
             .json(request)
             .send()
-            .await?)
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::bounded_api_error(
+                response,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await);
+        }
+        Ok(response)
     }
 
     // ── Reflect / decision trace ─────────────────────────────────────────────

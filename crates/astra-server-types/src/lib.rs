@@ -588,6 +588,20 @@ pub struct WorkTurnRequestV1 {
     pub message: String,
 }
 
+impl WorkTurnRequestV1 {
+    pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+
+    pub fn validate_message(message: &str) -> Result<(), &'static str> {
+        if message.len() > Self::MAX_MESSAGE_BYTES {
+            return Err("Work guidance exceeds 256 KiB");
+        }
+        if message.trim().is_empty() {
+            return Err("Work guidance cannot be blank");
+        }
+        Ok(())
+    }
+}
+
 /// The two user-facing durable interaction kinds that can pause a Work run.
 /// Provider-owned interactions never cross this Work boundary; they remain
 /// on the provider-authenticated callback path.

@@ -359,6 +359,10 @@ impl Cli {
         }
         let explicit_mode = match self.command.as_ref() {
             Some(Command::Chat(args)) => args.permission_mode.as_deref(),
+            Some(Command::Work(WorkSubcommand::Continue(args))) if !args.use_goal => {
+                astra_thin_client::WorkTurnRequestV1::validate_message(&args.message.join(" "))?;
+                None
+            }
             Some(Command::Work(WorkSubcommand::Start(args))) => {
                 if args.goal.iter().all(|word| word.trim().is_empty()) {
                     return Err("work start requires a non-blank goal".into());
@@ -1659,6 +1663,29 @@ mod tests {
             panic!("expected SessionCmd::Cancel")
         };
         assert_eq!(args.session_id, "550e8400-e29b-41d4-a716-446655440000");
+    }
+
+    #[test]
+    fn work_guidance_validates_the_joined_message_before_authentication() {
+        let limit = astra_thin_client::WorkTurnRequestV1::MAX_MESSAGE_BYTES;
+        let prefix = "x".repeat(limit - 4);
+        for (words, valid) in [
+            (vec![" ", "  "], false),
+            (vec![prefix.as_str(), "界"], true),
+            (vec![prefix.as_str(), "界!"], false),
+            (vec!["--use-goal"], true),
+        ] {
+            let args = ["astra", "work", "continue", "work-1"]
+                .into_iter()
+                .chain(words);
+            assert_eq!(
+                Cli::try_parse_from(args)
+                    .unwrap()
+                    .validate_launch_options()
+                    .is_ok(),
+                valid
+            );
+        }
     }
 
     #[test]

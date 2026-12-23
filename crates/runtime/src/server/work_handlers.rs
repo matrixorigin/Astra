@@ -51,7 +51,6 @@ use astra_server_types::{
 
 const WORK_REQUEST_ID_MAX_BYTES: usize = 256;
 const WORK_CLIENT_ID_MAX_BYTES: usize = 128;
-const WORK_TURN_MESSAGE_MAX_BYTES: usize = 256 * 1024;
 const WORK_TASK_GRAPH_DEFAULT_ITEM_LIMIT: u16 = 8;
 const WORK_TASK_GRAPH_DEFAULT_DEPENDENCY_LIMIT: u16 = 128;
 const WORK_CATALOG_DEFAULT_LIMIT: u16 = 20;
@@ -358,8 +357,7 @@ fn derive_work_turn(
         || request.attachment_id.is_empty()
         || request.attachment_id.len() > 128
         || request.attachment_id.chars().any(char::is_control)
-        || request.message.trim().is_empty()
-        || request.message.len() > WORK_TURN_MESSAGE_MAX_BYTES
+        || WorkTurnRequestV1::validate_message(&request.message).is_err()
     {
         return Err(work_error(
             StatusCode::BAD_REQUEST,
@@ -7063,7 +7061,7 @@ mod tests {
             WorkTurnRequestV1 {
                 request_id: "request".to_string(),
                 attachment_id: "attachment-1".to_string(),
-                message: "x".repeat(WORK_TURN_MESSAGE_MAX_BYTES + 1),
+                message: "x".repeat(WorkTurnRequestV1::MAX_MESSAGE_BYTES + 1),
             },
         )
         .expect_err("oversized turn message");
