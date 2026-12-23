@@ -33,7 +33,7 @@ export const PATH_SKILLS_PUBLISH = "/skills/publish";
 export const PATH_RUNS = "/runs";
 export const PATH_WORKS = "/v1/works";
 export const ASTRA_WORK_API_MAJOR_HEADER = "x-astra-work-api-major";
-export const ASTRA_WORK_API_MAJOR = "1";
+export const ASTRA_WORK_API_MAJOR = "2";
 /**
  * Major version of the interactive Server/Web/CLI stream contract.
  * Keep this aligned with `astra_server_types::AGENT_INTERACTION_API_MAJOR`.

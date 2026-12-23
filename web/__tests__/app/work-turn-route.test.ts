@@ -16,10 +16,10 @@ import { requireRuntimeClient } from "@/lib/runtime-client";
 const requireClient = vi.mocked(requireRuntimeClient);
 const params = Promise.resolve({ workId: "work-1", branchId: "branch-1" });
 
-function request(body: unknown) {
+function request(body: Record<string, unknown>) {
   return new NextRequest(
     "http://localhost/api/works/work-1/branches/branch-1/turns",
-    { method: "POST", body: JSON.stringify(body) },
+    { method: "POST", body: JSON.stringify({ work_api_major: ASTRA_WORK_API_MAJOR, ...body }) },
   );
 }
 
@@ -69,7 +69,7 @@ test("rejects an oversized declared body before reading or contacting the runtim
 
 test("streams the authenticated Server-owned turn without buffering it", async () => {
   const backend = new Response(
-    'data: {"type":"work_turn_started","requires_turn_complete":true,"schema_version":1,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n',
+    'data: {"type":"work_turn_started","requires_turn_complete":true,"schema_version":2,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n',
     { status: 200, headers: { "content-type": "text/event-stream" } },
   );
   const fetchResponse = vi.fn().mockResolvedValue(backend);
@@ -148,4 +148,12 @@ test("classifies transport failure as availability, not invalid identity", async
     category: "availability",
     retryable: true,
   });
+});
+
+test.each([undefined, "1"])("rejects browser version %s before admission", async version => {
+  const stale = request({
+    work_api_major: version, request_id: "turn-1", attachment_id: "attachment-1", message: "Continue",
+  });
+  expect((await POST(stale, { params })).status).toBe(426);
+  expect(requireClient).not.toHaveBeenCalled();
 });

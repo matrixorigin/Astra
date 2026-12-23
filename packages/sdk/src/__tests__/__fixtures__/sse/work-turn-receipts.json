@@ -1,0 +1,119 @@
+[
+  {
+    "name": "missing admission", "outcome": "unknown", "text": "", "error": "",
+    "events": [
+      {"type": "text_done", "full_text": "WRONG"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG"}
+    ]
+  },
+  {
+    "name": "duplicate admission", "outcome": "unknown", "text": "", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "other", "requires_turn_complete": false},
+      {"type": "text_done", "full_text": "WRONG"},
+      {"type": "run_finished", "run_id": "other", "owner_generation": 4, "status": "completed"}
+    ]
+  },
+  {
+    "name": "unsupported version", "outcome": "unknown", "text": "", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 9, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "text_done", "full_text": "WRONG"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG"}
+    ]
+  },
+  {
+    "name": "invalid root", "outcome": "unknown", "text": "", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "bad id", "requires_turn_complete": true},
+      {"type": "text_done", "full_text": "WRONG"},
+      {"type": "run_finished", "run_id": "bad id", "owner_generation": 4, "status": "completed"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG"}
+    ]
+  },
+  {
+    "name": "unowned projections", "outcome": "unknown", "text": "DRAFT", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "text_delta", "content": "DRAFT"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "turn_complete", "continuation_owner": "client", "assistant_text": "WRONG"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG", "run_id": "child"}
+    ]
+  },
+  {
+    "name": "empty final answer", "outcome": "completed", "text": "", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "text_delta", "content": "DRAFT"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": ""}
+    ]
+  },
+  {
+    "name": "root diagnostic", "outcome": "failed", "text": "", "error": "quota exhausted",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "run_error", "run_id": "root", "message": "quota exhausted"},
+      {"type": "run_error", "run_id": "child", "message": "WRONG"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "failed"}
+    ]
+  },
+  {
+    "name": "stream diagnostic", "outcome": "failed", "text": "", "error": "provider unavailable",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "error", "message": "provider unavailable"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "failed"}
+    ]
+  },
+  {
+    "name": "receipt code", "outcome": "failed", "text": "", "error": "storage_unavailable",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "run_error", "message": "earlier"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "failed", "error_code": "storage_unavailable"}
+    ]
+  },
+  {
+    "name": "child answer", "outcome": "completed", "text": "Confirmed", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "text_done", "full_text": "WRONG", "run_id": "child"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "Confirmed"}
+    ]
+  },
+  {
+    "name": "conflicting receipts", "outcome": "failed", "text": "", "error": "failed",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "failed"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG"}
+    ]
+  },
+  {
+    "name": "authoritative replay", "outcome": "completed", "text": "Saved", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": false},
+      {"type": "text_done", "full_text": "Saved"},
+      {"type": "text_delta", "content": "WRONG"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "text_done", "full_text": "WRONG"}
+    ]
+  },
+  {
+    "name": "projection interrupted", "outcome": "unknown", "text": "", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "error", "message": "Missing answer", "error_kind": "contract_violation"},
+      {"type": "turn_complete", "continuation_owner": "server", "assistant_text": "WRONG"}
+    ]
+  }
+]

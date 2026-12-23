@@ -849,7 +849,7 @@ mod tests {
             server,
             message,
             ResponseTemplate::new(200).set_body_string(format!(
-                "data: {{\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":false,\"run_id\":\"root\"}}\n\n{stream_body}"
+                "data: {{\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":false,\"run_id\":\"root\"}}\n\n{stream_body}"
             )),
         )
         .await;
@@ -999,39 +999,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn work_failure_prefers_owner_cause_and_retains_root_diagnostics() {
-        for (detail, expected) in [
-            (json!({}), "quota exhausted"),
-            (
-                json!({"error_code":"context_needs_repair"}),
-                "context_needs_repair",
-            ),
-            (
-                json!({"error":"storage unavailable"}),
-                "storage unavailable",
-            ),
-        ] {
-            let server = MockServer::start().await;
-            let mut receipt = json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed"});
-            receipt
-                .as_object_mut()
+    async fn work_stream_preserves_root_evidence_across_clients() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-receipts.json"
+        ))
+        .unwrap();
+        let server = MockServer::start().await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let request = WorkTurnRequestV1 {
+            request_id: "request-1".into(),
+            attachment_id: "attachment-1".into(),
+            message: "Continue".into(),
+        };
+        for case in cases {
+            let body = case["events"]
+                .as_array()
                 .unwrap()
-                .extend(detail.as_object().unwrap().clone());
-            let body = [
-                json!({"type":"run_error","run_id":"root","message":"quota exhausted"}),
-                json!({"type":"run_error","run_id":"child","message":"unrelated"}),
-                receipt,
-            ]
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>();
-            mount_work_turn_fixture(&server, "goal", &body).await;
-            let api = ThinClient::new(&server.uri(), None).unwrap();
-            let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
-                .await
-                .unwrap_err();
-            assert_eq!(error, format!("Work work-1 turn failed: {expected}"));
-            server.verify().await;
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            Mock::given(path("/v1/works/work-1/branches/branch-1/turns"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body + "data: [DONE]\n\n"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let stream = api.work_branch_turn_stream("token", "work-1", "branch-1", &request);
+            let reply = observe_work_stream(stream, false, |_, _| {}).await;
+            let name = &case["name"];
+            assert_eq!(reply.text, case["text"], "{name}");
+            let outcome = match reply.outcome {
+                WorkContinueOutcome::Unknown(_) => "unknown",
+                WorkContinueOutcome::Completed => "completed",
+                WorkContinueOutcome::Failed(error) => {
+                    assert!(
+                        error.contains(case["error"].as_str().unwrap()),
+                        "{name}: {error}"
+                    );
+                    "failed"
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(outcome, case["outcome"], "{name}");
         }
     }
 

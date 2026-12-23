@@ -3266,7 +3266,7 @@ pub(super) async fn post_work_branch_turn_handler(
     }
     let started = serde_json::json!({
         "type": "work_turn_started",
-        "schema_version": 1,
+        "schema_version": 2,
         "work_id": work_id,
         "branch_id": branch_id,
         "run_id": stream.run_id,
@@ -6830,7 +6830,7 @@ mod tests {
 
     #[test]
     fn work_protocol_major_is_exact_and_has_typed_upgrade_guidance() {
-        for invalid in [None, Some("0"), Some("1.0"), Some("2"), Some(" 1 ")] {
+        for invalid in [None, Some("0"), Some("2.0"), Some("1"), Some(" 2 ")] {
             let mut headers = HeaderMap::new();
             if let Some(value) = invalid {
                 headers.insert(WORK_API_MAJOR_HEADER, value.parse().expect("header"));
@@ -6846,7 +6846,10 @@ mod tests {
         }
 
         let mut headers = HeaderMap::new();
-        headers.insert(WORK_API_MAJOR_HEADER, "1".parse().expect("header"));
+        headers.insert(
+            WORK_API_MAJOR_HEADER,
+            WORK_API_MAJOR.parse().expect("header"),
+        );
         require_work_api_major(&headers).expect("supported version");
     }
 

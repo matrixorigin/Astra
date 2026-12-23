@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use astra_core::{ErrorResponse, MatrixOneSettings, SharedPool};
 use astra_runtime::{AppState, HealthChecker, ServiceInfo, build_app};
 
-use astra_server_types::WORK_API_MAJOR_HEADER;
+use astra_server_types::{WORK_API_MAJOR, WORK_API_MAJOR_HEADER};
 use astra_services::{
     AcquireWriterOutcome, DatabaseSessionContextCoordinator, DatabaseSessionForkCoordinator,
     DatabaseSessionHandoffService, ExecutionGrantSigner, PrepareSessionForkV1, ReserveTurnOutcome,
@@ -368,7 +368,7 @@ async fn get_work(app: Router, user_id: &str, work_id: &str) -> (StatusCode, Val
     let request = Request::builder()
         .uri(format!("/v1/works/{work_id}"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -389,7 +389,7 @@ async fn get_work_branches(
     let request = Request::builder()
         .uri(format!("/v1/works/{work_id}/branches"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -411,7 +411,7 @@ async fn get_work_branch_activity(
     let request = Request::builder()
         .uri(format!("/v1/works/{work_id}/branches/{branch_id}/activity"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -433,7 +433,7 @@ async fn get_archived_work_branches(
     let request = Request::builder()
         .uri(format!("/v1/works/{work_id}/branches/archived{query}"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -458,7 +458,7 @@ async fn post_work_branch_deletion(
             "/v1/works/{work_id}/branches/{branch_id}/deletion-operations"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(payload.to_string()))
         .expect("request");
@@ -485,7 +485,7 @@ async fn get_work_branch_deletion(
             "/v1/works/{work_id}/branches/{branch_id}/deletion-operations/{operation_id}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -509,7 +509,7 @@ async fn post_work_branch_comparison(
         .method("POST")
         .uri(format!("/v1/works/{work_id}/branch-comparisons"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(payload.to_string()))
         .expect("request");
@@ -533,7 +533,7 @@ async fn post_work_action(
         .method("POST")
         .uri(format!("/v1/works/{work_id}/actions"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(payload.to_string()))
         .expect("request");
@@ -557,7 +557,7 @@ async fn post_work_branch_action(
         .method("POST")
         .uri(format!("/v1/works/{work_id}/branches/{branch_id}/actions"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(payload.to_string()))
         .expect("request");
@@ -574,7 +574,7 @@ async fn get_works(app: Router, user_id: &str, query: &str) -> (StatusCode, Valu
     let request = Request::builder()
         .uri(format!("/v1/works{query}"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -615,7 +615,7 @@ async fn attach_work_branch_with_client(
             "/v1/works/{work_id}/branches/{branch_id}/attachments"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(payload.to_string()))
         .expect("request");
@@ -640,7 +640,7 @@ async fn get_work_transcript(
             "/v1/works/{work_id}/branches/{branch_id}/transcript{query}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -666,7 +666,7 @@ async fn post_work_control(
             "/v1/works/{work_id}/branches/{branch_id}/control-operations"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(body_json.to_string()))
         .expect("request");
@@ -690,7 +690,7 @@ async fn post_work_fork(
         .method("POST")
         .uri(format!("/v1/works/{work_id}/branches/{branch_id}/forks"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(body_json.to_string()))
         .expect("request");
@@ -715,7 +715,7 @@ async fn get_work_fork(
             "/v1/works/{work_id}/branches/{branch_id}/forks/{operation_id}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -740,7 +740,7 @@ async fn delete_work_fork(
             "/v1/works/{work_id}/branches/{branch_id}/forks/{operation_id}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -780,7 +780,7 @@ async fn get_work_control(
             "/v1/works/{work_id}/branches/{branch_id}/control-operations/{operation_id}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -827,7 +827,7 @@ async fn delete_work_control(
             "/v1/works/{work_id}/branches/{branch_id}/control-operations/{operation_id}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -936,7 +936,7 @@ async fn detach_work_branch(
             "/v1/works/{work_id}/branches/{branch_id}/attachments/{attachment_id}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     app.oneshot(request).await.expect("response").status()
@@ -947,7 +947,7 @@ async fn post_work(app: Router, user_id: &str, body_json: Value) -> (StatusCode,
         .method("POST")
         .uri("/v1/works")
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(
             serde_json::to_vec(&body_json).expect("request JSON"),
@@ -971,7 +971,7 @@ async fn get_work_events(
     let request = Request::builder()
         .uri(format!("/v1/works/{work_id}/events{query}"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -995,7 +995,7 @@ async fn post_work_turn(
         .method("POST")
         .uri(format!("/v1/works/{work_id}/branches/{branch_id}/turns"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(
             serde_json::to_vec(&body_json).expect("request JSON"),
@@ -1027,7 +1027,7 @@ async fn get_work_execution(
             "/v1/works/{work_id}/branches/{branch_id}/execution"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -1051,7 +1051,7 @@ async fn get_work_task_graph(
             "/v1/works/{work_id}/branches/{branch_id}/task-graph{query}"
         ))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -1072,7 +1072,7 @@ async fn get_work_session_binding(
     let request = Request::builder()
         .uri(format!("/v1/works/session-bindings/{session_id}"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .expect("request");
     let response = app.oneshot(request).await.expect("response");
@@ -1094,7 +1094,7 @@ async fn post_work_session_binding(
         .method("POST")
         .uri(format!("/v1/works/session-bindings/{session_id}"))
         .header("authorization", format!("Bearer {user_id}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .header("content-type", "application/json")
         .body(body::Body::from(
             serde_json::to_vec(&body_json).expect("request JSON"),
@@ -1250,7 +1250,7 @@ async fn work_branch_recovers_and_answers_a_child_protected_write() {
     let get = Request::builder()
         .uri(format!("/v1/works/{work}/branches/{branch}/interactions"))
         .header("authorization", format!("Bearer {owner}"))
-        .header(WORK_API_MAJOR_HEADER, "1")
+        .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
         .body(body::Body::empty())
         .unwrap();
     let response = app.clone().oneshot(get).await.unwrap();
@@ -1272,7 +1272,7 @@ async fn work_branch_recovers_and_answers_a_child_protected_write() {
                 "/v1/works/{work}/branches/{branch}/interactions/respond"
             ))
             .header("authorization", format!("Bearer {owner}"))
-            .header(WORK_API_MAJOR_HEADER, "1")
+            .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
             .header("content-type", "application/json")
             .body(body::Body::from(payload.to_string()))
             .unwrap()
@@ -3857,7 +3857,7 @@ async fn work_turn_route_binds_server_runtime_without_exposing_internal_session(
     assert_eq!(turn_status, StatusCode::OK, "turn response: {raw}");
     assert_eq!(events[0]["type"], "work_turn_started");
     assert_eq!(events[0]["requires_turn_complete"], false);
-    assert_eq!(events[0]["schema_version"], 1);
+    assert_eq!(events[0]["schema_version"], 2);
     assert_eq!(events[0]["work_id"], work_id);
     assert_eq!(events[0]["branch_id"], branch_id);
     assert_eq!(events[1]["type"], "run_started");
@@ -5051,7 +5051,7 @@ async fn thousand_work_observer_refreshes_have_bounded_read_only_sql() {
         let binding: Value = client
             .get(format!("{base}/v1/works/session-bindings/{session}"))
             .bearer_auth(&owner)
-            .header(WORK_API_MAJOR_HEADER, "1")
+            .header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR)
             .send()
             .await
             .unwrap()
@@ -5063,7 +5063,7 @@ async fn thousand_work_observer_refreshes_have_bounded_read_only_sql() {
         assert_eq!(binding["work_id"], work);
         let revision = binding["graph_revision"].as_i64().unwrap();
         let graph: Value = client.get(format!("{base}/v1/works/{work}/branches/main/task-graph?graph_revision={revision}&item_limit=8&dependency_limit=8"))
-            .bearer_auth(&owner).header(WORK_API_MAJOR_HEADER, "1").send().await.unwrap()
+            .bearer_auth(&owner).header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR).send().await.unwrap()
             .error_for_status().unwrap().json().await.unwrap();
         assert_eq!(graph["basis"]["work_id"], work);
         assert_eq!(graph["basis"]["graph_revision"], revision);

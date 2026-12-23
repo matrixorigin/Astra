@@ -1982,9 +1982,11 @@ impl ThinClient {
                 Err(invalid())?
             };
             let root = start["run_id"].as_str()
-                .filter(|id| !id.is_empty() && id.trim() == *id && !id.chars().any(char::is_control))
+                .filter(|id| id.len() <= 64 && crate::paths::is_safe_path_segment(id))
                 .ok_or_else(invalid)?.to_owned();
-            if start["type"] != "work_turn_started" || start["work_id"] != work_id
+            if start["type"] != "work_turn_started" || start["schema_version"] != 2
+                || start.as_object().is_none_or(|fields| fields.len() != 6)
+                || start["work_id"] != work_id
                 || start["branch_id"] != branch_id || !start["requires_turn_complete"].is_boolean()
             {
                 Err(invalid())?;
@@ -3854,7 +3856,7 @@ mod tests {
                 "message": "Continue from canonical Work state."
             })))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\"}\n\n",
             ))
             .mount(&srv)
             .await;
@@ -4356,10 +4358,13 @@ mod tests {
             ("work_id", "other"),
             ("branch_id", "other"),
             ("run_id", " "),
+            ("run_id", "bad id"),
+            ("run_id", ".."),
+            ("schema_version", "2"),
             ("requires_turn_complete", "false"),
             ("type", "text_delta"),
         ] {
-            let mut start = serde_json::json!({"type":"work_turn_started","work_id":"work-1",
+            let mut start = serde_json::json!({"type":"work_turn_started","schema_version":2,"work_id":"work-1",
                 "branch_id":"branch-1","run_id":"root","requires_turn_complete":false});
             start[key] = value.into();
             Mock::given(path("/v1/works/work-1/branches/branch-1/turns"))
@@ -4400,7 +4405,7 @@ mod tests {
                     "message": "Continue the Work."
                 })))
                 .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
-                    "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"run_id\":\"root\",\"requires_turn_complete\":true}\n\n",
+                    "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"run_id\":\"root\",\"requires_turn_complete\":true}\n\n",
                     "data: {\"type\":\"text_done\",\"run_id\":\"child\",\"full_text\":\"unrelated\"}\n\n",
                     "data: {\"type\":\"text_delta\",\"content\":\"continued\"}\n\n",
                     "data: {\"type\":\"turn_complete\",\"assistant_text\":\"continued\"}\n\n"

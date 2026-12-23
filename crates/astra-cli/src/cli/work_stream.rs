@@ -220,9 +220,8 @@ pub(crate) async fn observe_work_stream(
             _ => {}
         }
         progress(&event, &text);
-        if pending.is_none()
-            && let Some(terminal) =
-                work_stream_terminal_outcome(&event, run_id.as_deref(), last_error.as_deref())
+        if let Some(terminal) =
+            work_stream_terminal_outcome(&event, run_id.as_deref(), last_error.as_deref())
         {
             if requires_turn_complete
                 && matches!(event, StreamEvent::RunFinished { .. })

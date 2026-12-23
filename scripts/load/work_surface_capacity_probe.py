@@ -49,7 +49,7 @@ PROFILE_DEFAULTS = {
     },
 }
 WORK_API_MAJOR_HEADER = "x-astra-work-api-major"
-WORK_API_MAJOR = "1"
+WORK_API_MAJOR = "2"
 
 
 @dataclass(frozen=True)

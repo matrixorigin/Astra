@@ -114,7 +114,8 @@ test.each(['chat', 'work'] as const)('%s stream and REST share refresh without r
     if (url.endsWith('/auth/refresh')) { refreshes++; return refresh.promise; }
     if (bearer(init) === 'Bearer old') return unauthorized();
     if (url.endsWith('/auth/me')) return Response.json({ user_id: 'alice' });
-    return new Response("data: {\"type\":\"run_finished\",\"run_id\":\"run-1\",\"owner_generation\":4,\"status\":\"completed\"}\n\ndata: [DONE]\n\n");
+    const start = kind === 'work' ? 'data: {"type":"work_turn_started","schema_version":2,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1","requires_turn_complete":false}\n\n' : '';
+    return new Response(start + "data: {\"type\":\"run_finished\",\"run_id\":\"run-1\",\"owner_generation\":4,\"status\":\"completed\"}\n\ndata: [DONE]\n\n");
   });
   vi.stubGlobal('fetch', fetch);
   const client = new AstraClient({ baseUrl: 'https://example.test', accessToken: 'old', refreshToken: 'old-refresh' });
@@ -125,8 +126,8 @@ test.each(['chat', 'work'] as const)('%s stream and REST share refresh without r
   await vi.waitFor(() => expect(refreshes).toBe(1));
   refresh.resolve(Response.json(tokens));
   await expect(rest).resolves.toEqual({ user_id: 'alice' });
-  await vi.waitFor(() => expect(events).toHaveLength(1));
-  expect(events[0]).toMatchObject({ type: 'run_finished' });
+  await vi.waitFor(() => expect(events).toHaveLength(kind === "work" ? 2 : 1));
+  expect(events.at(-1)).toMatchObject({ type: 'run_finished' });
   expect(refreshes).toBe(1);
   expect(fetch.mock.calls.filter(([url]) => url.includes(kind === 'chat' ? '/chat/stream' : '/turns'))).toHaveLength(2);
 });

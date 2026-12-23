@@ -228,7 +228,7 @@ import {
   decodeWorkExecutionViewV1,
   decodeWorkExecutionTargetPageV1,
   decodeWorkExecutionSwitchOperationV1,
-  decodeWorkTurnStreamEventV1,
+  createWorkTurnDecoder,
   decodeWorkBranchInteractionPageV1,
   decodeWorkBranchInteractionReceiptV1,
 } from "./work-wire";
@@ -1884,6 +1884,7 @@ export class AstraClient {
       );
     }
     const url = this.apiPath(workBranchTurnsPath(workId, branchId));
+    const decode = createWorkTurnDecoder({ workId, branchId });
     const generation = this.authGeneration;
     let client: SSEClient;
     client = new SSEClient({
@@ -1903,7 +1904,8 @@ export class AstraClient {
       }),
       onEvent: (event) => {
         try {
-          callbacks.onEvent(decodeWorkTurnStreamEventV1(event, { workId, branchId }));
+          const decoded = decode(event);
+          if (decoded) callbacks.onEvent(decoded);
         } catch {
           client.close();
           callbacks.onEvent({

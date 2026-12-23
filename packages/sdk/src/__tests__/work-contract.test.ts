@@ -24,7 +24,7 @@ import {
   decodeWorkCriteriaProposalDetailV1,
   decodeWorkCriteriaProposalListV1,
   decodeWorkEventPageV1,
-  decodeWorkTurnStreamEventV1,
+  decodeWorkTurnStreamEventV2,
   decodeWorkBranchInteractionPageV1,
   decodeWorkBranchInteractionReceiptV1,
   reconcileWorkEventPageV1,
@@ -2159,11 +2159,11 @@ test("Task Graph boundary rejects torn cursors and malformed pages before use", 
 
 test("Work receipts require the requested identity and an explicit completion contract", () => {
   const expected = { workId: "work-1", branchId: "branch-1" };
-  const start = { type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
-  expect(() => decodeWorkTurnStreamEventV1(start, expected)).toThrow(TypeError);
+  const start = { type: "work_turn_started", schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
+  expect(() => decodeWorkTurnStreamEventV2(start, expected)).toThrow(TypeError);
   const receipt = { ...start, requires_turn_complete: true };
-  expect(decodeWorkTurnStreamEventV1(receipt, expected)).toEqual(receipt);
-  expect(() => decodeWorkTurnStreamEventV1(receipt, { ...expected, branchId: "other" })).toThrow("identity");
+  expect(decodeWorkTurnStreamEventV2(receipt, expected)).toEqual(receipt);
+  expect(() => decodeWorkTurnStreamEventV2(receipt, { ...expected, branchId: "other" })).toThrow("identity");
 });
 
 test("continueWorkBranch sends one Work-only turn and validates its stream", async () => {
@@ -2172,7 +2172,7 @@ test("continueWorkBranch sends one Work-only turn and validates its stream", asy
       {
         type: "work_turn_started",
         requires_turn_complete: true,
-        schema_version: 1,
+        schema_version: 2,
         work_id: "work-1",
         branch_id: "branch-1",
         run_id: "run-1",
@@ -2352,21 +2352,21 @@ test("Work turn boundary rejects ambiguous input and session-bearing events", ()
   expect(fetchMock).not.toHaveBeenCalled();
 
   expect(() =>
-    decodeWorkTurnStreamEventV1({
+    decodeWorkTurnStreamEventV2({
       type: "run_started",
       run_id: "run-1",
       session_id: "internal-session",
     }),
   ).toThrow("internal session identity");
   expect(
-    decodeWorkTurnStreamEventV1({
+    decodeWorkTurnStreamEventV2({
       type: "context_meta",
       system_prompt_tokens: 42,
       context_manifest_trace: { source: "canonical" },
     }),
   ).toMatchObject({ type: "context_meta", system_prompt_tokens: 42 });
   expect(
-    decodeWorkTurnStreamEventV1({
+    decodeWorkTurnStreamEventV2({
       type: "approval_required",
       request_id: "approval-1",
       run_id: "run-1",
@@ -2380,7 +2380,7 @@ test("Work turn boundary rejects ambiguous input and session-bearing events", ()
     approval_kind: "explicit",
   });
   expect(
-    decodeWorkTurnStreamEventV1({
+    decodeWorkTurnStreamEventV2({
       type: "user_prompt_required",
       request_id: "prompt-1",
       run_id: "run-1",
@@ -2388,14 +2388,14 @@ test("Work turn boundary rejects ambiguous input and session-bearing events", ()
     }),
   ).toMatchObject({ type: "user_prompt_required", request_id: "prompt-1" });
   expect(() =>
-    decodeWorkTurnStreamEventV1({
+    decodeWorkTurnStreamEventV2({
       type: "warning",
       details: { session_id: "internal-session" },
     }),
   ).toThrow("internal session identity");
   const future = { type: "future_event", status: "completed", evidence: { observed: true } };
-  expect(decodeWorkTurnStreamEventV1(future)).toBe(future);
-  expect(() => decodeWorkTurnStreamEventV1({ type: "session_info" })).toThrow("internal session event");
+  expect(decodeWorkTurnStreamEventV2(future)).toBe(future);
+  expect(() => decodeWorkTurnStreamEventV2({ type: "session_info" })).toThrow("internal session event");
 });
 
 test("Work interaction contracts preserve exact run identity and reject drift", () => {
@@ -2568,7 +2568,7 @@ test("execution client methods use no-store reads and sealed mutation bodies", a
 test("public Work continuation accepts the canonical projector fixture without losing its receipt", async () => {
   const fixture = JSON.parse(readSseFixture("work-turn-projection.json"));
   const projected = fixture.events as Array<Record<string, unknown>>;
-  const started = { type: "work_turn_started", requires_turn_complete: false, schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
+  const started = { type: "work_turn_started", requires_turn_complete: false, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
   const fetch = vi.fn().mockResolvedValue(streamResponse([started, ...projected]));
   globalThis.fetch = fetch;
   const received: unknown[] = [];
@@ -2581,6 +2581,26 @@ test("public Work continuation accepts the canonical projector fixture without l
     expect(received.at(-1)).toMatchObject({ type: "run_finished", index: 4, status: "completed" });
     expect(JSON.stringify(received)).not.toContain("session_id");
     expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    stream.close();
+  }
+});
+
+test("public Work continuation stops on a second admission in the same SSE chunk", async () => {
+  const start = { type: "work_turn_started", schema_version: 2, work_id: "work-1",
+    branch_id: "branch-1", run_id: "root", requires_turn_complete: true };
+  globalThis.fetch = vi.fn().mockResolvedValue(streamResponse([
+    start, { ...start, run_id: "other" }, { type: "text_done", full_text: "foreign" },
+  ]));
+  const received: unknown[] = [];
+  const client = new AstraClient({ baseUrl: "https://example.test" });
+  const stream = client.continueWorkBranch("work-1", "branch-1",
+    { requestId: "request-1", attachmentId: "attachment-1", message: "Continue" },
+    { onEvent: event => received.push(event) });
+  try {
+    await vi.waitFor(() => expect(received).toEqual([
+      start, expect.objectContaining({ type: "error", code: "WORK_PROTOCOL_ERROR" }),
+    ]));
   } finally {
     stream.close();
   }

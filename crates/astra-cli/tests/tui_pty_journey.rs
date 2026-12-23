@@ -6588,7 +6588,7 @@ async fn assert_live_agent_work_round(
         .get(format!(
             "{api}/v1/works/{work_id}/branches/{branch_id}/task-graph?item_limit=8&dependency_limit=8"
         ))
-        .header("x-astra-work-api-major", "1")
+        .header(astra_server_types::WORK_API_MAJOR_HEADER, astra_server_types::WORK_API_MAJOR)
         .send()
         .await
         .unwrap()

@@ -502,12 +502,18 @@ even when no Controller writer lease exists.
   inspect Work before resubmitting. The CLI does not resend a turn. It detaches
   the observer or releases control if the Server has already claimed it, and
   reports cleanup failures alongside the submission error.
-  CLI and TUI validate the initial `work_turn_started` against the requested
-  Work and branch before displaying content. Its nonempty `run_id` identifies
+  Work API major 2 requires `x-astra-work-api-major: 2` before admission.
+  A mismatched client receives HTTP 426 before execution starts. The Web
+  proxy validates `work_api_major` in the browser request and forwards the
+  version as a header. An older proxy rejects the extra field. CLI, TUI,
+  SDK and Web validate a single initial `work_turn_started` (schema 2) against
+  the requested Work and branch before displaying content. Its `run_id` identifies
   the root. Its required boolean `requires_turn_complete` tells the client
   whether a completed or paused receipt still needs the Server's final answer.
-  Event indices only identify log positions. On failure the root receipt's
-  error or code takes precedence over earlier root diagnostics. A child result
+  Only a subsequent Server-owned `turn_complete` can replace the answer,
+  including with an explicitly empty string. Event indices only identify log
+  positions. On failure the root receipt's error or code takes precedence
+  over earlier root diagnostics. A child result
   or an open HTTP stream cannot confirm completion. Incomplete turns exit
   nonzero in the CLI. If cleanup or refresh fails after completion, the CLI
   identifies the completed turn and warns against resubmission.

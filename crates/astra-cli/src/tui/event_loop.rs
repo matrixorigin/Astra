@@ -18961,7 +18961,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/works/work-1/branches/branch-1/turns"))
             .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
                 "data: {\"type\":\"text_delta\",\"content\":\"partial answer\"}\n\n",
             )))
             .mount(&server)
@@ -19023,7 +19023,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/works/work-1/branches/branch-1/turns"))
             .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root-2\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root-2\"}\n\n",
                 "data: {\"type\":\"error\",\"run_id\":\"root-2\",\"error_kind\":\"context_window\",\"message\":\"recovering provider attempt\",\"retryable\":false}\n\n",
                 "data: {\"type\":\"text_delta\",\"content\":\"done\"}\n\n",
                 "data: {\"type\":\"run_finished\",\"run_id\":\"root-2\",\"owner_generation\":4,\"status\":\"completed\"}\n\n",
@@ -19082,25 +19082,25 @@ mod tests {
                 "code":"work_conflict", "category":"conflict", "action_hints":["refresh_work"]
             })), None, "", true),
             (ResponseTemplate::new(200).set_body_string(concat!(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
                 "data: {\"type\":\"text_delta\",\"content\":\"retained partial result\"}\n\n",
                 "data: {\"type\":\"run_error\",\"run_id\":\"root\",\"error_kind\":\"database_error\",\"message\":\"storage unavailable\"}\n\n",
                 "data: {\"type\":\"error\",\"run_id\":\"root\",\"code\":\"stream_observation_interrupted\",\"error_kind\":\"stream_transport\",\"retryable\":false,\"message\":\"Run outcome unconfirmed\"}\n\n",
                 "data: [DONE]\n\n"
             )), Some("root"), "retained partial result", false),
             (ResponseTemplate::new(200).set_body_string(concat!(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
                 "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"status\":\"failed\",\"error\":\"unstamped fallback\"}\n\n",
                 "data: [DONE]\n\n"
             )), Some("root"), "", false),
             (ResponseTemplate::new(200).set_body_string(concat!(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
                 "data: {\"type\":\"text_delta\",\"content\":\"projection not confirmed\"}\n\n",
                 "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"status\":\"completed\",\"owner_generation\":4}\n\n",
                 "data: [DONE]\n\n"
             )), Some("root"), "projection not confirmed", false),
             (ResponseTemplate::new(200).set_body_string(concat!(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":true,\"run_id\":\"root\"}\n\n",
                 "data: {\"type\":\"text_delta\",\"content\":\"projection not confirmed\"}\n\n",
                 "data: {\"type\":\"run_waiting\",\"run_id\":\"root\",\"waiting_for\":\"user_resume\",\"execution_live\":false}\n\n",
                 "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"status\":\"paused\",\"owner_generation\":4}\n\n",
@@ -19268,7 +19268,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let mut events = vec![
-                serde_json::json!({"type":"work_turn_started","work_id":"work-1","branch_id":"branch-1","requires_turn_complete":!replay,"run_id":"root-1"}),
+                serde_json::json!({"type":"work_turn_started","schema_version":2,"work_id":"work-1","branch_id":"branch-1","requires_turn_complete":!replay,"run_id":"root-1"}),
                 serde_json::json!({"type":"run_started","run_id":"root-1"}),
                 serde_json::json!({"type":"run_started","run_id":"child-1"}),
                 serde_json::json!({"type":"run_finished","run_id":"child-1","owner_generation":4,"status":"completed"}),

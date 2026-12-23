@@ -74,10 +74,10 @@ export type SessionInfoEvent = {
   run_id?: string;
 };
 
-export type WorkTurnStartedEventV1 = {
+export type WorkTurnStartedEventV2 = {
   type: "work_turn_started";
   requires_turn_complete: boolean;
-  schema_version: 1;
+  schema_version: 2;
   work_id: string;
   branch_id: string;
   run_id: string;
@@ -1094,7 +1094,7 @@ export type ToolExecutionCompletedEvent = {
 
 export type StreamEvent = (
   | SessionInfoEvent
-  | WorkTurnStartedEventV1
+  | WorkTurnStartedEventV2
   | WorkTaskGraphChangedEventV1
   | ContextMetaEvent
   | RunStartedEvent
