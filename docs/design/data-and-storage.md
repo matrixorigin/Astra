@@ -280,7 +280,9 @@ ALTER can fail while other sessions write the table. Migrations with those steps
 must be declared `Quiesce`. Startup refuses pending `Quiesce` migrations unless
 `ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set; operators stop every other
 Server replica and back up the database first. `Online` migrations run during a
-normal start. Other replicas wait for the bootstrap lease while a migration runs.
+normal start. Other replicas wait up to 120 seconds for the bootstrap lease and
+then fail startup and are restarted, so an `Online` migration that runs longer
+than that makes the other replicas restart until it finishes.
 
 Databases published before the baseline are not upgraded. Interrupted fresh
 bootstrap can retry under the existing database lease, with readiness published

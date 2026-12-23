@@ -215,7 +215,10 @@ controller must be the latest `main` revision admitted by the Environment.
 3. Deliberately review the pinned MatrixOne and Memoria manifest digests. Change
    them only when that compatibility set has been tested.
 4. Summarize user-visible changes, migrations, compatibility impact, and known
-   limitations in the release pull request.
+   limitations in the release pull request. For each core schema migration in
+   the release, state its contract version, whether it is `Online` or
+   `Quiesce`, and its measured duration on a production-sized database. See
+   [Upgrade the database in place](#upgrade-the-database-in-place).
 5. Apply accurate `kind/*`, `documentation`, or `improvement` labels so
    generated release notes remain useful.
 6. Run the read-only local preflight:
@@ -265,6 +268,31 @@ source, semantic versions, rolling tags, names outside the `snapshot-*`
 namespace, misleading architecture suffixes, and attempts to overwrite a
 different snapshot. Re-running the same source and name succeeds only when the
 published platform digests match exactly.
+
+## Upgrade the database in place
+
+A Server upgrade keeps the existing database. Do not create a new database for
+a release: sessions in the old database are not carried over. At startup the
+Server applies the migrations between the database's published contract and
+the binary's `CORE_SCHEMA_CONTRACT_VERSION`, as described in
+[schema bootstrap](../design/data-and-storage.md#schema-bootstrap).
+
+Before deploying a release that contains migrations:
+
+1. Back up the database, and keep the previous Server image. Rolling back the
+   image after a migration completes is refused, because the older binary does
+   not know the newer contract; recovery is a database restore together with
+   the previous image.
+2. For `Online` migrations, deploy normally. If one is expected to run longer
+   than two minutes, start a single replica first: other replicas fail startup
+   while they wait for the bootstrap lease and are restarted.
+3. For `Quiesce` migrations, stop every Astra Server replica that uses the
+   database, then start one Server with `ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow`.
+   After it reports ready, remove the setting and scale back up. Without the
+   setting, startup fails and lists the pending `Quiesce` migrations.
+
+Databases published before `2026-12-16-v141` predate in-place upgrades and
+are refused.
 
 ## Verify the release
 

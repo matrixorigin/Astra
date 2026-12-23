@@ -344,3 +344,144 @@ async fn startup_refuses_unknown_contracts_and_edited_migrations() {
 
     drop_database(db).await;
 }
+
+const LEGACY_COLUMN: &str = "legacy_note";
+const RESTORED_INDEX: &str = "idx_user_llm_models_default";
+const RETIRED_TABLE: &str = "legacy_retired_projection";
+
+/// Reverses a previous release that had an extra column, lacked an index,
+/// kept a retired table and left session titles unset.
+const EVERY_STEP_KIND: CoreSchemaMigration = CoreSchemaMigration {
+    version: CORE_SCHEMA_CONTRACT_VERSION,
+    mode: MigrationMode::Quiesce,
+    steps: &[
+        MigrationStep::DropColumn {
+            table: TABLE,
+            column: LEGACY_COLUMN,
+        },
+        MigrationStep::AddIndex {
+            table: TABLE,
+            index: RESTORED_INDEX,
+            columns: "user_id, is_default, is_active",
+        },
+        MigrationStep::DropTable {
+            table: RETIRED_TABLE,
+        },
+        MigrationStep::Sql {
+            statement: "UPDATE agent_sessions SET title = 'backfilled' \
+                        WHERE title IS NULL AND user_id = 'migration-owner'",
+        },
+    ],
+};
+
+static EVERY_STEP_CHAIN: [CoreSchemaMigration; 1] = [EVERY_STEP_KIND];
+
+fn every_step_chain() -> MigrationChain<'static> {
+    MigrationChain {
+        baseline: TEST_BASELINE,
+        migrations: &EVERY_STEP_CHAIN,
+    }
+}
+
+async fn index_columns(db: &TestDatabase, table: &str, index: &str) -> Vec<String> {
+    sqlx::query(
+        "SELECT COLUMN_NAME FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ?
+         ORDER BY SEQ_IN_INDEX",
+    )
+    .bind(&db.settings.database)
+    .bind(table)
+    .bind(index)
+    .fetch_all(&db.pool)
+    .await
+    .expect("read index catalog")
+    .into_iter()
+    .map(|row| row.get::<String, _>("COLUMN_NAME"))
+    .collect()
+}
+
+async fn table_present(db: &TestDatabase, table: &str) -> bool {
+    sqlx::query("SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?")
+        .bind(&db.settings.database)
+        .bind(table)
+        .fetch_optional(&db.pool)
+        .await
+        .expect("read table catalog")
+        .is_some()
+}
+
+async fn session_title(db: &TestDatabase, session_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT title FROM agent_sessions WHERE session_id = ?")
+        .bind(session_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read session title")
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn every_step_kind_reaches_the_fresh_shape_and_is_repeatable() {
+    let fresh = fresh_database("fresh_steps").await;
+    let old = previous_release_database("steps", false).await;
+    for statement in [
+        format!("ALTER TABLE `{TABLE}` ADD COLUMN `{LEGACY_COLUMN}` VARCHAR(32) NULL"),
+        format!("ALTER TABLE `{TABLE}` DROP INDEX `{RESTORED_INDEX}`"),
+        format!("CREATE TABLE `{RETIRED_TABLE}` (id VARCHAR(16) PRIMARY KEY)"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&old.pool)
+            .await
+            .expect("emulate the previous release");
+    }
+    let untitled = format!("migration-{}", uuid::Uuid::new_v4().simple());
+    let titled = format!("migration-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO agent_sessions (session_id, user_id, status, event_count)
+         VALUES (?, 'migration-owner', 'active', 0)",
+    )
+    .bind(&untitled)
+    .execute(&old.pool)
+    .await
+    .expect("insert untitled session");
+    insert_session(&old, &titled).await;
+    assert!(index_columns(&old, TABLE, RESTORED_INDEX).await.is_empty());
+
+    // Run twice from the baseline: the second pass sees every change already
+    // applied, as after an interruption between steps and the ledger write.
+    for _ in 0..2 {
+        ensure_core_schema_with_migrations(
+            &old.settings,
+            &bootstrap_catalog(),
+            every_step_chain(),
+            true,
+        )
+        .await
+        .expect("apply every step kind");
+        assert_eq!(contract(&old).await, CORE_SCHEMA_CONTRACT_VERSION);
+        assert_eq!(
+            column_shape(&old, TABLE).await,
+            column_shape(&fresh, TABLE).await,
+            "DropColumn must restore the fresh column set"
+        );
+        assert_eq!(
+            index_columns(&old, TABLE, RESTORED_INDEX).await,
+            index_columns(&fresh, TABLE, RESTORED_INDEX).await,
+            "AddIndex must restore the fresh index"
+        );
+        assert!(!table_present(&old, RETIRED_TABLE).await, "DropTable");
+        assert_eq!(
+            session_title(&old, &untitled).await.as_deref(),
+            Some("backfilled")
+        );
+        assert_eq!(
+            session_title(&old, &titled).await.as_deref(),
+            Some("kept across upgrade"),
+            "the backfill must not overwrite existing values"
+        );
+        set_contract(&old, TEST_BASELINE).await;
+    }
+    assert_eq!(ledger(&old).await.len(), 1);
+
+    drop_database(old).await;
+    drop_database(fresh).await;
+}
