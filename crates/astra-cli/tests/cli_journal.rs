@@ -1057,14 +1057,17 @@ fn digest_reports_only_observed_semantics_and_complete_round_averages() {
     let failed_outcomes = json!({"requested":1,"executed":1,"succeeded":0,"failed":1,
         "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0});
     let event = json!({"type":"turn","ts":"t1","session_id":sid,"turn":1,"tool_count":1,
-        "tool_calls":[{"name":"bash","ok":false,"ms":1,"error":"safety guard blocked command"}],
+        "tool_calls":[{"name":"bash","ok":false,"ms":1,"disposition":"executed",
+            "error":"safety guard blocked command"}],
         "tool_outcomes":failed_outcomes,"llm_rounds":1});
     std::fs::write(&path, format!("{event}\n")).unwrap();
     let digest = parse();
-    assert_eq!(digest["aggregates"]["safety_guard_blocks"], 1);
+    // A command can print the exact text of a guard rejection.
+    assert_eq!(digest["aggregates"]["observed_root_tool_failures"], 1);
+    assert_eq!(digest["aggregates"]["safety_guard_blocks"], 0);
     assert_eq!(
         digest["failed_tool_calls"][0]["error_category"],
-        "safety_guard"
+        "tool_error"
     );
     assert_eq!(
         digest["failed_tool_calls"][0]["error_preview"],
@@ -1985,13 +1988,11 @@ fn conflicting_invocation_dispositions_remain_unconfirmed() {
     assert_eq!(diff["a_tool_calls_executed"], 0, "{diff}");
 
     // Replayed safety-guard failures share one observation and one detail.
-    let mut guard = call("a", "executed");
-    guard["ok"] = json!(false);
+    let mut guard = call("a", "rejected");
+    guard["error_kind"] = json!("policy_denied");
     guard["error"] = json!("safety guard blocked command");
-    let failed_one = json!({"requested":1,"executed":1,"succeeded":0,"failed":1,
-        "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0});
     let first_guard = json!({"type":"turn","ts":"t1","session_id":sid,"turn":1,
-        "producer_scope":{"run_id":"run"},"tool_count":1,"tool_outcomes":failed_one,
+        "producer_scope":{"run_id":"run"},"tool_count":0,"tool_outcomes":summary,
         "tool_calls":[guard]});
     let mut second_guard = first_guard.clone();
     second_guard["turn"] = json!(2);
@@ -2003,6 +2004,10 @@ fn conflicting_invocation_dispositions_remain_unconfirmed() {
         "{digest}"
     );
     assert_eq!(digest["aggregates"]["safety_guard_blocks"], 1, "{digest}");
+    assert_eq!(
+        digest["failed_tool_calls"][0]["error_category"],
+        "safety_guard"
+    );
     assert_eq!(
         digest["failed_tool_calls"].as_array().unwrap().len(),
         1,

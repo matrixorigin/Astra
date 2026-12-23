@@ -3978,20 +3978,22 @@ fn standard_action_union_schema(object: &Map<String, Value>) -> Option<Vec<Value
                 None => properties.keys().map(String::as_str).collect(),
             };
 
+            if !allowed_fields.contains(&"action") {
+                return None;
+            }
             let mut branch_properties = Map::new();
             for field in allowed_fields {
-                // The parent validates values. Repeat field names and types so
-                // optional arguments stay visible beside each action without
-                // copying nested schemas or prose. Arrays still need items.
+                // The parent validates values. The singleton string enum fully
+                // specifies the discriminator. Keep optional fields visible
+                // without copying nested schemas or prose. Arrays need items.
                 let property = properties.get(field)?;
-                let shape = match property.get("type").and_then(Value::as_str) {
-                    Some("array") | None => property.clone(),
-                    Some(kind) => json!({"type": kind}),
+                let shape = match (field, property.get("type").and_then(Value::as_str)) {
+                    ("action", _) => json!({"enum": [action]}),
+                    (_, Some("array") | None) => property.clone(),
+                    (_, Some(kind)) => json!({"type": kind}),
                 };
                 branch_properties.insert(field.to_string(), shape);
             }
-            let action_schema = branch_properties.get_mut("action")?.as_object_mut()?;
-            action_schema.insert("enum".to_string(), json!([action]));
 
             let mut required = vec!["action"];
             for field in required_fields {
@@ -29371,6 +29373,10 @@ mod tests {
                 json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"unknown"}}),
                 false,
             ),
+            (json!({}), false),
+            (json!({"action":1}), false),
+            (json!({"action":"unknown"}), false),
+            (json!({"action":"wait"}), true),
             (json!({"action":"wait","prompt":"Hello"}), false),
             (
                 json!({"action":"spawn", "prompt":"Return a greeting"}),
