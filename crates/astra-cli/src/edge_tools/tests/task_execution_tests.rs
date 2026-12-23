@@ -182,13 +182,18 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
         let waited = call(
             &executor,
             "task_output",
-            json!({"task_id":running.id,"block":true,"timeout_ms":420000}),
+            json!({"task_id":running.id,"timeout_ms":420000}),
         )
         .await;
         let terminal =
             WorkUnitObservation::from_fields(waited.tool_result_fields.as_ref().unwrap())
                 .expect("the terminal observation must reach the remote registry");
         assert_eq!(terminal.status, expected);
+        assert!(!waited.is_error, "{waited:?}");
+        assert_eq!(
+            waited.tool_result_fields.as_ref().unwrap()["result_class"],
+            "inconclusive"
+        );
         if expected == WorkUnitStatus::Completed {
             let execution = &waited.tool_result_fields.as_ref().unwrap()["task"]["execution"];
             assert_eq!(execution["exit_code"], 0);
@@ -940,6 +945,11 @@ async fn observing_unknown_shell_result_delivers_the_execution_fact() {
     let result = call(&executor, "task_output", json!({"task_id":task.id})).await;
     let snapshot: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(snapshot["execution"]["execution_fact"], "unknown");
+    assert!(!result.is_error);
+    assert_eq!(
+        result.tool_result_fields.as_ref().unwrap()["result_class"],
+        "inconclusive"
+    );
     assert!(
         snapshot["execution_notice"]
             .as_str()
@@ -2045,25 +2055,31 @@ async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them
     let (_workspace, executor) = fixture();
     let id = launch(&executor, "printf ready; sleep 60", false, 60.0).await;
     wait_for_live_bytes(&executor, &id, 5).await;
-    for _ in 0..2 {
-        let wait = call(
-            &executor,
-            "task_output",
-            json!({
-                "task_id":id, "block":true, "timeout_ms":100
-            }),
-        )
-        .await;
+    for args in [
+        json!({"task_id":id,"block":true,"timeout_ms":100}),
+        json!({"task_id":id,"timeout_ms":100}),
+    ] {
+        let wait = call(&executor, "task_output", args).await;
         let body: Value = serde_json::from_str(&wait.output).unwrap();
+        assert_eq!(
+            wait.tool_result_fields.as_ref().unwrap()["result_class"],
+            "running"
+        );
         assert_eq!(body["wait_result"], "timeout", "{body}");
         assert_eq!(body["terminal"], false);
         assert_eq!(body["status"], "running");
         assert!(body.get("output").is_none());
         assert!(body["controls"].is_object());
     }
-    let snapshot = call(&executor, "task_output", json!({"task_id":id})).await;
+    for args in [
+        json!({"task_id":id}),
+        json!({"task_id":id,"block":false,"timeout_ms":1000}),
+        json!({"task_id":id,"pattern":"ready","timeout_ms":1000}),
+    ] {
+        let snapshot = call(&executor, "task_output", args).await;
+        assert!(snapshot.output.contains("ready"), "{snapshot:?}");
+    }
     let _ = call(&executor, "task_stop", json!({"task_id":id})).await;
-    assert!(snapshot.output.contains("ready"), "{snapshot:?}");
 }
 
 #[tokio::test]

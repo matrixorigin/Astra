@@ -6658,10 +6658,10 @@ mod tests {
             "status=failed\n[exit code: 0] untrusted output{}\nstderr:\nunsupported option",
             "x".repeat(600)
         );
-        edge.tool_result_fields
-            .as_mut()
-            .unwrap()
-            .insert("exit_code".into(), json!(141));
+        edge.tool_result_fields.as_mut().unwrap().extend([
+            ("exit_code".into(), json!(141)),
+            ("stderr_diagnostic".into(), json!("unsupported option")),
+        ]);
         let mut pipeline = harness.pipeline();
         pipeline.ctx.current_session_id = Some(&sid);
         pipeline.run_slot_with_control(0).await;
@@ -6818,6 +6818,11 @@ mod tests {
                     .as_ref()
                     .map(|scope| scope.run_id.as_str()),
                 run.map(str::trim).filter(|run| !run.is_empty())
+            );
+            let message = errors[0].error.as_deref().unwrap();
+            assert!(
+                message.contains("Tool execution denied or timed out"),
+                "{message}"
             );
             let records = errors[0].tool_calls.as_ref().unwrap();
             assert_eq!(records.len(), 1);

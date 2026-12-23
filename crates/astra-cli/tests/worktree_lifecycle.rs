@@ -136,6 +136,33 @@ async fn worktree_lifecycle(temp: &Path) {
     assert!(!removed.is_error, "{removed:?}");
     assert!(!clean.exists() && !executor.in_worktree_session());
     git(&repo, &["show-ref", "--verify", "refs/heads/clean"]);
+    let tip = git(&repo, &["rev-parse", "clean"]);
+    git(
+        &repo,
+        &["commit", "--allow-empty", "-qm", "advance original"],
+    );
+    let mismatch = executor
+        .execute_with_metadata(
+            "worktree",
+            &json!({
+                "action":"enter", "branch":"clean", "start_point":"HEAD"
+            }),
+        )
+        .await;
+    assert!(
+        mismatch.is_error && mismatch.output.contains("different commit") && !clean.exists(),
+        "{mismatch:?}"
+    );
+    let (reopened, path) = enter(&repo, "clean").await;
+    assert_eq!(path, clean);
+    assert_eq!(
+        git(&path, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/clean"
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
+    let removed = remove(&reopened, false).await;
+    assert!(!removed.is_error && !path.exists(), "{removed:?}");
+    assert_eq!(git(&repo, &["rev-parse", "clean"]), tip);
 
     for (name, flag) in [
         ("assume", "--assume-unchanged"),

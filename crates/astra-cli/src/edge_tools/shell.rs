@@ -4622,6 +4622,7 @@ impl ToolExecutor {
         let fields = outcome.tool_result_fields.get_or_insert_default();
         astra_tools::execution_outcome::insert_started_execution_fact(fields);
         fields.insert("exit_code".into(), json!(exit_code));
+        exit_semantics::insert_stderr_diagnostic(fields, &stderr, &outcome.output);
         fields.insert(
             "cleanup_authoritative".into(),
             json!(
@@ -4860,6 +4861,11 @@ impl BashOutputRenderer {
             fields.insert("background_children_reaped".to_string(), Value::Bool(true));
         }
         if outcome.is_error {
+            exit_semantics::insert_stderr_diagnostic(
+                fields,
+                &String::from_utf8_lossy(&out.stderr),
+                &outcome.output,
+            );
             let evidence =
                 astra_tools::exit_semantics::command_exit_failure_evidence(Some(exit_code));
             fields.insert(
@@ -9221,6 +9227,32 @@ mod tests {
     // -----------------------------------------------------------------------
     // Bash integration: command semantics in output
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn bash_only_quotes_diagnostics_from_the_stderr_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        for (suffix, expected) in [
+            ("", None),
+            (
+                "printf 'trace\\nError: invalid option' >&2;",
+                Some("Error: invalid option"),
+            ),
+        ] {
+            let command = format!("printf 'stdout\\nstderr:\\nError: misleading'; {suffix} exit 1");
+            let result = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command": command}))
+                .await;
+            assert!(result.is_error, "{result:?}");
+            let fields = result.tool_result_fields.unwrap();
+            assert_eq!(
+                fields
+                    .get("stderr_diagnostic")
+                    .and_then(serde_json::Value::as_str),
+                expected
+            );
+        }
+    }
 
     #[tokio::test]
     async fn bash_reports_nonzero_status_without_guessing_a_domain_answer() {

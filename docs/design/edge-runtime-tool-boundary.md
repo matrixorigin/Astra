@@ -162,7 +162,10 @@ deadline. Each request still passes the ordinary approval
 and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
-A blocking `task_output` wait can time out while the shell keeps running.
+`task_output` returns a snapshot by default. `block=true` or a positive
+`timeout_ms` requests a bounded wait. Explicit `block=false`, pattern searches
+and historical reads keep snapshot semantics when given a timeout. A wait
+can time out while the shell keeps running.
 Positive wait requests above 300,000 ms use the existing five-minute cap.
 The CLI reports the cap on oversized blocking requests. A shorter enclosing
 deadline still applies. For an inconclusive shell result, check captured
@@ -339,7 +342,10 @@ The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
 a narrow scope or inspect a smaller source. Content-mode grep accepts
-`context_lines` from 0 to 10 on each side of a match, defaulting to 0.
+`context_lines` per side, defaulting to 0 and capped at 10. `offset` skips
+result lines and `head_limit` selects the page size (default 100). Zero removes
+the page limit without changing capture or delivery bounds. Partial samples
+call out missing context and unavailable paging.
 It keeps a bounded
 window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
@@ -695,22 +701,21 @@ execution uses that provider's existing credential and isolation boundary; Serve
 credentials are never implicitly copied into a local shell.
 
 For a confirmed nonzero shell exit, the journal keeps the executor's status
-and can quote a bounded diagnostic from the governed result. Shell diagnostics use framed stderr and preserve exit hints. Ordinary stdout
-is not searched for failure keywords. Output text cannot establish a policy rejection
-or override the reported exit. A compound command's exit alone cannot establish
-the outcome of every step.
-CLI permission evaluations retain the invoking run as the journal producer
-and the request ID for joining execution receipts.
+and can quote a bounded diagnostic selected by the executor from stderr
+when the same text is visible in the governed result. Printed stream labels
+and error messages cannot establish a policy rejection or override the
+reported exit. A compound command's exit alone cannot establish the outcome
+of every step. CLI permission evaluations, resolutions and rule save attempts
+retain the invoking run and request ID, including queued approvals.
 
 The deferred `worktree(action=enter|exit)` tool owns session workspace switching
 on CLI and User Runner. It invokes the existing worktree lifecycle owner under
 the workspace writer lease. `enter` creates and selects a new
 worktree, or selects the existing linked worktree for the requested branch.
 Removing a newly created checkout always preserves Git branches, even when
-discarding changes. A branch name can be reused while the session is active.
-Use Git explicitly for branch cleanup.
-If supplied for an existing worktree, `start_point` must match its current
-commit. Bash `workdir` selects
+discarding changes. Re-entering a retained local branch creates a checkout at its current tip.
+Use Git explicitly for branch cleanup. For an existing branch, an explicit
+`start_point` must match its current commit. Bash `workdir` selects
 only one invocation's directory. Local CLI/User Runner calls can use an existing
 external directory under their current sandbox policy, including already granted
 temporary worktrees; the selected session workspace and command permissions stay

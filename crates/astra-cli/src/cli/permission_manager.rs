@@ -1238,6 +1238,25 @@ fn trim_sandbox_reason_for_ui(raw: &str) -> String {
         + "."
 }
 
+/// The request being approved can belong to a child or an earlier queued
+/// callback. Never infer its journal owner from the foreground session.
+#[derive(Clone, Copy)]
+pub(crate) struct ApprovalOrigin<'a> {
+    pub session_id: &'a str,
+    pub run_id: &'a str,
+    pub request_id: &'a str,
+}
+
+impl<'a> From<&'a astra_turn_core::sse_stream_host::ToolBatchRequest> for ApprovalOrigin<'a> {
+    fn from(request: &'a astra_turn_core::sse_stream_host::ToolBatchRequest) -> Self {
+        Self {
+            session_id: &request.session_id,
+            run_id: &request.run_id,
+            request_id: &request.request_id,
+        }
+    }
+}
+
 pub(crate) struct PermissionManager {
     mode: PermissionMode,
     /// Local authority from the CLI flag or user settings, scoped to this execution.
@@ -2167,28 +2186,6 @@ impl PermissionManager {
         self.publish_permission_policy();
     }
 
-    fn record_rule_persisted(
-        &self,
-        timestamp_ms: u64,
-        correlation_id: String,
-        target: astra_turn_core::permission::audit::PersistTarget,
-        rule_text: String,
-        saved: bool,
-        failure_reason: Option<String>,
-    ) {
-        astra_turn_core::permission::audit::record_persisted_for_session(
-            self.active_session_id(),
-            astra_turn_core::permission::audit::RulePersistedEvent {
-                timestamp_ms,
-                correlation_id,
-                target,
-                rule_text,
-                saved,
-                failure_reason,
-            },
-        );
-    }
-
     fn reload_project_settings_with_policy(
         &mut self,
         policy: PermissionLoadPolicy,
@@ -2312,8 +2309,14 @@ impl PermissionManager {
     /// to the current in-memory session so the user's explicit approval
     /// takes effect immediately; callers must inspect `last_save_error()`
     /// and notify the user that persistence failed.
-    pub(crate) fn add_allow_rule(&mut self, rule: &str) {
-        use astra_turn_core::permission::audit::PersistTarget;
+    pub(crate) fn persist_allow_rule(
+        &mut self,
+        rule: &str,
+        target: astra_turn_core::permission::audit::PersistTarget,
+        origin: Option<ApprovalOrigin<'_>>,
+        home: Option<&Path>,
+    ) {
+        use astra_turn_core::permission::audit::{self, PersistTarget};
 
         if !self.load_policy.applies_user_allow() {
             self.last_save_error =
@@ -2321,150 +2324,81 @@ impl PermissionManager {
             return;
         }
         let rule_text = normalize_permission_rule_text(rule);
-        if self.settings.allow.contains(&rule_text) {
+        let settings = match target {
+            PersistTarget::Project => &self.settings,
+            PersistTarget::User => &self.user_settings,
+        };
+        if settings.allow.contains(&rule_text) {
             return;
         }
-
-        let Some(root) = self.project_root.clone() else {
-            self.settings.allow.push(rule_text);
-            self.cached_allow = self.settings.parsed_allow_rules();
-            self.publish_permission_policy();
-            return;
-        };
-
-        let target_path = root.join(".astra/permissions.json");
-        let timestamp_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let correlation_id = format!("rule-{}-{}", timestamp_ms, rule_text);
-        let save_result = PermissionSettings::modify(&root, |settings| -> Result<(), String> {
+        let add = |settings: &mut PermissionSettings| -> Result<(), String> {
             if !settings.allow.contains(&rule_text) {
                 settings.allow.push(rule_text.clone());
             }
             Ok(())
-        });
-
-        match save_result {
-            Err(e) => {
-                tracing::warn!(
-                    "permission_manager: failed to persist allow rule '{}' to {}: {}",
-                    rule,
-                    target_path.display(),
-                    e
-                );
-                self.last_save_error = Some(e.to_string());
-                self.remember_allow_rule_in_memory(PersistTarget::Project, &rule_text);
-                // Issue #326 P6 / R2 Major 4: emit
-                // RulePersistedEvent on failure so audit /
-                // `/permissions trace` can show the attempt + the
-                // error reason.
-                self.record_rule_persisted(
-                    timestamp_ms,
-                    correlation_id,
-                    PersistTarget::Project,
-                    rule_text,
-                    false,
-                    Some(e.to_string()),
-                );
-            }
-            Ok(settings) => {
-                self.replace_project_settings(settings);
-                self.refresh_workspace_trust_hash_after_project_save();
-                self.last_save_error = None;
-                self.record_rule_persisted(
-                    timestamp_ms,
-                    correlation_id,
-                    PersistTarget::Project,
-                    rule_text,
-                    true,
-                    None,
-                );
-            }
-        }
-    }
-
-    /// Add a user-level persistent allow rule and save to
-    /// `~/.astra/permissions.json` using the same lock/reload/merge/save
-    /// path as project rules.
-    pub(crate) fn add_user_allow_rule(&mut self, rule: &str) {
-        self.add_user_allow_rule_with_home(rule, None);
-    }
-
-    fn add_user_allow_rule_with_home(&mut self, rule: &str, home: Option<&Path>) {
-        use astra_turn_core::permission::audit::PersistTarget;
-
-        if !self.load_policy.applies_user_allow() {
-            self.last_save_error =
-                Some("persistent approvals are unavailable for scoped callers".into());
-            return;
-        }
-        let rule_text = normalize_permission_rule_text(rule);
-        if self.user_settings.allow.contains(&rule_text) {
-            return;
-        }
-
-        let target_path = home
-            .map(PermissionSettings::user_settings_path)
-            .unwrap_or_else(|| astra_runtime_env::local_state_root().join("permissions.json"));
-        let timestamp_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let correlation_id = format!("rule-{}-{}", timestamp_ms, rule_text);
-        let save_result = match home {
-            Some(home) => {
-                PermissionSettings::modify_user_in_home(home, |settings| -> Result<(), String> {
-                    if !settings.allow.contains(&rule_text) {
-                        settings.allow.push(rule_text.clone());
-                    }
-                    Ok(())
-                })
-            }
-            None => PermissionSettings::modify_user(|settings| -> Result<(), String> {
-                if !settings.allow.contains(&rule_text) {
-                    settings.allow.push(rule_text.clone());
-                }
-                Ok(())
-            }),
         };
-
-        match save_result {
-            Err(e) => {
-                tracing::warn!(
-                    "permission_manager: failed to persist user allow rule '{}' to {}: {}",
-                    rule,
-                    target_path.display(),
-                    e
-                );
-                self.last_save_error = Some(e.to_string());
-                self.remember_allow_rule_in_memory(PersistTarget::User, &rule_text);
-                self.record_rule_persisted(
-                    timestamp_ms,
-                    correlation_id,
-                    PersistTarget::User,
-                    rule_text,
-                    false,
-                    Some(e.to_string()),
-                );
+        let save_result = match target {
+            PersistTarget::Project => {
+                let Some(root) = self.project_root.as_deref() else {
+                    self.remember_allow_rule_in_memory(target, &rule_text);
+                    return;
+                };
+                PermissionSettings::modify(root, add)
+            }
+            PersistTarget::User => match home {
+                Some(home) => PermissionSettings::modify_user_in_home(home, add),
+                None => PermissionSettings::modify_user(add),
+            },
+        };
+        self.last_save_error = match save_result {
+            Err(error) => {
+                tracing::warn!(?target, %error, "failed to persist permission rule");
+                self.remember_allow_rule_in_memory(target, &rule_text);
+                Some(error.to_string())
             }
             Ok(settings) => {
-                self.replace_user_settings(settings);
-                self.last_save_error = None;
-                self.record_rule_persisted(
-                    timestamp_ms,
-                    correlation_id,
-                    PersistTarget::User,
-                    rule_text,
-                    true,
-                    None,
-                );
+                match target {
+                    PersistTarget::Project => {
+                        self.replace_project_settings(settings);
+                        self.refresh_workspace_trust_hash_after_project_save();
+                    }
+                    PersistTarget::User => self.replace_user_settings(settings),
+                }
+                None
             }
-        }
+        };
+        audit::record_persisted_for_session(
+            origin.map(|o| o.session_id),
+            origin.map(|o| o.run_id),
+            audit::RulePersistedEvent {
+                timestamp_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                correlation_id: origin.map_or_else(
+                    || uuid::Uuid::new_v4().to_string(),
+                    |o| o.request_id.to_owned(),
+                ),
+                target,
+                rule_text,
+                saved: self.last_save_error.is_none(),
+                failure_reason: self.last_save_error.clone(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn add_allow_rule(&mut self, rule: &str) {
+        self.persist_allow_rule(
+            rule,
+            astra_turn_core::permission::audit::PersistTarget::Project,
+            None,
+            None,
+        );
     }
 
     /// Returns the last persistence error, if any. UI layers consult
-    /// this after invoking `add_allow_rule` / similar mutations to
+    /// this after invoking `persist_allow_rule` / similar mutations to
     /// decide whether to display a `Failed to save rule` toast.
     pub fn last_save_error(&self) -> Option<&str> {
         self.last_save_error.as_deref()
@@ -5598,7 +5532,12 @@ mod tests {
         let home = tmp.path();
         let mut pm = PermissionManager::new(false);
 
-        pm.add_user_allow_rule_with_home(r#"Bash(argv_prefix="npm test")"#, Some(home));
+        pm.persist_allow_rule(
+            r#"Bash(argv_prefix="npm test")"#,
+            astra_turn_core::permission::audit::PersistTarget::User,
+            None,
+            Some(home),
+        );
 
         assert!(pm.last_save_error().is_none());
         let args = serde_json::json!({"command": "npm test -- --grep auth"});

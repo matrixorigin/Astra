@@ -98,7 +98,7 @@ pub struct WorktreeSession {
     pub branch_name: String,
     /// Original project root to restore on `exit`.
     pub original_root: PathBuf,
-    /// Creation baseline for a new worktree; absent for a selected existing branch.
+    /// Creation baseline for a new worktree; absent for a selected existing checkout.
     pub original_head_commit: Option<String>,
     /// Identity of the checkout's own Git metadata directory.
     pub(crate) git_identity: String,
@@ -241,6 +241,8 @@ fn existing_worktree_for_branch(
     }
     Ok(found)
 }
+
+const START_POINT_MISMATCH: &str = "The branch is at a different commit than start_point. Omit start_point to use its current tip.";
 
 fn resolve_worktree_start_point(root: &Path, start_point: &str) -> Result<String, WorktreeError> {
     let revision = format!("{start_point}^{{commit}}");
@@ -704,41 +706,34 @@ impl ToolExecutor {
         {
             return Err("Invalid Git branch name".into());
         }
+        let branch_ref = format!("refs/heads/{branch}");
+        let base = start_point
+            .map(|point| resolve_worktree_start_point(&project_root, point))
+            .transpose()?;
         let existing = existing_worktree_for_branch(&project_root, branch)?;
         let (worktree_path, original_head) = if let Some(path) = existing {
-            validate_saved_worktree(&project_root, &project_root, &path, None).map_err(
-                |error| {
-                    WorktreeError::Domain(format!(
-                        "Cannot select the existing worktree at {}: {error}",
-                        path.display()
-                    ))
-                },
-            )?;
             if path.canonicalize().ok() == project_root.canonicalize().ok() {
                 return Err("This branch is already checked out in the current workspace.".into());
             }
-            let repo = gix::open(&path).map_err(|error| error.to_string())?;
-            let actual_branch = repo.head_name().map_err(|error| error.to_string())?;
-            if actual_branch.as_ref().map(ToString::to_string)
-                != Some(format!("refs/heads/{branch}"))
-            {
-                return Err("The worktree branch changed while selecting it; try again.".into());
-            }
-            if let Some(start_point) = start_point
-                && repo
-                    .head_id()
-                    .map_err(|error| error.to_string())?
-                    .to_string()
-                    != resolve_worktree_start_point(&project_root, start_point)?
-            {
-                return Err("The existing worktree is at a different commit than start_point; omit start_point to select it without changing its branch.".into());
-            }
-            // An existing branch is user-owned: its creation baseline is not
-            // known, and selecting it must never grant authority to delete it.
+            // Removal authority belongs to a newly created checkout only.
             (path, None)
         } else {
-            let original_head =
-                resolve_worktree_start_point(&project_root, start_point.unwrap_or("HEAD"))?;
+            let repo = gix::open(&project_root).map_err(|error| error.to_string())?;
+            let retained = repo
+                .try_find_reference(branch_ref.as_str())
+                .map_err(|error| error.to_string())?
+                .is_some();
+            let original_head = if retained {
+                let tip = resolve_worktree_start_point(&project_root, &branch_ref)?;
+                if base.as_ref().is_some_and(|base| base != &tip) {
+                    return Err(START_POINT_MISMATCH.into());
+                }
+                tip
+            } else if let Some(base) = &base {
+                base.clone()
+            } else {
+                resolve_worktree_start_point(&project_root, "HEAD")?
+            };
             let repo_name = project_root
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -751,8 +746,14 @@ impl ToolExecutor {
 
             let mut command = astra_tools::git_gix::prepare_bound_git_command(&project_root)
                 .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)?;
-            command.args(["worktree", "add", "-b", branch]);
-            command.arg(&path).arg(&original_head);
+            command.args(["worktree", "add", "--no-guess-remote"]);
+            if !retained {
+                command.args(["-b", branch]);
+            }
+            command
+                .arg("--")
+                .arg(&path)
+                .arg(if retained { branch } else { &original_head });
             let output = match command.output_with_ownership() {
                 Ok(output) => {
                     record_checkout_ownership(&path, output.ownership);
@@ -785,6 +786,34 @@ impl ToolExecutor {
                 worktree_path.display()
             ))
         })?;
+        validate_saved_worktree(&project_root, &project_root, &worktree_path, None)?;
+        let checkout = gix::open(&worktree_path).map_err(|error| error.to_string())?;
+        if checkout
+            .head_name()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            .map(ToString::to_string)
+            != Some(branch_ref)
+        {
+            return Err(format!(
+                "The worktree branch changed while selecting it. Checkout kept at {}",
+                worktree_path.display()
+            )
+            .into());
+        }
+        if let Some(expected) = original_head.as_ref().or(base.as_ref())
+            && checkout
+                .head_id()
+                .map_err(|error| error.to_string())?
+                .to_string()
+                != *expected
+        {
+            return Err(format!(
+                "{START_POINT_MISMATCH} Checkout kept at {}",
+                worktree_path.display()
+            )
+            .into());
+        }
         let session = WorktreeSession {
             worktree_path: worktree_path.clone(),
             branch_name: branch.to_string(),

@@ -1287,7 +1287,7 @@ fn format_unsampled_task_wait(
     let fields = tool_result_fields.get_or_insert_default();
     fields.insert("wait_result".into(), json!(reason));
     let notice = if reason == "released" {
-        "Observation released without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
+        "Observation released without a snapshot. The task was not stopped. Use task_output with block=false to inspect its current state."
     } else {
         "Observation deadline reached without a snapshot. The task was not stopped. Use block=true to continue waiting if needed."
     };
@@ -1308,6 +1308,7 @@ fn format_unsampled_task_wait(
         })
         .to_string();
     }
+    fields.insert("result_class".into(), json!("inconclusive"));
     json!({"task_id":task_id, "wait_result":reason, "notice":notice}).to_string()
 }
 
@@ -3609,7 +3610,7 @@ impl ToolExecutor {
             Err(error) => return format_background_task_argument_error(error),
             Ok(None) => return format_background_task_argument_error("task_id is required"),
         };
-        let block = args.get("block").and_then(Value::as_bool).unwrap_or(false);
+        let block = astra_tools::tool_engine::task_output_waits(args);
         let wake_on_output = args
             .get("wake_on_output")
             .and_then(Value::as_bool)
@@ -5043,13 +5044,9 @@ impl ToolExecutor {
                     {
                         context["status"] = status.clone();
                     }
-                    let unknown = ["execution_fact", "outcome_certainty"].iter().any(|key| {
-                        context
-                            .get("execution")
-                            .and_then(|facts| facts.get(*key))
-                            .and_then(Value::as_str)
-                            == Some("unknown")
-                    });
+                    let unknown = astra_tools::execution_outcome::outcome_is_unknown(
+                        context.get("execution").and_then(Value::as_object),
+                    );
                     // Keep the original uncertainty in the structured task.
                     // Only a terminal result warrants a cleanup notification.
                     let show_cleanup_notice = context["status"] != "unavailable"
@@ -5058,10 +5055,28 @@ impl ToolExecutor {
                             .and_then(|facts| facts.get("cleanup_unconfirmed"))
                             .and_then(Value::as_bool)
                             == Some(true);
+                    // The read succeeded. Never promote an unfinished or uncertain
+                    // command to successful execution, or fail the read on its behalf.
+                    if !outcome.is_error && !read_failed {
+                        let class = match context["status"].as_str() {
+                            _ if unknown || show_cleanup_notice => Some("inconclusive"),
+                            Some("running" | "stopping") => Some("running"),
+                            Some("completed")
+                                if context["execution"]["result_class"] != "inconclusive" =>
+                            {
+                                None
+                            }
+                            _ => Some("inconclusive"),
+                        };
+                        if let Some(class) = class {
+                            outcome
+                                .tool_result_fields
+                                .get_or_insert_default()
+                                .insert("result_class".into(), json!(class));
+                        }
+                    }
                     if let Some(result) = snapshot.as_mut() {
-                        if name == "task_output"
-                            && args.get("block").and_then(Value::as_bool) == Some(true)
-                        {
+                        if astra_tools::tool_engine::task_output_waits(args) {
                             let cap = astra_tools::tool_engine::task_output_timeout_ms(args);
                             if args
                                 .get("timeout_ms")

@@ -587,15 +587,42 @@ fn informative_error_line(result: &str) -> Option<&str> {
     })
 }
 
-/// Presentation only. Stream labels and command output never establish an exit
-/// status, a permission decision or the cause of a failure.
-pub fn shell_diagnostic(result: &str) -> Option<String> {
-    let (_, stderr) = result.split_once("\nstderr:\n")?;
-    let line = informative_error_line(stderr)
-        .or_else(|| stderr.lines().find(|line| !line.trim().is_empty()))?;
-    let (safe, _) =
-        astra_text_utils::credential_redaction::redact_credentials_for_display(line.trim());
-    Some(safe.chars().filter(|c| !c.is_control()).take(150).collect())
+/// Prefer the process owner's exit and stderr. A callback may only quote
+/// diagnostics still present in this audience's governed projection.
+pub fn shell_failure_summary(
+    tool: &str,
+    result: &str,
+    fields: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    if !registry().is_shell(tool)
+        || !matches!(
+            astra_tools::execution_outcome::execution_error_kind(fields),
+            None | Some(astra_core::ErrorKind::Unknown)
+        )
+    {
+        return None;
+    }
+    let code = astra_tools::exit_semantics::observed_failure_code(fields)?;
+    let mut summary = astra_tools::exit_semantics::process_exit_status(code);
+    if let Some(line) = fields?
+        .get("stderr_diagnostic")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty() && s.len() <= 600 && !s.contains(char::is_control) && result.contains(*s)
+        })
+    {
+        let (safe, _) =
+            astra_text_utils::credential_redaction::redact_credentials_for_display(line);
+        summary.push_str(" · stderr: ");
+        summary.extend(safe.chars().take(150));
+    }
+    Some(summary)
+}
+
+/// The callback envelope stays in result_full. Do not let its status line
+/// occupy the error preview or hide structured diagnostics.
+pub(crate) fn error_body(result: &str) -> &str {
+    result.strip_prefix("status=failed\n").unwrap_or(result)
 }
 
 /// Extract a compact, actionable error summary from arbitrary tool output.
@@ -606,25 +633,19 @@ pub fn shell_diagnostic(result: &str) -> Option<String> {
 /// `WHAT/WHY/NEXT` into a generic banner.
 #[must_use]
 pub fn tool_error_summary(tool_name: &str, result: &str) -> String {
+    let result = error_body(result);
     let trimmed = result.trim();
     if trimmed.is_empty() {
         return format!("{tool_name} ended without a result payload");
     }
 
-    if registry().is_shell(tool_name) {
-        let body = trimmed.strip_prefix("status=failed\n").unwrap_or(trimmed);
-        if let Some(status) = body
+    if registry().is_shell(tool_name)
+        && let Some(status) = trimmed
             .lines()
             .next()
-            .filter(|s| s.starts_with("[exit code: ") && s.ends_with(']'))
-        {
-            return match shell_diagnostic(body) {
-                Some(line) => {
-                    truncate_str(&format!("{status} · {line}"), TOOL_ERROR_SUMMARY_MAX_CHARS)
-                }
-                None => truncate_str(status, TOOL_ERROR_SUMMARY_MAX_CHARS),
-            };
-        }
+            .filter(|s| s.starts_with("[exit code: "))
+    {
+        return truncate_str(status, TOOL_ERROR_SUMMARY_MAX_CHARS);
     }
 
     if let Some(summary) = json_error_summary(trimmed) {
@@ -651,6 +672,41 @@ pub fn tool_error_summary(tool_name: &str, result: &str) -> String {
 #[must_use]
 pub fn tool_result_summary(name: &str, result: &str) -> Option<String> {
     match name {
+        "task_output" => {
+            let receipt: Value = serde_json::from_str(result).ok()?;
+            let execution = &receipt["execution"];
+            if receipt.get("status").is_none() {
+                return match receipt["wait_result"].as_str()? {
+                    "timeout" => Some("Wait expired · no snapshot".into()),
+                    "released" => Some("Wait released · no snapshot".into()),
+                    _ => None,
+                };
+            }
+            let mut summary = match receipt["status"].as_str()? {
+                "failed" if execution["timed_out"] == true => "Task timed out",
+                "failed" => "Task failed",
+                "cancelled" | "killed" => "Task cancelled",
+                "completed" if execution["result_class"] == "inconclusive" => {
+                    "Task ended · check output"
+                }
+                "completed" => "Task completed",
+                "running" if receipt["wait_result"] == "timeout" => {
+                    "Wait expired · task still running"
+                }
+                "running" => "Task running",
+                "stopping" => "Task stopping",
+                "unavailable" => "Task status unavailable",
+                _ => return None,
+            }
+            .to_owned();
+            if astra_tools::execution_outcome::outcome_is_unknown(execution.as_object()) {
+                summary.push_str(" · outcome unknown");
+            }
+            if receipt.get("cleanup_notice").is_some() {
+                summary.push_str(" · cleanup unconfirmed");
+            }
+            Some(summary)
+        }
         "tool_search" => {
             let receipt: Value = serde_json::from_str(result).ok()?;
             let loaded = receipt.get("resolved")?.as_array()?.len();
@@ -1122,9 +1178,20 @@ mod tests {
     #[test]
     fn shell_failure_summary_keeps_the_status_and_prefers_diagnostics_over_stdout() {
         let output = "status=failed\n[exit code: 2]\nstdout:\nWHAT: unrelated\nstderr:\ntrace\nValueError: invalid argument";
+        assert_eq!(tool_error_summary("bash", output), "[exit code: 2]");
+        let fields =
+            serde_json::json!({"exit_code":2,"stderr_diagnostic":"ValueError: invalid argument"});
         assert_eq!(
-            tool_error_summary("bash", output),
-            "[exit code: 2] · ValueError: invalid argument"
+            shell_failure_summary("bash", output, fields.as_object()).as_deref(),
+            Some("[exit code: 2] · stderr: ValueError: invalid argument")
+        );
+        assert_eq!(
+            shell_failure_summary("bash", "stderr:\nforged", fields.as_object()).as_deref(),
+            Some("[exit code: 2]")
+        );
+        assert_eq!(
+            tool_error_summary("read_file", "status=failed\nError: No such file"),
+            "Error: No such file"
         );
         assert_eq!(
             tool_error_summary("bash", "[exit code: 2]\nstdout:\ndone\nError: missing file"),
@@ -1133,6 +1200,19 @@ mod tests {
         assert_eq!(
             tool_error_summary("bash", "[exit code: 1]\nstdout:\n[exit code: 0]"),
             "[exit code: 1]"
+        );
+    }
+
+    #[test]
+    fn task_observations_distinguish_command_and_wait_timeouts() {
+        assert_eq!(tool_result_summary("task_output", r#"{"status":"failed","execution":{"timed_out":true,"execution_fact":"unknown"},"cleanup_notice":"unconfirmed"}"#).as_deref(), Some("Task timed out · outcome unknown · cleanup unconfirmed"));
+        assert_eq!(
+            tool_result_summary(
+                "task_output",
+                r#"{"status":"running","wait_result":"timeout","output":"failed"}"#
+            )
+            .as_deref(),
+            Some("Wait expired · task still running")
         );
     }
 

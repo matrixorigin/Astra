@@ -395,7 +395,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "pattern",
                 "context_lines",
             ][..],
-            "Check status. block=true waits for exit, wake_on_output for interaction. Page after exit or search by literal.",
+            astra_tools::schemas::TASK_OUTPUT_GUIDANCE,
         ),
         "str_replace" => (
             &[
@@ -487,6 +487,8 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "case_sensitive",
                 "fixed_strings",
                 "max_matches",
+                "offset",
+                "head_limit",
                 "context_lines",
                 "output_mode",
             ][..],

@@ -132,7 +132,9 @@ uses the same command-class default at admission and execution, subject to
 resource limits. An explicit timeout overrides that default. Yielding and
 waiting do not extend it. A confirmed command timeout is reported separately
 from uncertain process cleanup and partial capture.
-For completion, use `block=true` alone. For interactive shells, a live
+For completion, use `block=true` or `timeout_ms`. For an immediate snapshot,
+omit both or set `block=false`. A successful read can report a failed task,
+an unknown outcome or unconfirmed cleanup. For interactive shells, a live
 activity preview defaults to 1 KiB. Explicit windows and completed output
 retain their ordinary budgets. A timeout waiting for a newer revision
 returns the status and revision without repeating the old output.

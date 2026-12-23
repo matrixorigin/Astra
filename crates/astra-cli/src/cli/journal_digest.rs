@@ -775,16 +775,7 @@ fn effective_error_text(c: &session_journal::ToolCallRecord) -> String {
 /// Classify a tool failure error message into a coarse category.
 fn classify_tool_error(error: &str) -> ErrorCategory {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("safety guard") || lower.contains("shell_obfuscation") {
-        ErrorCategory::SafetyGuard
-    } else if lower.contains("dangerous command")
-        || lower.contains("dangerous pattern")
-        || lower.contains("permission denied")
-        || lower.contains("denied by rule")
-        || lower.contains("blocked by default")
-    {
-        ErrorCategory::PermissionDenied
-    } else if lower.contains("invalid input:")
+    if lower.contains("invalid input:")
         || lower.contains("missing field")
         || lower.contains("missing required")
         || lower.contains("is required")
@@ -807,17 +798,28 @@ fn classify_tool_record(call: &session_journal::ToolCallRecord) -> ErrorCategory
     if has_observed_shell_exit(call) {
         return ErrorCategory::ToolError;
     }
-    let text_category = classify_tool_error(&effective_error_text(call));
+    // Only a typed denial establishes policy. Command output and sparse
+    // copies of a receipt may quote any guard message.
     match call.error_kind {
-        Some(astra_core::ErrorKind::PolicyDenied)
-            if text_category == ErrorCategory::SafetyGuard =>
-        {
-            ErrorCategory::SafetyGuard
+        Some(astra_core::ErrorKind::PolicyDenied) => {
+            let lower = effective_error_text(call).to_ascii_lowercase();
+            if lower.contains("safety guard") || lower.contains("shell_obfuscation") {
+                ErrorCategory::SafetyGuard
+            } else {
+                ErrorCategory::PermissionDenied
+            }
         }
-        Some(astra_core::ErrorKind::PolicyDenied) => ErrorCategory::PermissionDenied,
         Some(astra_core::ErrorKind::Cancelled) => ErrorCategory::Cancelled,
         Some(astra_core::ErrorKind::ToolOutcomeUnknown) => ErrorCategory::Unknown,
-        Some(astra_core::ErrorKind::Unknown) | None => text_category,
+        Some(astra_core::ErrorKind::Unknown) | None
+            if call.was_executed()
+                && astra_turn_core::tool::categories::registry().is_shell(&call.name) =>
+        {
+            ErrorCategory::ToolError
+        }
+        Some(astra_core::ErrorKind::Unknown) | None => {
+            classify_tool_error(&effective_error_text(call))
+        }
         Some(_) => ErrorCategory::ToolError,
     }
 }
@@ -2362,10 +2364,7 @@ fn build_digest_with_owners(
     let mut reported_root_noop_or_cached_tool_calls: u64 = 0;
     let mut observed_root_tool_failures: u64 = 0;
     let mut seen_root_failed_invocations = std::collections::HashSet::new();
-    let mut guard_evidence = std::collections::HashMap::<
-        &astra_turn_types::ToolInvocationIdentity,
-        (bool, bool, bool),
-    >::new();
+    let mut seen_guard_blocks = std::collections::HashSet::new();
     let mut seen_root_failure_details: std::collections::HashMap<
         &astra_turn_types::ToolInvocationIdentity,
         (usize, &session_journal::ToolCallRecord),
@@ -2576,20 +2575,9 @@ fn build_digest_with_owners(
                     u64::from(key.is_none_or(|key| seen_root_failed_invocations.insert(key)));
                 let error = effective_error_text(call);
                 let category = classify_tool_record(call);
-                if let Some(key) = key {
-                    let evidence = guard_evidence.entry(key).or_default();
-                    evidence.0 |= category == ErrorCategory::SafetyGuard;
-                    evidence.2 |= category == ErrorCategory::SafetyGuard
-                        && call.error_kind == Some(astra_core::ErrorKind::PolicyDenied);
-                    evidence.1 |= has_observed_shell_exit(call)
-                        || call.error_kind.is_some_and(|kind| {
-                            !matches!(
-                                kind,
-                                astra_core::ErrorKind::Unknown
-                                    | astra_core::ErrorKind::PolicyDenied
-                            )
-                        });
-                } else if category == ErrorCategory::SafetyGuard {
+                if category == ErrorCategory::SafetyGuard
+                    && key.is_none_or(|key| seen_guard_blocks.insert(key))
+                {
                     safety_guard_blocks += 1;
                 }
                 if matches!(focus, DigestFocus::All) {
@@ -2630,19 +2618,7 @@ fn build_digest_with_owners(
                                     detail.error_kind = call.error_kind;
                                     *prior = call;
                                 }
-                                if has_observed_shell_exit(prior) {
-                                    continue;
-                                }
-                                if specific(prior.error_kind).is_none() {
-                                    detail.error_category =
-                                        classify_tool_error(&detail.error_preview);
-                                }
-                                if guard
-                                    && matches!(
-                                        specific(prior.error_kind),
-                                        None | Some(astra_core::ErrorKind::PolicyDenied)
-                                    )
-                                {
+                                if guard {
                                     detail.error_category = ErrorCategory::SafetyGuard;
                                 }
                             } else {
@@ -3259,11 +3235,6 @@ fn build_digest_with_owners(
     let subrun_total_provider_input_tokens = subrun_total_tokens_in
         .saturating_add(subrun_total_cache_read_tokens)
         .saturating_add(subrun_total_cache_creation_tokens);
-
-    safety_guard_blocks += guard_evidence
-        .values()
-        .filter(|(guard, other_typed, typed_guard)| *typed_guard || (*guard && !*other_typed))
-        .count() as u64;
 
     Ok(JournalDigest {
         schema_version: SCHEMA_VERSION,
@@ -5295,7 +5266,7 @@ mod tests {
 
         let sid = "test-failed-tools-00000000-0000-0000-0000-000000000010";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"list_dir","ok":false,"ms":5,"error_kind":"cancelled","disposition":"unknown"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"list_dir","ok":false,"ms":5,"error_kind":"cancelled","disposition":"unknown"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
         )
         .expect("write journal");
 
@@ -5636,7 +5607,7 @@ mod tests {
         call["recovery_evidence"] = serde_json::json!(
             astra_tools::exit_semantics::command_exit_failure_evidence(Some(1))
         );
-        for records in [[&call, &sparse], [&sparse, &call]] {
+        for records in [[&call, &sparse], [&sparse, &call], [&sparse, &sparse]] {
             let event = serde_json::json!({"type":"turn","ts":"t","session_id":sid,"turn":1,"producer_scope":{"run_id":"run"},"tool_calls":records});
             write_test_journal(journal_path_for_test(sid), event.to_string()).unwrap();
             let digest = build_digest(sid, DigestFocus::All).unwrap();
@@ -5733,7 +5704,7 @@ mod tests {
 
         let sid = "test-summary-focus-00000000-0000-0000-0000-000000000012";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
         )
         .expect("write journal");
 
@@ -5881,7 +5852,7 @@ mod tests {
 
         let sid = "test-summary-sgb-00000000-0000-0000-0000-000000000013";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
         )
         .expect("write journal");
 

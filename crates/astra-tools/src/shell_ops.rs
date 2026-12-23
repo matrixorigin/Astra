@@ -1708,8 +1708,16 @@ async fn execute_bash_inner(
                 .with_result_class(classify_command_result(Some(exit_code)))
         }
     };
+    let mut result = result.with_exit_code(exit_code);
+    if exit_code != 0 && !output.timed_out && !output.cancelled && !output.scope_quarantined {
+        crate::exit_semantics::insert_stderr_diagnostic(
+            result.metadata.get_or_insert_default(),
+            &output.stderr,
+            &result.output,
+        );
+    }
     attach_scope_settled(
-        attach_source_preimage(result.with_exit_code(exit_code), source_preimages),
+        attach_source_preimage(result, source_preimages),
         output.scope_settled,
         output.scope_ownership,
         output.scope_quarantined,
@@ -2167,7 +2175,7 @@ async fn grep_at_authorized_path_with_rg(
     } else if timed_out {
         if !result_text.is_empty() {
             result_text.push_str(
-                "\n\n[grep timed out — showing partial results. Narrow the search with 'path', 'include'/'glob', or 'type'.]",
+                "\n\n[grep timed out — showing partial results. Narrow the search with 'path' or 'include'.]",
             );
         } else {
             result_text = "[grep timed out — no partial results captured]".into();
@@ -2179,7 +2187,7 @@ async fn grep_at_authorized_path_with_rg(
         && let Some(limit) = effective_limit
     {
         result_text.push_str(&format!(
-            "\n\n[Results limited to {limit} lines. Use 'offset' to paginate or 'head_limit: 0' for unlimited.]"
+            "\n\n[Results limited to {limit} lines. Use 'offset' to paginate or 'head_limit: 0' to remove the page limit.]"
         ));
     }
     if args
@@ -2193,12 +2201,17 @@ async fn grep_at_authorized_path_with_rg(
         ));
     }
     if partial_index {
+        if before_context_lines.unwrap_or_default() > 0
+            || after_context_lines.unwrap_or_default() > 0
+        {
+            result_text.insert_str(0, "[Context omitted from this sample.]\n");
+        }
         result_text.insert_str(0, "[Partial grep sample: the match index exceeded its budget. Global order and offsets are unavailable. Narrow 'path' or 'include' for a complete search.]\n");
     } else if stdout_capped {
         result_text.push_str(if directory_content {
             "\n\n[Sorted grep page capped at the capture budget. Use a smaller 'head_limit' and 'offset' to continue.]"
         } else {
-            "\n\n[grep backend output capped before pagination. Narrow 'path', 'include'/'glob', 'type', or 'head_limit' for complete results.]"
+            "\n\n[grep backend output capped before pagination. Narrow 'path' or 'include' for complete results.]"
         });
     }
     if was_truncated_by_output_limit {
@@ -6930,6 +6943,7 @@ printf 'probe.txt\0%s\n' '1:needle'
                         result.output
                     );
                     assert!(result.output.contains("Partial grep sample"));
+                    assert!(result.output.contains("Context omitted"));
                     assert!(
                         !result.output.contains("neighbor") && !result.output.contains("paginate")
                     );
@@ -8814,6 +8828,7 @@ exec sleep 15
         assert!(result.output.len() <= 128);
         assert!(result.output.contains("diagnostic"), "{}", result.output);
         assert!(result.output.contains("[exit code: 141]"));
+        assert_eq!(result.metadata.unwrap()["stderr_diagnostic"], "diagnostic");
         assert!(!result.output.contains("SIGPIPE"));
     }
 

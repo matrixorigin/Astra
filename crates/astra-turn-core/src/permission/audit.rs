@@ -391,32 +391,40 @@ pub fn record_evaluated_for_session(
 
 /// Append an [`ApprovalResolvedEvent`] to the global ring.
 pub fn record_resolved(event: ApprovalResolvedEvent) {
-    record_resolved_for_session(None, event);
+    record_resolved_for_session(None, None, event);
 }
 
 /// Append an [`ApprovalResolvedEvent`] to the global ring and, when a
 /// session id is available, to that session's durable JSONL journal.
-pub fn record_resolved_for_session(session_id: Option<&str>, event: ApprovalResolvedEvent) {
+pub fn record_resolved_for_session(
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    event: ApprovalResolvedEvent,
+) {
     let journal_event = PermissionAuditEvent::Resolved(event.clone());
     if let Ok(mut r) = ring().lock() {
         r.push_resolved(event);
     }
-    append_to_session_journal(session_id, None, &journal_event);
+    append_to_session_journal(session_id, run_id, &journal_event);
 }
 
 /// Append a [`RulePersistedEvent`] to the global ring.
 pub fn record_persisted(event: RulePersistedEvent) {
-    record_persisted_for_session(None, event);
+    record_persisted_for_session(None, None, event);
 }
 
 /// Append a [`RulePersistedEvent`] to the global ring and, when a session id
 /// is available, to that session's durable JSONL journal.
-pub fn record_persisted_for_session(session_id: Option<&str>, event: RulePersistedEvent) {
+pub fn record_persisted_for_session(
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    event: RulePersistedEvent,
+) {
     let journal_event = PermissionAuditEvent::Persisted(event.clone());
     if let Ok(mut r) = ring().lock() {
         r.push_persisted(event);
     }
-    append_to_session_journal(session_id, None, &journal_event);
+    append_to_session_journal(session_id, run_id, &journal_event);
 }
 
 /// Use the invocation ID shared with the executor receipt. Standalone checks

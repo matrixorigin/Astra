@@ -677,7 +677,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "         - Launch before child-specific checks. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Split scopes. Pass references and evidence children cannot access. Share environment limits, completed checks and pending work with same-executor children, not review conclusions. Batch updates; avoid polling.\n",
+            " Split scopes. Share accessible references or send missing evidence inline. Share limits, completed checks and pending work with same-executor children, not review conclusions. Batch updates and avoid polling.\n",
         ));
     }
     if agent_visible {

@@ -307,16 +307,16 @@ fn tool_call_disposition_from_result_fields(
 fn emit_tool_display_feedback(
     quiet: bool,
     term: &mut dyn HeadlessRoundTerminal,
-    name: &str,
-    args: &Value,
-    result_str: &str,
+    execution: &HeadlessResolvedExecution,
     is_err: bool,
-    is_edge_tool: bool,
     executed_ms: u64,
 ) {
+    let name = execution.name.as_str();
+    let result_str = execution.result_str.as_str();
+    let is_edge_tool = execution.is_edge_tool;
     if !quiet && !is_edge_tool {
         let duration_str = format_headless_tool_duration(Duration::from_millis(executed_ms));
-        let detail = tool_call_detail(name, args);
+        let detail = tool_call_detail(name, &execution.args);
         let summary = if !is_err {
             tool_result_summary(name, result_str)
         } else {
@@ -327,7 +327,12 @@ fn emit_tool_display_feedback(
                 HeadlessStderrStyle::Red,
                 headless_stderr_tool_error_line(name, &duration_str, detail.as_deref()),
             );
-            let summary = tool_error_summary(name, result_str);
+            let summary = astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                name,
+                result_str,
+                execution.tool_result_fields.as_ref(),
+            )
+            .unwrap_or_else(|| tool_error_summary(name, result_str));
             let preview = headless_stderr_error_preview_line(&summary, 100);
             term.emit_line(
                 HeadlessStderrStyle::Dim,
@@ -1048,49 +1053,29 @@ fn record_journal_error_summary(
     if confirmed_shell_timeout(execution, record.error_kind) && record.was_executed() {
         return format!("command timed out ({} ms elapsed)", record.ms);
     }
-    // An edge wrapper can put a generic status line ahead of the diagnostic.
-    // Only the process owner can attest the exit, never the command's text.
-    if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
-        && record.was_executed()
+    let projection = record.result_full.as_deref().unwrap_or_default();
+    if record.was_executed()
         && !record.outcome_is_unknown()
         && matches!(
             record.error_kind,
             None | Some(astra_core::ErrorKind::Unknown)
         )
-        && let Some(code) = astra_tools::exit_semantics::observed_failure_code(
-            execution.tool_result_fields.as_ref(),
-        )
+        && let Some(mut summary) =
+            astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                &execution.name,
+                projection,
+                execution.tool_result_fields.as_ref(),
+            )
     {
-        let mut summary = astra_tools::exit_semantics::process_exit_status(code);
-        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
-        // Only quote the governed journal projection. Its leading preview can
-        // be entirely occupied by stdout even when stderr explains the exit.
-        if let Some(line) = record
-            .result_full
-            .as_deref()
-            .and_then(astra_turn_core::headless_tool_status_display::shell_diagnostic)
-        {
-            let diagnostic = format!(" · output: {line}");
-            record.error = Some(format!(
-                "{}{diagnostic}",
-                astra_tools::exit_semantics::process_exit_status(code)
-            ));
-            summary.extend(
-                diagnostic
-                    .chars()
-                    .take(200usize.saturating_sub(summary.chars().count())),
-            );
+        record.error = Some(summary.clone());
+        if let Some(code) = astra_tools::exit_semantics::observed_failure_code(
+            execution.tool_result_fields.as_ref(),
+        ) {
+            astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
         }
         return summary;
     }
-    execution
-        .result_str
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("(no output)")
-        .chars()
-        .take(200)
-        .collect()
+    tool_error_summary(&execution.name, projection)
 }
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
@@ -1928,11 +1913,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         emit_tool_display_feedback(
             self.ctx.quiet,
             self.ctx.term,
-            &execution.name,
-            &execution.args,
-            &execution.result_str,
+            &execution,
             is_err,
-            execution.is_edge_tool,
             executed_ms,
         );
 

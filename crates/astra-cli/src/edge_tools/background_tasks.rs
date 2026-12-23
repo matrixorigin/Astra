@@ -4532,29 +4532,31 @@ mod tests {
         let executor =
             super::super::ToolExecutor::new(tmp.path()).with_background_tasks(registry.clone());
         let slots = SMALL_OUTPUT_READ_SLOTS.acquire_many(2).await.unwrap();
-        let outcome = executor
-            .execute_with_invocation_metadata_cancelable(
-                "task_output",
-                &json!({"task_id":task.id,"timeout_ms":5}),
-                astra_tools::tool_engine::ToolInvocationMetadata::default(),
-                None,
-            )
-            .await;
+        for args in [
+            json!({"task_id":task.id,"block":false,"timeout_ms":5}),
+            json!({"task_id":task.id,"timeout_ms":5}),
+        ] {
+            let outcome = executor
+                .execute_with_invocation_metadata_cancelable(
+                    "task_output",
+                    &args,
+                    astra_tools::tool_engine::ToolInvocationMetadata::default(),
+                    None,
+                )
+                .await;
+            let fields = outcome.tool_result_fields.as_ref().unwrap();
+            if outcome.is_error {
+                assert_eq!(fields["error_kind"], "tool_timeout");
+                assert_eq!(fields["stage"], "observation");
+            } else {
+                assert!(args.get("block").is_none(), "{outcome:?}");
+                assert_eq!(fields["wait_result"], "timeout");
+                assert_eq!(fields["result_class"], "inconclusive");
+            }
+            assert!(!fields.contains_key("task"));
+            executor.acknowledge_delivered_task_result("task_output", Some(fields));
+        }
         drop(slots);
-        assert!(
-            outcome.is_error && outcome.output.contains("observation timed out"),
-            "{outcome:?}"
-        );
-        assert!(
-            outcome
-                .tool_result_fields
-                .as_ref()
-                .unwrap()
-                .get("task")
-                .is_none()
-        );
-        executor
-            .acknowledge_delivered_task_result("task_output", outcome.tool_result_fields.as_ref());
         assert_eq!(
             registry
                 .kill_all_and_wait(Duration::from_secs(1))
@@ -7232,7 +7234,10 @@ mod concurrency_tests {
             super::super::ToolExecutor::new(temp.path()).with_background_tasks(registry.clone());
         let permits = SMALL_OUTPUT_READ_SLOTS.acquire_many(2).await.unwrap();
         let result = executor
-            .execute_with_metadata("task_output", &json!({"task_id":id,"timeout_ms":25}))
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":id,"block":false,"timeout_ms":25}),
+            )
             .await;
         assert!(result.is_error, "{result:?}");
         let fields = result.tool_result_fields.unwrap();

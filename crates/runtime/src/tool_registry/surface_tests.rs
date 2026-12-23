@@ -249,6 +249,11 @@ fn task_output_is_direct_when_available_and_keeps_observation_bounds() {
         astra_tools::schemas::validate_tool_arguments_against_schema("task_output", &args, &output)
             .is_ok()
     };
+    assert_eq!(
+        output["function"]["description"],
+        astra_tools::schemas::TASK_OUTPUT_GUIDANCE
+    );
+    assert!(valid(json!({"task_id":"t","timeout_ms":30000})));
     assert!(valid(
         json!({"task_id":"t", "block":true, "timeout_ms":30000})
     ));
@@ -634,7 +639,7 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     }
     let grep = find(&resident, "grep");
     for (lines, valid) in [(0, true), (10, true), (11, true), (-1, false)] {
-        let args = json!({"pattern":"needle","context_lines":lines});
+        let args = json!({"pattern":"needle","context_lines":lines,"head_limit":25,"offset":5});
         assert_eq!(
             astra_tools::schemas::validate_tool_arguments_against_schema("grep", &args, grep,)
                 .is_ok(),

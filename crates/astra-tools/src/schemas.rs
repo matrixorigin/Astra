@@ -35,6 +35,9 @@ const FANOUT_DISCOVERY_SUMMARY: &str = concat!(
 /// Keep this wording within the resident schema budget.
 pub const BASH_COMMAND_GUIDANCE: &str = "No $()/backticks; use literal write paths. Loops via python3. For external writes: minimal absolute roots, owned foreground delta.";
 
+/// The resident tool omits parameter prose. Keep its wait modes in sync with discovery.
+pub const TASK_OUTPUT_GUIDANCE: &str = "Read a snapshot. Wait with block=true or timeout_ms (max 300000). block=false keeps a snapshot. Use wake_on_output=true for interaction. Page after exit or search by literal.";
+
 /// Rebuild the compact discovery summary after a typed action projection.
 ///
 /// The retained action order is taken from the executable schema, while the
@@ -2453,6 +2456,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "case_sensitive": {"type": "boolean", "description": "Case-sensitive search."},
                         "fixed_strings": {"type": "boolean", "description": "Treat pattern as a literal string."},
                         "max_matches": {"type": "integer", "description": "Max matches per file"},
+                        "offset": {"type": "integer", "minimum": 0, "description": "Result lines to skip, default 0."},
+                        "head_limit": {"type": "integer", "minimum": 0, "description": "Result lines per page, default 100. Zero removes the page limit. Capture and output budgets still apply."},
                         "context_lines": {"type": "integer", "minimum": 0, "description": "Nearby lines before and after each match in content mode. Default 0, capped at 10 per side."},
                         "output_mode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "description": "content, files_with_matches, or count."}
                     },
@@ -2590,8 +2595,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "action": {"type": "string", "enum": ["enter", "exit"]},
-                        "branch": {"type": "string", "description": "Branch to create or select in an existing linked worktree; required for enter."},
-                        "start_point": {"type": "string", "minLength": 1, "description": "Optional commit or ref for a new branch; defaults to HEAD. For an existing worktree it must match its current commit."},
+                        "branch": {"type": "string", "description": "Local branch to create or reuse. Selects its existing linked checkout when available. Required for enter."},
+                        "start_point": {"type": "string", "minLength": 1, "description": "Optional commit or ref for a new branch; defaults to HEAD. For an existing branch it must match its current commit."},
                         "exit_action": {"type": "string", "enum": ["keep", "remove"], "description": "Keep (default) or remove only a worktree created by this selection. Removal preserves all branches. Existing checkouts are keep-only. Removal is unavailable on macOS and returns an error without exiting."},
                         "discard_changes": {"type": "boolean", "description": "Allow discarding local work when exiting with remove, including when Git cannot verify it is clean; defaults to false."}
                     },
@@ -3111,11 +3116,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "task_output",
-                "description": "Observe one exact task_id. A snapshot returns JSON with status, terminal, output and available controls; a successful observation does not mean the task succeeded. Live shell output is a bounded latest snapshot; use offset/next_offset after it ends. If waiting for completion, use block=true instead of repeated snapshots. Timeout leaves the task running. For failures, pattern searches captured output with bounded context. Input and stop requests are not terminal completion.",
+                "description": "Observe one exact task_id. A snapshot returns JSON with status, terminal, output and available controls; a successful observation does not mean the task succeeded. Live shell output is a bounded latest snapshot; use offset/next_offset after it ends. For completion use block=true or timeout_ms instead of repeated snapshots. Timeout leaves the task running. For failures, pattern searches captured output with bounded context. Input and stop requests are not terminal completion.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "x-astra-discovery-summary": "Read a snapshot. For completion use block=true alone (timeout_ms up to 300000). Add wake_on_output=true only for interactive output.",
+                    "x-astra-discovery-summary": TASK_OUTPUT_GUIDANCE,
                     "properties": {
                         "task_id": {
                             "type": "string",
@@ -3123,7 +3128,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "block": {
                             "type": "boolean",
-                            "description": "Wait for terminal status, release by parent input, or a bounded timeout. Set wake_on_output=true to observe interactive shell output instead. Timeout keeps the task running and normally returns status only. Use a snapshot for progress. Default false."
+                            "description": "Wait for completion, release or timeout. Defaults to true with timeout_ms unless reading a pattern or offset. Set false for a snapshot."
                         },
                         "wake_on_output": {
                             "type": "boolean",
@@ -3165,7 +3170,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "timeout_ms": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "Requested ms to wait for a task event when block=true, or for the observation response when block=false. A timed-out observation does not stop the task. Default 30000, capped at 300000."
+                            "description": "Wait up to this many ms. With block=false, pattern or offset, bounds the read only. Default 30000, capped at 300000."
                         }
                     },
                     "required": ["task_id"]
@@ -5164,7 +5169,14 @@ mod tests {
         let wait = json!({"task_id":"job","block":true,"timeout_ms":420000});
         validate_tool_arguments("task_output", &wait).unwrap();
         assert_eq!(crate::tool_engine::task_output_timeout_ms(&wait), 300_000);
-        validate_tool_arguments("grep", &json!({"pattern":"needle","context_lines":20})).unwrap();
+        validate_tool_arguments(
+            "grep",
+            &json!({"pattern":"needle","context_lines":20,"offset":3,"head_limit":0}),
+        )
+        .unwrap();
+        for key in ["offset", "head_limit"] {
+            assert!(validate_tool_arguments("grep", &json!({"pattern":"needle",key:-1})).is_err());
+        }
         assert!(
             validate_tool_arguments("grep", &json!({"pattern":"needle","context_lines":-1}))
                 .is_err()

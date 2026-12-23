@@ -66,6 +66,16 @@ pub fn journal_record_edge_tool_result(
         .and_then(|fields| fields.get("result_class"))
         .and_then(serde_json::Value::as_str)
         .map(ToString::to_string);
+    if !record.ok
+        && record.was_executed()
+        && let Some(summary) = crate::headless_tool_status_display::shell_failure_summary(
+            &result.tool,
+            &output,
+            fields,
+        )
+    {
+        record.error = Some(summary);
+    }
     record
 }
 
@@ -442,7 +452,12 @@ pub fn journal_record_executed_tool_call(
         ms: tool_elapsed_ms,
         error: if is_err {
             // Keep up to 500 chars of error (multi-line) for better diagnostics
-            Some(result_str.chars().take(500).collect())
+            Some(
+                crate::headless_tool_status_display::error_body(result_str)
+                    .chars()
+                    .take(500)
+                    .collect(),
+            )
         } else {
             None
         },
@@ -568,6 +583,9 @@ mod tests {
             assert_eq!(local.result_full.as_deref(), Some(expected));
             assert_eq!(local.result_full, remote.result_full);
             assert_eq!(local.error, remote.error);
+            if let Some(body) = expected.strip_prefix("status=failed\n") {
+                assert_eq!(local.error.as_deref(), Some(body));
+            }
             assert_eq!(local.ok, !failed);
             assert_eq!(local.tool_call_id.as_deref(), Some("call-1"));
         }
