@@ -1684,7 +1684,9 @@ Private replay requires closed blocks, string thinking content (including
 an explicit empty string) and well-formed signature fragments after the text.
 An omitted signature may arrive in later deltas. Both transports discard
 the entire private replay on a malformed thinking or signature field or
-missing, empty or non-string redacted data.
+missing, empty or non-string redacted data. An unknown content block or
+an unrecognized or malformed block delta also invalidates replay. Signature
+fragments must never be joined across a gap.
 Public output and valid tools remain available.
 A missing tool name stays invalid in both streaming and non-streaming responses.
 
