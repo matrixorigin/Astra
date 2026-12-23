@@ -689,6 +689,12 @@ shell provider no longer has these generic repository/GitHub operations. Shell
 execution uses that provider's existing credential and isolation boundary; Server
 credentials are never implicitly copied into a local shell.
 
+For a confirmed nonzero shell exit, the journal keeps the executor's status
+and can quote a bounded diagnostic from the governed result. The CLI prefers
+stderr over ordinary output. Output text cannot establish a policy rejection
+or override the reported exit. A compound command's exit alone cannot establish
+the outcome of every step.
+
 The deferred `worktree(action=enter|exit)` tool owns session workspace switching
 on CLI and User Runner. It invokes the existing worktree lifecycle owner under
 the workspace writer lease. `enter` creates and selects a new

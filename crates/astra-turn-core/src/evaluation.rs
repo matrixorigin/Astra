@@ -15,9 +15,8 @@ use std::path::{Component, Path, PathBuf};
 pub const LLM_ROUND_CHURN_THRESHOLD: usize = 8;
 pub const EXPLORATION_FAMILY_CHURN_THRESHOLD: usize = 3;
 
-/// A known command exit is useful observation evidence. It cannot certify
-/// validation or settle an earlier failure. Keep explicit validation strict.
-fn record_is_observed_shell_exit(record: &ToolCallRecord) -> bool {
+/// A process status attested by the executor, independent of any output text.
+pub fn has_observed_shell_exit(record: &ToolCallRecord) -> bool {
     !record.ok
         && record.execution_ok.is_none()
         && record.was_executed()
@@ -32,6 +31,12 @@ fn record_is_observed_shell_exit(record: &ToolCallRecord) -> bool {
             .as_ref()
             .is_some_and(astra_core::ToolFailureEvidence::is_observed_command_exit)
         && crate::tool::categories::registry().is_shell(&record.name)
+}
+
+/// A known command exit is useful observation evidence. It cannot certify
+/// validation or settle an earlier failure. Keep explicit validation strict.
+fn record_is_observed_shell_exit(record: &ToolCallRecord) -> bool {
+    has_observed_shell_exit(record)
         && record.authoritative_args_full().is_some_and(|raw| {
             normalize_validation_attempt_prefix(&record.name, raw).is_none()
                 && serde_json::from_str::<Value>(raw).is_ok_and(|args| {

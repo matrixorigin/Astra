@@ -587,6 +587,22 @@ fn informative_error_line(result: &str) -> Option<&str> {
     })
 }
 
+/// Presentation only. Stream labels and command output never establish an exit
+/// status, a permission decision or the cause of a failure.
+pub fn shell_diagnostic(result: &str) -> Option<String> {
+    let line = if let Some((_, stderr)) = result.rsplit_once("\nstderr:\n") {
+        informative_error_line(stderr)
+            .or_else(|| stderr.lines().find(|line| !line.trim().is_empty()))
+    } else {
+        // A command can merge both streams. Never promote arbitrary stdout.
+        let (_, stdout) = result.split_once("\nstdout:\n")?;
+        informative_error_line(stdout)
+    }?;
+    let (safe, _) =
+        astra_text_utils::credential_redaction::redact_credentials_for_display(line.trim());
+    Some(safe.chars().filter(|c| !c.is_control()).take(150).collect())
+}
+
 /// Extract a compact, actionable error summary from arbitrary tool output.
 ///
 /// Preference order is protocol-shaped rather than tool-shaped: structured JSON
@@ -598,6 +614,22 @@ pub fn tool_error_summary(tool_name: &str, result: &str) -> String {
     let trimmed = result.trim();
     if trimmed.is_empty() {
         return format!("{tool_name} ended without a result payload");
+    }
+
+    if registry().is_shell(tool_name) {
+        let body = trimmed.strip_prefix("status=failed\n").unwrap_or(trimmed);
+        if let Some(status) = body
+            .lines()
+            .next()
+            .filter(|s| s.starts_with("[exit code: ") && s.ends_with(']'))
+        {
+            return match shell_diagnostic(body) {
+                Some(line) => {
+                    truncate_str(&format!("{status} · {line}"), TOOL_ERROR_SUMMARY_MAX_CHARS)
+                }
+                None => truncate_str(status, TOOL_ERROR_SUMMARY_MAX_CHARS),
+            };
+        }
     }
 
     if let Some(summary) = json_error_summary(trimmed) {
@@ -1090,6 +1122,23 @@ mod tests {
     fn result_summary_str_replace() {
         let summary = tool_result_summary("str_replace", "Replaced successfully\n- old\n+ new");
         assert_eq!(summary.as_deref(), Some("2 lines changed"));
+    }
+
+    #[test]
+    fn shell_failure_summary_keeps_the_status_and_prefers_diagnostics_over_stdout() {
+        let output = "status=failed\n[exit code: 2]\nstdout:\nWHAT: unrelated\nstderr:\ntrace\nValueError: invalid argument";
+        assert_eq!(
+            tool_error_summary("bash", output),
+            "[exit code: 2] · ValueError: invalid argument"
+        );
+        assert_eq!(
+            tool_error_summary("bash", "[exit code: 2]\nstdout:\ndone\nError: missing file"),
+            "[exit code: 2] · Error: missing file"
+        );
+        assert_eq!(
+            tool_error_summary("bash", "[exit code: 1]\nstdout:\n[exit code: 0]"),
+            "[exit code: 1]"
+        );
     }
 
     #[test]

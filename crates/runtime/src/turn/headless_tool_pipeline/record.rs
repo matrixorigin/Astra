@@ -1041,7 +1041,10 @@ fn confirmed_shell_timeout(
         && !astra_tools::execution_outcome::execution_was_not_started(fields)
 }
 
-fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
+fn record_journal_error_summary(
+    execution: &HeadlessResolvedExecution,
+    record: &mut ToolCallRecord,
+) -> String {
     if confirmed_shell_timeout(execution, record.error_kind) && record.was_executed() {
         return format!("command timed out ({} ms elapsed)", record.ms);
     }
@@ -1059,6 +1062,17 @@ fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCal
         )
     {
         let mut summary = astra_tools::exit_semantics::process_exit_status(code);
+        // Only quote the governed journal projection. Its leading preview can
+        // be entirely occupied by stdout even when stderr explains the exit.
+        if let Some(line) = record
+            .result_full
+            .as_deref()
+            .and_then(astra_turn_core::headless_tool_status_display::shell_diagnostic)
+        {
+            summary.push_str(" · output: ");
+            summary.push_str(&line);
+            record.error = Some(summary.clone());
+        }
         astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
         return summary;
     }
@@ -1740,7 +1754,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // to introspect/reflect because they weren't promoted to error events.
         if is_err {
             if let Some(sid) = self.ctx.current_session_id {
-                if let Some(rec) = self.ctx.tool_call_records.last() {
+                if let Some(rec) = self.ctx.tool_call_records.last_mut() {
                     let error_msg = if result_delivery_failed {
                         format!(
                             "tool '{}' result could not be delivered completely",
@@ -1750,7 +1764,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         format!(
                             "tool '{}' failed: {}",
                             execution.name,
-                            journal_error_summary(&execution, rec)
+                            record_journal_error_summary(&execution, rec)
                         )
                     };
                     let event = astra_services::session_journal::JournalEvent::tool_call_error(

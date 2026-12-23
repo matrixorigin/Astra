@@ -2,6 +2,7 @@
 
 use crate::cli::tool_call_groups;
 use astra_services::session_journal::{self, JournalEventType};
+use astra_turn_core::evaluation::has_observed_shell_exit;
 use astra_turn_core::token_accounting::TokenAccounting;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -803,6 +804,9 @@ fn classify_tool_error(error: &str) -> ErrorCategory {
 }
 
 fn classify_tool_record(call: &session_journal::ToolCallRecord) -> ErrorCategory {
+    if has_observed_shell_exit(call) {
+        return ErrorCategory::ToolError;
+    }
     let text_category = classify_tool_error(&effective_error_text(call));
     match call.error_kind {
         Some(astra_core::ErrorKind::PolicyDenied)
@@ -2577,12 +2581,14 @@ fn build_digest_with_owners(
                     evidence.0 |= category == ErrorCategory::SafetyGuard;
                     evidence.2 |= category == ErrorCategory::SafetyGuard
                         && call.error_kind == Some(astra_core::ErrorKind::PolicyDenied);
-                    evidence.1 |= call.error_kind.is_some_and(|kind| {
-                        !matches!(
-                            kind,
-                            astra_core::ErrorKind::Unknown | astra_core::ErrorKind::PolicyDenied
-                        )
-                    });
+                    evidence.1 |= has_observed_shell_exit(call)
+                        || call.error_kind.is_some_and(|kind| {
+                            !matches!(
+                                kind,
+                                astra_core::ErrorKind::Unknown
+                                    | astra_core::ErrorKind::PolicyDenied
+                            )
+                        });
                 } else if category == ErrorCategory::SafetyGuard {
                     safety_guard_blocks += 1;
                 }
@@ -2617,12 +2623,17 @@ fn build_digest_with_owners(
                                 let guard = detail.error_category == ErrorCategory::SafetyGuard
                                     || category == ErrorCategory::SafetyGuard;
                                 if specific(prior_call.error_kind).is_none()
-                                    && specific(call.error_kind).is_some()
+                                    && (specific(call.error_kind).is_some()
+                                        || has_observed_shell_exit(call))
                                 {
                                     detail.error_category = category;
                                     detail.error_kind = call.error_kind;
                                     *prior = call;
-                                } else if specific(prior_call.error_kind).is_none() {
+                                }
+                                if has_observed_shell_exit(prior) {
+                                    continue;
+                                }
+                                if specific(prior.error_kind).is_none() {
                                     detail.error_category =
                                         classify_tool_error(&detail.error_preview);
                                 }
@@ -5608,6 +5619,34 @@ mod tests {
         let d = build_digest(sid, DigestFocus::All).expect("digest");
         assert_eq!(d.aggregates.safety_guard_blocks, 0);
         assert!(d.failed_tool_calls.is_empty());
+    }
+
+    #[test]
+    fn command_output_cannot_turn_an_observed_exit_into_a_guard_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "observed-shell-exit";
+        let mut call = serde_json::json!({
+            "name":"bash", "ok":false, "ms":1, "disposition":"executed",
+            "result_class":"execution_error", "error_kind":"unknown",
+            "tool_call_id":"id", "error":"[exit code: 1] · stderr: safety guard test failed",
+            "invocation_identity":{"user_id":"owner","session_id":sid,"run_id":"run","turn_chain_id":"chain","invocation_id":"id"}
+        });
+        let sparse = call.clone();
+        call["recovery_evidence"] = serde_json::json!(
+            astra_tools::exit_semantics::command_exit_failure_evidence(Some(1))
+        );
+        for records in [[&call, &sparse], [&sparse, &call]] {
+            let event = serde_json::json!({"type":"turn","ts":"t","session_id":sid,"turn":1,"producer_scope":{"run_id":"run"},"tool_calls":records});
+            write_test_journal(journal_path_for_test(sid), event.to_string()).unwrap();
+            let digest = build_digest(sid, DigestFocus::All).unwrap();
+            assert_eq!(digest.aggregates.safety_guard_blocks, 0);
+            assert_eq!(digest.failed_tool_calls.len(), 1);
+            assert_eq!(
+                digest.failed_tool_calls[0].error_category,
+                ErrorCategory::ToolError
+            );
+        }
     }
 
     #[test]

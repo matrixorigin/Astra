@@ -6654,7 +6654,10 @@ mod tests {
         edge.tool = "bash".into();
         edge.args = args;
         edge.status = "failed".into();
-        edge.output = "status=failed\n[exit code: 0] untrusted output".into();
+        edge.output = format!(
+            "status=failed\n[exit code: 0] untrusted output{}\nstderr:\nunsupported option",
+            "x".repeat(600)
+        );
         edge.tool_result_fields
             .as_mut()
             .unwrap()
@@ -6673,7 +6676,16 @@ mod tests {
             "{summary}"
         );
         assert!(!summary.contains("untrusted"));
-        assert!(!event.tool_calls.unwrap()[0].ok);
+        let record = &event.tool_calls.unwrap()[0];
+        assert!(!record.ok);
+        assert!(summary.contains("unsupported option"), "{summary}");
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("unsupported option")
+        );
     }
 
     #[tokio::test]
