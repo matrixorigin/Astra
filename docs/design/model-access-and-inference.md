@@ -1695,6 +1695,9 @@ thinking, signatures, redacted blocks, response ID, stop reason, tool IDs,
 names and arguments. Both transports allow at most 128 calls per response
 and limit each tool ID and name to 512 bytes.
 Initial arguments and JSON deltas consume the same budget before delivery.
+Tool fragments require both a content-block delta event and an input JSON
+delta. A misplaced fragment stops the batch before any tool callback.
+Heartbeats and unrelated extension events remain ignorable.
 Fragments update progress without copying the argument prefix. The stream
 callback receives each assembled call once, in order, after `message_stop`.
 On both transports, a tool batch requires `tool_use` or the existing
@@ -1706,7 +1709,9 @@ collection before batch admission. A late delta on a closed thinking
 block invalidates optional replay. A flat signature is retained only
 when the entire flat reasoning matches its single signed block.
 The raw `max_tokens` reason remains available for diagnostics and drives
-the same lifecycle handling as `length`.
+the same lifecycle handling as `length`. A complete signed or redacted
+block is replayable for a retry even without visible text. Plain unfinished
+reasoning alone is insufficient.
 Both transports require a JSON object for native tool input. In a stream,
 only an explicit empty object opens an argument buffer. Empty string deltas
 carry no data or progress. Missing or non-string fragments stop collection

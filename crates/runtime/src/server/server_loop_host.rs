@@ -1580,6 +1580,10 @@ fn provider_retry_assistant(result: &LlmCallResult) -> Value {
 fn provider_retry_has_replayable_response(result: &LlmCallResult) -> bool {
     crate::turn::llm::client::text_has_actionable_content(&result.full_text)
         || result
+            .anthropic_replay_blocks
+            .as_deref()
+            .is_some_and(astra_core::model_wire::anthropic::validate_replay_blocks)
+        || result
             .provider_continuation
             .as_ref()
             .and_then(|continuation| continuation["items"].as_array())
@@ -39856,6 +39860,39 @@ mod tests {
             astra_turn_types::runtime_authority_kind(&frame),
             Some("output_cap_continuation")
         );
+    }
+
+    #[test]
+    fn output_cap_retry_requires_complete_anthropic_replay_without_text() {
+        use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+        for block in [
+            AnthropicReplayBlock::RedactedThinking {
+                data: "opaque".into(),
+            },
+            AnthropicReplayBlock::Thinking {
+                thinking: String::new(),
+                signature: "sig".into(),
+            },
+            AnthropicReplayBlock::Thinking {
+                thinking: "unfinished".into(),
+                signature: String::new(),
+            },
+        ] {
+            let result = LlmCallResult {
+                finish_reason: Some("max_tokens".into()),
+                anthropic_replay_blocks: Some(vec![block.clone()]),
+                ..Default::default()
+            };
+            assert_eq!(result.lifecycle_finish_reason(), Some("length"));
+            let assistant = provider_retry_assistant(&result);
+            let complete = !matches!(&block, AnthropicReplayBlock::Thinking { signature, .. } if signature.is_empty());
+            assert_eq!(provider_retry_has_replayable_response(&result), complete);
+            if complete {
+                assert_eq!(assistant[REPLAY_BLOCKS_KEY], json!([block]));
+            } else {
+                assert!(assistant.get(REPLAY_BLOCKS_KEY).is_none());
+            }
+        }
     }
 
     #[test]

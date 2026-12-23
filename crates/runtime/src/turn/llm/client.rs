@@ -8818,8 +8818,29 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
         let index = block_index.unwrap_or_default();
         let active_tool = active_block.filter(|i| tool_calls_map.contains_key(i));
         let mut argument_fragment = None;
-        let stop_reason = event.pointer("/delta/stop_reason").and_then(Value::as_str);
+        let delta = &event["delta"];
+        let delta_type = delta.get("type").and_then(Value::as_str);
+        let stop_reason = delta.get("stop_reason").and_then(Value::as_str);
+        // Never splice fragments across a malformed event envelope. Pings,
+        // usage and unrelated extension events do not carry block payloads.
+        let block_delta = event_type == Some("content_block_delta");
+        let input_delta = delta_type == Some("input_json_delta");
+        let misplaced_delta = !block_delta
+            && event.get("delta").is_some()
+            && (event.get("index").is_some()
+                || matches!(
+                    delta_type,
+                    Some("signature_delta" | "thinking_delta" | "text_delta")
+                ));
+        if misplaced_delta {
+            stream_blocks = None;
+        }
+        let carries_input = input_delta || delta.get("partial_json").is_some();
+        let invalid_input = carries_input && !(block_delta && input_delta);
         let protocol_error = match event_type {
+            _ if invalid_input || (misplaced_delta && active_tool.is_some()) => {
+                Some("Anthropic tool argument fragment has an invalid event envelope")
+            }
             Some("message_start")
                 if saw_message_start || highest_block.is_some() || finish_reason.is_some() =>
             {
@@ -8896,10 +8917,8 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 None
             }
             Some("content_block_delta") => {
-                let input = event.pointer("/delta/type").and_then(Value::as_str)
-                    == Some("input_json_delta");
-                if input && open_input == Some(index) && block_index == active_tool {
-                    match event.pointer("/delta/partial_json").and_then(Value::as_str) {
+                if input_delta && open_input == Some(index) && block_index == active_tool {
+                    match delta.get("partial_json").and_then(Value::as_str) {
                         Some("") => continue,
                         Some(fragment) => {
                             argument_fragment = Some(fragment);
@@ -8910,7 +8929,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                         }
                     }
                 } else {
-                    (input || active_tool.is_some() || tool_calls_map.contains_key(&index))
+                    (input_delta || active_tool.is_some() || tool_calls_map.contains_key(&index))
                         .then_some("Anthropic tool arguments do not match the active tool block")
                 }
             }
@@ -9144,8 +9163,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
             Some("content_block_delta") => {
                 // A malformed or unknown fragment can leave a gap between two
                 // valid signature fragments. Never replay across that gap.
-                let delta = &event["delta"];
-                match delta.get("type").and_then(Value::as_str) {
+                match delta_type {
                     Some("text_delta") => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             charge!(text.len());
@@ -21266,6 +21284,10 @@ mod tests {
                 delta(json!({"type":"signature_delta","signature":"late"})),
             ],
             vec![late, stop.clone()],
+            vec![
+                json!({"index":0,"delta":{"type":"signature_delta","signature":"lost"}}),
+                stop.clone(),
+            ],
             gap(Value::Null),
             gap(json!({})),
             gap(json!({"type":"unknown"})),
@@ -21298,17 +21320,25 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_malformed_fragments_never_join_two_valid_halves() {
-        for bad in [None, Some(json!(null)), Some(json!({"bad":true}))] {
-            let mut delta = json!({"type":"input_json_delta"});
-            if let Some(value) = bad {
-                delta["partial_json"] = value;
-            }
+        let fragment = json!({"type":"input_json_delta","partial_json":"\"q\":\"expected\""});
+        for bad in [
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":null}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":{}}}),
+            json!({"type":null,"index":0,"delta":null}),
+            json!({"type":null,"index":0,"delta":fragment}),
+            json!({"index":0,"delta":fragment}),
+            json!({"type":"unknown","index":0,"delta":fragment}),
+            json!({"type":"ping","index":0,"delta":{"partial_json":"lost"}}),
+        ] {
+            let mut delivered = false;
             let wire = anthropic_sse(&[
                 json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"lookup","input":{}}}),
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}),
-                json!({"type":"content_block_delta","index":0,"delta":delta}),
+                bad,
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}),
                 json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
                 json!({"type":"message_stop"}),
             ]);
             let result = collect_anthropic_llm_stream(
@@ -21318,9 +21348,10 @@ mod tests {
                 LlmCancel::None,
                 stream_idle_timeout(),
                 stream_idle_timeout_after_progress(),
-                None,
+                Some(&mut |event| delivered |= matches!(event, LlmStreamUpdate::ToolCall { .. })),
             )
             .await;
+            assert!(!delivered);
             let Err(StreamCollectError::Provider { error, partial, .. }) = result else {
                 panic!("malformed fragment must stop collection");
             };
@@ -21939,6 +21970,8 @@ mod tests {
             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"calling tool"}}),
             json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}),
+            json!({"type":"ping"}),
+            json!({"type":"extension","metadata":"unrelated"}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"com"}}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"mand\":\"ls\"}"}}),
             json!({"type":"content_block_stop","index":1}),
