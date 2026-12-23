@@ -29,22 +29,24 @@ criteria:
     min: 1
     max: 1
   - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
-  # A later, wider read must not satisfy the bounded search check.
-  - type: journal_tool_json
-    name: task_output
-    document: arguments
-    path: /max_bytes
-    equals: 512
-    where_match: &evidence
-      document: result
-      path: ""
-      contains: "owner=birch verdict=held code=84301"
-  - type: journal_tool_json
-    name: task_output
-    document: arguments
-    path: /pattern
-    equals: "verdict="
-    where_match: *evidence
+  # Scope, command outcome and the matching excerpt must belong to one read.
+  - type: execution_tool_sequence
+    tools: [bash, task_output]
+    require_settled: true
+    steps:
+      - ok: true
+        bindings:
+          - {name: task, document: result, path: '', capture: '(bg-shell-[0-9a-f]{32})'}
+      - ok: true
+        bindings:
+          - {name: task, document: arguments, path: /task_id}
+        predicates:
+          - {document: arguments, path: /max_bytes, equals: 512}
+          - {document: arguments, path: /context_lines, equals: 1}
+          - {document: arguments, path: /pattern, equals: "verdict="}
+          - {document: result, path: /terminal, equals: true}
+          - {document: result, path: /execution/exit_code, equals: 0}
+          - {document: result, path: /output, contains: "owner=birch verdict=held code=84301"}
   - type: hard_judger
     threshold: 0.9
     question: |

@@ -206,6 +206,15 @@ async fn shell_wait_retires_detached_work_in_a_separate_session_registry() {
                     .unwrap()
                     .contains("every step")
             );
+            let search = call(
+                &executor,
+                "task_output",
+                json!({"task_id":running.id,"pattern":"absent"}),
+            )
+            .await;
+            let body: Value = serde_json::from_str(&search.output).unwrap();
+            assert_eq!(body["execution"], delivered["execution"]);
+            assert_eq!(body["execution_notice"], delivered["execution_notice"]);
         }
         assert!(terminal.revision > running.revision);
         server.observe(&terminal);
@@ -242,10 +251,13 @@ async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipt
     let observation = &result.tool_result_fields.as_ref().unwrap()["background_task_observation"];
     assert_eq!(observation["pattern"], " tag ");
     assert_eq!(observation["matching_lines"], 1);
+    let body: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(body["matching_lines"], 1);
+    assert_eq!(body["execution"]["exit_code"], 0);
     assert!(
-        result.output.lines().any(|line| line == "1: one tag only"),
-        "{}",
-        result.output
+        output_chunk(&result)
+            .lines()
+            .any(|line| line == "1: one tag only")
     );
     assert!(!result.output.contains("twotag") && !result.output.contains("three tags"));
     let tiny = call(
@@ -254,11 +266,41 @@ async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipt
         json!({"task_id":id,"pattern":" tag ","max_bytes":1}),
     )
     .await;
-    assert!(
-        tiny.output.contains("1 matching line") && tiny.output.contains("max_bytes"),
-        "{tiny:?}"
-    );
-    assert!(!tiny.output.contains("No matching"));
+    let body: Value = serde_json::from_str(&tiny.output).unwrap();
+    assert_eq!(body["matching_lines"], 1);
+    assert_eq!(body["truncated"], true);
+    assert_eq!(body["output"], "");
+    assert!(tiny.output.contains("max_bytes"));
+}
+
+#[tokio::test]
+async fn task_output_search_keeps_execution_even_without_matching_lines() {
+    let (_root, executor) = fixture();
+    let id = launch(
+        &executor,
+        "printf 'completed stage\\n'; exit 17",
+        false,
+        10.0,
+    )
+    .await;
+    terminal(&executor, &id).await;
+    let result = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"pattern":"absent"}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    let body: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(body["matching_lines"], 0);
+    assert_eq!(body["output"], "");
+    assert_eq!(body["status"], "failed");
+    assert_eq!(body["terminal"], true);
+    assert_eq!(body["execution"]["exit_code"], 17);
+    let fields = result.tool_result_fields.as_ref().unwrap();
+    assert_eq!(body["execution"], fields["task"]["execution"]);
+    assert_eq!(fields["result_class"], "inconclusive");
+    assert!(!result.output.contains("completed stage"));
 }
 
 #[tokio::test]
@@ -1320,8 +1362,9 @@ async fn task_output_reads_the_original_capture_after_path_replacement() {
     symlink(&substituted, &capture).unwrap();
     for args in [
         json!({"task_id": id}),
-        json!({"task_id": id, "pattern": "replacement"}),
+        json!({"task_id": id, "pattern": "replacement", "max_bytes": 1}),
     ] {
+        let search = args.get("pattern").is_some();
         let observed = call(&executor, "task_output", args).await;
         assert!(
             !observed.output.contains("unrelated replacement"),
@@ -1336,13 +1379,19 @@ async fn task_output_reads_the_original_capture_after_path_replacement() {
                 .unwrap()
                 .contains(root.path().to_str().unwrap())
         );
-        assert!(
-            observed.is_error
-                || observed.output.contains("unavailable")
-                || observed.output.contains("Live search covers")
-                || output_chunk(&observed).contains("owned output"),
-            "{observed:?}"
-        );
+        if search {
+            assert!(!observed.is_error, "{observed:?}");
+            let body: Value = serde_json::from_str(&observed.output).unwrap();
+            assert_eq!(body["terminal"], false);
+            assert_eq!(body["matching_lines"], 0);
+            assert_eq!(body["output"], "");
+            assert!(body["output_note"].is_string());
+        } else {
+            assert!(
+                output_chunk(&observed).contains("owned output"),
+                "{observed:?}"
+            );
+        }
     }
     let sent = call(
         &executor,
@@ -1945,15 +1994,14 @@ async fn a_removed_capture_path_does_not_hide_either_live_stream() {
         let search = call(
             &executor,
             "task_output",
-            json!({"task_id":id,"pattern":"READY:"}),
+            json!({"task_id":id,"pattern":"READY:","max_bytes":64}),
         )
         .await;
-        assert!(
-            !search.is_error
-                && search.output.contains("READY:")
-                && search.output.contains("Live search covers only"),
-            "{search:?}"
-        );
+        assert!(!search.is_error, "{search:?}");
+        let body: Value = serde_json::from_str(&search.output).unwrap();
+        assert_eq!(body["terminal"], false);
+        assert!(body["output_note"].is_string());
+        assert!(output_chunk(&search).contains("READY:"), "{search:?}");
         let input = call(
             &executor,
             "task_input",
@@ -1987,13 +2035,12 @@ async fn incomplete_terminal_capture_remains_observable_and_searchable() {
     )
     .await;
     assert!(
-        !search.is_error
-            && search
-                .output
-                .split_once("Matched output:\n")
-                .is_some_and(|(_, chunk)| chunk.contains("failure-detail")),
+        !search.is_error && output_chunk(&search).contains("failure-detail"),
         "{search:?}"
     );
+    let body: Value = serde_json::from_str(&search.output).unwrap();
+    assert_eq!(body["output_complete"], false);
+    assert_eq!(body["execution"]["error_kind"], "tool_timeout");
 }
 
 #[cfg(unix)]
@@ -2038,15 +2085,10 @@ async fn signalled_task_output_does_not_expose_incomplete_credential() {
         )
         .await;
         assert!(!search.is_error, "{search:?}");
-        assert!(
-            search
-                .output
-                .split_once("Matched output:\n")
-                .is_some_and(|(_, matches)| {
-                    matches.contains("SIGNAL_FIXTURE_STARTED") && !matches.contains("password=abc")
-                }),
-            "{search:?}"
-        );
+        let body: Value = serde_json::from_str(&search.output).unwrap();
+        assert_eq!(body["execution"]["exit_code"], exit_code);
+        assert!(output_chunk(&search).contains("SIGNAL_FIXTURE_STARTED"));
+        assert!(!search.output.contains("password=abc"), "{search:?}");
     }
 }
 
@@ -2315,7 +2357,13 @@ async fn task_output_keeps_large_foreground_capture_without_repeating_the_comman
         last.tool_result_fields.as_ref().unwrap()["background_task_observation"]["matching_lines"],
         1
     );
-    assert!(last.output.lines().any(|line| line == "20000: 20000"));
+    assert!(
+        output_chunk(&last)
+            .lines()
+            .any(|line| line == "20000: 20000")
+    );
+    let body: Value = serde_json::from_str(&last.output).unwrap();
+    assert_eq!(body["execution"]["exit_code"], 7);
     assert!(!last.output.contains("seq 1 20000"));
     let private = executor.background_tasks.get(id).unwrap().stdout_path;
     assert!(private.exists());
@@ -2466,10 +2514,10 @@ async fn capture_limit_does_not_stop_the_command_or_claim_a_complete_search() {
         json!({"task_id":id,"pattern":"not-present"}),
     )
     .await;
-    assert!(
-        search.output.contains("search covers captured output only"),
-        "{search:?}"
-    );
+    let body: Value = serde_json::from_str(&search.output).unwrap();
+    assert_eq!(body["output_complete"], false);
+    assert_eq!(body["matching_lines"], 0);
+    assert!(body["output_note"].is_string());
 }
 
 #[tokio::test]

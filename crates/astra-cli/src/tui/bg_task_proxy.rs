@@ -606,36 +606,6 @@ pub(crate) async fn background_task_output_snapshot(
     })
 }
 
-pub(crate) async fn background_task_output_search_snapshot(
-    background_registry: &mut crate::edge_tools::background_tasks::BackgroundTaskRegistry,
-    task_id: &str,
-    pattern: &str,
-    context_lines: usize,
-    max_bytes: usize,
-) -> Result<crate::edge_tools::BgTaskOutputSearchSnapshot, BackgroundTaskError> {
-    background_registry.drain_join_set();
-    let (status, output_complete) = background_registry
-        .get(task_id)
-        .map(|handle| (handle.work_unit_status(), handle.output_complete()))
-        .ok_or_else(|| BackgroundTaskError::not_found(task_id))?;
-    let (output, matching_lines, truncated) = background_registry
-        .search_combined_output_async(task_id, pattern, context_lines, max_bytes)
-        .await?;
-
-    Ok(crate::edge_tools::BgTaskOutputSearchSnapshot {
-        kind: "shell".to_string(),
-        output,
-        matching_lines,
-        truncated,
-        status,
-        output_complete: background_registry
-            .get(task_id)
-            .and_then(|handle| handle.output_complete())
-            .or(output_complete)
-            .filter(|complete| !complete || status.is_terminal()),
-    })
-}
-
 pub(crate) fn background_task_output_snapshot_for_local_agent(
     agent: &astra_turn_core::orchestration_types::SpawnedAgentInfo,
     offset: u64,
@@ -928,7 +898,7 @@ pub(crate) fn background_task_event_system_messages(
 
 #[cfg(test)]
 mod tests {
-    use super::{background_task_output_dir, background_task_output_search_snapshot};
+    use super::background_task_output_dir;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1131,24 +1101,6 @@ mod tests {
                 .outcome_unknown
         );
         runtime.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn diagnostic_search_observes_live_output_without_completing_the_task() {
-        let temp = crate::tests::test_temp_dir();
-        let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
-            temp.path().join("tasks"),
-        );
-        let task_id = registry.spawn_shell("sleep 10", "live diagnostics").await;
-        let snapshot =
-            background_task_output_search_snapshot(&mut registry, &task_id, "failure", 3, 8192)
-                .await
-                .unwrap();
-        assert!(!snapshot.status.is_terminal());
-        assert_eq!(snapshot.matching_lines, 0);
-        registry
-            .kill_all_and_wait(std::time::Duration::from_secs(3))
-            .await;
     }
 
     #[test]

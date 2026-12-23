@@ -888,13 +888,13 @@ struct FanoutTaskOutputProjection {
 }
 
 #[derive(Debug, Clone)]
-pub struct BgTaskOutputSearchSnapshot {
-    pub kind: String,
-    pub output: String,
-    pub matching_lines: u64,
-    pub truncated: bool,
-    pub status: BgTaskOutputStatus,
-    pub output_complete: Option<bool>,
+struct BgTaskOutputSearchSnapshot {
+    output: String,
+    matching_lines: u64,
+    truncated: bool,
+    status: BgTaskOutputStatus,
+    output_complete: Option<bool>,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -940,25 +940,6 @@ async fn request_background_task_output_snapshot(
     Err(format_background_task_error(
         &BackgroundTaskError::not_found(task_id),
     ))
-}
-
-async fn request_background_task_output_search(
-    executor: &ToolExecutor,
-    task_id: &str,
-    pattern: &str,
-    context_lines: usize,
-    max_bytes: usize,
-) -> Result<BgTaskOutputSearchSnapshot, String> {
-    let mut tasks = executor.background_tasks.clone();
-    crate::tui::bg_task_proxy::background_task_output_search_snapshot(
-        &mut tasks,
-        task_id,
-        pattern,
-        context_lines,
-        max_bytes,
-    )
-    .await
-    .map_err(|error| format_background_task_error(&error))
 }
 
 async fn background_task_output_view(
@@ -1228,51 +1209,40 @@ fn format_background_task_output_search(
     context_lines: usize,
     snapshot: &BgTaskOutputSearchSnapshot,
 ) -> String {
-    let pattern = astra_text_utils::credential_redaction::redact_credentials_for_display(pattern).0;
-    let kind = snapshot.kind.trim();
-    let kind = if kind.is_empty() { "shell" } else { kind };
-    let status_label = match snapshot.status.as_str() {
-        "pending" => "pending",
-        "running" => "still running",
-        "waiting_for_input" => "needs input",
-        "completed" => "completed",
-        "failed" => "failed",
-        "cancelled" => "stopped",
-        other => other,
-    };
-    let truncation = if snapshot.truncated {
-        " · result_truncated true"
-    } else {
-        ""
-    };
-    let incomplete = if snapshot.output_complete == Some(false) {
-        " · output_complete false (search covers captured output only)"
-    } else {
-        ""
-    };
-    let header = format!(
-        "Search {kind} output {task_id}\npattern {pattern:?} · {} matching {} · context_lines {context_lines} · terminal {} · {status_label}{truncation}{incomplete}",
-        snapshot.matching_lines,
-        if snapshot.matching_lines == 1 {
-            "line"
-        } else {
-            "lines"
-        },
-        snapshot.status.is_terminal(),
-    );
-    let evidence_contract = "\nRetained output may expire.";
-    if snapshot.output.is_empty() {
-        let detail = if snapshot.matching_lines == 0 {
-            "No matching output lines for this literal."
-        } else {
-            "The match did not fit. Increase max_bytes to read it."
-        };
-        return format!("{header}\n{detail}{evidence_contract}");
+    // Keep matches in the same output field as ordinary reads so terminal
+    // execution facts and bounded previews follow the same delivery path.
+    let mut result = json!({
+        "ok": true,
+        "task_id": task_id,
+        "kind": "shell",
+        "status": snapshot.status.as_str(),
+        "terminal": snapshot.status.is_terminal(),
+        "pattern": pattern,
+        "context_lines": context_lines,
+        "matching_lines": snapshot.matching_lines,
+        "truncated": snapshot.truncated,
+        "output": snapshot.output,
+    });
+    if let Some(complete) = snapshot.output_complete {
+        result["output_complete"] = json!(complete);
     }
-    format!(
-        "{header}\nMatched output:\n{}{evidence_contract}",
-        snapshot.output.trim_end_matches('\n')
-    )
+    if !snapshot.status.is_terminal() {
+        result["output_note"] = json!(
+            "Live search covers only the latest bounded output. Use block=true without pattern to wait for completion."
+        );
+    } else if snapshot.status == BgTaskOutputStatus::Unavailable {
+        result["output_note"] =
+            json!("Only retained output is searchable. The execution outcome is unknown.");
+    } else if snapshot.output_complete == Some(false) {
+        result["output_note"] = json!("Search covers only the retained part of the output.");
+    }
+    if let Some(warning) = &snapshot.warning {
+        result["search_warning"] = json!(warning);
+    }
+    if snapshot.matching_lines > 0 && snapshot.output.is_empty() {
+        result["window_notice"] = json!("The match did not fit. Increase max_bytes.");
+    }
+    result.to_string()
 }
 
 /// A released or expired wait must not start another read. Only a live
@@ -1382,10 +1352,11 @@ fn background_task_output_search_result_fields(
         "background_task_observation".to_string(),
         serde_json::json!({
             "task_id": task_id,
-            "task_kind": snapshot.kind,
+            "task_kind": "shell",
             "status": snapshot.status.as_str(),
             "terminal": snapshot.status.is_terminal(),
             "mode": "diagnostic",
+            "search_warning": snapshot.warning,
             "pattern": pattern,
             "matching_lines": snapshot.matching_lines,
             "truncated": snapshot.truncated,
@@ -3756,15 +3727,10 @@ impl ToolExecutor {
         }
 
         if let Some(pattern) = pattern {
-            return match request_background_task_output_search(
-                bg_commands,
-                &task_id,
-                pattern,
-                context_lines,
-                max_bytes,
-            )
-            .await
-            {
+            let Some(shell) = shell else {
+                return format_background_task_error(&BackgroundTaskError::not_found(&task_id));
+            };
+            return match shell.search_output(pattern, context_lines, max_bytes).await {
                 Ok(snapshot) => {
                     *tool_result_fields = Some(background_task_output_search_result_fields(
                         &task_id, pattern, &snapshot,
@@ -3776,7 +3742,7 @@ impl ToolExecutor {
                         &snapshot,
                     )
                 }
-                Err(error) => error,
+                Err(error) => format_background_task_error(&error),
             };
         }
         let Some(mut interrupted) = wait else {
@@ -4997,51 +4963,28 @@ impl ToolExecutor {
                     .get_or_insert_default()
                     .extend(fields);
             }
-            let read_failed = snapshot.as_ref().is_some_and(|result| {
-                matches!(
-                    result.get("status").and_then(Value::as_str),
-                    Some("output_missing" | "output_unavailable")
-                )
-            });
+            let observed = snapshot
+                .as_ref()
+                .and_then(|result| result.get("status"))
+                .and_then(Value::as_str);
+            let read_failed = matches!(observed, Some("output_missing" | "output_unavailable"));
             let include_preview = name != "task_output" || read_failed;
             if let Some(id) = task_id.as_deref()
                 && let Some((mut context, observation)) =
                     self.background_tasks.control_context(id, include_preview)
-                && (include_preview || {
-                    let observed = snapshot
-                        .as_ref()
-                        .and_then(|result| result.get("status"))
-                        .or_else(|| {
-                            outcome
-                                .tool_result_fields
-                                .as_ref()
-                                .and_then(|fields| fields.get("background_task_observation"))
-                                .and_then(|observation| observation.get("status"))
-                        })
-                        .and_then(Value::as_str);
-                    let current = context.get("status").and_then(Value::as_str);
-                    observed.is_some()
-                        && (observed == current
-                            || (observed == Some("cancelled") && current == Some("killed")))
-                })
+                && (include_preview
+                    || observed.is_some_and(|status| {
+                        let current = context["status"].as_str();
+                        current == Some(status)
+                            || (status == "cancelled" && current == Some("killed"))
+                    }))
             {
-                if name == "task_output" {
-                    // Output read failures and lifecycle are independent. Prefer
-                    // the producer's typed status in both success and error paths.
+                if let Some(result) = snapshot.as_mut() {
+                    // Only join lifecycle facts to a matching snapshot. A read
+                    // failure reports the owner's status separately.
                     if let Some(observation) = observation.as_ref() {
                         context["status"] = json!(observation.status.as_str());
-                    } else if !read_failed
-                        && let Some(status) = snapshot
-                            .as_ref()
-                            .and_then(|value| value.get("status"))
-                            .or_else(|| {
-                                outcome
-                                    .tool_result_fields
-                                    .as_ref()
-                                    .and_then(|fields| fields.get("background_task_observation"))
-                                    .and_then(|observation| observation.get("status"))
-                            })
-                    {
+                    } else if !read_failed && let Some(status) = result.get("status") {
                         context["status"] = status.clone();
                     }
                     let unknown = astra_tools::execution_outcome::outcome_is_unknown(
@@ -5075,64 +5018,52 @@ impl ToolExecutor {
                                 .insert("result_class".into(), json!(class));
                         }
                     }
-                    if let Some(result) = snapshot.as_mut() {
-                        if astra_tools::tool_engine::task_output_waits(args) {
-                            let cap = astra_tools::tool_engine::task_output_timeout_ms(args);
-                            if args
-                                .get("timeout_ms")
-                                .and_then(Value::as_u64)
-                                .is_some_and(|n| n > cap)
-                            {
-                                result.insert("timeout_cap_ms".into(), json!(cap));
-                            }
-                        }
-                        if read_failed {
-                            // The read error and the owner's current state are
-                            // distinct facts; neither replaces the other.
-                            if self.background_tasks.get(id).is_some_and(|task| {
-                                task.live_control
-                                    == background_tasks::BgTaskLiveControl::StaleHandle
-                                    && task.status().is_terminal()
-                            }) {
-                                context["restored_output_unavailable"] = json!(true);
-                                result.insert("output_notice".into(), json!("The original output is unavailable; only the retained task status and reason can be shown."));
-                            }
-                            result.insert("task".into(), context.clone());
-                        }
-                        if let Some(controls) = context.get("controls") {
-                            result.insert("controls".into(), controls.clone());
-                        }
-                        if let Some(execution) =
-                            context.get("execution").filter(|value| !value.is_null())
+                    if astra_tools::tool_engine::task_output_waits(args) {
+                        let cap = astra_tools::tool_engine::task_output_timeout_ms(args);
+                        if args
+                            .get("timeout_ms")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|n| n > cap)
                         {
-                            if execution["error_kind"] == "tool_timeout" {
-                                result.insert(
-                                    "diagnosis".into(),
-                                    json!(
-                                        "The command timed out. Captured output may be incomplete."
-                                    ),
-                                );
-                            }
-                            result.insert("execution".into(), execution.clone());
+                            result.insert("timeout_cap_ms".into(), json!(cap));
                         }
-                        if unknown {
-                            result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
-                        } else if context["execution"]["result_class"] == "inconclusive" {
-                            result.insert("execution_notice".into(), json!("Shell status alone cannot verify every step. Check the captured output before reporting success."));
+                    }
+                    if read_failed {
+                        // The read error and the owner's current state are
+                        // distinct facts; neither replaces the other.
+                        if self.background_tasks.get(id).is_some_and(|task| {
+                            task.live_control == background_tasks::BgTaskLiveControl::StaleHandle
+                                && task.status().is_terminal()
+                        }) {
+                            context["restored_output_unavailable"] = json!(true);
+                            result.insert("output_notice".into(), json!("The original output is unavailable; only the retained task status and reason can be shown."));
                         }
-                        if show_cleanup_notice {
+                        result.insert("task".into(), context.clone());
+                    }
+                    if let Some(controls) = context.get("controls") {
+                        result.insert("controls".into(), controls.clone());
+                    }
+                    if let Some(execution) =
+                        context.get("execution").filter(|value| !value.is_null())
+                    {
+                        if execution["error_kind"] == "tool_timeout" {
                             result.insert(
-                                "cleanup_notice".into(),
-                                json!("Process cleanup is unconfirmed."),
+                                "diagnosis".into(),
+                                json!("The command timed out. Captured output may be incomplete."),
                             );
                         }
-                    } else {
-                        if unknown {
-                            outcome.output.push_str("\nThe execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry.");
-                        }
-                        if show_cleanup_notice {
-                            outcome.output.push_str("\nProcess cleanup is unconfirmed.");
-                        }
+                        result.insert("execution".into(), execution.clone());
+                    }
+                    if unknown {
+                        result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
+                    } else if context["execution"]["result_class"] == "inconclusive" {
+                        result.insert("execution_notice".into(), json!("Shell status alone cannot verify every step. Check the captured output before reporting success."));
+                    }
+                    if show_cleanup_notice {
+                        result.insert(
+                            "cleanup_notice".into(),
+                            json!("Process cleanup is unconfirmed."),
+                        );
                     }
                 }
                 let fields = outcome.tool_result_fields.get_or_insert_default();

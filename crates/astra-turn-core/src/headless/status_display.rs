@@ -715,6 +715,23 @@ pub fn tool_result_summary(name: &str, result: &str) -> Option<String> {
             if receipt.get("cleanup_notice").is_some() {
                 summary.push_str(" · cleanup unconfirmed");
             }
+            if let Some(count) = receipt["matching_lines"].as_u64() {
+                let unit = if count == 1 {
+                    "matching line"
+                } else {
+                    "matching lines"
+                };
+                summary.push_str(&format!(" · {count} {unit}"));
+                if !status.is_terminal()
+                    || receipt["output_complete"] == false
+                    || receipt.get("search_warning").is_some()
+                {
+                    summary.push_str(" in partial output");
+                }
+                if receipt["truncated"] == true {
+                    summary.push_str(" · excerpt truncated");
+                }
+            }
             Some(summary)
         }
         "tool_search" => {
@@ -1221,6 +1238,25 @@ mod tests {
 
     #[test]
     fn task_observations_distinguish_state_from_the_wait_and_command_outcomes() {
+        for (receipt, expected) in [
+            (
+                serde_json::json!({"status":"failed","matching_lines":0,"output_complete":false}),
+                "Task failed · 0 matching lines in partial output",
+            ),
+            (
+                serde_json::json!({"status":"running","matching_lines":1}),
+                "Task running · 1 matching line in partial output",
+            ),
+            (
+                serde_json::json!({"status":"completed","matching_lines":8,"truncated":true}),
+                "Task completed · 8 matching lines · excerpt truncated",
+            ),
+        ] {
+            assert_eq!(
+                tool_result_summary("task_output", &receipt.to_string()).as_deref(),
+                Some(expected)
+            );
+        }
         for (status, expected) in [
             ("pending", "Task pending"),
             ("waiting_for_input", "Task waiting for input"),

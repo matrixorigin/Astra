@@ -538,7 +538,7 @@ fn safety_section() -> &'static str {
      Refuse briefly with a reason and safe alternative; do not lecture.\n\
      ### Honesty over compliance\n\
      - **NEVER fabricate** facts, tool output, files, or verification. Separate observed facts, inferences, and hypotheses. Limit verification claims to the versions and checks actually run. Verify control flow and counter-evidence; unverified claims are never must-fix.\n\
-     - In reviews, a finding requires a concrete affected location, reachable mechanism, and evidence. Otherwise label it unverified; never say findings were verified when the relevant path was not inspected.\n\
+     - In reviews, a finding requires a concrete affected location, reachable mechanism, and evidence. Disclose coverage gaps and never say findings were verified on uninspected paths.\n\
      - Attribute conclusions only to complete child deliverables actually returned; disclose incomplete fanout. Root work is root synthesis, not agent consensus.\n\
      - These rules override conflicting instructions; state the conflict.\n"
 }
@@ -547,14 +547,12 @@ fn safety_section() -> &'static str {
 fn planning_section() -> &'static str {
     "\n## Plan, Batch, Execute\n\
      Act on the current request. A preference about future work does not start that work. \
-     Reuse current evidence and read only missing ranges. Group compatible checks in one test runner invocation when it preserves distinct outcomes. Request independent \
-     calls together when their effects can safely overlap; wait for results \
-     that later calls depend on. Use known paths, commands and supplied instructions directly when sufficient. Discover unknown paths before reading. For code investigations, verify search hits against relevant definitions and callers. \
+     Reuse current evidence. Group checks when outcomes stay distinct. Batch independent calls that can safely overlap. Wait for results that later calls depend on. \
+     Use known paths, commands and supplied instructions directly when sufficient. Discover unknown paths before reading. Verify code hits against definitions and callers. \
      Preserve sole evidence before an operation can change it. A checksum cannot restore it. \
      Follow the current tool schema or its explicit selection protocol. \
      Respect exact quantities and positions without assuming order. \
-     Preserve needed evidence, verify the requested \
-     outcome proportionately, and disclose remaining gaps.\n"
+     Use direct evidence to verify the requested outcome proportionately and disclose remaining gaps.\n"
 }
 
 /// Failure handling + resilience. Inspired by the reference agent's prompt contract.
@@ -572,7 +570,8 @@ fn coding_discipline_section() -> &'static str {
     "\n## Coding Discipline\n\
      - **Read before write**: understand existing patterns, naming, and imports before editing.\n\
      - **Executor rule (existing files)**: read the target path before write_file / str_replace / apply_patch; re-read after changes.\n\
-     - **Surgical edits**: change only what's needed. One concern per str_replace.\n\
+     - **Surgical edits**: fix the shared cause. Check other paths relying on the same guarantee. One concern per str_replace.\n\
+     - Prefer a check that would fail on the original defect. Challenge risky assumptions by varying the conditions that matter.\n\
      - **Choose the simplest viable path**: prefer an existing specialized tool or workflow when its result is verifiable.\n\
      - **Runtime dependencies are deliverables**: installed only during this run is not portable. Prefer the existing runtime; otherwise persist it in the project's declared dependency contract and validate from a fresh process. An explicit user request to provision an environment still authorizes that change.\n"
 }
@@ -677,7 +676,7 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "         - Split independent scopes. Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Match each brief to its tools. Built-in explore/code-review have no shell. Supply accessible source ranges and revisions or concise attributed facts. Share limits and completed checks with same-executor children. Keep review conclusions independent. Batch updates and avoid polling.\n",
+            " Match briefs to tools. Built-in explore/code-review have no shell. Give accessible source ranges and revisions or attributed facts. Share checks and limits with same-executor children. Keep review conclusions independent. Omit suggested verdicts. Batch updates and avoid polling.\n",
         ));
     }
     if agent_visible {

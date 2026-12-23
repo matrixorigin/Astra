@@ -110,7 +110,11 @@ summary. A truncated preview is distinct from an incomplete capture.
 Literal searches preserve leading and trailing spaces in a nonblank,
 single-line pattern. They search the redacted output, reserve space for
 the match before optional context and count matching lines across both
-streams even when the returned page is truncated.
+streams even when the returned page is truncated. Searches use the same JSON
+observation as reads, including available execution facts even for zero
+matches. `matching_lines` counts matches in the searchable scope. `truncated`
+describes the returned excerpt. Live or incomplete capture notes and stream
+warnings stay outside the output byte budget.
 Shell output windows and literal searches omit the task title, which can
 contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
