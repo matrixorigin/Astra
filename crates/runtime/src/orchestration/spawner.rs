@@ -3478,7 +3478,7 @@ pub struct DynamicAgentSpawner {
     cancellation_capacity_waiting_hook: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>>,
     #[cfg(test)]
     cancellation_retry_panic_after_dequeue: Arc<std::sync::atomic::AtomicBool>,
-    /// Completion notifiers: `agent(action='get_result')` awaits these instead of polling.
+    /// Explicit waiters subscribe here. Snapshot reads do not need a notifier.
     completion_notifiers: Arc<RwLock<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// Optional fork-prefix store for cache inheritance across
     /// parent/child spawns. When `None` (default), spawn behavior is
@@ -14176,26 +14176,16 @@ pub(crate) mod tests {
         let agent_id = start["agents"][0]["agent_id"].as_str().unwrap();
         tokio::task::yield_now().await;
         let args = json!({"action":"get_results","group_id":"mixed-group"});
-        let query = handle_agent_fanout_tool(&args, Some(&ctx));
-        tokio::pin!(query);
-        assert!(futures_util::poll!(&mut query).is_pending());
-        let groups = spawner.fanout_groups.write().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        // Queue the terminal projection first, without yet publishing the
-        // child archive. FIFO makes the one aggregate lookup see Completed
-        // after the timed-out child observation has already captured Running.
+        // Publish the group terminal while the result owner is still
+        // running. The two observations must remain distinct until delivery.
         let mut completed = spawner.get_agent_state_any(agent_id).await.unwrap();
         completed.status = AgentStatus::Completed {
             result: "review complete".into(),
             finish_reason: Some("normal".into()),
         };
-        let publish = spawner.record_fanout_terminal_state(&completed);
-        tokio::pin!(publish);
-        assert!(futures_util::poll!(&mut publish).is_pending());
-        assert!(futures_util::poll!(&mut query).is_pending());
-        drop(groups);
-        publish.await;
-        let rendered: serde_json::Value = serde_json::from_str(&query.await).unwrap();
+        spawner.record_fanout_terminal_state(&completed).await;
+        let rendered: serde_json::Value =
+            serde_json::from_str(&handle_agent_fanout_tool(&args, Some(&ctx)).await).unwrap();
         assert_eq!(rendered["status"], "completed_with_issues", "{rendered}");
         assert_eq!(rendered["active"], 0);
         assert_eq!(rendered["completed"], 1);
@@ -14203,7 +14193,21 @@ pub(crate) mod tests {
         assert_eq!(rendered["results"][0]["result"]["status"], "still_running");
         assert_eq!(rendered["results"][0]["agent_id"], agent_id);
         assert_eq!(rendered["provenance"]["all_slots_delivered"], false);
+        assert_eq!(rendered["fanout"]["collected"], 0);
         executor.unblock();
+        assert!(matches!(
+            spawner
+                .wait_for_agent(agent_id, Duration::from_secs(1))
+                .await,
+            Some(AgentStatus::Completed { .. })
+        ));
+        let settled: serde_json::Value =
+            serde_json::from_str(&handle_agent_fanout_tool(&args, Some(&ctx)).await).unwrap();
+        assert_eq!(
+            settled["results"][0]["result"]["result"], "done",
+            "{settled}"
+        );
+        assert_eq!(settled["provenance"]["all_slots_delivered"], true);
         spawner.shutdown_and_wait(Duration::from_secs(1)).await;
     }
 

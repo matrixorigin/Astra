@@ -47,9 +47,10 @@ legacy fallback decision paths.
 - Astra is treated as a fresh system: do not request backward compatibility,
   data migration, dual paths, or legacy shims unless the user explicitly changes
   that requirement. Distinguish this from required current crash/retry recovery.
-- A review alone authorizes inspection, not fixes, commits, or pushes. Submit an
-  approval or request changes when explicitly requested. Broader cleanup
-  recommendations must stay separate from verified defects.
+- A branch review stays local. Finding a related PR does not authorize posting
+  a review there. A PR review preference applies only to a PR the user targets.
+  Require authorization for publication, fixes, commits and pushes. Keep broader
+  cleanup recommendations separate from verified defects.
 - Perform ordinary review with the current agent. Independent review and model
   or effort overrides apply only when required by the user or an applicable
   configured workflow; this skill supplies no reviewer or model default.
@@ -90,6 +91,12 @@ Target resolution:
 | `commits:<N>`             | Freeze N identities with `git log --oneline -N`; inspect summaries, file maps and bounded hunks for each |
 | `pr:<number>` / PR URL    | `gh pr diff` if `gh` is installed and authenticated; otherwise ask for the diff |
 
+For a current-branch review, compare the merge base with the intended target.
+Use the PR's actual base when known, otherwise verify the destination default
+branch. The branch's push upstream may point back to itself. Freeze base and
+head commit IDs for all reviewers. If either moves, check the delta before
+reporting and identify the exact revisions covered.
+
 For a commit, take file/add/delete totals from Git's canonical summary:
 `git show --shortstat --format= <sha>`. If a bounded file map needs `--numstat`,
 also pass `--format=` so commit headers cannot be coerced into numeric totals by
@@ -114,7 +121,8 @@ call `agent_fanout` directly when visible. If deferred, load it once with
 `tool_search({"names":["agent_fanout"]})` and call it through `invoke_tool`.
 On another host, use its canonical parallel delegation capability. If unavailable,
 disclose the limitation. The parent coordinates coverage and validates results.
-Avoid duplicate broad review while the reviewers are running.
+Use that time for independent checks. Wait for results when blocked instead
+of repeatedly polling or repeating the reviewers' work.
 Read-only reviewers may share immutable source. Use separate worktrees only when a
 reviewer may mutate files or reviewers need different refs.
 

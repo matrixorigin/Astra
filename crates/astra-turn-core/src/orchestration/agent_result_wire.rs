@@ -446,6 +446,15 @@ pub fn agent_fanout_results_delivered(value: &Value) -> bool {
         && agent_fanout_structured_result_class(value) == Some(AGENT_RESULT_CLASS_SUCCESS)
 }
 
+pub fn fanout_child_is_active(value: &Value) -> bool {
+    matches!(
+        decode_agent_tool_result(value),
+        Some(DecodedAgentToolResult::ChildResult(
+            AgentToolResultStatusKind::StillRunning | AgentToolResultStatusKind::Launched
+        ))
+    )
+}
+
 pub fn agent_fanout_result_has_recoverable_issue(value: &Value) -> bool {
     const ISSUE_COUNT_FIELDS: &[&str] = &[
         "failed",
@@ -463,18 +472,26 @@ pub fn agent_fanout_result_has_recoverable_issue(value: &Value) -> bool {
         return true;
     }
 
+    // A pending slot is expected in a live snapshot but contradicts a
+    // terminal group. Do not carry it forward as a failed page.
+    let live = value["status"] == "incomplete" && value["active"].as_u64().is_some_and(|n| n > 0);
     value
         .get("results")
         .and_then(Value::as_array)
         .is_some_and(|results| {
-            results.iter().any(|item| {
-                item.get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(fanout_slot_status_is_recoverable_issue)
-                    || item
-                        .get("result")
-                        .is_some_and(agent_tool_result_needs_recovery)
-            })
+            results
+                .iter()
+                .any(|item| fanout_item_needs_recovery(item, live))
+        })
+}
+
+pub fn fanout_item_needs_recovery(item: &Value, group_active: bool) -> bool {
+    item.get("status")
+        .and_then(Value::as_str)
+        .is_some_and(fanout_slot_status_is_recoverable_issue)
+        || item.get("result").is_some_and(|child| {
+            (!group_active || !fanout_child_is_active(child))
+                && agent_tool_result_needs_recovery(child)
         })
 }
 

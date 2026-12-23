@@ -261,8 +261,10 @@ children, all descendants, durable Work, or complete historical runs. Its
 `coverage: "in_memory"` and observation timestamp describe that limited view.
 An absent or evicted entry yields no matching child; it remains unknown, not
 completed or cancelled. Status inspection neither stops a child nor consumes
-its result. Use `get_result` when the outcome is needed, not for busy-polling
-status; its bounded child wait does not bound any durable reconciliation I/O.
+its result. `get_result` and fanout `get_results` read snapshots without
+waiting for running children. Durable reconciliation may still require I/O.
+A live slot has no collection receipt and does not count as a terminal failure.
+Use `agent.wait` when no independent work remains.
 
 The full journey additionally requires semantic child messages and terminal
 outcomes to be shown promptly with their child identity and delivered to the

@@ -34,9 +34,9 @@ use astra_tools::agent_tool_contract::{
 use astra_turn_core::orchestration::agent_result_wire::{
     CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_error_body,
     agent_tool_normal_result_available, agent_tool_result_needs_recovery,
-    agent_tool_structured_result_class, decode_agent_tool_result,
-    fanout_slot_status_is_recoverable_issue, project_wait_for_agent_status,
-    project_wait_timeout_outcome, render_agent_tool_admission_error,
+    agent_tool_structured_result_class, decode_agent_tool_result, fanout_child_is_active,
+    fanout_item_needs_recovery, fanout_slot_status_is_recoverable_issue,
+    project_wait_for_agent_status, render_agent_tool_admission_error,
     render_agent_tool_admission_error_with_kind, render_agent_tool_error,
     render_unknown_agent_result,
 };
@@ -47,7 +47,7 @@ use astra_turn_core::orchestration_fanout_group::{
 use super::spawner::{DelegationAuthority, DirectChildCompletion, PendingCollection};
 use super::{
     AgentStatus, CancellationOrigin, DynamicAgentSpawner, InheritedPermissions, SpawnAgentInput,
-    SpawnAgentOutput, SpawnContext, SpawnError, WaitForAgentOutcome,
+    SpawnAgentOutput, SpawnContext, SpawnError,
 };
 use astra_messaging::{
     AgentAddress, AgentMessage, MessagePayload, MessageTarget, types::RequestType,
@@ -58,11 +58,6 @@ use astra_turn_core::trace_event::TraceContext;
 /// rejecting the request without echoing the value. Bytes (not chars)
 /// because the limit is really about prompt-injection / log-bloat budget.
 const MAX_AGENT_ID_BYTES: usize = 256;
-/// `get_result` observes work that the user explicitly moved to the
-/// background. Foreground spawn/fanout already return their terminal result
-/// through the owning tool call, so this short grace period only closes races
-/// with detached children that are already finishing.
-const AGENT_RESULT_OBSERVE_GRACE: Duration = Duration::from_secs(1);
 /// Maximum serialized response bytes for live and historical pages.
 /// This includes the complete envelope and escaped slot results.
 pub(crate) const MAX_FANOUT_AGGREGATE_BYTES: usize = 60_000;
@@ -2415,8 +2410,13 @@ async fn render_agent_fanout_results(
                 } else {
                     observe_child_result(ctx, agent_id, retained, call).await
                 };
-            let value = govern_fanout_child(value);
-            let needs_recovery = agent_tool_result_needs_recovery(&value);
+            let mut value = govern_fanout_child(value);
+            // All live slots share the group's wait guidance.
+            let active = fanout_child_is_active(&value);
+            if active && let Some(child) = value.as_object_mut() {
+                child.remove("hint");
+            }
+            let needs_recovery = !active && agent_tool_result_needs_recovery(&value);
             let mut item = json!({
                 "slot_index": slot.slot_index,
                 "id": slot.slot_id,
@@ -2455,10 +2455,6 @@ async fn render_agent_fanout_results(
         results.push(item);
     }
     results.sort_by_key(|item| item["slot_index"].as_u64());
-    let mut incomplete_result_count = results
-        .iter()
-        .filter(|item| fanout_result_item_has_terminal_incomplete(item))
-        .count();
     let mut usable_partial_count = results
         .iter()
         .filter(|item| {
@@ -2481,6 +2477,13 @@ async fn render_agent_fanout_results(
         .fanout_group_for_parent_run_and_id(owner_run_id, group_id)
         .await
         .unwrap_or(group);
+    // A child snapshot can race with the group finishing. Such a page
+    // cannot be cached as a complete result or collected for that child.
+    let group_active = group.summary().active > 0;
+    let mut incomplete_result_count = results
+        .iter()
+        .filter(|item| fanout_item_needs_recovery(item, group_active))
+        .count();
     if let Some(selected) = read_options.slot_index {
         for slot in group
             .slots
@@ -2587,7 +2590,7 @@ async fn render_agent_fanout_results(
         obj.insert(
             "instruction".into(),
             json!(
-                "This fanout group is still running. Do not claim group completion or busy-poll get_results; the parent-owned completion boundary will stage terminal child outcomes before the final answer. Live progress remains available with Shift+Down."
+                "Children still running. Results arrive automatically. Continue independent work or use agent(action='wait'). Do not poll or respawn."
             ),
         );
     } else if work_status == WorkUnitStatus::CompletedWithIssues {
@@ -3103,15 +3106,6 @@ fn fanout_get_results_status_label(group: &AgentFanoutGroupProjection) -> &'stat
     }
 }
 
-fn fanout_result_item_has_terminal_incomplete(item: &Value) -> bool {
-    item.get("status")
-        .and_then(Value::as_str)
-        .is_some_and(fanout_slot_status_is_recoverable_issue)
-        || item
-            .get("result")
-            .is_some_and(agent_tool_result_needs_recovery)
-}
-
 /// Summarize an unselected slot without marking it collected or copying its
 /// result into the response. Classify the same governed body on every page.
 async fn fanout_unselected_slot_result_facts(
@@ -3130,17 +3124,21 @@ async fn fanout_unselected_slot_result_facts(
     }
     let retained = ctx.spawner.retained_child_result(&ctx.run_id, agent_id);
     if let Some(child) = retained {
-        return child_result_facts(agent_id, &child.status);
+        return child_result_facts(agent_id, &child.status, slot.status.is_terminal());
     }
     ctx.spawner
         .with_agent_state(agent_id, |state| {
-            child_result_facts(agent_id, &state.status)
+            child_result_facts(agent_id, &state.status, slot.status.is_terminal())
         })
         .await
         .unwrap_or((false, true, false))
 }
 
-fn child_result_facts(agent_id: &str, status: &AgentStatus) -> (bool, bool, bool) {
+fn child_result_facts(
+    agent_id: &str,
+    status: &AgentStatus,
+    slot_terminal: bool,
+) -> (bool, bool, bool) {
     let body = status.retained_output().unwrap_or_default();
     // A page needs availability only. Never copy every sibling's full output.
     let visible = astra_turn_core::safety_middleware::first_visible_tool_output_char(body);
@@ -3150,7 +3148,8 @@ fn child_result_facts(agent_id: &str, status: &AgentStatus) -> (bool, bool, bool
     value["result_family"] = json!(AgentToolResultFamily::ChildResult);
     (
         agent_tool_normal_result_available(&value),
-        agent_tool_result_needs_recovery(&value),
+        (slot_terminal || !fanout_child_is_active(&value))
+            && agent_tool_result_needs_recovery(&value),
         fanout_result_has_usable_partial(&value),
     )
 }
@@ -4041,36 +4040,32 @@ async fn observe_child_result(
     retained: Option<Arc<DirectChildCompletion>>,
     tool_call_id: Option<&str>,
 ) -> (Value, Option<PendingCollection>) {
-    let timeout = AGENT_RESULT_OBSERVE_GRACE;
+    // Result reads are snapshots. Only agent.wait and the completion barrier
+    // own waiting. A live observation must never create a collection receipt.
     let observed;
     let status = if let Some(child) = &retained {
         &child.status
     } else {
-        observed = ctx.spawner.wait_for_agent_outcome(agent_id, timeout).await;
-        match &observed {
-            WaitForAgentOutcome::Status(status) => status,
-            WaitForAgentOutcome::TimedOut => {
-                let body = ctx
-                    .spawner
-                    .with_agent_state(agent_id, |state| {
-                        project_wait_timeout_outcome(
-                            agent_id,
-                            Some(&state.status),
-                            timeout,
-                            Some(&state.run_id),
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|| project_wait_timeout_outcome(agent_id, None, timeout, None));
-                return (body, None);
-            }
-            WaitForAgentOutcome::Unknown => {
-                return (
-                    agent_tool_error_body(Some(agent_id), UNKNOWN_AGENT_ID_ERROR, None),
-                    None,
-                );
-            }
+        let Some((status, run_id)) = ctx
+            .spawner
+            .with_agent_state(agent_id, |state| {
+                (state.status.clone(), state.run_id.clone())
+            })
+            .await
+        else {
+            return (
+                agent_tool_error_body(Some(agent_id), UNKNOWN_AGENT_ID_ERROR, None),
+                None,
+            );
+        };
+        if !status.is_terminal() {
+            let mut body = project_wait_for_agent_status(agent_id, &status, None);
+            body["run_id"] = json!(run_id);
+            body["result_family"] = json!(AgentToolResultFamily::ChildResult);
+            return (body, None);
         }
+        observed = status;
+        &observed
     };
     let value = project_child_result(ctx, agent_id, status, retained.as_deref()).await;
     let pending = ctx
@@ -9523,6 +9518,28 @@ pub(crate) mod tests {
             tokio::task::yield_now().await;
         }
 
+        let live: Value = serde_json::from_str(
+            &handle_agent_fanout_tool(
+                &json!({"action":"get_results","group_id":"review-stop-all"}),
+                Some(&ctx),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(live["active"], 2, "{live}");
+        assert_eq!(live["fanout"]["collected"], 0);
+        assert!(live.get("incomplete_results").is_none());
+        assert!(!astra_turn_core::orchestration::agent_result_wire::agent_fanout_result_has_recoverable_issue(&live));
+        assert!(live["results"].as_array().unwrap().iter().all(|item| {
+            item["result"]["status"] == "still_running" && item.get("recovery").is_none()
+        }));
+        assert!(
+            live["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("agent(action='wait')")
+        );
+
         let stop = handle_agent_fanout_tool(
             &json!({
                 "action": "stop_group",
@@ -10079,6 +10096,13 @@ pub(crate) mod tests {
         assert!(isolated["agents"].as_array().unwrap().is_empty());
         release_tx.send(()).unwrap();
         let agent_id = launched["agent_id"].as_str().unwrap();
+        // Releasing the executor does not mean the child has finished publishing.
+        assert!(matches!(
+            spawner
+                .wait_for_agent_outcome(agent_id, Duration::from_secs(1))
+                .await,
+            crate::orchestration::WaitForAgentOutcome::Status(AgentStatus::Completed { .. })
+        ));
         let result =
             handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&ctx)).await;
         let settled: Value = serde_json::from_str(&result).unwrap();
@@ -10102,15 +10126,16 @@ pub(crate) mod tests {
         assert_eq!(spawned["delivery"], "parent_owned_concurrent");
         let agent_id = spawned["agent_id"].as_str().unwrap();
 
+        let start = tokio::time::Instant::now();
         let result =
             handle_agent_get_result_action(&json!({"agent_id": agent_id}), Some(&ctx)).await;
         let value: Value = serde_json::from_str(&result).unwrap();
-
+        assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(value["status"], "still_running");
         assert_eq!(value["run_id"], spawned["run_id"]);
-        assert_eq!(value["waited_secs"], 1);
+        assert!(value.get("waited_secs").is_none());
         assert!(value.get("delivery").is_none());
-        assert_eq!(value["observation_timed_out"], true);
+        assert!(value.get("observation_timed_out").is_none());
         assert!(
             value["hint"]
                 .as_str()

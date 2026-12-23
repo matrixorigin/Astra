@@ -411,6 +411,10 @@ the user's model reference is ambiguous. The failed decision is reused for
 the same authenticated intent; changing spawn parameters or reading workspace
 configuration cannot repair it. Physical attempts remain separately accounted.
 
+- A child completion remains with its parent until the next provider request,
+  explicit wait or final settlement. It cannot invalidate an in-flight tool
+  proposal by itself. New user guidance and mailbox messages still fence
+  stale proposals before dispatch.
 - Child failure is recorded as branch failure.
 - Parent may continue if aggregation policy allows partial results.
 - A launched `spawn` receipt or running `get_result` response is nonterminal,

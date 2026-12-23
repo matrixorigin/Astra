@@ -2974,10 +2974,12 @@ pub(crate) async fn runtime_input_boundary<H: AgenticLoopHost>(
     // The receive batch is bounded; transport-specific ACK I/O remains in
     // the mailbox owner. Progress never changes model context.
     let message = super::lifecycle::drain_mailbox_model_context(host, state).await?;
+    // A child result adds evidence, not a new instruction. The existing
+    // completion owner retains it until the next request or settlement.
+    // User guidance and mailbox messages still fence stale tool proposals.
     let child = if matches!(
         boundary,
         RuntimeInputBoundary::Provider
-            | RuntimeInputBoundary::Action
             | RuntimeInputBoundary::Settlement
             | RuntimeInputBoundary::ChildReady
     ) {
@@ -4362,7 +4364,11 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
         }
     };
     // Reconcile newly accepted input before granting this response action authority.
-    let action_fence = inject_polled_user_intents_before_action(host, state).await;
+    let action_fence = if turn_result.accum.tool_calls.is_empty() {
+        inject_polled_user_intents_before_settlement(host, state).await
+    } else {
+        inject_polled_user_intents_before_action(host, state).await
+    };
     if !preparation_overflow
         && (action_fence.as_ref().is_ok_and(|applied| *applied) || action_fence.is_err())
     {
@@ -7713,6 +7719,54 @@ mod tests {
         let context = serde_json::to_string(&retained).unwrap();
         assert!(context.contains("message-0"));
         assert!(context.contains("message-64"));
+    }
+
+    #[tokio::test]
+    async fn sibling_completion_preserves_pending_tools_but_reaches_the_next_request_or_final_answer()
+     {
+        use crate::orchestration::spawner::DirectChildCompletion;
+        for next in [
+            RuntimeInputBoundary::Provider,
+            RuntimeInputBoundary::Settlement,
+        ] {
+            let owner = crate::orchestration::FanoutParentAdmission::consumed_direct_child_for_test(
+                "parent", "child",
+            );
+            let mut host = MockHost::new(vec![]);
+            host.direct_child_owner = Some(Arc::clone(&owner));
+            let mut state = make_state();
+            state.current_run_id = Some("parent".into());
+            owner.set_direct_child_for_test(DirectChildCompletion {
+                agent_id: "child".into(),
+                run_id: "child-run".into(),
+                parent_agent_id: "parent".into(),
+                applied_user_intents: Vec::new(),
+                status: crate::orchestration::AgentStatus::Completed {
+                    result: "child evidence".into(),
+                    finish_reason: None,
+                },
+            });
+            assert!(
+                !inject_polled_user_intents_before_action(&mut host, &mut state)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                runtime_input_boundary(&mut host, &mut state, next)
+                    .await
+                    .unwrap()
+                    .model_context_changed
+            );
+            assert!(!stage_direct_child_results(&mut host, &mut state).unwrap());
+            assert_eq!(
+                state
+                    .volatile_pending
+                    .iter()
+                    .filter(|entry| entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]
