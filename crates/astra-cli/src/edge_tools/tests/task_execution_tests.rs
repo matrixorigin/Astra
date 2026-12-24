@@ -3777,17 +3777,22 @@ async fn task_observation_keeps_admitted_cap_and_absolute_cutoff() {
     let (_root, executor) = fixture();
     let id = launch(&executor, "cat", true, 5.0).await;
     stdin_ready(&executor, &id).await;
-    for (cutoff, cap, wake) in [
-        (50u64, 300_000u64, false),
-        (5_000, 25, false),
-        (50, 300_000, true),
-        (5_000, 25, true),
+    for (cutoff, cap, wake, timeout) in [
+        (50u64, 300_000u64, false, Some(300_000)),
+        (5_000, 25, false, Some(300_000)),
+        (50, 300_000, true, Some(300_000)),
+        (5_000, 25, true, Some(300_000)),
+        (5_000, 25, false, None),
     ] {
+        let mut args = json!({"task_id":id,"block":true,"wake_on_output":wake});
+        if let Some(timeout) = timeout {
+            args["timeout_ms"] = json!(timeout);
+        }
         let started = std::time::Instant::now();
         let outcome = executor
             .execute_with_invocation_metadata_cancelable(
                 "task_output",
-                &json!({"task_id":id,"block":true,"timeout_ms":300_000,"wake_on_output":wake}),
+                &args,
                 ToolInvocationMetadata {
                     observation_deadline: Some(started + Duration::from_millis(cutoff)),
                     command_timeout_cap_ms: Some(cap),
@@ -3838,15 +3843,25 @@ async fn task_observation_keeps_admitted_cap_and_absolute_cutoff() {
     assert_eq!(fields["execution_started"], false);
     assert_eq!(fields["error_kind"], "tool_timeout");
     assert_eq!(fields["recovery_evidence"]["retryable"], true);
-    let running = call(
-        &executor,
-        "task_output",
-        json!({"task_id":id,"block":false}),
-    )
-    .await;
-    assert_eq!(
-        serde_json::from_str::<Value>(&running.output).unwrap()["status"],
-        "running"
+    let running = executor
+        .execute_with_invocation_metadata_cancelable(
+            "task_output",
+            &json!({"task_id":id,"block":false}),
+            ToolInvocationMetadata {
+                command_timeout_cap_ms: Some(25),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+    let snapshot = serde_json::from_str::<Value>(&running.output).unwrap();
+    assert_eq!(snapshot["status"], "running");
+    assert!(snapshot.get("timeout_cap_ms").is_none());
+    assert!(
+        !running
+            .tool_result_fields
+            .unwrap()
+            .contains_key("timeout_cap_ms")
     );
     call(
         &executor,

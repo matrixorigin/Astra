@@ -1443,6 +1443,8 @@ fn child_error_attribution_is_local_to_the_invocation_in_both_digest_views() {
             );
             assert!(output.status.success(), "{output:?}");
             let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(digest["aggregates"]["observed_child_tool_failures"], 1);
+            assert_eq!(digest["aggregates"]["observed_root_tool_failures"], 0);
             assert_eq!(digest["conflicting_round_count"], 1);
             let errors: Vec<_> = digest["other_errors"]
                 .as_array()
@@ -1484,6 +1486,22 @@ fn child_error_attribution_is_local_to_the_invocation_in_both_digest_views() {
     let mut terminal = root_round.clone();
     terminal["type"] = json!("turn");
     terminal["ts"] = json!("t2");
+    std::fs::write(&path, format!("{batch}\n{reports}{replay}")).unwrap();
+    let text = run_journal(
+        root.path(),
+        &["digest", sid, "--focus", "summary", "--format", "text"],
+    );
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("observed tool failures: root=0 children=8"),
+        "{text}"
+    );
+    assert!(
+        text.contains("4 earlier tool error observations omitted"),
+        "{text}"
+    );
+
     for records in [
         format!("{reports}{batch}\n"),
         format!("{batch}\n{reports}"),

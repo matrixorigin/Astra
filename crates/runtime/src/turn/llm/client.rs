@@ -3983,14 +3983,13 @@ fn standard_action_union_schema(object: &Map<String, Value>) -> Option<Vec<Value
             }
             let mut branch_properties = Map::new();
             for field in allowed_fields {
-                // The parent validates values. The singleton string enum fully
-                // specifies the discriminator. Keep optional fields visible
-                // without copying nested schemas or prose. Arrays need items.
-                let property = properties.get(field)?;
-                let shape = match (field, property.get("type").and_then(Value::as_str)) {
-                    ("action", _) => json!({"enum": [action]}),
-                    (_, Some("array") | None) => property.clone(),
-                    (_, Some(kind)) => json!({"type": kind}),
+                // The enclosing properties validate each value once. A closed
+                // branch only lists allowed names and narrows the discriminator.
+                properties.get(field)?;
+                let shape = if field == "action" {
+                    json!({"enum": [action]})
+                } else {
+                    json!({})
                 };
                 branch_properties.insert(field.to_string(), shape);
             }
@@ -29363,7 +29362,8 @@ mod tests {
         );
         // Even a large nested option occurs only once, at the root. The
         // discriminator still rejects a missing or unrelated field.
-        assert_eq!(spawn["properties"]["reasoning"], json!({"type":"object"}));
+        assert_eq!(spawn["properties"]["reasoning"], json!({}));
+        assert_eq!(spawn["properties"]["attach_result"], json!({}));
         for (arguments, accepted) in [
             (
                 json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"max"}}),
@@ -29373,6 +29373,15 @@ mod tests {
                 json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"unknown"}}),
                 false,
             ),
+            (
+                json!({"action":"spawn","description":"Check","prompt":"Compare","attach_result":["call:a","call:b"]}),
+                true,
+            ),
+            (
+                json!({"action":"spawn","description":"Check","prompt":"Compare","attach_result":[false]}),
+                false,
+            ),
+            (json!({"action":"wait","attach_result":"bash"}), false),
             (json!({}), false),
             (json!({"action":1}), false),
             (json!({"action":"unknown"}), false),
@@ -29429,7 +29438,11 @@ mod tests {
             .unwrap();
         assert_eq!(wait["additionalProperties"], false);
         assert!(wait["properties"].get("agent_id").is_none());
-        assert_eq!(wait["properties"]["timeout_ms"], json!({"type":"integer"}));
+        assert_eq!(wait["properties"]["timeout_ms"], json!({}));
+        assert_eq!(
+            canonical_schema["properties"]["timeout_ms"]["type"],
+            "integer"
+        );
         assert_eq!(
             canonical_schema["properties"]["timeout_ms"]["maximum"],
             300000

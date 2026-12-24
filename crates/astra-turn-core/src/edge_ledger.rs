@@ -79,6 +79,7 @@ fn sync_parent_dir(dir: &Path) -> io::Result<()> {
 type CallbackLedger = tokio::sync::Mutex<HashMap<String, Value>>;
 
 struct LedgerExpectation {
+    ready: Arc<tokio::sync::Notify>,
     ledger: Weak<CallbackLedger>,
     /// Exact executor selected before the request was exposed. Authentication
     /// proves the user, not which of that user's Edge agents owns this call.
@@ -595,6 +596,14 @@ pub fn user_prompt_callback_key(
 /// HTTP callback handlers. Called from
 /// [`super::edge_callback_handlers::insert_ledger_entry`].
 pub fn on_ledger_insert(key: &str) {
+    // A wake is only a hint. Each waiter still checks its own ledger and executor.
+    if let Ok(expectations) = ledger_expectations().lock()
+        && let Some(entries) = expectations.get(key)
+    {
+        for entry in entries {
+            entry.ready.notify_waiters();
+        }
+    }
     if let Ok(mut timestamps) = ledger_timestamps().lock() {
         timestamps
             .entry(key.to_string())
@@ -640,6 +649,7 @@ pub fn expect_ledger_entry(
             candidate.cancelled_at = None;
         } else {
             ledgers.push(LedgerExpectation {
+                ready: Arc::default(),
                 ledger,
                 edge_agent_id: edge_agent_id.to_string(),
                 registered_at: now,
@@ -944,8 +954,21 @@ pub(crate) async fn take_callback_receipt(
     let tool_executor = wait.map(ToolReceiptWait::executor);
     let started = tokio::time::Instant::now();
     let replay = tool_executor.map(|agent| (ledger_replay_key(ledger, key), agent));
+    let ready = ledger_expectations().lock().ok().and_then(|entries| {
+        entries
+            .get(key)?
+            .iter()
+            .find(|entry| {
+                entry.ledger.as_ptr() == Arc::as_ptr(ledger)
+                    && tool_executor.is_none_or(|agent| agent == entry.edge_agent_id)
+            })
+            .map(|entry| entry.ready.clone())
+    });
     let mut retries: u32 = 0;
     loop {
+        // Subscribe before checking the ledger. notify_waiters also reaches
+        // a Notified created before insertion but not yet polled.
+        let notified = ready.as_ref().map(|ready| ready.notified());
         {
             let mut g = ledger.lock().await;
             if let Some(entry) = g.get(key) {
@@ -1038,7 +1061,13 @@ pub(crate) async fn take_callback_receipt(
         retries += 1;
         // Don't sleep beyond the remaining timeout.
         let remaining = timeout.saturating_sub(started.elapsed());
-        tokio::time::sleep(delay.min(remaining)).await;
+        let delay = delay.min(remaining);
+        // Direct ledger writers and custody changes may have no insert hook.
+        if let Some(notified) = notified {
+            let _ = tokio::time::timeout(delay, notified).await;
+        } else {
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
@@ -1666,7 +1695,10 @@ mod tests {
         let entry = json!({"kind":"tool_result","body":{"edge_agent_id":"edge-a","status":"completed","output":"written once"}});
         ledger.lock().await.insert(key.into(), entry.clone());
         assert!(take(other, Duration::ZERO).await.is_none());
+        let before = tokio::time::Instant::now();
+        on_ledger_insert(key);
         let (first, second) = tokio::join!(first, second);
+        assert_eq!(before.elapsed(), Duration::ZERO);
         assert_eq!(first.as_ref(), Some(&entry));
         assert_eq!(second, first);
         assert!(take(other, Duration::ZERO).await.is_none());
@@ -3269,32 +3301,31 @@ mod tests {
         assert_eq!(persistence.recover().unwrap(), vec!["keep".to_string()]);
     }
 
-    /// Polling wakes on new insert within roughly one poll interval (~50ms).
-    /// Assert wait time is at least the poll interval (proof of polling)
-    /// but well below timeout (proof of prompt wake).
-    #[tokio::test]
-    async fn take_ledger_entry_wakes_within_one_poll_interval() {
+    #[tokio::test(start_paused = true)]
+    async fn inserted_receipt_interrupts_capped_backoff_without_waking_unrelated_calls() {
         let ledger = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let key = tool_callback_key("u", "wake");
-
-        let l2 = ledger.clone();
-        let k2 = key.clone();
-        // Insert after ~10ms — well under one poll interval.
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            l2.lock().await.insert(k2, json!("ok"));
-        });
-
-        let started = Instant::now();
-        let got = take_ledger_entry(&ledger, &key, Duration::from_secs(2)).await;
-        let elapsed = started.elapsed();
-
-        assert_eq!(got, Some(json!("ok")));
-        // Upper bound: must wake within ~1 poll interval + jitter.
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "should wake within one poll interval + jitter; elapsed={elapsed:?}"
+        let key = "capped-backoff";
+        expect_ledger_entry(&ledger, key, "edge-a").unwrap();
+        let wait = take_callback_receipt(
+            &ledger,
+            key,
+            Duration::from_secs(30),
+            Some(ToolReceiptWait::DispatchOwner("edge-a")),
         );
+        tokio::pin!(wait);
+        for retry in 0..6 {
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            tokio::time::advance(backoff_delay(retry)).await;
+        }
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let entry = json!({"kind":"tool_result","body":{"edge_agent_id":"edge-a","output":"done"}});
+        ledger.lock().await.insert(key.into(), entry.clone());
+        on_ledger_insert("unrelated-call");
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let start = tokio::time::Instant::now();
+        on_ledger_insert(key);
+        assert_eq!(wait.await, Some(entry));
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     /// audit-#6: stale entries (older than [`MAX_LEDGER_ENTRY_AGE`]) must be

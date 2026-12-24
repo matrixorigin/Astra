@@ -551,6 +551,10 @@ async fn prepare_canonical_terminal(
         usage: state.qualified_usage,
         llm_rounds: Some(state.step_recorder.provider_requests()),
         last_request_context: state.terminal_request_context(),
+        tool_failure_samples: astra_services::runs::ToolFailureSample::recent(
+            append.run_id,
+            &state.stall.tool_call_records,
+        ),
         tool_ledger: (ledger.validate().is_ok() && ledger.attempted == settlement.tool_calls)
             .then_some(ledger),
     };

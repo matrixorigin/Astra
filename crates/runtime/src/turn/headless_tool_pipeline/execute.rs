@@ -112,6 +112,15 @@ pub(crate) async fn execute_tool_pure(
         }
     }
     if execution.edge_result_missing {
+        // Only an unresolved call after route selection is a binding failure.
+        // Other calls in the same batch may legitimately have Edge receipts.
+        tracing::warn!(
+            target: "astra_runtime::headless_tool_match",
+            run_id = current_run_id,
+            tool_call_id = %execution.id,
+            tool_name = %execution.name,
+            "tool result missing after executor selection"
+        );
         let fields = execution.tool_result_fields.get_or_insert_with(Map::new);
         fields.insert("status".to_string(), Value::String("failed".to_string()));
         fields.insert(

@@ -499,6 +499,14 @@ distinguishes `no_fresh_edge_lease` from `registry_lookup_failed`; a post-dispat
 failure still carries the existing outcome-unknown evidence. These signals
 come from the existing logs and tool results.
 
+The tool callback log includes `ledger_enqueued` separately from
+`delivery_route`. A durable delivery can also wake a local waiter. Insertion
+notifies the waiters for that key using the existing callback expectation.
+Each waiter subscribes before inspecting the ledger and rechecks ownership
+and receipt contents on wake. The notification carries no result or authority.
+Backoff still covers writes without an insertion notification and changes
+to custody. The original receipt deadline and durable fallback still apply.
+
 Work workspace attestation uses durable relay admission even when the Edge
 socket is local. The relay checks the selected connection incarnation, its
 attestation capability, and its materialization before stripping the marker

@@ -217,21 +217,16 @@ impl SubRunExecutor for NestedMockExecutor {
                 .map_err(|error| format!("depth-1 cancellation task failed: {error}"))?;
         }
 
-        Ok(SubRunExecutionResult {
-            cancellation_origin: astra_runtime::orchestration::CancellationOrigin::Unverified,
-            result: AgentResult {
-                agent_id: config.agent_profile.agent_id,
-                run_id: config.run_id,
-                status: "cancelled".to_string(),
-                output: None,
-                error: None,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                tool_calls: 0,
-            },
-            committed_frontier: None,
-            applied_user_intents: Vec::new(),
-        })
+        Ok(SubRunExecutionResult::uncommitted(AgentResult {
+            agent_id: config.agent_profile.agent_id,
+            run_id: config.run_id,
+            status: "cancelled".to_string(),
+            output: None,
+            error: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tool_calls: 0,
+        }))
     }
 }
 

@@ -39,6 +39,18 @@ and resolved. The bounded event window reports the number of individual
 per-event failure counts. Historical tool requests and approval requests
 carry identities without their input payloads. Neither proves execution.
 
+The run owner also retains up to four recent failed, rejected or uncertain
+tool observations in `run_finished.tool_failure_samples`. These can include
+attempts that later recovered. They carry a tool name, round and available
+typed failure facts, including a confirmed Bash exit code when available.
+They omit arguments, output and free-form errors. Missing samples leave the
+cause unknown. Use the ledger for totals.
+
+Background shell notifications report recorded start and finish times in
+Unix milliseconds when available. Delivery can lag completion. Use the task
+ID to correlate evidence across runs. Arrival order alone establishes
+neither task ownership nor whether a process was still running.
+
 ## Stream closure and execution outcome
 
 Only the run owner publishes a settled run outcome. A root-scoped
@@ -282,6 +294,23 @@ agent agree with an unambiguous started run; missing optional scope does not
 by itself contradict a match. Digest groups child rounds by their recorded
 scope so conflicting producers are not silently combined.
 
+`journal digest` counts retained model rounds separately for the root and
+children, even in summary mode. The text view shows their sum as observed
+work. These counts reuse the same deduplicated observations as the tool
+request totals. A partial journal can undercount work. Tool proposals do
+not establish execution and parallel child durations can overlap.
+
+The digest reports `observed_child_tool_failures` from retained child
+rounds separately from root failures. It counts each known invocation once
+and excludes duplicate callback reports. Missing rounds can undercount
+failures. An error sample or an omission marker is not a failure count.
+
+An internal child reports completed loop iterations in its termination
+receipt when available. A replaced producer cannot contribute its count
+to a different committed run generation or event position. Retries within
+an iteration can produce multiple model observations. Do not derive the
+iteration count from model requests or tool calls.
+
 `journal diff` reports known executed tool calls from terminal `tool_count` or
 a consistent outcome summary, with unowned per-call execution evidence retained
 separately. Its ordered tool
@@ -477,6 +506,29 @@ It does not establish when the client started on the server clock.
 Summed tool durations may overlap, so neither subtracting them from elapsed
 time nor comparing them with it establishes the dominant phase. Missing or
 unknown execution durations remain unknown.
+
+When the server delivers Edge calls, the existing `tool_execution` span
+includes four elapsed totals in milliseconds. `edge_request_commit_ms`
+measures guarded request commits, `edge_dispatch_admission_ms` measures
+durable dispatch claims, and `edge_projection_ms` measures publication.
+`edge_receipt_drain_ms` covers collecting receipts, including replay waits.
+Concurrent waits share one interval. These totals cover selected server
+operations and do not attribute time to individual SQL queries or clients.
+A zero can mean no work or less than one millisecond. An absent breakdown
+means no measurement.
+
+For validated tool-result callbacks, `target_lookup_ms` measures the
+server lookup even when it fails. After a successful lookup the log
+includes the run and callback IDs, `tool_status`, `client_reported_ms`
+and the client's `execution_fact` when supplied. A preflight refusal can
+still have a client duration. Use the execution fact to distinguish it
+from work that started.
+
+`dispatch_delivery_ms` measures the durable delivery attempt, including
+failure and late delivery. An exact replay resolved locally has no such
+measurement. Success records the delivery route. A failure records the
+HTTP status and any structured error code. Callback processing can overlap
+the receipt wait. Do not add these times to the phase total.
 
 The turn journal keeps the opening input and applied guidance separately.
 History, timeline and digest order guidance by event index and deduplicate

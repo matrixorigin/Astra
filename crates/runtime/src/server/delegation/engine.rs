@@ -273,10 +273,42 @@ pub struct PreparedSubRunModel {
 /// Producer-owned result and the child-scoped user changes applied to it.
 #[derive(Debug, Clone)]
 pub struct SubRunExecutionResult {
+    /// Completed loop iterations reported by the executor. Zero when unavailable.
+    pub turns_completed: u32,
     pub cancellation_origin: crate::orchestration::CancellationOrigin,
     pub result: AgentResult,
     pub committed_frontier: Option<SpawnRunFrontier>,
     pub applied_user_intents: Vec<crate::turn::agentic_loop::host::AppliedUserIntent>,
+}
+
+impl SubRunExecutionResult {
+    /// No durable owner receipt or loop measurement is available.
+    pub fn uncommitted(result: AgentResult) -> Self {
+        Self {
+            turns_completed: 0,
+            cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
+            result,
+            committed_frontier: None,
+            applied_user_intents: Vec::new(),
+        }
+    }
+
+    // Reconciliation can replace a stale executor's outcome. Its observations
+    // belong only to the committed attempt that produced them.
+    fn merge_producer_observation(&mut self, producer: Option<SpawnRunFrontier>, rounds: u32) {
+        let (Some(winner), Some(producer)) = (&mut self.committed_frontier, producer) else {
+            return;
+        };
+        if winner.run_id != producer.run_id || winner.run_generation != producer.run_generation {
+            return;
+        }
+        if winner.last_event_idx.is_none() {
+            winner.last_event_idx = producer.last_event_idx;
+        }
+        if *winner == producer {
+            self.turns_completed = rounds;
+        }
+    }
 }
 
 fn child_runtime_id(profile_id: &str, run_id: &str) -> String {
@@ -648,7 +680,7 @@ fn delegated_spawn_projection(
         prompt_tokens: result.prompt_tokens,
         completion_tokens: result.completion_tokens,
         tool_calls: result.tool_calls,
-        turns_completed: 0,
+        turns_completed: execution.turns_completed,
         permission_summary: None,
         permission_requests: 0,
         permission_requests_approved: 0,
@@ -958,6 +990,7 @@ async fn reconcile_agent_result_with_durable_authority(
             _ => None,
         };
         return SubRunExecutionResult {
+            turns_completed: 0,
             cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
             result,
             committed_frontier: frontier,
@@ -988,12 +1021,7 @@ async fn reconcile_agent_result_with_durable_authority(
                 "{persistence_detail}; durable run {} is missing",
                 result.run_id
             ));
-            return SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result,
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            };
+            return SubRunExecutionResult::uncommitted(result);
         }
         Err(load_error) => {
             result.status = STATUS_WAITING.to_string();
@@ -1002,12 +1030,7 @@ async fn reconcile_agent_result_with_durable_authority(
                 "{persistence_detail}; failed to load durable winner for run {}: {load_error}",
                 result.run_id
             ));
-            return SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result,
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            };
+            return SubRunExecutionResult::uncommitted(result);
         }
     };
     let cancellation_origin =
@@ -1049,6 +1072,7 @@ async fn reconcile_agent_result_with_durable_authority(
         result.completion_tokens = durable.total_completion_tokens;
         result.tool_calls = durable.total_tool_calls;
         return SubRunExecutionResult {
+            turns_completed: 0,
             cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
             result,
             committed_frontier: frontier,
@@ -1095,6 +1119,7 @@ async fn reconcile_agent_result_with_durable_authority(
         }
     }
     SubRunExecutionResult {
+        turns_completed: 0,
         cancellation_origin,
         result,
         committed_frontier: frontier,
@@ -1511,21 +1536,16 @@ pub struct StubSubRunExecutor;
 #[async_trait]
 impl SubRunExecutor for StubSubRunExecutor {
     async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
-        Ok(SubRunExecutionResult {
-            cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-            result: AgentResult {
-                agent_id: config.agent_profile.agent_id,
-                run_id: config.run_id,
-                status: STATUS_COMPLETED.to_string(),
-                output: Some(format!("[stub] completed task: {}", config.task)),
-                error: None,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                tool_calls: 0,
-            },
-            committed_frontier: None,
-            applied_user_intents: Vec::new(),
-        })
+        Ok(SubRunExecutionResult::uncommitted(AgentResult {
+            agent_id: config.agent_profile.agent_id,
+            run_id: config.run_id,
+            status: STATUS_COMPLETED.to_string(),
+            output: Some(format!("[stub] completed task: {}", config.task)),
+            error: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tool_calls: 0,
+        }))
     }
 }
 
@@ -3361,12 +3381,7 @@ impl DelegationEngine {
                 let _runtime_binding_guard = runtime_binding_guard;
                 let queued_execution = async {
                     if cancel.is_cancelled() {
-                        return Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                            result: cancelled_agent_result(&execution_agent_id, &execution_run_id),
-                            committed_frontier: None,
-                            applied_user_intents: Vec::new(),
-                        });
+                        return Ok(SubRunExecutionResult::uncommitted(cancelled_agent_result(&execution_agent_id, &execution_run_id)));
                     }
                     if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                         return Err("agent execution timeout: shared deadline exceeded".into());
@@ -3378,12 +3393,7 @@ impl DelegationEngine {
                     // Publication can await: only the actual dispatch transfers
                     // durable settlement authority from scheduler to executor.
                     if cancel.is_cancelled() {
-                        return Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                            result: cancelled_agent_result(&execution_agent_id, &execution_run_id),
-                            committed_frontier: None,
-                            applied_user_intents: Vec::new(),
-                        });
+                        return Ok(SubRunExecutionResult::uncommitted(cancelled_agent_result(&execution_agent_id, &execution_run_id)));
                     }
                     if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                         return Err("agent execution timeout: shared deadline exceeded".into());
@@ -3401,8 +3411,7 @@ impl DelegationEngine {
                         cancel.cancel();
                         match tokio::time::timeout(FANOUT_CANCELLATION_DRAIN_TIMEOUT, &mut queued_execution).await {
                             Ok(Ok(result)) => Ok(result),
-                            failed => Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified, result: AgentResult {
+                            failed => Ok(SubRunExecutionResult::uncommitted(AgentResult {
                                 agent_id: execution_agent_id.clone(),
                                 run_id: execution_run_id.clone(),
                                 status: match stop {
@@ -3420,7 +3429,7 @@ impl DelegationEngine {
                                 prompt_tokens: 0,
                                 completion_tokens: 0,
                                 tool_calls: 0,
-                            }, committed_frontier: None, applied_user_intents: Vec::new() }),
+                            })),
                         }
                     }
                 }
@@ -3435,9 +3444,8 @@ impl DelegationEngine {
             let runtime_executor = runtime_executor.clone();
             let cancel = Arc::clone(&child_cancel);
             let settlement = move |outcome: SpawnExecutionOutcome<SubRunExecutionResult>| async move {
-                let (attempted, producer_frontier, applied_user_intents) = match outcome {
-                    Ok(receipt) => (receipt.result, receipt.committed_frontier, receipt.applied_user_intents),
-                    Err((error, _)) => (AgentResult {
+                let producer = outcome.unwrap_or_else(|(error, _)| {
+                    SubRunExecutionResult::uncommitted(AgentResult {
                         agent_id: settlement_agent_id,
                         run_id: settlement_run_id.clone(),
                         status: if cancel.is_cancelled() { STATUS_CANCELLED } else { STATUS_FAILED }.into(),
@@ -3446,31 +3454,20 @@ impl DelegationEngine {
                         prompt_tokens: 0,
                         completion_tokens: 0,
                         tool_calls: 0,
-                    }, None, Vec::new()),
-                };
-                let pending = durable_reconciliation_pending_result(&attempted, "child outcome");
+                    })
+                });
+                let pending = durable_reconciliation_pending_result(&producer.result, "child outcome");
                 let disposition = durable_lifecycle_disposition_after_dispatch(
                     settlement_executor.as_ref(), owner_generation, entered.load(Ordering::Acquire),
                 );
                 let mut receipt = tokio::time::timeout(
                     DELEGATION_RECONCILIATION_TIMEOUT,
                     reconcile_agent_result_with_durable_authority(
-                        &run_engine, &settlement_user_id, &settlement_session_id, disposition, attempted, None,
-                        &applied_user_intents,
+                        &run_engine, &settlement_user_id, &settlement_session_id, disposition, producer.result, None,
+                        &producer.applied_user_intents,
                     ),
-                ).await.unwrap_or(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: pending,
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                });
-                receipt.committed_frontier = receipt.committed_frontier.map(|winner| {
-                    producer_frontier.filter(|producer| {
-                        producer.run_id == winner.run_id
-                            && producer.run_generation == winner.run_generation
-                            && winner.last_event_idx.is_none()
-                    }).unwrap_or(winner)
-                });
+                ).await.unwrap_or_else(|_| SubRunExecutionResult::uncommitted(pending));
+                receipt.merge_producer_observation(producer.committed_frontier, producer.turns_completed);
                 if receipt.committed_frontier.is_some() && let Some(executor) = runtime_executor {
                     executor.settle_admitted_child_runtime(
                         &settlement_run_id, &settlement_binding_id, &receipt.result.status,
@@ -3508,12 +3505,7 @@ impl DelegationEngine {
                     ),
                 )
                 .await
-                .unwrap_or(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: pending,
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                });
+                .unwrap_or_else(|_| SubRunExecutionResult::uncommitted(pending));
                 if receipt.committed_frontier.is_some()
                     && let Some(executor) = runtime_executor
                 {
@@ -5127,6 +5119,38 @@ mod tests {
     use astra_services::coordination::{AgentProfile, AgentTier};
     use astra_services::runs::{InMemoryRunStateStore, RunStateStore};
 
+    #[test]
+    fn only_the_committed_attempt_contributes_delegated_rounds() {
+        let producer = SpawnRunFrontier {
+            run_id: "child".into(),
+            run_generation: 2,
+            last_event_idx: Some(10),
+        };
+        for (generation, tail, expected) in [
+            (2, None, 3),
+            (2, Some(10), 3),
+            (2, Some(11), 0),
+            (3, None, 0),
+        ] {
+            let mut receipt = SubRunExecutionResult {
+                turns_completed: 0,
+                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
+                result: cancelled_agent_result("worker", "child"),
+                committed_frontier: Some(SpawnRunFrontier {
+                    run_id: "child".into(),
+                    run_generation: generation,
+                    last_event_idx: tail,
+                }),
+                applied_user_intents: Vec::new(),
+            };
+            receipt.merge_producer_observation(Some(producer.clone()), 3);
+            assert_eq!(
+                delegated_spawn_projection(&receipt).turns_completed,
+                expected
+            );
+        }
+    }
+
     fn fan_out_request(agents: Vec<&str>) -> DelegationRequest {
         DelegationRequest {
             session_id: "test-session".into(),
@@ -5372,21 +5396,16 @@ mod tests {
                 prepared.offering_id.clone(),
                 prepared.model_name.clone(),
             ));
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id,
-                    run_id: config.run_id,
-                    status: STATUS_COMPLETED.to_string(),
-                    output: Some("prepared model executed".to_string()),
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id,
+                run_id: config.run_id,
+                status: STATUS_COMPLETED.to_string(),
+                output: Some("prepared model executed".to_string()),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -6838,21 +6857,16 @@ mod tests {
             } else {
                 format!("[{}] {}", config.agent_profile.agent_id, config.task)
             };
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id,
-                    run_id: config.run_id,
-                    status: "completed".to_string(),
-                    output: Some(output),
-                    error: None,
-                    prompt_tokens: 10,
-                    completion_tokens: 20,
-                    tool_calls: 1,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id,
+                run_id: config.run_id,
+                status: "completed".to_string(),
+                output: Some(output),
+                error: None,
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                tool_calls: 1,
+            }))
         }
     }
 
@@ -6913,21 +6927,16 @@ mod tests {
                 initial_turns: config.initial_turns,
                 execution_metadata: config.execution_metadata.clone(),
             });
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id,
-                    run_id: config.run_id,
-                    status: "completed".into(),
-                    output: Some("completed".into()),
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id,
+                run_id: config.run_id,
+                status: "completed".into(),
+                output: Some("completed".into()),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -7145,21 +7154,16 @@ mod tests {
             cancel_token.cancelled().await;
             self.cancel_observed.notify_one();
             self.release.notified().await;
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id,
-                    run_id: config.run_id,
-                    status: STATUS_CANCELLED.into(),
-                    output: None,
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id,
+                run_id: config.run_id,
+                status: STATUS_CANCELLED.into(),
+                output: None,
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -7509,21 +7513,16 @@ mod tests {
             async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
                 self.0.send(config.run_id.clone()).unwrap();
                 tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: STATUS_COMPLETED.to_string(),
-                        output: Some("late completion".to_string()),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: STATUS_COMPLETED.to_string(),
+                    output: Some("late completion".to_string()),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -7585,21 +7584,16 @@ mod tests {
     #[async_trait]
     impl SubRunExecutor for StatusExecutor {
         async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id,
-                    run_id: config.run_id,
-                    status: self.status.to_string(),
-                    output: Some(format!("[{}] yielded", self.status)),
-                    error: self.error.map(ToString::to_string),
-                    prompt_tokens: 1,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id,
+                run_id: config.run_id,
+                status: self.status.to_string(),
+                output: Some(format!("[{}] yielded", self.status)),
+                error: self.error.map(ToString::to_string),
+                prompt_tokens: 1,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -7612,37 +7606,27 @@ mod tests {
     impl SubRunExecutor for FailingExecutor {
         async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
             if self.fail_agents.contains(&config.agent_profile.agent_id) {
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "failed".to_string(),
-                        output: None,
-                        error: Some("intentional test failure".to_string()),
-                        prompt_tokens: 5,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "failed".to_string(),
+                    output: None,
+                    error: Some("intentional test failure".to_string()),
+                    prompt_tokens: 5,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             } else {
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id.clone(),
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(format!("[{}] done", config.agent_profile.agent_id)),
-                        error: None,
-                        prompt_tokens: 10,
-                        completion_tokens: 20,
-                        tool_calls: 1,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id.clone(),
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(format!("[{}] done", config.agent_profile.agent_id)),
+                    error: None,
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                    tool_calls: 1,
+                }))
             }
         }
     }
@@ -7944,21 +7928,16 @@ mod tests {
             async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 self.parent_cancel.cancel();
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: STATUS_COMPLETED.to_string(),
-                        output: Some("producer result retained".into()),
-                        error: None,
-                        prompt_tokens: 7,
-                        completion_tokens: 3,
-                        tool_calls: 1,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: STATUS_COMPLETED.to_string(),
+                    output: Some("producer result retained".into()),
+                    error: None,
+                    prompt_tokens: 7,
+                    completion_tokens: 3,
+                    tool_calls: 1,
+                }))
             }
         }
 
@@ -8064,21 +8043,16 @@ mod tests {
         impl SubRunExecutor for ContextCheckExecutor {
             async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
                 let has_key = config.context.contains_key("test_key");
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(format!("context_present={}", has_key)),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(format!("context_present={}", has_key)),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -8126,23 +8100,18 @@ mod tests {
                 let has_context_key = config
                     .context
                     .contains_key(crate::server::delegation::FORWARD_HEADERS_CONTEXT_KEY);
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(format!(
-                            "auth_present={has_auth};context_key_present={has_context_key}"
-                        )),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(format!(
+                        "auth_present={has_auth};context_key_present={has_context_key}"
+                    )),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -8211,21 +8180,16 @@ mod tests {
                         )
                     })
                     .unwrap_or_else(|| "none".to_string());
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(encoded),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(encoded),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -8312,27 +8276,22 @@ mod tests {
                     .agent_profile
                     .model_selection
                     .map(|selection| selection.offering_id);
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(
-                            serde_json::json!({
-                                "offering_id": selected_offering,
-                                "thinking": config.thinking,
-                            })
-                            .to_string(),
-                        ),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(
+                        serde_json::json!({
+                            "offering_id": selected_offering,
+                            "thinking": config.thinking,
+                        })
+                        .to_string(),
+                    ),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -8443,23 +8402,18 @@ mod tests {
                 let has_context_key = config
                     .context
                     .contains_key(crate::server::delegation::FORWARD_HEADERS_CONTEXT_KEY);
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(format!(
-                            "auth_present={has_auth};context_key_present={has_context_key}"
-                        )),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(format!(
+                        "auth_present={has_auth};context_key_present={has_context_key}"
+                    )),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -8614,21 +8568,16 @@ mod tests {
                     .and_then(|v| v.as_str())
                     .unwrap_or("none")
                     .to_string();
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(path),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(path),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -9476,21 +9425,16 @@ mod tests {
                     return Err("child completion lost durable authority".into());
                 }
                 self.parent_cancel.cancel();
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: STATUS_COMPLETED.into(),
-                        output: Some("completed before parent cancellation".into()),
-                        error: None,
-                        prompt_tokens: 7,
-                        completion_tokens: 3,
-                        tool_calls: 1,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: STATUS_COMPLETED.into(),
+                    output: Some("completed before parent cancellation".into()),
+                    error: None,
+                    prompt_tokens: 7,
+                    completion_tokens: 3,
+                    tool_calls: 1,
+                }))
             }
 
             fn owns_durable_run_lifecycle(&self) -> bool {
@@ -9560,21 +9504,16 @@ mod tests {
 
             async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
                 self.executions.fetch_add(1, Ordering::Relaxed);
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: STATUS_COMPLETED.to_string(),
-                        output: Some("initial execution completed".to_string()),
-                        error: None,
-                        prompt_tokens: 1,
-                        completion_tokens: 1,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: STATUS_COMPLETED.to_string(),
+                    output: Some("initial execution completed".to_string()),
+                    error: None,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -10495,21 +10434,16 @@ mod tests {
                 if fork_index == 1 {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 }
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: STATUS_COMPLETED.to_string(),
-                        output: Some(format!("fork index {fork_index} result")),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: STATUS_COMPLETED.to_string(),
+                    output: Some(format!("fork index {fork_index} result")),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -10667,21 +10601,16 @@ mod tests {
                     .get("fork_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(999);
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: "completed".to_string(),
-                        output: Some(format!("is_fork={is_fork},idx={idx}")),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: "completed".to_string(),
+                    output: Some(format!("is_fork={is_fork},idx={idx}")),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
 
@@ -11114,21 +11043,16 @@ mod tests {
     impl SubRunExecutor for SlowExecutor {
         async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
             tokio::time::sleep(self.delay).await;
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id.clone(),
-                    run_id: config.run_id.clone(),
-                    status: "completed".into(),
-                    output: Some(format!("slow output for {}", config.task)),
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id.clone(),
+                run_id: config.run_id.clone(),
+                status: "completed".into(),
+                output: Some(format!("slow output for {}", config.task)),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -11139,21 +11063,16 @@ mod tests {
     #[async_trait::async_trait]
     impl SubRunExecutor for MailboxEchoExecutor {
         async fn execute(&self, config: SubRunConfig) -> Result<SubRunExecutionResult, String> {
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id: config.agent_profile.agent_id.clone(),
-                    run_id: config.run_id.clone(),
-                    status: "completed".into(),
-                    output: Some(format!("mailbox={}", config.mailbox.is_some())),
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id: config.agent_profile.agent_id.clone(),
+                run_id: config.run_id.clone(),
+                status: "completed".into(),
+                output: Some(format!("mailbox={}", config.mailbox.is_some())),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -11229,21 +11148,16 @@ mod tests {
                     .expect("deadline mutex is not poisoned")
                     .push(config.execution_deadline);
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id: config.agent_profile.agent_id,
-                        run_id: config.run_id,
-                        status: STATUS_COMPLETED.to_string(),
-                        output: Some("late result".to_string()),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id: config.agent_profile.agent_id,
+                    run_id: config.run_id,
+                    status: STATUS_COMPLETED.to_string(),
+                    output: Some("late result".to_string()),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
 
             fn owns_durable_run_lifecycle(&self) -> bool {

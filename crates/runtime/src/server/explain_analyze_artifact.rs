@@ -1422,7 +1422,7 @@ fn render_exact_run_projection(
         "observed_event_count": run.events.len(),
         "total_event_count": observation.total_event_count,
         "tool_event_coverage": {"observed": observed_counts, "retained": tool_event_counts(&events)},
-        "note": "Use a consistent run_finished.tool_ledger_receipt for call totals. result_classes counts terminal outcomes. unresolved counts missing terminals. tool_event_coverage counts sampled tool_call_end events only. No sample gives no per-call evidence. A successful tool may observe a failed task.",
+        "note": "Use a consistent run_finished.tool_ledger_receipt for call totals. result_classes counts terminal outcomes. unresolved counts missing terminals, not failures. tool_failure_samples are recent observations, including attempts that may have recovered. tool_event_coverage counts sampled tool_call_end events only. No sample gives no per-call evidence. A successful tool may observe a failed task.",
     });
 
     let format_json = args
@@ -2585,7 +2585,8 @@ pub(crate) mod tests {
                 "tool":"bash", "request_id":"other", "args":{"command":"private-input"},
             }}),
             json!({"type":"run_finished", "run_id":"run", "owner_generation":2,
-                "status":"completed", "tool_ledger_receipt":receipt}),
+                "status":"completed", "tool_ledger_receipt":receipt,
+                "tool_failure_samples":[{"tool":"bash","disposition":"executed","exit_code":3}]}),
         ];
         let observation = astra_services::runs::DurableRunObservation {
             run,
@@ -2614,6 +2615,10 @@ pub(crate) mod tests {
                 })
             );
         }
+        assert_eq!(
+            result["events"][3]["tool_failure_samples"][0]["exit_code"],
+            3
+        );
         let ledger = &result["events"][3]["tool_ledger_receipt"];
         assert_eq!(ledger["result_classes"]["failed"], 1);
         assert_eq!(ledger["unresolved"], 0);

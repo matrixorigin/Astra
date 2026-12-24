@@ -507,30 +507,6 @@ fn resolve_headless_tool_execution<E: EdgeToolRoundRow>(
             .and_then(astra_thin_client::tool_result_status_is_error)
             .unwrap_or(true)
     });
-    if !is_edge_tool
-        && astra_tools::agent_tool_contract::is_agent_runtime_tool(&name)
-        && !edge_tool_round.is_empty()
-    {
-        let edge_candidates = edge_tool_round
-            .iter()
-            .map(|edge| {
-                format!(
-                    "{}:{}",
-                    edge.tool_call_id().unwrap_or("<missing>"),
-                    edge.tool_name()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        tracing::warn!(
-            target: "astra_runtime::headless_tool_match",
-            tool_name = %name,
-            tool_call_id = %id,
-            edge_round_len = edge_tool_round.len(),
-            edge_candidates = %edge_candidates,
-            "executor-gated tool had edge rows but no matching edge result; preserving runtime binding failure"
-        );
-    }
     let early_exit_ms = if is_edge_tool && edge_duration_ms > 0 {
         edge_duration_ms
     } else {
@@ -3819,6 +3795,12 @@ mod tests {
             }
             assert!(harness.pipeline().run_slot_with_control(0).await);
             let record = &harness.tool_call_records[0];
+            let samples = astra_services::runs::ToolFailureSample::recent(
+                "test-run",
+                &harness.tool_call_records,
+            );
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].exit_code, Some(3));
             assert!(!record.ok);
             assert_eq!(record.result_full.as_deref(), Some(output));
             let effects: Vec<_> = record
@@ -8782,6 +8764,33 @@ mod tests {
         for (tool_name, args) in cases {
             let mut harness = PipelineHarness::new();
             harness.tool_calls.clear();
+            // A sibling receipt does not establish a binding error. Only the
+            // policy decision after matching may classify this stale call.
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let writer = log.reopen().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let mut consumed = vec![false; harness.edge_tool_round.len()];
+            let (_, outcome) = resolve_headless_tool_execution(
+                HeadlessResolvedToolSlot {
+                    id: "other".into(),
+                    name: tool_name.into(),
+                    args: args.clone(),
+                },
+                &harness.edge_tool_round,
+                &mut consumed,
+            );
+            assert!(outcome.is_absent());
+            assert!(!consumed.contains(&true));
+            assert!(
+                !std::fs::read_to_string(log.path())
+                    .unwrap()
+                    .contains("astra_runtime::headless_tool_match")
+            );
             harness.edge_tool_round.clear();
             // Simulate stale resume or cached tool-surface state that
             // incorrectly carried an executor-gated tool into the validator
@@ -8802,6 +8811,13 @@ mod tests {
                 pipeline.validate_slot(0),
                 HeadlessPipelineStage::ShortCircuit
             ));
+            let logs = std::fs::read_to_string(log.path()).unwrap();
+            assert_eq!(
+                logs.matches("astra_runtime::headless_tool_match").count(),
+                1,
+                "{logs}"
+            );
+            assert!(logs.contains("runtime_binding_unavailable"));
             let body = pipeline
                 .ctx
                 .tool_results

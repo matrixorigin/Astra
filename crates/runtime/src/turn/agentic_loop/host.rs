@@ -323,6 +323,18 @@ pub(crate) fn complete_turn_phase_at<H: AgenticLoopHost>(
         receipt.attempt_index.to_string(),
     );
     attrs.insert("duration_ms".to_string(), receipt.duration_ms.to_string());
+    if receipt.phase == TurnPhaseKind::ToolExecution
+        && let Some(edge) = state.edge_delivery_timing.take()
+    {
+        for (key, elapsed) in [
+            ("edge_request_commit_ms", edge.request_commit),
+            ("edge_dispatch_admission_ms", edge.dispatch_admission),
+            ("edge_projection_ms", edge.projection),
+            ("edge_receipt_drain_ms", edge.receipt_drain),
+        ] {
+            attrs.insert(key.into(), elapsed.as_millis().to_string());
+        }
+    }
     tracing::info!(
         target: "astra::turn_phase",
         phase = receipt.phase.as_str(),
@@ -383,8 +395,19 @@ pub(crate) struct EdgeDispatch {
     pub parallel_batch: Option<usize>,
 }
 
+/// Non-overlapping server intervals within one tool phase. Concurrent
+/// receipts share a drain interval. These are not executor durations.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EdgeDeliveryTiming {
+    pub request_commit: Duration,
+    pub dispatch_admission: Duration,
+    pub projection: Duration,
+    pub receipt_drain: Duration,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdmittedToolCallOutcome {
+    pub(crate) edge_timing: Option<EdgeDeliveryTiming>,
     pub results: Vec<EdgeToolExecResult>,
     /// Only fresh handoffs in this round, keyed by exact call ID.
     pub(crate) edge_dispatches: std::collections::HashMap<String, EdgeDispatch>,
@@ -3938,6 +3961,8 @@ pub struct AgenticLoopState {
     /// Used by the CLI to inject `round_index` into the bridge payload so the
     /// system prompt can include round budget directives.
     pub current_round_index: u32,
+    /// Consumed when this tool phase emits its trace.
+    pub(crate) edge_delivery_timing: Option<EdgeDeliveryTiming>,
     /// Logical host iterations used by the round budget. The recorder owns
     /// observed provider requests, including retries within an iteration.
     pub llm_rounds_completed: u32,
@@ -4273,6 +4298,7 @@ impl AgenticLoopState {
             budget_is_explicit: false,
             loop_entry: Default::default(),
             current_round_index: 0,
+            edge_delivery_timing: None,
             llm_rounds_completed: 0,
             last_request_message_count: None,
             turn_guard: TurnGuard::new(),
@@ -6699,6 +6725,7 @@ pub(crate) mod tests {
 
         admitted_results_by_turn: Vec<Vec<EdgeToolExecResult>>,
         edge_dispatches: HashMap<String, EdgeDispatch>,
+        edge_timing: Option<EdgeDeliveryTiming>,
         pre_execution_rejection: Option<String>,
         current_turn: usize,
         pub(crate) provider_call_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -6776,6 +6803,7 @@ pub(crate) mod tests {
                 direct_context_errors: false,
                 admitted_results_by_turn,
                 edge_dispatches: HashMap::new(),
+                edge_timing: None,
                 pre_execution_rejection: None,
                 current_turn: 0,
                 valid_tools: HashSet::new(),
@@ -7148,6 +7176,7 @@ pub(crate) mod tests {
             if !scripted.is_empty() {
                 return AdmittedToolCallOutcome {
                     results: scripted,
+                    edge_timing: self.edge_timing.take(),
                     edge_dispatches: std::mem::take(&mut self.edge_dispatches),
                     ..Default::default()
                 };
@@ -9974,6 +10003,42 @@ pub(crate) mod tests {
         assert!(state.telemetry.all_tools_used.contains("bash"));
         assert!(state.telemetry.all_tools_used.contains("read_file"));
         assert_eq!(state.telemetry.all_tools_used.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn edge_delivery_timing_belongs_only_to_the_measured_phase() {
+        let mut host = MockHost::new(vec![
+            edge_tool_result(vec![make_edge_tool("bash", "ok")], 10, 5, None),
+            edge_tool_result(vec![make_edge_tool("grep", "match")], 10, 5, None),
+            text_result("done", 10, 5, None),
+        ])
+        .with_valid_tools(&["bash", "grep"]);
+        host.edge_timing = Some(EdgeDeliveryTiming {
+            request_commit: Duration::from_millis(11),
+            dispatch_admission: Duration::from_millis(13),
+            projection: Duration::from_millis(17),
+            receipt_drain: Duration::from_millis(19),
+        });
+        let mut state = make_state();
+        run_agentic_loop_with_host(&mut host, &mut state)
+            .await
+            .unwrap();
+        let spans = state
+            .turn_event_buffer
+            .as_mut()
+            .unwrap()
+            .drain()
+            .into_iter()
+            .filter_map(|event| event.metadata)
+            .filter(|meta| meta["name"] == "tool_execution")
+            .collect::<Vec<_>>();
+        assert_eq!(spans.len(), 2);
+        let attrs = &spans[0]["attrs"];
+        assert_eq!(attrs["edge_request_commit_ms"], "11");
+        assert_eq!(attrs["edge_dispatch_admission_ms"], "13");
+        assert_eq!(attrs["edge_projection_ms"], "17");
+        assert_eq!(attrs["edge_receipt_drain_ms"], "19");
+        assert!(spans[1]["attrs"].get("edge_receipt_drain_ms").is_none());
     }
 
     #[tokio::test]

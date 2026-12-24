@@ -147,6 +147,12 @@ fn truncate_tool_result(tool_name: &str, content: &str, max_chars: usize) -> Str
         return report.model_projection(max_chars);
     }
 
+    // A complete live text observation within the normal inline budget
+    // avoids a recovery round. Larger snapshots keep the compact preview.
+    if tool_name == "introspect" && total_chars <= MAX_TOOL_RESULT_CHARS {
+        return content.to_owned();
+    }
+
     // An edit-capable source marker is an atomic model→tool contract.  The
     // semantic compressor's line/JSON elision is intentionally unaware of
     // that contract and can split a marker before the final boundary.  Keep
@@ -588,6 +594,11 @@ mod tests {
 
     #[test]
     fn introspect_snapshot_is_bounded_with_typed_recovery_guidance() {
+        let complete = "状态\n".repeat(2000);
+        assert_eq!(
+            tool_result_content_for_model("introspect", &complete),
+            complete
+        );
         let big = "snapshot field\n".repeat(700);
         let out = tool_result_content_for_model("introspect", &big);
         assert!(

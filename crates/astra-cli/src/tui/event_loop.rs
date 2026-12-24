@@ -5178,13 +5178,24 @@ fn background_task_notification(
         return None;
     }
     let mut content = crate::edge_tools::background_tasks::format_notification_xml(event);
-    if let Some(execution) = registry.model_context(id).and_then(|context| {
-        context
-            .get("execution")
-            .and_then(serde_json::Value::as_object)
-            .cloned()
+    let context = registry.model_context(id);
+    if let Some((start, end)) = context.as_ref().and_then(|ctx| {
+        ctx["started_at_ms"]
+            .as_u64()
+            .zip(ctx["ended_at_ms"].as_u64())
     }) {
-        if astra_tools::execution_outcome::outcome_is_unknown(Some(&execution)) {
+        content.push_str(&format!(
+            "\nTask timing (Unix ms): started_at_ms={start} ended_at_ms={end}."
+        ));
+    }
+    content.push_str(
+        "\nDelivery may be delayed. Notification order does not identify the originating run.",
+    );
+    if let Some(execution) = context
+        .as_ref()
+        .and_then(|ctx| ctx["execution"].as_object())
+    {
+        if astra_tools::execution_outcome::outcome_is_unknown(Some(execution)) {
             content.push_str("\nExecution outcome is unknown and may have side effects; inspect state before retrying.");
         }
         if execution
@@ -17461,6 +17472,12 @@ mod tests {
             .unwrap();
             let notification = super::background_task_notification(&registry, &event).unwrap();
             assert!(notification.needs_delivery(&registry));
+            let handle = registry.get(&task.id).unwrap();
+            assert!(notification.content.contains(&format!(
+                "started_at_ms={} ended_at_ms={}",
+                handle.started_at_ms,
+                handle.ended_at_ms.unwrap()
+            )));
             if unknown {
                 assert!(notification.content.contains("outcome is unknown"));
                 assert!(notification.content.contains("cleanup is unconfirmed"));

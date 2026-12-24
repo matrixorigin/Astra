@@ -4875,12 +4875,14 @@ impl ToolExecutor {
                         fields.insert("stage".into(), json!("observation"));
                         return EdgeToolRun::from_tool_result(result);
                     }
-                    let timeout_ms = astra_tools::tool_engine::task_output_timeout_ms(args)
-                        .min(invocation.command_timeout_cap_ms.unwrap_or(u64::MAX));
+                    let requested_ms = astra_tools::tool_engine::task_output_timeout_ms(args);
+                    let timeout_ms =
+                        requested_ms.min(invocation.command_timeout_cap_ms.unwrap_or(u64::MAX));
                     if args
                         .get("timeout_ms")
                         .and_then(Value::as_u64)
-                        .is_some_and(|n| n > timeout_ms)
+                        .unwrap_or(requested_ms)
+                        > timeout_ms
                         && astra_tools::tool_engine::task_output_waits(args)
                     {
                         wait_cap_ms = Some(timeout_ms);

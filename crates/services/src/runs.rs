@@ -37,7 +37,7 @@ pub(crate) use terminal::TerminalReceiptRunIdentity;
 pub use terminal::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    CommittedRunTerminalReceipt, ContextCompactionStats,
+    CommittedRunTerminalReceipt, ContextCompactionStats, ToolFailureSample,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -28959,6 +28959,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "owner_generation",
                     "llm_rounds",
                     "turn_diagnostics",
+                    "tool_failure_samples",
                     "last_request_context",
                     "status",
                     "cancellation_origin",
@@ -39530,6 +39531,7 @@ mod tests {
             usage: None,
             llm_rounds: None,
             last_request_context: None,
+            tool_failure_samples: Vec::new(),
             tool_ledger: None,
         };
         let request = CanonicalRunTerminalRequest {
@@ -42034,6 +42036,7 @@ mod tests {
             usage: None,
             llm_rounds: None,
             last_request_context: None,
+            tool_failure_samples: Vec::new(),
             tool_ledger: None,
         };
         (request, receipt)
