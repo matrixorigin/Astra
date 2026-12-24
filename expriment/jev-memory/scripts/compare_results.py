@@ -11,8 +11,16 @@ def compare(before, after, group="core"):
             raise ValueError(f"not the same evaluation protocol: {key}")
     if before["prices_per_token"] != after["prices_per_token"]:
         raise ValueError("price cards must use the same rates for this comparison")
+    if group not in before["groups"] or group not in after["groups"]:
+        raise ValueError(f"comparison group missing: {group}")
+    before_arms, after_arms = before["groups"][group], after["groups"][group]
+    if before_arms.keys() != after_arms.keys():
+        raise ValueError(f"not the same evaluation arms: {group}")
+    for arm in before_arms:
+        if before_arms[arm]["rows"] <= 0 or before_arms[arm]["rows"] != after_arms[arm]["rows"]:
+            raise ValueError(f"not the same positive row count: {group}/{arm}")
     result = {}
-    for arm in sorted(before["groups"][group]):
+    for arm in sorted(before_arms):
         result[arm] = {}
         for name, summary in (("before", before), ("after", after)):
             s = summary["groups"][group][arm]
