@@ -106,6 +106,31 @@ describe('ChatDotNavigator', () => {
     expect(screen.getByText('Msg 1: Summarize this long request with multiple spaces and enough extra words to...')).toBeInTheDocument();
   });
 
+  it.each([800, 799.5])('activates the final dot at scroll position %s even when its message is below the tracking line', (scrollTop) => {
+    const { container } = makeScrollableContainer();
+    container.scrollTop = scrollTop;
+    appendMessageAnchor(container, 4, 100);
+    appendMessageAnchor(container, 5, 150);
+    appendMessageAnchor(container, 6, 300);
+
+    renderNavigator(longConversation(), container);
+
+    expect(screen.getByRole('button', { name: 'Jump to Msg 7: User input 4' })).toHaveClass('active');
+  });
+
+  it('keeps the tracked dot active when the user has not reached the bottom', () => {
+    const { container } = makeScrollableContainer();
+    container.scrollTop = 700;
+    appendMessageAnchor(container, 4, 100);
+    appendMessageAnchor(container, 5, 150);
+    appendMessageAnchor(container, 6, 300);
+
+    renderNavigator(longConversation(), container);
+
+    expect(screen.getByRole('button', { name: 'Jump to Msg 5: User input 3' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: 'Jump to Msg 7: User input 4' })).not.toHaveClass('active');
+  });
+
   it('scrolls the chat container to an anchored message', async () => {
     const user = userEvent.setup();
     const { container, scrollTo } = makeScrollableContainer();

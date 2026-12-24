@@ -68,9 +68,9 @@ export function SlashCommandPanel({
                 key={item.id}
                 type="button"
                 onMouseDown={(event) => {
-                  event.preventDefault();
-                  onSelect(item);
+                  if (event.button === 0) event.preventDefault();
                 }}
+                onClick={() => onSelect(item)}
                 className={cn(
                   'flex w-full items-start gap-3 rounded-control px-3 py-2 text-left hover:bg-surface-muted',
                   index === activeIndex && 'bg-surface-muted',

@@ -1,11 +1,22 @@
 import { cn } from '@/lib/utils/cn';
 
+const graphemeSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null;
+
+function firstInitial(part: string) {
+  const first = graphemeSegmenter?.segment(part)[Symbol.iterator]().next().value?.segment
+    ?? Array.from(part.normalize('NFC'))[0]
+    ?? '';
+  return first.toUpperCase();
+}
+
 export function Avatar({ name, className }: { name: string; className?: string }) {
   const initials = name
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase())
+    .map(firstInitial)
     .join('');
   return (
     <span
