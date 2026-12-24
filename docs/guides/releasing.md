@@ -295,7 +295,9 @@ If startup stops mid-upgrade, keep other writers stopped and restart the
 upgrading binary. A committed change can precede publication of the new
 contract. The old version marker alone does not establish rollback safety.
 Investigate a checksum or shape mismatch before retrying. Keep the migration
-ledger intact.
+ledger intact. Do not recreate the database to clear a startup schema error:
+compare the reported table, column or index with the canonical declaration,
+correct the binary or the migration, and restart.
 
 Databases published before `2026-12-16-v141` predate in-place upgrades and
 are refused.

@@ -105,6 +105,12 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
+/// Operator guidance for a schema mismatch found at startup. Validation can
+/// run after migrations committed, so recreating the database would discard
+/// sessions and recoverable state.
+const SCHEMA_RECOVERY_GUIDANCE: &str = "keep the database: inspect its schema and the \
+    astra_schema_migrations ledger, then follow \"Upgrade the database in place\" in \
+    docs/guides/releasing.md";
 pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-16-v141";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
@@ -695,16 +701,28 @@ async fn apply_core_schema_migration_step(
         }
         MigrationStep::DropColumn { table, column } => {
             validate_schema_identifier(column, "matrixone column")?;
-            if existing_table_columns(pool, database, table)
-                .await?
-                .contains(column)
-            {
+            // The catalog may spell a column differently from the step;
+            // MatrixOne resolves identifiers case-insensitively.
+            let present = || async {
+                Ok::<_, sqlx::Error>(
+                    existing_table_columns(pool, database, table)
+                        .await?
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(column)),
+                )
+            };
+            if present().await? {
                 lease.ensure_owned().await?;
                 query(sqlx::AssertSqlSafe(format!(
                     "ALTER TABLE `{table}` DROP COLUMN `{column}`"
                 )))
                 .execute(pool)
                 .await?;
+            }
+            if present().await? {
+                return Err(sqlx::Error::Protocol(format!(
+                    "migration column {table}.{column} is still present after its drop"
+                )));
             }
         }
         MigrationStep::AddIndex {
@@ -744,6 +762,11 @@ async fn apply_core_schema_migration_step(
             )))
             .execute(pool)
             .await?;
+            if table_exists(pool, database, table).await? {
+                return Err(sqlx::Error::Protocol(format!(
+                    "migration table {table} is still present after its drop"
+                )));
+            }
         }
         MigrationStep::Backfill {
             table,
@@ -2216,7 +2239,7 @@ fn validate_edge_pending_dispatch_text_storage(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "edge_pending_dispatch.{column} requires lossless text storage (nullable={expected_nullable}), found {data_type} (nullable={nullable}); recreate the database"
+        "edge_pending_dispatch.{column} requires lossless text storage (nullable={expected_nullable}), found {data_type} (nullable={nullable}); {SCHEMA_RECOVERY_GUIDANCE}"
     )))
 }
 
@@ -2270,7 +2293,7 @@ async fn ensure_edge_pending_dispatch_storage(
                 || width != Some(expected_width)
             {
                 return Err(sqlx::Error::Protocol(format!(
-                    "edge_pending_dispatch.{column} requires {expected_type}({expected_width}) (nullable={expected_nullable}); recreate the database"
+                    "edge_pending_dispatch.{column} requires {expected_type}({expected_width}) (nullable={expected_nullable}); {SCHEMA_RECOVERY_GUIDANCE}"
                 )));
             }
         } else {
@@ -2663,7 +2686,7 @@ async fn fail_if_obsolete_shape(
     }
 
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2855,7 +2878,7 @@ async fn verify_inference_invocation_schema_contract(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2914,7 +2937,7 @@ async fn verify_inference_provider_attempt_schema_contract(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2991,7 +3014,7 @@ async fn fail_if_required_column_nullability_mismatches(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -3052,7 +3075,7 @@ async fn fail_if_varchar_columns_shorter_than(
     }
 
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -3137,7 +3160,7 @@ fn ensure_index_shape(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "index shape mismatch for {table}.{index}: existing ({}) != expected ({}); recreate the database",
+        "index shape mismatch for {table}.{index}: existing ({}) != expected ({}); {SCHEMA_RECOVERY_GUIDANCE}",
         existing.join(", "),
         expected_columns.join(", ")
     )))
@@ -3288,34 +3311,50 @@ async fn ensure_core_schema_while_leased(
             .as_deref()
             .ok_or_else(|| sqlx::Error::Protocol("missing upgrade source version".into()))?;
         let mut manifest = schema_table_contracts_for(&pool, version).await?;
+        // Validate the whole ordered plan before the first mutation: every
+        // step must target a table the source contract owns or an earlier
+        // step introduced, and must not reach one that an earlier step retired.
         // A retired table may already be gone after an interrupted upgrade,
         // even when its ledger row has not yet been committed.
-        let mut introduced = HashSet::new();
+        let mut owned = manifest
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect::<BTreeSet<_>>();
         for step in pending.iter().flat_map(|migration| migration.steps) {
-            let table = match *step {
+            match *step {
+                // The CREATE postcondition certifies a same-name table.
                 MigrationStep::CreateTable { table, .. } => {
-                    introduced.insert(table);
-                    continue;
+                    owned.insert(table.to_owned());
                 }
-                MigrationStep::DropTable { table } => table,
-                _ => continue,
-            };
-            if schema
-                .tables
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case(table))
-                || table.eq_ignore_ascii_case("astra_schema_migrations")
-            {
-                return Err(sqlx::Error::Protocol(format!(
-                    "cannot retire active table {table}"
-                )));
+                MigrationStep::DropTable { table } => {
+                    if schema
+                        .tables
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case(table))
+                        || table.eq_ignore_ascii_case("astra_schema_migrations")
+                    {
+                        return Err(sqlx::Error::Protocol(format!(
+                            "cannot retire active table {table}"
+                        )));
+                    }
+                    if !owned.remove(table) {
+                        return Err(sqlx::Error::Protocol(format!(
+                            "cannot retire unowned table {table}"
+                        )));
+                    }
+                    manifest.retain(|spec| spec.name != table);
+                }
+                MigrationStep::AddColumn { table, .. }
+                | MigrationStep::DropColumn { table, .. }
+                | MigrationStep::AddIndex { table, .. }
+                | MigrationStep::Backfill { table, .. } => {
+                    if !owned.contains(table) {
+                        return Err(sqlx::Error::Protocol(format!(
+                            "cannot change unowned table {table}"
+                        )));
+                    }
+                }
             }
-            if !introduced.remove(table) && !manifest.iter().any(|spec| spec.name == table) {
-                return Err(sqlx::Error::Protocol(format!(
-                    "cannot retire unowned table {table}"
-                )));
-            }
-            manifest.retain(|spec| spec.name != table);
         }
         verify_core_schema_catalog(&pool, &settings.database, &manifest, version).await?;
         apply_core_schema_migrations(
@@ -3358,7 +3397,7 @@ async fn ensure_core_schema_while_leased(
                 if data_type.eq_ignore_ascii_case("varchar") && *width == expected_width => {}
             actual => {
                 return Err(sqlx::Error::Protocol(format!(
-                    "obsolete agent_bindings.{column} shape {actual:?}; expected VARCHAR({expected_width}) NOT NULL"
+                    "obsolete agent_bindings.{column} shape {actual:?}; expected VARCHAR({expected_width}) NOT NULL; {SCHEMA_RECOVERY_GUIDANCE}"
                 )));
             }
         }
@@ -3377,7 +3416,7 @@ async fn ensure_core_schema_while_leased(
     if let Some(row) = obsolete_index {
         let index_name: String = row.try_get("INDEX_NAME")?;
         return Err(sqlx::Error::Protocol(format!(
-            "obsolete unscoped agent_bindings index {index_name} requires explicit schema replacement before startup"
+            "obsolete unscoped agent_bindings index {index_name} requires explicit schema replacement before startup; {SCHEMA_RECOVERY_GUIDANCE}"
         )));
     }
 
@@ -4679,7 +4718,7 @@ fn verify_trace_clustering(table: &str, ddl: &str) -> Result<(), sqlx::Error> {
         .to_ascii_lowercase();
     if !normalized.ends_with("clusterby(tenant_id,created_at)") {
         return Err(sqlx::Error::Protocol(format!(
-            "{table} requires CLUSTER BY (tenant_id, created_at); recreate the database"
+            "{table} requires CLUSTER BY (tenant_id, created_at); {SCHEMA_RECOVERY_GUIDANCE}"
         )));
     }
     Ok(())
@@ -4909,7 +4948,7 @@ async fn verify_core_schema_shape(
         for column in required {
             if !columns.contains(&(table.to_owned(), (*column).to_owned())) {
                 return Err(sqlx::Error::Protocol(format!(
-                    "core schema is incomplete: missing {table}.{column}; recreate the database with the current schema"
+                    "core schema is incomplete: missing {table}.{column}; {SCHEMA_RECOVERY_GUIDANCE}"
                 )));
             }
         }
@@ -4945,32 +4984,32 @@ async fn verify_core_schema_shape(
             && row.try_get::<i64, _>("NON_UNIQUE")? != 1
         {
             return Err(sqlx::Error::Protocol(format!(
-                "auth_refresh_tokens.{index} must be non-unique; recreate the database"
+                "auth_refresh_tokens.{index} must be non-unique; {SCHEMA_RECOVERY_GUIDANCE}"
             )));
         }
         if table == "session_transcript_items"
             && index == "uq_transcript_owner_session_source_event"
             && row.try_get::<i64, _>("NON_UNIQUE")? != 0
         {
-            return Err(sqlx::Error::Protocol(
-                "transcript source identity requires a unique owner/session/source constraint; recreate the database".into(),
-            ));
+            return Err(sqlx::Error::Protocol(format!(
+                "transcript source identity requires a unique owner/session/source constraint; {SCHEMA_RECOVERY_GUIDANCE}"
+            )));
         }
         if table == "conversation_manifest_nodes"
             && index == "uq_context_manifest_root"
             && row.try_get::<i64, _>("NON_UNIQUE")? != 0
         {
-            return Err(sqlx::Error::Protocol(
-                "conversation_manifest_nodes.uq_context_manifest_root must be unique; recreate the database".into(),
-            ));
+            return Err(sqlx::Error::Protocol(format!(
+                "conversation_manifest_nodes.uq_context_manifest_root must be unique; {SCHEMA_RECOVERY_GUIDANCE}"
+            )));
         }
         if table == "agent_run_events"
             && index == "uq_run_event_owner_id"
             && row.try_get::<i64, _>("NON_UNIQUE")? != 0
         {
-            return Err(sqlx::Error::Protocol(
-                "Run event row identity requires a unique owner/id constraint; recreate the database".into(),
-            ));
+            return Err(sqlx::Error::Protocol(format!(
+                "Run event row identity requires a unique owner/id constraint; {SCHEMA_RECOVERY_GUIDANCE}"
+            )));
         }
         indexes
             .entry((table, index))
@@ -4985,7 +5024,7 @@ async fn verify_core_schema_shape(
     ] {
         if indexes.contains_key(&("auth_refresh_tokens".to_owned(), obsolete.to_owned())) {
             return Err(sqlx::Error::Protocol(format!(
-                "obsolete auth_refresh_tokens.{obsolete} index; recreate the database"
+                "obsolete auth_refresh_tokens.{obsolete} index; {SCHEMA_RECOVERY_GUIDANCE}"
             )));
         }
     }
@@ -5020,9 +5059,9 @@ async fn verify_core_schema_shape(
     )?;
 
     if columns.contains(&("auth_refresh_tokens".to_owned(), "token_id".to_owned())) {
-        return Err(sqlx::Error::Protocol(
-            "obsolete auth_refresh_tokens.token_id column; recreate the database".into(),
-        ));
+        return Err(sqlx::Error::Protocol(format!(
+            "obsolete auth_refresh_tokens.token_id column; {SCHEMA_RECOVERY_GUIDANCE}"
+        )));
     }
 
     fail_if_required_columns_missing_or_nullable(

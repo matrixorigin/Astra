@@ -173,6 +173,35 @@ fn removal_conflict(steps: &[MigrationStep]) -> Option<String> {
     None
 }
 
+/// Planning compares step names with the published manifest and catalog
+/// checks compare them with information_schema, both by exact spelling.
+/// MatrixOne folds identifiers to lowercase, so only that spelling is valid.
+fn is_canonical_identifier(identifier: &str) -> bool {
+    identifier
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn step_identifiers(step: MigrationStep) -> Vec<&'static str> {
+    match step {
+        MigrationStep::CreateTable { table, .. } | MigrationStep::DropTable { table } => {
+            vec![table]
+        }
+        MigrationStep::AddColumn { table, column, .. }
+        | MigrationStep::DropColumn { table, column }
+        | MigrationStep::Backfill { table, column, .. } => vec![table, column],
+        MigrationStep::AddIndex {
+            table,
+            index,
+            columns,
+        } => {
+            let mut names = vec![table, index];
+            names.extend(columns.split(',').map(str::trim));
+            names
+        }
+    }
+}
+
 fn step_table(step: MigrationStep) -> &'static str {
     match step {
         MigrationStep::CreateTable { table, .. }
@@ -260,6 +289,18 @@ impl<'a> MigrationChain<'a> {
             // Replay after a committed removal reruns every earlier step, so
             // no step in the same migration may depend on what it removes.
             // Backfill predicates are opaque SQL and may read any column.
+            if let Some(identifier) = migration
+                .steps
+                .iter()
+                .flat_map(|step| step_identifiers(*step))
+                // Empty names have their own, step-specific errors.
+                .find(|identifier| !identifier.is_empty() && !is_canonical_identifier(identifier))
+            {
+                return Err(format!(
+                    "core schema migration {} names `{identifier}`; use the lowercase catalog spelling",
+                    migration.version
+                ));
+            }
             if let Some(conflict) = removal_conflict(migration.steps) {
                 return Err(format!(
                     "core schema migration {} {conflict}; move the removal to a later migration",
@@ -630,6 +671,34 @@ mod tests {
             }
             .validate()
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn steps_must_use_the_lowercase_catalog_spelling() {
+        for steps in [
+            &[MigrationStep::DropColumn {
+                table: "user_llm_models",
+                column: "LEGACY_NOTE",
+            }][..],
+            &[MigrationStep::DropTable { table: "Retired" }][..],
+            &[MigrationStep::AddIndex {
+                table: "example",
+                index: "idx_example",
+                columns: "user_id, Other",
+            }][..],
+        ] {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            let chain = MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            };
+            assert!(
+                chain
+                    .validate()
+                    .unwrap_err()
+                    .contains("use the lowercase catalog spelling")
+            );
         }
     }
 

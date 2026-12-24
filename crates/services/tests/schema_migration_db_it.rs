@@ -295,17 +295,17 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
             &[MigrationStep::DropTable {
                 table: "agent_sessions",
             }][..],
-            "active",
+            "cannot retire active",
         ),
         (
             &[MigrationStep::DropTable {
                 table: "AGENT_SESSIONS",
             }][..],
-            "active",
+            "lowercase catalog spelling",
         ),
         (
             &[MigrationStep::DropTable { table: "other_app" }][..],
-            "unowned",
+            "cannot retire unowned",
         ),
     ] {
         let migrations = [CoreSchemaMigration {
@@ -320,10 +320,7 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
             ensure_core_schema_with_migrations(&old.settings, &bootstrap_catalog(), plan, true)
                 .await
                 .unwrap_err();
-        assert!(
-            err.to_string().contains(&format!("cannot retire {reason}")),
-            "{err}"
-        );
+        assert!(err.to_string().contains(reason), "{err}");
         assert!(session_events(&old, &session_id).await.is_some());
         assert!(!table_present(&old, "astra_schema_migrations").await);
     }
@@ -651,6 +648,12 @@ async fn failed_final_validation_resumes_after_ledger_without_publishing_target(
         .await
         .unwrap_err();
     assert!(err.to_string().contains("agent_bindings"), "{err}");
+    // Changes and the ledger row have committed; recreating would lose them.
+    assert!(
+        err.to_string().contains("keep the database")
+            && err.to_string().contains("astra_schema_migrations ledger"),
+        "{err}"
+    );
     assert_eq!(contract(&db).await, TEST_BASELINE);
     assert_eq!(ledger(&db).await.len(), 1);
     sqlx::query("DROP TABLE agent_bindings")
@@ -664,6 +667,86 @@ async fn failed_final_validation_resumes_after_ledger_without_publishing_target(
     assert!(table_present(&db, "agent_bindings").await);
     assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
     assert_eq!(ledger(&db).await.len(), 1);
+    drop_database(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn a_plan_that_touches_an_unowned_table_changes_nothing() {
+    const FOREIGN: &str = "other_app";
+    let db = previous_release_database("unowned", true).await;
+    for sql in [
+        "CREATE TABLE other_app (id INT PRIMARY KEY, payload VARCHAR(16) NULL)",
+        "INSERT INTO other_app VALUES (1, 'kept')",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    // The first step is valid; the second reaches a table outside the
+    // source manifest. Neither may run.
+    const STEPS: &[MigrationStep] = &[
+        MigrationStep::AddColumn {
+            table: TABLE,
+            column: COLUMN,
+            sql_type: "VARCHAR(16)",
+            nullable: true,
+        },
+        MigrationStep::DropColumn {
+            table: FOREIGN,
+            column: "payload",
+        },
+    ];
+    let migrations = [CoreSchemaMigration {
+        steps: STEPS,
+        ..RESTORE_COLUMN
+    }];
+    let plan = MigrationChain {
+        baseline: TEST_BASELINE,
+        migrations: &migrations,
+    };
+    let error = ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot change unowned table other_app"),
+        "{error}"
+    );
+    let payload: Option<String> = sqlx::query_scalar("SELECT payload FROM other_app WHERE id = 1")
+        .fetch_one(&db.pool)
+        .await
+        .expect("foreign column and row survive");
+    assert_eq!(payload.as_deref(), Some("kept"));
+    assert!(!has_column(&db).await, "the valid first step did not run");
+    assert!(!table_present(&db, "astra_schema_migrations").await);
+    assert_eq!(contract(&db).await, TEST_BASELINE);
+
+    // A noncanonical spelling would miss the catalog and certify a drop
+    // that never happened; it is refused before any mutation.
+    let mixed = [CoreSchemaMigration {
+        steps: &[MigrationStep::DropColumn {
+            table: TABLE,
+            column: "LEGACY_NOTE",
+        }],
+        ..RESTORE_COLUMN
+    }];
+    let error = ensure_core_schema_with_migrations(
+        &db.settings,
+        &bootstrap_catalog(),
+        MigrationChain {
+            baseline: TEST_BASELINE,
+            migrations: &mixed,
+        },
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("lowercase catalog spelling"),
+        "{error}"
+    );
+    assert!(!table_present(&db, "astra_schema_migrations").await);
+    assert_eq!(contract(&db).await, TEST_BASELINE);
     drop_database(db).await;
 }
 
