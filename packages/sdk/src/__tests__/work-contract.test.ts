@@ -125,7 +125,7 @@ function textResponse(data: string, headers: Record<string, string>): Response {
   } as unknown as Response;
 }
 
-function streamResponse(events: unknown[]): Response {
+function streamResponse(events: unknown[], done = false): Response {
   const encoder = new TextEncoder();
   const payload = events
     .map((event) => `data: ${JSON.stringify(event)}\n\n`)
@@ -136,7 +136,7 @@ function streamResponse(events: unknown[]): Response {
     statusText: "OK",
     body: new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(encoder.encode(payload));
+        controller.enqueue(encoder.encode(done ? payload + "data: [DONE]\n\n" : payload));
         controller.close();
       },
     }),
@@ -2569,16 +2569,16 @@ test("public Work continuation accepts the canonical projector fixture without l
   const fixture = JSON.parse(readSseFixture("work-turn-projection.json"));
   const projected = fixture.events as Array<Record<string, unknown>>;
   const started = { type: "work_turn_started", requires_turn_complete: false, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" };
-  const fetch = vi.fn().mockResolvedValue(streamResponse([started, ...projected]));
+  const fetch = vi.fn().mockResolvedValue(streamResponse([started, ...projected], true));
   globalThis.fetch = fetch;
   const received: unknown[] = [];
   const client = new AstraClient({ baseUrl: "https://example.test" });
   const stream = client.continueWorkBranch("work-1", "branch-1",
     { requestId: "request-1", attachmentId: "attachment-1", message: "Continue" },
-    { onEvent: event => received.push(event) });
+    { onEvent: event => received.push(event), onDone: () => received.push("[DONE]") });
   try {
-    await vi.waitFor(() => expect(received).toEqual([started, ...projected]));
-    expect(received.at(-1)).toMatchObject({ type: "run_finished", index: 4, status: "completed" });
+    await vi.waitFor(() => expect(received).toEqual([started, ...projected, "[DONE]"]));
+    expect(received.at(-2)).toMatchObject({ type: "run_finished", index: 4, status: "completed" });
     expect(JSON.stringify(received)).not.toContain("session_id");
     expect(fetch).toHaveBeenCalledTimes(1);
   } finally {

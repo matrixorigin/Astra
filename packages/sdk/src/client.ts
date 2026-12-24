@@ -1867,6 +1867,8 @@ export class AstraClient {
     input: WorkTurnInput,
     callbacks: {
       onEvent: (event: WorkTurnStreamEvent) => void;
+      /** Transport closure only. Check the root receipt and any observation errors. */
+      onDone?: () => void;
       onStateChange?: (state: ConnectionState) => void;
       onRawLine?: (line: string) => void;
       signal?: AbortSignal;
@@ -1916,6 +1918,7 @@ export class AstraClient {
           });
         }
       },
+      onDone: callbacks.onDone,
       onStateChange: callbacks.onStateChange,
       onRawLine: callbacks.onRawLine,
       decodeHttpError: async (response) => {

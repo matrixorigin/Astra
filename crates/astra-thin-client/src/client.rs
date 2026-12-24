@@ -140,6 +140,18 @@ fn sse_response_events(
     })
 }
 
+// Match the SDK's idle window. Each complete frame (including a heartbeat)
+// starts a new window, so active turns have no total duration cap.
+const WORK_STREAM_IDLE: Duration = Duration::from_secs(300);
+
+async fn work_stream_progress<T>(
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, ThinClientError> {
+    tokio::time::timeout(WORK_STREAM_IDLE, future)
+        .await
+        .map_err(|_| ThinClientError::WorkStreamIdle)
+}
+
 fn sse_response_frames(
     resp: Response,
     max_frame_bytes: Option<usize>,
@@ -1681,13 +1693,13 @@ impl ThinClient {
             header::ACCEPT,
             HeaderValue::from_static("text/event-stream"),
         );
-        let response = self
+        let send = self
             .http_stream
             .post(self.url(&path)?)
             .headers(headers)
             .json(request)
-            .send()
-            .await?;
+            .send();
+        let response = work_stream_progress(send).await??;
         if !response.status().is_success() {
             return Err(Self::bounded_api_error(
                 response,
@@ -1978,7 +1990,7 @@ impl ThinClient {
             let response = self.post_work_branch_turn(token, work_id, branch_id, request).await?;
             let mut frames = sse_response_frames(response, None);
             let invalid = || ThinClientError::SseParse("Invalid or mismatched Work turn receipt".into());
-            let Some(RunStreamFrame::Event(start)) = frames.next().await.transpose()? else {
+            let Some(RunStreamFrame::Event(start)) = work_stream_progress(frames.next()).await?.transpose()? else {
                 Err(invalid())?
             };
             let root = start["run_id"].as_str()
@@ -1992,8 +2004,13 @@ impl ThinClient {
                 Err(invalid())?;
             }
             yield crate::protocol::classify_stream_event(start)?;
-            while let Some(frame) = frames.next().await {
-                let RunStreamFrame::Event(event) = frame? else { break };
+            loop {
+                let event = match work_stream_progress(frames.next()).await? {
+                    Some(Ok(RunStreamFrame::Event(event))) => event,
+                    Some(Ok(RunStreamFrame::End { .. })) => break,
+                    Some(Err(error)) => Err(error)?,
+                    None => Err(ThinClientError::SseParse("Work stream ended before [DONE]".into()))?,
+                };
                 match event["type"].as_str() {
                     Some("work_turn_started") => Err(invalid())?,
                     // Text events lose their producer ID during classification.
@@ -4384,6 +4401,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_stream_times_out_on_silence_and_renews_on_heartbeats() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{advance, pause, resume};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            ThinClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let request = WorkTurnRequestV1 {
+            request_id: "turn-1".into(),
+            attachment_id: "attachment-1".into(),
+            message: "Continue".into(),
+        };
+        for stall_headers in [true, false] {
+            let mut events =
+                client.work_branch_turn_stream("token", "work-1", "branch-1", &request);
+            let mut socket = tokio::select! {
+                socket = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+                    socket
+                } => socket,
+                event = events.next() => panic!("unexpected event before response: {event:?}"),
+            };
+            if !stall_headers {
+                socket.write_all(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"run_id\":\"root\",\"requires_turn_complete\":false}\n\n"
+                ).as_bytes()).await.unwrap();
+                events.next().await.unwrap().unwrap();
+                for _ in 0..2 {
+                    pause();
+                    assert!(futures_util::poll!(events.next()).is_pending());
+                    advance(WORK_STREAM_IDLE * 2 / 3).await;
+                    resume();
+                    socket
+                        .write_all(b"data: {\"type\":\"ping\"}\n\n")
+                        .await
+                        .unwrap();
+                    events.next().await.unwrap().unwrap();
+                }
+            }
+            pause();
+            assert!(futures_util::poll!(events.next()).is_pending());
+            advance(WORK_STREAM_IDLE + Duration::from_secs(1)).await;
+            assert!(matches!(
+                futures_util::poll!(events.next()),
+                std::task::Poll::Ready(Some(Err(ThinClientError::WorkStreamIdle)))
+            ));
+            resume();
+        }
+    }
+
+    #[tokio::test]
     async fn wiremock_work_branch_turn_stream_uses_work_contract_and_terminal_events() {
         for native in [false, true] {
             let srv = MockServer::start().await;
@@ -4427,7 +4497,10 @@ mod tests {
                 client.work_branch_turn_stream("work-token", "work-1", "branch-1", &request),
             )
             .await;
-            assert_eq!(events.len(), 3);
+            assert_eq!(events.len(), 4);
+            assert!(
+                matches!(&events[3], Err(ThinClientError::SseParse(message)) if message.contains("[DONE]"))
+            );
             assert!(matches!(events[1], Ok(StreamEvent::TextDelta { .. })));
             assert!(matches!(events[2], Ok(StreamEvent::TurnComplete { .. })));
         }
@@ -6830,7 +6903,13 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
                 std::future::pending::<()>().await;
             });
-            let response = reqwest::get(format!("http://{addr}/")).await.unwrap();
+            let url = Url::parse(&format!("http://{addr}/")).unwrap();
+            let response = streaming_http_client(&url)
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
             let mut events = classified_sse_response(response);
             let result = tokio::time::timeout(Duration::from_secs(2), async {
                 let mut collected = Vec::new();

@@ -1349,6 +1349,8 @@ export type SSEClientOptions = {
   headers?: Record<string, string>;
   onEvent: (event: StreamEvent) => void;
   onStateChange?: (state: ConnectionState) => void;
+  /** The transport received [DONE]. Closing or losing the connection does not fire this callback. */
+  onDone?: () => void;
   onRawLine?: (line: string) => void;
   /** Optional typed decoder for non-2xx responses before an SSE stream starts. */
   decodeHttpError?: (response: Response) => Promise<StreamEvent>;

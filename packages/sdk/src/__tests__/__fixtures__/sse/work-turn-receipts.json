@@ -108,6 +108,35 @@
     ]
   },
   {
+    "name": "resumed replay", "outcome": "completed", "text": "Recovered", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": false},
+      {"type": "text_done", "full_text": ""},
+      {"type": "run_waiting", "run_id": "root", "execution_live": true},
+      {"type": "run_paused", "run_id": "root"},
+      {"type": "run_resumed", "run_id": "root"},
+      {"type": "text_delta", "content": "Recovered"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 5, "status": "completed"}
+    ]
+  },
+  {
+    "name": "paused replay", "outcome": "paused", "text": "", "error": "",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": false},
+      {"type": "run_paused", "run_id": "root"},
+      {"type": "run_resumed", "run_id": "child"}
+    ]
+  },
+  {
+    "name": "interrupted replay after completion", "outcome": "unknown", "text": "Saved", "error": "Execution completed",
+    "events": [
+      {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": false},
+      {"type": "text_done", "full_text": "Saved"},
+      {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed"},
+      {"type": "error", "run_id": "root", "code": "stream_observation_interrupted", "message": "Reader disconnected"}
+    ]
+  },
+  {
     "name": "projection interrupted", "outcome": "unknown", "text": "", "error": "",
     "events": [
       {"type": "work_turn_started", "schema_version": 2, "work_id": "work-1", "branch_id": "branch-1", "run_id": "root", "requires_turn_complete": true},

@@ -409,7 +409,7 @@ async fn run_work_turn(
         WorkContinueOutcome::Paused => format!("Work {work_id} is paused."),
         WorkContinueOutcome::Waiting(reason) => format!("Work {work_id} is waiting: {reason}"),
         WorkContinueOutcome::Unknown(reason) => {
-            format!("Work {work_id} turn unconfirmed: {reason}\nCheck Work before retrying.")
+            format!("Work {work_id} response unconfirmed: {reason}\nCheck Work before retrying.")
         }
     };
     Err(match cleanup {
@@ -849,7 +849,7 @@ mod tests {
             server,
             message,
             ResponseTemplate::new(200).set_body_string(format!(
-                "data: {{\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":false,\"run_id\":\"root\"}}\n\n{stream_body}"
+                "data: {{\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":false,\"run_id\":\"root\"}}\n\n{stream_body}data: [DONE]\n\n"
             )),
         )
         .await;
@@ -983,12 +983,7 @@ mod tests {
             let server = MockServer::start().await;
             let event = json!({"type":"run_finished","run_id":run,"owner_generation":1,
                 "status":status,"index":2});
-            mount_work_turn_fixture(
-                &server,
-                "goal",
-                &format!("data: {event}\n\ndata: [DONE]\n\n"),
-            )
-            .await;
+            mount_work_turn_fixture(&server, "goal", &format!("data: {event}\n\n")).await;
             let api = ThinClient::new(&server.uri(), None).unwrap();
             let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
                 .await
@@ -1029,7 +1024,14 @@ mod tests {
             let name = &case["name"];
             assert_eq!(reply.text, case["text"], "{name}");
             let outcome = match reply.outcome {
-                WorkContinueOutcome::Unknown(_) => "unknown",
+                WorkContinueOutcome::Unknown(reason) => {
+                    assert!(
+                        reason.contains(case["error"].as_str().unwrap()),
+                        "{name}: {reason}"
+                    );
+                    "unknown"
+                }
+                WorkContinueOutcome::Paused => "paused",
                 WorkContinueOutcome::Completed => "completed",
                 WorkContinueOutcome::Failed(error) => {
                     assert!(

@@ -123,6 +123,10 @@ pub(crate) async fn observe_work_stream(
     let mut last_error: Option<String> = None;
     let outcome = loop {
         let Some(event) = futures_util::StreamExt::next(&mut stream).await else {
+            // The thin client only reports clean exhaustion after [DONE].
+            if !requires_turn_complete && let Some(receipt) = pending.take() {
+                break receipt;
+            }
             let reason = if pending.is_some() {
                 "The run ended, but its final response projection was not confirmed."
             } else {
@@ -169,7 +173,28 @@ pub(crate) async fn observe_work_stream(
         }
         let matches_root =
             stream_event_run_id(&event).is_none_or(|id| Some(id) == run_id.as_deref());
+        // A replay may still report an interrupted observation after its
+        // receipt. Never replace the settled answer with trailing text.
+        if matches!(pending, Some(WorkContinueOutcome::Completed))
+            && matches!(
+                event,
+                StreamEvent::TextDelta { .. } | StreamEvent::TextDone { .. }
+            )
+        {
+            continue;
+        }
         match &event {
+            StreamEvent::RunResumed { run_id: Some(id) }
+                if Some(id) == run_id.as_ref()
+                    && matches!(
+                        pending,
+                        Some(WorkContinueOutcome::Paused | WorkContinueOutcome::Waiting(_))
+                    ) =>
+            {
+                pending = None;
+                last_error = None;
+                text_done_seen = false;
+            }
             StreamEvent::TextDelta { content, .. } => {
                 let Some(delta) = content.as_str().filter(|_| !text_done_seen) else {
                     continue;
@@ -188,6 +213,7 @@ pub(crate) async fn observe_work_stream(
                 raw,
                 ..
             } if matches_root
+                && requires_turn_complete
                 && raw
                     .get("continuation_owner")
                     .and_then(serde_json::Value::as_str)
@@ -223,18 +249,29 @@ pub(crate) async fn observe_work_stream(
         if let Some(terminal) =
             work_stream_terminal_outcome(&event, run_id.as_deref(), last_error.as_deref())
         {
-            if requires_turn_complete
-                && matches!(event, StreamEvent::RunFinished { .. })
-                && matches!(
-                    terminal,
-                    WorkContinueOutcome::Completed | WorkContinueOutcome::Paused
-                )
-            {
-                pending = Some(terminal);
-            } else {
+            // Attachments replay from cursor zero. A later resume may
+            // supersede a historical pause or wait in the same response.
+            let needs_confirmation = match terminal {
+                WorkContinueOutcome::Completed => true,
+                WorkContinueOutcome::Paused => {
+                    !requires_turn_complete || matches!(event, StreamEvent::RunFinished { .. })
+                }
+                WorkContinueOutcome::Waiting(_) => !requires_turn_complete,
+                _ => false,
+            };
+            if !needs_confirmation {
                 break terminal;
             }
+            pending = Some(terminal);
         }
+    };
+    let outcome = match (outcome, pending) {
+        (WorkContinueOutcome::Unknown(reason), Some(WorkContinueOutcome::Completed)) => {
+            WorkContinueOutcome::Unknown(format!(
+                "Execution completed, but response delivery is unconfirmed. Do not resubmit. {reason}"
+            ))
+        }
+        (outcome, _) => outcome,
     };
     let outcome = match (outcome, last_error) {
         (WorkContinueOutcome::Unknown(reason), Some(cause)) if cause != reason => {

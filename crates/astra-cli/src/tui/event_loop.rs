@@ -2780,7 +2780,7 @@ fn apply_slash_background_read_effect(
                         format!("Work cancelled · {work_label} · no new turn was committed")
                     }
                     WorkContinueOutcome::Unknown(reason) => format!(
-                        "Work response incomplete · {work_label} · {reason} · status is unknown; open `/work` before retrying"
+                        "Work response incomplete · {work_label} · {reason} · open `/work` to check the original turn"
                     ),
                     WorkContinueOutcome::Rejected(reason) => {
                         format!("Work turn rejected · {work_label} · {reason}")
@@ -4859,6 +4859,7 @@ impl GuidanceSubmissionError {
             | astra_thin_client::ThinClientError::Json(_)
             | astra_thin_client::ThinClientError::ResponseTooLarge { .. }
             | astra_thin_client::ThinClientError::SseParse(_)
+            | astra_thin_client::ThinClientError::WorkStreamIdle
             | astra_thin_client::ThinClientError::IncompatibleRuntime { .. }
             | astra_thin_client::ThinClientError::SessionCancellationPending { .. }
             | astra_thin_client::ThinClientError::InvalidSessionCancellationResponse(_)

@@ -523,6 +523,7 @@ export class SSEClient {
     // Framing owns observation completion; run/child outcome belongs to the consumer.
     if (data === "[DONE]") {
       this.sawStreamCompletion = true;
+      this.options.onDone?.();
       return;
     }
     const event = parseSseEvent(data);

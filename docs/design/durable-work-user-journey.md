@@ -510,7 +510,13 @@ even when no Controller writer lease exists.
   the requested Work and branch before displaying content. Its `run_id` identifies
   the root. Its required boolean `requires_turn_complete` tells the client
   whether a completed or paused receipt still needs the Server's final answer.
-  Only a subsequent Server-owned `turn_complete` can replace the answer,
+  On durable replay, a pause or wait may precede a later resume. Clients
+  retain the latest applicable root receipt through the SSE `[DONE]` marker.
+  A missing marker or interrupted observation leaves delivery unconfirmed
+  even if the execution completed. Reconnect using the original request ID.
+  The Rust client and SDK allow five minutes for headers and between events.
+  Heartbeats renew the idle window without limiting total execution time.
+  For live execution, only a Server-owned `turn_complete` can replace the answer,
   including with an explicitly empty string. Event indices only identify log
   positions. On failure the root receipt's error or code takes precedence
   over earlier root diagnostics. A child result

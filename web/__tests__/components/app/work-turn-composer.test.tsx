@@ -881,6 +881,7 @@ test.each(["live", "replayed"])("keeps a pending answer when the Work run pauses
   act(() => {
     instance.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, status: "paused", ...(mode === "replayed" ? { index: 12 } : {}) });
     if (mode === "live") instance.options.onEvent({ type: "turn_complete", continuation_owner: "server" });
+    else instance.options.onDone();
   });
   rerender(<WorkTurnComposer {...props} initialInteractions={null} />);
   expect(screen.getByPlaceholderText("Type your answer")).toHaveValue("unfinished answer");
@@ -1266,6 +1267,7 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
     retry.options.onEvent({ type: "work_turn_started", requires_turn_complete: false, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     retry.options.onEvent({ type: "text_done", full_text: "Durably saved answer" });
     retry.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, index: 12, status: "completed" });
+    retry.options.onDone();
   });
   expect(screen.getByText("Durably saved answer")).toBeInTheDocument();
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
@@ -1606,10 +1608,9 @@ test.each(["live", "replay"])("the real Work stream consumes canonical producer 
     const receipt: Record<string, unknown> = { ...workProjection.events.at(-1)! };
     if (mode === "replay") delete receipt.index;
     emit(receipt);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeDisabled();
     if (mode === "live") {
-      // The producer's live receipt must not release the request before projection.
-      await new Promise(resolve => setTimeout(resolve, 0));
-      expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeDisabled();
       emit({ type: "turn_complete", continuation_owner: "server", assistant_text: "Final Work answer" });
     }
     source.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
@@ -1780,6 +1781,7 @@ test.each(receiptCases)("Work SSE preserves root evidence for $name", async ({ e
       await screen.findByRole("button", { name: "Reconnect" });
       expect(input).toBeDisabled();
       expect(refresh).not.toHaveBeenCalled();
+      if (error) expect(screen.getByRole("alert")).toHaveTextContent(error);
     } else {
       await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
       expect(input).toBeEnabled();

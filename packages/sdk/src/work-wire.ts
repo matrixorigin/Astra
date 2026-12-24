@@ -2848,6 +2848,8 @@ export function createWorkTurnDecoder(expected: { workId: string; branchId: stri
       root = run_id;
     } else if (!root && type !== "error") {
       throw new TypeError("Missing Work turn admission");
+    } else if (type === "run_resumed" && run_id === root) {
+      textDone = false;
     } else if (type === "text_delta" || type === "text_done" || type === "turn_complete") {
       if (run_id !== undefined && run_id !== root) return undefined;
       if (type === "text_delta" && textDone) return undefined;

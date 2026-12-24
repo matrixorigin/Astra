@@ -2486,7 +2486,10 @@ async fn local_work_continue_keeps_the_root_answer_when_cleanup_fails() {
         .map(|event| format!("data: {event}\n\n"))
         .collect();
     Mock::given(path(format!("{branch}/turns")))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(stream + "data: [DONE]\n\n", "text/event-stream"),
+        )
         .expect(1)
         .mount(&server)
         .await;
