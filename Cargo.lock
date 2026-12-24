@@ -197,6 +197,7 @@ dependencies = [
  "rpassword",
  "rsa 0.9.10",
  "rustyline",
+ "same-file",
  "schemars",
  "serde",
  "serde_json",

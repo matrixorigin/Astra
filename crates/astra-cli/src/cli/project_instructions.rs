@@ -4,18 +4,67 @@
 //! and `~/.astra/instructions.md` files. Also handles knowledge injection from
 //! `.astra/knowledge.md` for cross-session learning.
 
+use astra_tools::fs_ops::open_regular_file;
+use same_file::Handle;
+use std::io::{self, Read};
 use std::path::Path;
+
+const INSTRUCTION_BYTES: usize = 64 * 1024;
+const KNOWLEDGE_BYTES: usize = 8 * 1024;
+const EXPLICIT_PROMPT_BYTES: usize = 1024 * 1024;
+
+// A file can grow after open. Bound the actual read, including one byte
+// to distinguish exact fit from truncation. Never apply partial rules.
+fn read_prompt(mut reader: impl Read, limit: usize, allow_excerpt: bool) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        if !allow_excerpt {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("exceeds {limit} bytes"),
+            ));
+        }
+        bytes.truncate(limit);
+        if let Err(error) = std::str::from_utf8(&bytes)
+            && error.error_len().is_none()
+        {
+            bytes.truncate(error.valid_up_to());
+        }
+        if let Some(end) = bytes.iter().rposition(|&b| b == b'\n') {
+            bytes.truncate(end);
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedPrompt {
+    pub text: String,
+    source: Option<Handle>,
+}
 
 /// Resolve a system prompt, expanding `@file` syntax to file contents.
 ///
 /// If the prompt starts with `@`, the rest is treated as a file path and
 /// the file contents are returned. Otherwise, the prompt is returned as-is.
-pub(crate) fn resolve_system_prompt(sp: String) -> Result<String, String> {
+pub(crate) fn resolve_system_prompt(sp: String) -> Result<ResolvedPrompt, String> {
     if let Some(path) = sp.strip_prefix('@') {
         if path.is_empty() {
             return Err("Error: @file syntax requires a file path (e.g. @prompt.txt)".to_string());
         }
-        match std::fs::read_to_string(path) {
+        match open_regular_file(Path::new(path))
+            .and_then(Handle::from_file)
+            .and_then(|source| {
+                let text = read_prompt(source.as_file(), EXPLICIT_PROMPT_BYTES, false)?;
+                Ok(ResolvedPrompt {
+                    text,
+                    source: Some(source),
+                })
+            }) {
             Ok(content) => Ok(content),
             Err(e) => Err(format!(
                 "Error: cannot read system prompt file '{}': {}",
@@ -23,7 +72,10 @@ pub(crate) fn resolve_system_prompt(sp: String) -> Result<String, String> {
             )),
         }
     } else {
-        Ok(sp)
+        Ok(ResolvedPrompt {
+            text: sp,
+            source: None,
+        })
     }
 }
 
@@ -46,68 +98,83 @@ pub(crate) fn discover_instructions_from_paths(
     project_root: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<String> {
-    let mut parts = Vec::new();
+    load_instructions(project_root, home, None, |path, error| {
+        tracing::warn!(path = %path.display(), %error, "Skipped workspace instructions");
+    })
+}
 
-    // Project-level: .astra/instructions.md
-    if let Some(root) = project_root {
-        let project_path = root.join(".astra").join("instructions.md");
-        if let Ok(content) = std::fs::read_to_string(&project_path) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                parts.push((project_path.display().to_string(), trimmed.to_string()));
-            }
-        }
-        // Project-level: .astra/knowledge.md (auto-generated learnings).
-        // Cap at 8KB to prevent unbounded token cost per turn.
-        {
-            let knowledge_path = root.join(".astra").join("knowledge.md");
-            if let Ok(content) = std::fs::read_to_string(&knowledge_path) {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    const KNOWLEDGE_MAX_BYTES: usize = 8 * 1024;
-                    let capped = if trimmed.len() > KNOWLEDGE_MAX_BYTES {
-                        // Walk back to a valid UTF-8 char boundary before truncating
-                        let mut end = KNOWLEDGE_MAX_BYTES;
-                        while end > 0 && !trimmed.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        let slice = &trimmed[..end];
-                        // Then truncate at last newline to avoid cutting mid-line
-                        match slice.rfind('\n') {
-                            Some(pos) => &slice[..pos],
-                            None => slice,
-                        }
-                    } else {
-                        trimmed
-                    };
-                    parts.push((knowledge_path.display().to_string(), capped.to_string()));
+fn load_instructions(
+    project_root: Option<&Path>,
+    home: Option<&Path>,
+    explicit: Option<&Handle>,
+    warn: impl Fn(&Path, &io::Error),
+) -> Option<String> {
+    let mut seen = Vec::new();
+    let mut load = |root: Option<&Path>, name: &str, limit, excerpt| {
+        let path = root?.join(".astra").join(name);
+        let handle = match open_regular_file(&path).and_then(Handle::from_file) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    warn(&path, &error);
                 }
+                return None;
+            }
+        };
+        if explicit == Some(&handle) || seen.contains(&handle) {
+            return None;
+        }
+        let result = read_prompt(handle.as_file(), limit, excerpt);
+        // A rejected rule file must not reappear as a partial excerpt.
+        seen.push(handle);
+        match result {
+            Ok(text) if !text.trim().is_empty() => Some(format!(
+                "<!-- source: {} -->\n{}",
+                path.display(),
+                text.trim()
+            )),
+            Ok(_) => None,
+            Err(error) => {
+                warn(&path, &error);
+                None
             }
         }
-    }
+    };
 
-    // User-level: ~/.astra/instructions.md
-    if let Some(h) = home {
-        let user_path = h.join(".astra").join("instructions.md");
-        if let Ok(content) = std::fs::read_to_string(&user_path) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                parts.push((user_path.display().to_string(), trimmed.to_string()));
-            }
-        }
-    }
+    // Full rules take precedence over aliases. Keep the original prompt order.
+    let project = load(project_root, "instructions.md", INSTRUCTION_BYTES, false);
+    let user = load(home, "instructions.md", INSTRUCTION_BYTES, false);
+    let knowledge = load(project_root, "knowledge.md", KNOWLEDGE_BYTES, true);
+    let parts: Vec<_> = [project, knowledge, user].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
 
-    if parts.is_empty() {
-        return None;
-    }
-
-    let combined = parts
-        .iter()
-        .map(|(path, content)| format!("<!-- source: {} -->\n{}", path, content))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    Some(combined)
+/// Resolve project context only after the caller has selected its workspace.
+pub(crate) fn workspace_prompt(
+    explicit: Option<ResolvedPrompt>,
+    no_instructions: bool,
+    append: Option<String>,
+) -> Option<String> {
+    let project = if no_instructions {
+        None
+    } else {
+        load_instructions(
+            std::env::current_dir().ok().as_deref(),
+            dirs::home_dir().as_deref(),
+            explicit.as_ref().and_then(|prompt| prompt.source.as_ref()),
+            |path, error| eprintln!("Warning: skipped {path:?} ({error})"),
+        )
+        .map(|text| format_project_instructions(&text))
+    };
+    [explicit.map(|prompt| prompt.text), project, append]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .reduce(|mut prompt, part| {
+            prompt.push_str("\n\n");
+            prompt.push_str(&part);
+            prompt
+        })
 }
 
 /// Format project instructions for injection into the effective message.
@@ -123,12 +190,13 @@ mod tests {
         discover_instructions_from_paths, format_project_instructions, resolve_system_prompt,
     };
     use std::fs;
+    use std::io::Read;
     use tempfile::TempDir;
 
     #[test]
     fn resolve_system_prompt_plain_text() {
         let result = resolve_system_prompt("Hello world".to_string());
-        assert_eq!(result, Ok("Hello world".to_string()));
+        assert_eq!(result.unwrap().text, "Hello world");
     }
 
     #[test]
@@ -152,7 +220,74 @@ mod tests {
         fs::write(&file_path, "Test prompt content").unwrap();
 
         let result = resolve_system_prompt(format!("@{}", file_path.display()));
-        assert_eq!(result, Ok("Test prompt content".to_string()));
+        assert_eq!(result.unwrap().text, "Test prompt content");
+    }
+
+    #[test]
+    fn discovery_includes_each_file_once_even_across_directory_aliases() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let project = dir.path().join("project");
+        for root in [&home, &project] {
+            fs::create_dir_all(root.join(".astra")).unwrap();
+        }
+        let rules = home.join(".astra/instructions.md");
+        fs::write(&rules, "only-once").unwrap();
+        fs::hard_link(&rules, project.join(".astra/instructions.md")).unwrap();
+        for root in [&home, &project] {
+            let text = discover_instructions_from_paths(Some(root), Some(&home)).unwrap();
+            assert_eq!(text.matches("only-once").count(), 1);
+        }
+    }
+
+    #[test]
+    fn instruction_aliases_never_use_the_knowledge_excerpt_policy() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        let home = dir.path().join("home");
+        for root in [&project, &home] {
+            fs::create_dir_all(root.join(".astra")).unwrap();
+        }
+        let rules = home.join(".astra/instructions.md");
+        let knowledge = project.join(".astra/knowledge.md");
+        let read = || discover_instructions_from_paths(Some(&project), Some(&home));
+        let text = format!("first\n{}\nlast", "x".repeat(super::KNOWLEDGE_BYTES));
+        fs::write(&rules, &text).unwrap();
+        fs::hard_link(&rules, &knowledge).unwrap();
+        let prompt = read().unwrap();
+        assert!(prompt.ends_with(&text));
+        assert_eq!(prompt.matches("first").count(), 1);
+        assert!(!prompt.contains("knowledge.md"));
+
+        fs::write(&rules, "x".repeat(super::INSTRUCTION_BYTES + 1)).unwrap();
+        assert!(read().is_none(), "oversized rules cannot be excerpted");
+
+        fs::remove_file(knowledge).unwrap();
+        fs::write(project.join(".astra/knowledge.md"), "summary").unwrap();
+        fs::write(project.join(".astra/instructions.md"), "project rules").unwrap();
+        fs::write(rules, "user rules").unwrap();
+        let prompt = read().unwrap();
+        assert!(prompt.find("project rules").unwrap() < prompt.find("summary").unwrap());
+        assert!(prompt.find("summary").unwrap() < prompt.find("user rules").unwrap());
+    }
+
+    #[test]
+    fn prompt_reads_stop_at_the_limit_and_only_knowledge_can_be_partial() {
+        let mut source = std::io::repeat(b'x').take(100_000);
+        assert!(super::read_prompt(&mut source, 8, false).is_err());
+        assert_eq!(source.limit(), 100_000 - 9);
+        assert_eq!(
+            super::read_prompt("abc界".as_bytes(), 5, true).unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            super::read_prompt("abc界".as_bytes(), 6, false).unwrap(),
+            "abc界"
+        );
+        assert_eq!(
+            super::read_prompt(b"line\ncut".as_slice(), 7, true).unwrap(),
+            "line"
+        );
     }
 
     #[test]

@@ -223,6 +223,7 @@ fn build_turn_stream_params<'a>(
         semantic_query_override: input.semantic_query_override,
         session_id: Some(input.session_id),
         explain_analyze_terminal_degraded: input.explain_analyze_terminal_degraded,
+        preflight_context_window: None,
         offering_id: state
             .model
             .as_ref()

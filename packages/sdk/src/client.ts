@@ -1,3 +1,4 @@
+import { isWorkTurnEventType } from "./types";
 import type {
   AstraClientConfig,
   AgentBindingCreateRequest,
@@ -228,7 +229,7 @@ import {
   decodeWorkExecutionViewV1,
   decodeWorkExecutionTargetPageV1,
   decodeWorkExecutionSwitchOperationV1,
-  decodeWorkTurnStreamEventV1,
+  createWorkTurnDecoder,
   decodeWorkBranchInteractionPageV1,
   decodeWorkBranchInteractionReceiptV1,
 } from "./work-wire";
@@ -1867,6 +1868,8 @@ export class AstraClient {
     input: WorkTurnInput,
     callbacks: {
       onEvent: (event: WorkTurnStreamEvent) => void;
+      /** Transport closure only. Check the root receipt and any observation errors. */
+      onDone?: () => void;
       onStateChange?: (state: ConnectionState) => void;
       onRawLine?: (line: string) => void;
       signal?: AbortSignal;
@@ -1884,6 +1887,10 @@ export class AstraClient {
       );
     }
     const url = this.apiPath(workBranchTurnsPath(workId, branchId));
+    // Admission and text progress belong to one connection. A manual
+    // reconnect must still observe the same durable run.
+    let runId: string | undefined;
+    let decode: ReturnType<typeof createWorkTurnDecoder>;
     const generation = this.authGeneration;
     let client: SSEClient;
     client = new SSEClient({
@@ -1902,8 +1909,9 @@ export class AstraClient {
         [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR,
       }),
       onEvent: (event) => {
+        let decoded: WorkTurnStreamEvent | undefined;
         try {
-          callbacks.onEvent(decodeWorkTurnStreamEventV1(event));
+          decoded = decode(event);
         } catch {
           client.close();
           callbacks.onEvent({
@@ -1912,9 +1920,17 @@ export class AstraClient {
             message: "Work stream protocol validation failed",
             retryable: false,
           });
+          return;
         }
+        if (!decoded) return;
+        if (isWorkTurnEventType(decoded, "work_turn_started")) runId = decoded.run_id;
+        callbacks.onEvent(decoded);
       },
-      onStateChange: callbacks.onStateChange,
+      onDone: callbacks.onDone,
+      onStateChange: state => {
+        if (state === "connecting") decode = createWorkTurnDecoder({ workId, branchId, runId });
+        callbacks.onStateChange?.(state);
+      },
       onRawLine: callbacks.onRawLine,
       decodeHttpError: async (response) => {
         const error = decodeAstraError(response, await response.text());
@@ -1932,6 +1948,7 @@ export class AstraClient {
         };
       },
       maxRetries: 0,
+      requireTerminalEvent: true,
       heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       signal: callbacks.signal,
     });

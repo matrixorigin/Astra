@@ -290,7 +290,7 @@ impl Cli {
     /// interpreted as a direct model message and appended to a session.
     /// Direct-message shorthand remains supported; command-looking help must
     /// fail fast because its natural meaning is CLI discovery, not chat.
-    pub(crate) fn validate_external_message_shorthand(&self) -> Result<(), String> {
+    fn validate_external_message_shorthand(&self) -> Result<(), String> {
         let Some(Command::Message(words)) = self.command.as_ref() else {
             return Ok(());
         };
@@ -342,11 +342,40 @@ impl Cli {
         }
     }
 
-    /// Reject contradictory permission choices before any session is started.
-    /// Restored session modes are deliberately not inputs to this check.
-    pub(crate) fn validate_permission_options(&self) -> Result<(), String> {
+    /// Resolve conflicts before print or resume can take over command dispatch.
+    pub(crate) fn validate_launch_options(&self) -> Result<(), String> {
+        self.validate_external_message_shorthand()?;
+        if matches!(self.command, Some(Command::Work(_))) {
+            for (selected, flag) in [
+                (self.print, "--print"),
+                (self.continue_last, "--continue"),
+                (self.resume.is_some(), "--resume"),
+                (self.session_id.is_some(), "--session-id"),
+            ] {
+                if selected {
+                    return Err(format!("Remove {flag} to run a Work command."));
+                }
+            }
+        }
         let explicit_mode = match self.command.as_ref() {
             Some(Command::Chat(args)) => args.permission_mode.as_deref(),
+            Some(Command::Work(WorkSubcommand::Continue(args))) if !args.use_goal => {
+                astra_thin_client::WorkTurnRequestV1::validate_message(&args.message.join(" "))?;
+                None
+            }
+            Some(Command::Work(WorkSubcommand::Start(args))) => {
+                if args.goal.iter().all(|word| word.trim().is_empty()) {
+                    return Err("work start requires a non-blank goal".into());
+                }
+                if args
+                    .done_when
+                    .iter()
+                    .any(|criterion| criterion.trim().is_empty())
+                {
+                    return Err("Each --done-when criterion must contain text".into());
+                }
+                args.permission_mode.as_deref()
+            }
             _ => None,
         };
         Self::validate_permission_mode_combination(
@@ -580,21 +609,29 @@ impl ChatArgs {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum WorkSubcommand {
-    /// Create a Work and start its server-owned developer loop
+    /// Start Work on the Server or in a local --workspace
     Start(WorkStartArgs),
     /// Show the current Goal, delivery state, and canonical Task Graph
     Show(WorkShowArgs),
+    /// Look up the Work and branch bound to a Session without resuming it
+    Binding { session_id: String },
     /// Continue a Work branch with guidance or a new constraint
     Continue(WorkContinueArgs),
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct WorkStartArgs {
+    /// Run through the CLI local-tool runtime rooted at this workspace
+    #[arg(long, value_name = "PATH")]
+    pub workspace: Option<PathBuf>,
+    /// Explicit non-interactive permission policy required with --workspace
+    #[arg(long = "permission-mode", requires = "workspace", value_parser = ["deny", "plan", "accept_edits", "auto", "bypass"])]
+    pub permission_mode: Option<String>,
     /// Explicit user-authored Done-when criterion; may be repeated
     #[arg(long = "done-when")]
     pub done_when: Vec<String>,
-    /// Desired outcome
-    #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+    /// Desired outcome. Use -- before literal text that looks like an option.
+    #[arg(required = true, num_args = 1..)]
     pub goal: Vec<String>,
 }
 
@@ -617,8 +654,11 @@ pub(crate) struct WorkContinueArgs {
     /// Continue a non-delivery branch
     #[arg(long)]
     pub branch: Option<String>,
-    /// Guidance, correction, or additional constraint
-    #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
+    /// Send the full current Work goal to its delivery branch
+    #[arg(long, conflicts_with = "message")]
+    pub use_goal: bool,
+    /// Guidance, correction, or additional constraint. Use -- before literal option names.
+    #[arg(required_unless_present = "use_goal", num_args = 1..)]
     pub message: Vec<String>,
 }
 
@@ -1484,6 +1524,32 @@ mod tests {
     use clap::{CommandFactory, Parser};
 
     #[test]
+    fn work_start_distinguishes_options_from_literal_goal_text() {
+        for args in [
+            ["--workspace", ".", "--permission-mode", "deny", "build"],
+            ["--workspace", ".", "build", "--permission-mode", "deny"],
+            ["build", "--workspace", ".", "--permission-mode", "deny"],
+        ] {
+            let cli =
+                Cli::try_parse_from(["astra", "work", "start"].into_iter().chain(args)).unwrap();
+            let Some(Command::Work(WorkSubcommand::Start(start))) = cli.command else {
+                panic!()
+            };
+            assert_eq!(start.workspace, Some(".".into()));
+            assert_eq!(start.permission_mode.as_deref(), Some("deny"));
+            assert_eq!(start.goal, ["build"]);
+        }
+        let cli =
+            Cli::try_parse_from(["astra", "work", "start", "--", "build", "--workspace", "."])
+                .unwrap();
+        let Some(Command::Work(WorkSubcommand::Start(start))) = cli.command else {
+            panic!()
+        };
+        assert_eq!(start.goal, ["build", "--workspace", "."]);
+        assert!(start.workspace.is_none());
+    }
+
+    #[test]
     fn device_code_login_is_explicit_and_conflicts_with_other_login_methods() {
         let cli = Cli::try_parse_from(["astra", "login", "--device-code"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Login(args)) if args.device_code));
@@ -1600,6 +1666,29 @@ mod tests {
     }
 
     #[test]
+    fn work_guidance_validates_the_joined_message_before_authentication() {
+        let limit = astra_thin_client::WorkTurnRequestV1::MAX_MESSAGE_BYTES;
+        let prefix = "x".repeat(limit - 4);
+        for (words, valid) in [
+            (vec![" ", "  "], false),
+            (vec![prefix.as_str(), "界"], true),
+            (vec![prefix.as_str(), "界!"], false),
+            (vec!["--use-goal"], true),
+        ] {
+            let args = ["astra", "work", "continue", "work-1"]
+                .into_iter()
+                .chain(words);
+            assert_eq!(
+                Cli::try_parse_from(args)
+                    .unwrap()
+                    .validate_launch_options()
+                    .is_ok(),
+                valid
+            );
+        }
+    }
+
+    #[test]
     fn work_commands_are_typed_and_do_not_reinterpret_goal_or_guidance() {
         let start = Cli::try_parse_from([
             "astra",
@@ -1629,6 +1718,36 @@ mod tests {
         };
         assert_eq!(continuation.branch.as_deref(), Some("branch-2"));
         assert_eq!(continuation.message, ["cancel", "the", "obsolete", "path"]);
+        assert!(!continuation.use_goal);
+        let literal = Cli::try_parse_from([
+            "astra",
+            "work",
+            "continue",
+            "work-1",
+            "--",
+            "explain",
+            "--use-goal",
+        ])
+        .unwrap();
+        let Some(Command::Work(WorkSubcommand::Continue(literal))) = literal.command else {
+            panic!("expected typed Continue Work")
+        };
+        assert_eq!(literal.message, ["explain", "--use-goal"]);
+        assert!(!literal.use_goal);
+        for extra in [
+            &[][..],
+            &["--use-goal", "different guidance"],
+            &["different guidance", "--use-goal"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["astra", "work", "continue", "work-1"]
+                        .into_iter()
+                        .chain(extra.iter().copied())
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1714,7 +1833,7 @@ mod tests {
             ])
             .expect("the individual options should parse");
             let error = cli
-                .validate_permission_options()
+                .validate_launch_options()
                 .expect_err("contradictory explicit modes must fail before dispatch");
             assert!(error.contains("--dangerously-bypass-approvals-and-sandbox"));
             assert!(error.contains("remove --permission-mode"));
@@ -1728,7 +1847,7 @@ mod tests {
             "test",
         ])
         .unwrap();
-        assert!(danger_only.validate_permission_options().is_ok());
+        assert!(danger_only.validate_launch_options().is_ok());
 
         let mode_only = Cli::try_parse_from([
             "astra",
@@ -1739,7 +1858,7 @@ mod tests {
             "plan",
         ])
         .unwrap();
-        assert!(mode_only.validate_permission_options().is_ok());
+        assert!(mode_only.validate_launch_options().is_ok());
     }
 
     #[test]

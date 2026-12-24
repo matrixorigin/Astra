@@ -5,10 +5,10 @@ import {
   ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
   SSEClient,
   isOwnedRunFinishedEvent,
-  requiresRunCompletionProjection,
   isRunFinalizationHint,
   isWorkTurnEventType,
-  decodeWorkTurnStreamEventV1,
+  createWorkTurnDecoder,
+  ASTRA_WORK_API_MAJOR,
   type StreamEvent,
   type WorkApiErrorV1,
   type WorkBranchControlBasisV1,
@@ -42,6 +42,9 @@ type PendingTurn = {
   requestId: string;
   message: string;
   mayHaveRun: boolean;
+  requiresTurnComplete?: boolean;
+  replacePreview?: boolean;
+  lastError?: string;
   completionStatus?: "completed" | "paused";
 };
 type TurnState = "idle" | "connecting" | "working" | "waiting" | "disconnected";
@@ -71,6 +74,12 @@ function sameInteractionIdentity(
 ) {
   return left?.work_id === right?.work_id && left?.branch_id === right?.branch_id &&
     left?.run_id === right?.run_id && left?.request_id === right?.request_id;
+}
+
+function workDiagnostic(message: unknown, code: unknown) {
+  const detail = typeof message === "string" ? message.trim() : "";
+  const reason = typeof code === "string" ? code.trim() : "";
+  return detail && reason && detail !== reason ? detail + " (" + reason + ")" : detail || reason;
 }
 
 function eventRunId(event: WorkTurnStreamEvent): string | null {
@@ -109,6 +118,8 @@ async function decodeHttpError(response: Response): Promise<StreamEvent> {
     message:
       response.status >= 500 || response.status === 408
         ? "The Work response could not be confirmed. Reconnect to the same durable turn."
+        : response.status === 426
+        ? "Reload the page to use the current Work version."
         : response.status === 401
         ? "Your sign-in expired."
         : body.code === "writer_conflict"
@@ -316,11 +327,13 @@ export function WorkTurnComposer({
 
   function updateAssistant(text: string, replace = false) {
     const id = assistantMessageId.current;
-    if (!id) return;
+    if (!id || !pending.current) return;
+    const overwrite = replace || pending.current.replacePreview;
+    pending.current.replacePreview = false;
     setMessages((current) =>
       current.map((message) =>
         message.id === id
-          ? { ...message, text: replace ? text : `${message.text}${text}` }
+          ? { ...message, text: overwrite ? text : `${message.text}${text}` }
           : message,
       ),
     );
@@ -328,8 +341,14 @@ export function WorkTurnComposer({
 
   function finishTurn(message: string | null, status: string, cancellationOrigin?: "user" | "runtime" | "unverified") {
     interactionVersion.current += 1;
+    const id = assistantMessageId.current;
+    if (status === "completed" && id && pending.current?.replacePreview) {
+      // A confirmed empty replay must not promote the previous preview.
+      setMessages(current => current.filter(message => message.id !== id));
+    }
     pending.current = null;
-    if (status === "cancelled" && cancellationOrigin !== "user") {
+    stream.current?.close();
+    if (status === "delegated" || (status === "cancelled" && cancellationOrigin !== "user")) {
       const root = rootRunId.current;
       if (root) {
         setPromptDrafts(current => Object.fromEntries(Object.entries(current).filter(([key]) => {
@@ -346,17 +365,20 @@ export function WorkTurnComposer({
       setPendingInteraction(null);
       setPromptDrafts({});
     }
-    setState(message ? "disconnected" : "idle");
+    // Delegation ends the root stream while child work and its prompts remain live.
+    setState(status === "delegated" ? "waiting" : message ? "disconnected" : "idle");
     setCanReconnect(false);
     setError(message);
     rootRunId.current = null;
     router.refresh();
   }
 
-  function handleEvent(raw: StreamEvent, recovering: boolean) {
+  function handleEvent(raw: StreamEvent, recovering: boolean, decode: ReturnType<typeof createWorkTurnDecoder>) {
     let event: WorkTurnStreamEvent;
     try {
-      event = decodeWorkTurnStreamEventV1(raw);
+      const decoded = decode(raw);
+      if (!decoded) return;
+      event = decoded;
     } catch {
       // Invalid observation cannot release custody of a possibly admitted
       // request. Stop this reader; an explicit reconnect keeps the same ID.
@@ -367,28 +389,34 @@ export function WorkTurnComposer({
       return;
     }
 
+    if (pending.current?.completionStatus === "completed" &&
+        (event.type === "text_delta" || event.type === "text_done")) return;
     switch (true) {
       case isWorkTurnEventType(event, "warning"):
         addToast(event.message, "warning");
         break;
       case isWorkTurnEventType(event, "work_turn_started"):
+        if (!pending.current) break;
+        pending.current.requiresTurnComplete = event.requires_turn_complete;
         rootRunId.current = event.run_id;
         setState("working");
         setError(null);
         break;
       case isWorkTurnEventType(event, "run_started"):
-        if (event.run_id) {
-          if (rootRunId.current && event.run_id !== rootRunId.current) break;
-          rootRunId.current ??= event.run_id;
-        }
+        if (event.run_id && event.run_id !== rootRunId.current) break;
         setState("working");
         setError(null);
         break;
       case isWorkTurnEventType(event, "text_delta"):
-        updateAssistant(event.content);
+        if (event.content) updateAssistant(event.content);
         break;
       case isWorkTurnEventType(event, "text_done"):
         updateAssistant(event.full_text, true);
+        break;
+      case isWorkTurnEventType(event, "run_paused"):
+        if (pending.current?.requiresTurnComplete === false && event.run_id === rootRunId.current) {
+          pending.current.completionStatus = "paused";
+        }
         break;
       case isWorkTurnEventType(event, "run_waiting"):
       case isWorkTurnEventType(event, "run_blocked"):
@@ -401,6 +429,11 @@ export function WorkTurnComposer({
       case isWorkTurnEventType(event, "run_resumed"): {
         interactionVersion.current += 1;
         const runId = eventRunId(event);
+        if (runId === rootRunId.current && pending.current?.completionStatus === "paused") {
+          delete pending.current.completionStatus;
+          delete pending.current.lastError;
+          setState("working");
+        }
         if (runId && event.request_id) clearPromptDraft(runId, event.request_id);
         if (runId && event.request_id &&
           pendingInteractionRef.current?.run_id === runId &&
@@ -482,31 +515,32 @@ export function WorkTurnComposer({
         }
         break;
       case isWorkTurnEventType(event, "turn_complete"):
-        if (eventRunId(event) && rootRunId.current && eventRunId(event) !== rootRunId.current) {
-          break;
-        }
-        if (event.assistant_text) updateAssistant(event.assistant_text, true);
-        if (!pending.current?.completionStatus || event.continuation_owner !== "server") break;
+        if (!pending.current?.requiresTurnComplete || !pending.current.completionStatus || event.continuation_owner !== "server") break;
+        if (typeof event.assistant_text === "string") updateAssistant(event.assistant_text, true);
         finishTurn(null, pending.current.completionStatus);
         break;
-      case isWorkTurnEventType(event, "run_finished"):
-        if (!pending.current || !isOwnedRunFinishedEvent(event) ||
-          rootRunId.current && event.run_id !== rootRunId.current) break;
-        if (event.status === "failed" || event.status === "cancelled") {
-          finishTurn(event.error || (event.status === "cancelled" ? "The Work run was cancelled." : "The Work run failed."), event.status, event.cancellation_origin);
-        } else if (!requiresRunCompletionProjection(event)) {
+      case isWorkTurnEventType(event, "run_finished"): {
+        const turn = pending.current;
+        if (!turn || !isOwnedRunFinishedEvent(event) || event.run_id !== rootRunId.current) break;
+        const cause = workDiagnostic(event.error, event.error_code);
+        if (event.status === "cancelled") {
+          finishTurn(cause || "The Work run was cancelled.", event.status, event.cancellation_origin);
+        } else if (event.status === "failed" || (event.status === "completed" && cause)) {
+          finishTurn(cause || turn.lastError || "The Work run failed.", "failed");
+        } else if (event.status === "completed" || event.status === "paused") {
+          turn.completionStatus = event.status;
+        } else {
           finishTurn(null, event.status);
         }
-        // Retain the producer-owned status until the final response arrives.
-        if (pending.current && (event.status === "completed" || event.status === "paused")) {
-          pending.current.completionStatus = event.status;
-        }
         break;
+      }
       case isWorkTurnEventType(event, "error"): {
         const producer = eventRunId(event);
         if (producer && rootRunId.current && producer !== rootRunId.current) break;
         if (rootRunId.current && event.http_status === undefined
+          && !(pending.current?.completionStatus && event.error_kind === "contract_violation")
           && event.code !== "stream_observation_interrupted" && event.code !== "writer_conflict") {
+          if (pending.current) pending.current.lastError = workDiagnostic(event.message, event.error_code ?? event.code);
           setError(event.message);
           break;
         }
@@ -528,9 +562,12 @@ export function WorkTurnComposer({
           }
           pending.current = null;
         }
+        stream.current?.close();
         setState("disconnected");
         setCanReconnect(event.code !== "writer_conflict" && (pending.current !== null || event.retryable === true));
-        const message = recovering && event.http_status !== undefined
+        const message = pending.current?.completionStatus === "completed"
+          ? "Execution completed, but response delivery is unconfirmed. Reconnect to the same turn. " + event.message
+          : recovering && event.http_status !== undefined
           ? `The original turn remains unconfirmed; recovery reported: ${event.message}`
           : event.message;
         setError((previous) => previous && event.code === "stream_observation_interrupted"
@@ -543,7 +580,8 @@ export function WorkTurnComposer({
           setError("A nested Work step reported an error; the root Work is still available.");
           break;
         }
-        setError(event.message ?? event.error ?? "The Work reported an error.");
+        if (pending.current) pending.current.lastError = workDiagnostic(event.message || event.error, event.error_code ?? event.code);
+        setError(pending.current?.lastError || "The Work reported an error.");
         break;
       default:
         break;
@@ -552,7 +590,12 @@ export function WorkTurnComposer({
 
   function connect(turn: PendingTurn) {
     const recovering = turn.mayHaveRun;
+    const decode = createWorkTurnDecoder({ workId, branchId, runId: rootRunId.current ?? undefined });
+    // Replay starts at zero. Keep the old preview until fresh text arrives.
+    turn.replacePreview = recovering;
     turn.mayHaveRun = true;
+    delete turn.completionStatus;
+    delete turn.requiresTurnComplete;
     stream.current?.close();
     setState("connecting");
     setError(null);
@@ -561,14 +604,21 @@ export function WorkTurnComposer({
       url: localTurnPath(workId, branchId),
       method: "POST",
       body: JSON.stringify({
+        work_api_major: ASTRA_WORK_API_MAJOR,
         request_id: turn.requestId,
         attachment_id: attachmentId,
         message: turn.message,
       }),
       maxRetries: 0,
+      requireTerminalEvent: true,
       heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       decodeHttpError,
-      onEvent: event => handleEvent(event, recovering),
+      onEvent: event => handleEvent(event, recovering, decode),
+      onDone: () => {
+        if (pending.current === turn && turn.requiresTurnComplete === false && turn.completionStatus) {
+          finishTurn(null, turn.completionStatus);
+        }
+      },
       onStateChange: (connection) => {
         if (
           mounted.current &&
@@ -977,7 +1027,7 @@ export function WorkTurnComposer({
                     {message.text}
                   </ReactMarkdown>
                 </div>
-              ) : busy ? (
+              ) : busy && message.id === assistantMessageId.current ? (
                 <p className="mt-1 text-sm leading-6 text-text-muted">Working…</p>
               ) : null}
             </div>
@@ -1306,7 +1356,9 @@ export function WorkTurnComposer({
               : state === "working"
                 ? "Working…"
                 : state === "waiting"
-                  ? "Waiting for a required input or capability"
+                  ? pending.current || pendingInteraction
+                    ? "Waiting for a required input or capability"
+                    : "Execution delegated · Waiting for the delegated work"
                   : "Enter to send · Shift+Enter for a new line"}
           </p>
           <button

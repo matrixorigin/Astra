@@ -74,9 +74,10 @@ export type SessionInfoEvent = {
   run_id?: string;
 };
 
-export type WorkTurnStartedEventV1 = {
+export type WorkTurnStartedEventV2 = {
   type: "work_turn_started";
-  schema_version: 1;
+  requires_turn_complete: boolean;
+  schema_version: 2;
   work_id: string;
   branch_id: string;
   run_id: string;
@@ -1093,7 +1094,7 @@ export type ToolExecutionCompletedEvent = {
 
 export type StreamEvent = (
   | SessionInfoEvent
-  | WorkTurnStartedEventV1
+  | WorkTurnStartedEventV2
   | WorkTaskGraphChangedEventV1
   | ContextMetaEvent
   | RunStartedEvent
@@ -1348,6 +1349,8 @@ export type SSEClientOptions = {
   headers?: Record<string, string>;
   onEvent: (event: StreamEvent) => void;
   onStateChange?: (state: ConnectionState) => void;
+  /** The transport received [DONE]. Closing or losing the connection does not fire this callback. */
+  onDone?: () => void;
   onRawLine?: (line: string) => void;
   /** Optional typed decoder for non-2xx responses before an SSE stream starts. */
   decodeHttpError?: (response: Response) => Promise<StreamEvent>;
@@ -1355,7 +1358,7 @@ export type SSEClientOptions = {
   retryDelayMs?: number;
   /** Bound idle waits for headers, a failed HTTP body, or SSE events. Defaults to disabled. */
   heartbeatTimeoutMs?: number;
-  /** Require the SSE [DONE] observation marker before accepting EOF. */
+  /** Require valid JSON data frames and the SSE [DONE] marker before accepting EOF. */
   requireTerminalEvent?: boolean;
   signal?: AbortSignal;
   /** HTTP method. Defaults to 'GET'. Use 'POST' for streaming chat endpoints. */

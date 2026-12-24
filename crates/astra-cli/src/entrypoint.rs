@@ -49,9 +49,7 @@ pub(crate) use cli::session::session_state::SessionState;
 // ---------------------------------------------------------------------------
 
 // Session cleanup moved to session_cleanup.rs
-use cli::project_instructions::{
-    discover_project_instructions, format_project_instructions, resolve_system_prompt,
-};
+use cli::project_instructions::{resolve_system_prompt, workspace_prompt};
 
 // ════════════════════════════════════════════════════════════════ main ════
 
@@ -166,11 +164,7 @@ async fn run_async() -> i32 {
             }
         };
     }
-    if let Err(error) = cli.validate_external_message_shorthand() {
-        eprintln!("Error: {error}");
-        return 2;
-    }
-    if let Err(error) = cli.validate_permission_options() {
+    if let Err(error) = cli.validate_launch_options() {
         eprintln!("Error: {error}");
         return 2;
     }
@@ -410,19 +404,6 @@ async fn run_async() -> i32 {
         None => None,
     };
 
-    // Merge project instructions into system_prompt for inline/print modes.
-    // TUI mode handles this separately via the typed input preparation path.
-    let system_prompt = if no_instructions {
-        system_prompt
-    } else {
-        match (system_prompt, discover_project_instructions()) {
-            (Some(sp), Some(pi)) => Some(format!("{sp}\n\n{}", format_project_instructions(&pi))),
-            (Some(sp), None) => Some(sp),
-            (None, Some(pi)) => Some(format_project_instructions(&pi)),
-            (None, None) => None,
-        }
-    };
-
     let _ = verbose;
 
     // --mcp-config: load MCP server configs from files/JSON strings
@@ -463,6 +444,7 @@ async fn run_async() -> i32 {
 
     // --print mode: headless single-shot, always auto-approve (can't prompt)
     if print_mode {
+        let system_prompt = workspace_prompt(system_prompt, no_instructions, None);
         match run_print_mode(
             &api,
             profile.as_deref(),
@@ -558,8 +540,7 @@ mod tests {
     use crate::tests::{spawn_mock, spawn_mock_app};
 
     use super::{
-        Cli, SessionState, cli, execute_cli_command, format_project_instructions,
-        resolve_system_prompt, session_journal,
+        Cli, SessionState, cli, execute_cli_command, resolve_system_prompt, session_journal,
     };
     use axum::{
         Router,
@@ -574,6 +555,7 @@ mod tests {
     };
     use cli::permission_manager;
     use cli::project_instructions::discover_instructions_from_paths;
+    use cli::project_instructions::format_project_instructions;
     use cli::session::session_runtime::initialize_session_state;
 
     // ── auth_flow ─────────────────────────────────────────────────────────
@@ -942,7 +924,7 @@ mod tests {
     #[test]
     fn resolve_system_prompt_literal_text() {
         let result = resolve_system_prompt("You are a helpful assistant.".to_string());
-        assert_eq!(result.unwrap(), "You are a helpful assistant.");
+        assert_eq!(result.unwrap().text, "You are a helpful assistant.");
     }
 
     #[test]
@@ -951,7 +933,7 @@ mod tests {
         let path = dir.path().join("prompt.txt");
         std::fs::write(&path, "Custom system prompt from file").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "Custom system prompt from file");
+        assert_eq!(result.unwrap().text, "Custom system prompt from file");
     }
 
     #[test]
@@ -971,7 +953,7 @@ mod tests {
         let path = dir.path().join("empty.txt");
         std::fs::write(&path, "").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "");
+        assert_eq!(result.unwrap().text, "");
     }
 
     #[test]
@@ -987,7 +969,7 @@ mod tests {
         let path = dir.path().join("unicode.txt");
         std::fs::write(&path, "你好世界 🌍 مرحبا").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "你好世界 🌍 مرحبا");
+        assert_eq!(result.unwrap().text, "你好世界 🌍 مرحبا");
     }
 
     #[test]
@@ -996,13 +978,13 @@ mod tests {
         let path = dir.path().join("multi.txt");
         std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap(), "line1\nline2\nline3\n");
+        assert_eq!(result.unwrap().text, "line1\nline2\nline3\n");
     }
 
     #[test]
     fn resolve_system_prompt_no_at_prefix_passes_through() {
         let result = resolve_system_prompt("/some/path/prompt.txt".to_string());
-        assert_eq!(result.unwrap(), "/some/path/prompt.txt");
+        assert_eq!(result.unwrap().text, "/some/path/prompt.txt");
     }
 
     #[test]
@@ -1012,7 +994,7 @@ mod tests {
         let content = "x".repeat(1_000_000);
         std::fs::write(&path, &content).unwrap();
         let result = resolve_system_prompt(format!("@{}", path.display()));
-        assert_eq!(result.unwrap().len(), 1_000_000);
+        assert_eq!(result.unwrap().text.len(), 1_000_000);
     }
 
     #[test]

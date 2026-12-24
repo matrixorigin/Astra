@@ -2,7 +2,7 @@ use crate::cli::cli_config::cli_args::{
     WorkContinueArgs, WorkShowArgs, WorkStartArgs, WorkSubcommand,
 };
 use crate::cli::exit_code::ExitCode;
-use crate::cli::sse_utils::stream_sse_markdown;
+use crate::cli::work_stream::{WorkContinueOutcome, observe_work_stream};
 use astra_thin_client::work::WorkTaskDeclarationStateV2;
 use astra_thin_client::{
     ThinClient, WorkBranchAttachRequestV1, WorkBranchControlCommandV1,
@@ -11,8 +11,8 @@ use astra_thin_client::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::io::IsTerminal;
 
-const WORK_STREAM_ERROR_EVENTS: [&str; 2] = ["error", "run_error"];
 const WORK_TASK_GRAPH_MAX_PAGES: usize = 64;
 
 pub(crate) async fn execute_work_command(
@@ -22,18 +22,225 @@ pub(crate) async fn execute_work_command(
 ) -> Result<ExitCode, String> {
     match command {
         WorkSubcommand::Start(args) => start_work(api, token, args).await?,
+        WorkSubcommand::Binding { session_id } => {
+            let binding = match api.get_work_session_binding(token, &session_id).await {
+                Ok(binding) => binding,
+                Err(astra_thin_client::ThinClientError::Api { status, .. })
+                    if status == reqwest::StatusCode::NOT_FOUND =>
+                {
+                    return Err(format!(
+                        "No visible Work binding found for Session {session_id}. Check the server, profile and Session ID."
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Unable to verify Work binding for Session {session_id}: {error}"
+                    ));
+                }
+            };
+            let work = astra_services::work::WorkId::parse(&binding.work_id)
+                .map_err(|error| error.to_string())?;
+            let branch = astra_services::work::WorkBranchId::parse(&binding.branch_id)
+                .map_err(|error| error.to_string())?;
+            stdout_println!(
+                "Work {} · branch {} · Session {session_id}",
+                work.as_str(),
+                branch.as_str()
+            );
+        }
         WorkSubcommand::Show(args) => show_work(api, token, args).await?,
         WorkSubcommand::Continue(args) => continue_work(api, token, args).await?,
     }
     Ok(ExitCode::Success)
 }
 
-async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalWorkStartOptions {
+    pub workspace: std::path::PathBuf,
+    pub goal: String,
+    pub permission_mode: String,
+}
+
+fn work_goal(args: &WorkStartArgs) -> Result<String, String> {
     let mut goal = args.goal.join(" ");
     if !args.done_when.is_empty() {
         goal.push_str("\n\nDone when:\n- ");
         goal.push_str(&args.done_when.join("\n- "));
     }
+    validated_goal(goal)
+}
+
+fn validated_goal(goal: String) -> Result<String, String> {
+    astra_services::work::WorkGoal::parse(goal)
+        .map(|goal| goal.as_str().to_owned())
+        .map_err(|error| error.to_string())
+}
+
+/// Resolve all local-only inputs before authentication or Work creation. The
+/// caller enters this canonical directory and then uses the ordinary Chat
+/// runtime, so local files and approvals stay on the CLI/User Runner boundary.
+pub(crate) fn resolve_local_work_start(
+    args: &WorkStartArgs,
+) -> Result<LocalWorkStartOptions, String> {
+    let requested = args
+        .workspace
+        .as_ref()
+        .ok_or_else(|| "local Work start requires --workspace <PATH>".to_string())?;
+    let workspace = requested.canonicalize().map_err(|error| {
+        format!(
+            "Work workspace is not accessible: {}: {error}",
+            requested.display()
+        )
+    })?;
+    if !workspace.is_dir() {
+        return Err(format!(
+            "Work workspace is not a directory: {}",
+            workspace.display()
+        ));
+    }
+    // Changing cwd must never move the process-owned settings or journals.
+    for (name, root) in [
+        (
+            "ASTRA_LOCAL_STATE_ROOT",
+            astra_core::local_state::local_state_root_override(),
+        ),
+        (
+            "ASTRA_CLI_CREDENTIALS_DIR",
+            std::env::var_os("ASTRA_CLI_CREDENTIALS_DIR").map(std::path::PathBuf::from),
+        ),
+        (
+            "HOME",
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+        ),
+    ] {
+        if root.is_some_and(|dir| !dir.is_absolute()) {
+            return Err(format!("{name} must be an absolute path for local Work"));
+        }
+    }
+    let permission_mode = args.permission_mode.clone().ok_or_else(|| {
+        "local Work start requires an explicit --permission-mode (see work start --help)"
+            .to_string()
+    })?;
+    Ok(LocalWorkStartOptions {
+        workspace,
+        goal: work_goal(args)?,
+        permission_mode,
+    })
+}
+
+/// Return the durable identity before starting the cancellable binding request.
+pub(crate) async fn create_work_session(
+    api: &ThinClient,
+    token: &str,
+    name: Option<&str>,
+) -> Result<String, String> {
+    let request = astra_thin_client::SessionCreateRequest {
+        title: Some(name.unwrap_or("Work").to_owned()),
+        metadata: Some(serde_json::Map::from_iter([(
+            "created_by".into(),
+            json!("cli_work_start"),
+        )])),
+        ..Default::default()
+    };
+    crate::cli::slash::slash_state::create_server_session(api, token, request)
+        .await
+        .map_err(|error| format!("Could not create a durable Session for Work: {error}"))
+}
+
+fn confirmed_binding<'a>(receipt: &'a Value, goal: &str) -> Result<(&'a str, &'a str), String> {
+    let identity = work_identity(receipt, None)?;
+    if required_str(receipt, "/overview/goal/goal", "Work goal")? != goal {
+        return Err("Work binding returned a different goal".into());
+    }
+    Ok(identity)
+}
+
+#[derive(Debug)]
+pub(crate) struct BoundWork {
+    work_id: String,
+    branch_id: String,
+}
+
+fn recovery_command(api: &ThinClient, profile: Option<&str>) -> (String, &'static str) {
+    let (cli, needs_endpoint) = crate::cli::cli_config::cli_utils::recovery_cli(api, profile);
+    let notice = if needs_endpoint {
+        "First set ASTRA_API_URL to the original server URL (sensitive details omitted).\n"
+    } else {
+        ""
+    };
+    (cli, notice)
+}
+
+pub(crate) fn binding_error(
+    api: &ThinClient,
+    profile: Option<&str>,
+    session_id: &str,
+    cause: &str,
+) -> String {
+    let (cli, notice) = recovery_command(api, profile);
+    format!(
+        "Start Work failed for Session {session_id}: {cause}. Binding is unconfirmed. No Chat turn was sent.\n\
+         {notice}Before starting another Work, check `{cli} work binding {}`.",
+        shell_words::quote(session_id)
+    )
+}
+
+impl BoundWork {
+    pub(crate) fn before_chat_error(
+        &self,
+        api: &ThinClient,
+        profile: Option<&str>,
+        session_id: &str,
+        cause: &str,
+    ) -> String {
+        let (cli, notice) = recovery_command(api, profile);
+        let Self { work_id, branch_id } = self;
+        format!(
+            "{cause}\nWork was bound to Session {session_id}. No Chat turn was sent.\n\
+             {notice}Inspect with `{cli} work show {work_id} --branch {branch_id}`.\n\
+             Continuing uses the Work provider (Server by default), without local --workspace or --permission-mode.\n\
+             To send the full current goal, run `{cli} work continue {work_id} --branch {branch_id} --use-goal`."
+        )
+    }
+}
+
+pub(crate) async fn bind_work_session(
+    api: &ThinClient,
+    profile: Option<&str>,
+    token: &str,
+    session_id: &str,
+    goal: &str,
+) -> Result<BoundWork, String> {
+    // Only an exact replay can confirm this goal. Looking up a binding by
+    // session alone does not prove which request created it.
+    use astra_thin_client::ThinClientError;
+    let binding = WorkCreateRequestV1 {
+        request_id: request_id("start"),
+        goal: goal.to_owned(),
+    };
+    let bind = || api.post_work_session_binding(token, session_id, &binding);
+    let first = bind().await;
+    let uncertain = match &first {
+        Ok(receipt) => confirmed_binding(receipt, goal).is_err(),
+        Err(ThinClientError::Http(_) | ThinClientError::Json(_)) => true,
+        Err(ThinClientError::Api { status, .. }) => {
+            status.is_server_error() || status.as_u16() == 408
+        }
+        _ => false,
+    };
+    let observation = if uncertain { bind().await } else { first };
+    let failure = |error: String| binding_error(api, profile, session_id, &error);
+    let observation = observation.map_err(|error| failure(error.to_string()))?;
+    let (work_id, branch_id) = confirmed_binding(&observation, goal).map_err(failure)?;
+    eprintln!("Work {work_id} · branch {branch_id} · Session {session_id}");
+    Ok(BoundWork {
+        work_id: work_id.into(),
+        branch_id: branch_id.into(),
+    })
+}
+
+async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Result<(), String> {
+    let goal = work_goal(&args)?;
     let observation = api
         .post_work(
             token,
@@ -44,7 +251,7 @@ async fn start_work(api: &ThinClient, token: &str, args: WorkStartArgs) -> Resul
         )
         .await
         .map_err(|error| format!("Start Work failed: {error}"))?;
-    let (work_id, branch_id) = work_identity(&observation, None)?;
+    let (work_id, branch_id) = confirmed_binding(&observation, &goal)?;
     eprintln!("Work {work_id} · branch {branch_id}");
     run_work_turn(api, token, work_id, branch_id, &goal).await?;
     print_current_work(api, token, work_id, branch_id, false).await
@@ -75,15 +282,22 @@ async fn continue_work(
     args: WorkContinueArgs,
 ) -> Result<(), String> {
     let observation = load_work(api, token, &args.work_id).await?;
-    let (_, branch_id) = work_identity(&observation, args.branch.as_deref())?;
-    run_work_turn(
-        api,
-        token,
-        &args.work_id,
-        branch_id,
-        &args.message.join(" "),
-    )
-    .await?;
+    let (branch_id, message) = if args.use_goal {
+        let (_, delivery) = work_identity(&observation, None)?;
+        if args
+            .branch
+            .as_deref()
+            .is_some_and(|branch| branch != delivery)
+        {
+            return Err("--use-goal requires the current delivery branch. Inspect the Work before continuing.".into());
+        }
+        let goal = required_str(&observation, "/overview/goal/goal", "Work goal")?;
+        (delivery, validated_goal(goal.to_owned())?)
+    } else {
+        let (_, branch) = work_identity(&observation, args.branch.as_deref())?;
+        (branch, args.message.join(" "))
+    };
+    run_work_turn(api, token, &args.work_id, branch_id, &message).await?;
     print_current_work(api, token, &args.work_id, branch_id, false).await
 }
 
@@ -104,6 +318,9 @@ async fn print_current_work(
         },
     )
     .await
+    .map_err(|error| {
+        format!("Work {work_id} turn completed, but refreshing the snapshot failed: {error}. Do not resubmit the turn.")
+    })
 }
 
 async fn run_work_turn(
@@ -127,48 +344,78 @@ async fn run_work_turn(
         .await
         .map_err(|error| format!("Unable to attach to Work {work_id}: {error}"))?;
     let attachment_id = required_str(&attachment, "/attachment_id", "attachment_id")?;
-    let response = api
-        .post_work_branch_turn(
-            token,
-            work_id,
-            branch_id,
-            &WorkTurnRequestV1 {
-                request_id: request_id("turn"),
-                attachment_id: attachment_id.to_string(),
-                message: message.to_string(),
-            },
-        )
-        .await
-        .map_err(|error| format!("Unable to continue Work {work_id}: {error}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        let _ = api
-            .delete_work_branch_attachment(token, work_id, branch_id, attachment_id)
-            .await;
-        return Err(format!("Work turn rejected ({status}): {body}"));
-    }
-    let result = stream_sse_markdown(response).await;
-    let release = release_work_controller(api, token, work_id, branch_id, attachment_id).await;
-    if let Err(release_error) = release {
-        if let Some(turn_error) = result.completion_error() {
-            return Err(format!(
-                "{turn_error}; controller release also failed: {release_error}"
-            ));
+    let request = WorkTurnRequestV1 {
+        request_id: request_id("turn"),
+        attachment_id: attachment_id.to_string(),
+        message: message.to_string(),
+    };
+    let stream = api.work_branch_turn_stream(token, work_id, branch_id, &request);
+    // Pipes receive only the settled answer. A terminal can preview deltas,
+    // then print just the missing suffix or label a correction explicitly.
+    let mut preview = String::new();
+    let mut renderer = std::io::stdout().is_terminal().then(|| {
+        let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
+        crate::cli::stream::streaming_md::StreamingMarkdown::new(width)
+    });
+    let reply = observe_work_stream(stream, false, |event, text| {
+        if let Some(md) = &mut renderer
+            && matches!(event, astra_thin_client::StreamEvent::TextDelta { .. })
+            && let Some(delta) = text.get(preview.len()..)
+        {
+            md.push(delta);
+            preview.push_str(delta);
         }
-        return Err(release_error);
+    })
+    .await;
+    if let Some(md) = &mut renderer {
+        if let Some(rest) = reply.text.strip_prefix(&preview) {
+            md.push(rest);
+        } else {
+            md.push("\n\n**Final answer**\n\n");
+            md.push(&reply.text);
+        }
+        md.finish();
+        eprintln!();
+    } else if !reply.text.is_empty() {
+        eprintln!("{}", reply.text);
     }
-    if let Some(error) = result.completion_error() {
-        return Err(error);
-    }
-    if result
-        .event_types
-        .iter()
-        .any(|event| WORK_STREAM_ERROR_EVENTS.contains(&event.as_str()))
-    {
-        return Err("Work turn ended with a server-reported error".to_string());
-    }
-    Ok(())
+
+    let cleanup = if reply.run_id.is_some() {
+        release_work_controller(api, token, work_id, branch_id, attachment_id).await
+    } else {
+        // The connection may have failed on either side of the controller claim.
+        match api
+            .delete_work_branch_attachment(token, work_id, branch_id, attachment_id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(astra_thin_client::ThinClientError::Api { status, .. })
+                if status == reqwest::StatusCode::CONFLICT =>
+            {
+                release_work_controller(api, token, work_id, branch_id, attachment_id).await
+            }
+            Err(error) => Err(format!("Unable to detach Work attachment: {error}")),
+        }
+    };
+    let outcome = match reply.outcome {
+        WorkContinueOutcome::Completed => {
+            return cleanup.map_err(|error| {
+                format!("Work {work_id} turn completed, but cleanup failed: {error}. Do not resubmit the turn.")
+            });
+        }
+        WorkContinueOutcome::Failed(reason) => format!("Work {work_id} turn failed: {reason}"),
+        WorkContinueOutcome::Rejected(reason) => reason,
+        WorkContinueOutcome::Cancelled => format!("Work {work_id} turn was cancelled."),
+        WorkContinueOutcome::Paused => format!("Work {work_id} is paused."),
+        WorkContinueOutcome::Waiting(reason) => format!("Work {work_id} is waiting: {reason}"),
+        WorkContinueOutcome::Unknown(reason) => {
+            format!("Work {work_id} response unconfirmed: {reason}\nCheck Work before retrying.")
+        }
+    };
+    Err(match cleanup {
+        Ok(()) => outcome,
+        Err(error) => format!("{outcome} Work cleanup also failed: {error}"),
+    })
 }
 
 pub(crate) async fn release_work_controller(
@@ -268,9 +515,14 @@ pub(crate) async fn release_work_controller_with_client(
 }
 
 async fn load_work(api: &ThinClient, token: &str, work_id: &str) -> Result<Value, String> {
-    api.get_work(token, work_id)
+    let observation = api
+        .get_work(token, work_id)
         .await
-        .map_err(|error| format!("Unable to read Work {work_id}: {error}"))
+        .map_err(|error| format!("Unable to read Work {work_id}: {error}"))?;
+    if required_str(&observation, "/overview/work_id", "Work identity")? != work_id {
+        return Err("Work response returned a different Work".into());
+    }
+    Ok(observation)
 }
 
 async fn load_task_graph(
@@ -308,9 +560,7 @@ async fn load_task_graph(
             )
             .await
             .map_err(|error| format!("Unable to continue Task Graph read: {error}"))?;
-        if page.basis.graph_revision != graph_revision
-            || page.cursor != cursor
-            || page.items.total != item_total
+        if page.items.total != item_total
             || page.dependencies.total != dependency_total
             || page.basis.graph_manifest_hash != snapshot.basis.graph_manifest_hash
         {
@@ -340,15 +590,24 @@ fn work_identity<'a>(
     branch_override: Option<&'a str>,
 ) -> Result<(&'a str, &'a str), String> {
     let work_id = required_str(observation, "/overview/work_id", "Work identity")?;
+    astra_services::work::WorkId::parse(work_id).map_err(|error| error.to_string())?;
+    if required_str(
+        observation,
+        "/overview/delivery_branch/work_id",
+        "branch Work ID",
+    )? != work_id
+    {
+        return Err("Work response returned a branch from another Work".into());
+    }
     let branch_id = match branch_override {
-        Some(branch_id) if !branch_id.is_empty() => branch_id,
-        Some(_) => return Err("Work branch identity cannot be empty".to_string()),
+        Some(id) => id,
         None => required_str(
             observation,
             "/overview/delivery_branch/branch_id",
             "delivery branch identity",
         )?,
     };
+    astra_services::work::WorkBranchId::parse(branch_id).map_err(|error| error.to_string())?;
     Ok((work_id, branch_id))
 }
 
@@ -356,21 +615,24 @@ fn render_work_snapshot(
     observation: &Value,
     graph: &WorkTaskGraphPageV2,
 ) -> Result<String, String> {
-    let (work_id, branch_id) = work_identity(observation, None)?;
-    let goal = required_str(observation, "/overview/goal/goal", "Work goal")?;
+    let (work_id, delivery_branch) = work_identity(observation, None)?;
+    let basis = &graph.basis;
     let delivery = required_str(
         observation,
         "/overview/delivery/status",
         "Work delivery status",
     )?;
-    let graph_revision = graph.basis.graph_revision;
     let items = &graph.items.entries;
     let dependencies = &graph.dependencies.entries;
 
     let mut lines = vec![
         format!("Work {work_id}"),
-        format!("Goal: {goal}"),
-        format!("Status: {delivery} · branch {branch_id} · graph r{graph_revision}"),
+        format!("Goal: {}", basis.goal),
+        format!("Delivery: {delivery} · branch {delivery_branch}"),
+        format!(
+            "Plan branch: {} · graph r{}",
+            basis.branch_id, basis.graph_revision
+        ),
         String::new(),
         "Plan".to_string(),
     ];
@@ -443,7 +705,7 @@ fn required_str<'a>(value: &'a Value, pointer: &str, label: &str) -> Result<&'a 
     value
         .pointer(pointer)
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| format!("Work response is missing {label}"))
 }
 
@@ -491,7 +753,7 @@ mod tests {
             "overview": {
                 "work_id": "work-1",
                 "goal": {"goal": "Ship the feature"},
-                "delivery_branch": {"branch_id": "branch-1"},
+                "delivery_branch": {"work_id":"work-1","branch_id": "branch-1"},
                 "delivery": {"status": "needs_verification"}
             }
         })
@@ -561,6 +823,7 @@ mod tests {
         assert!(rendered.contains("task-a → task-b"));
 
         let mut blocked = graph;
+        blocked.basis.branch_id = "branch-2".into();
         blocked.items.entries[0].delivery.status = WorkItemDeliveryStatusV2::Blocked;
         blocked.items.entries[0].delivery.summary = Some("Network access is unavailable".into());
         blocked.items.entries[0].delivery.blocker_kind =
@@ -568,6 +831,8 @@ mod tests {
         blocked.items.entries[0].delivery.unavailable_capabilities = vec!["web_fetch".into()];
         blocked.validate().expect("coherent blocked Task");
         let rendered = render_work_snapshot(&observation, &blocked).expect("blocked snapshot");
+        assert!(rendered.contains("Delivery: needs_verification · branch branch-1"));
+        assert!(rendered.contains("Plan branch: branch-2 · graph r1"));
         assert!(rendered.contains("! Implement task-a  [task-a · Blocked]"));
         assert!(rendered.contains("Network access is unavailable"));
         assert!(rendered.contains("Unavailable: web_fetch"));
@@ -580,6 +845,17 @@ mod tests {
     }
 
     async fn mount_work_turn_fixture(server: &MockServer, message: &str, stream_body: &str) {
+        mount_work_response(
+            server,
+            message,
+            ResponseTemplate::new(200).set_body_string(format!(
+                "data: {{\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"requires_turn_complete\":false,\"run_id\":\"root\"}}\n\n{stream_body}data: [DONE]\n\n"
+            )),
+        )
+        .await;
+    }
+
+    async fn mount_work_response(server: &MockServer, message: &str, response: ResponseTemplate) {
         Mock::given(method("POST"))
             .and(path("/v1/works/work-1/branches/branch-1/attachments"))
             .and(body_string_contains("\"request_id\":\"cli-attach-"))
@@ -595,7 +871,7 @@ mod tests {
                 "attachment_id": "attachment-1",
                 "message": message
             })))
-            .respond_with(ResponseTemplate::new(200).set_body_string(stream_body))
+            .respond_with(response)
             .expect(1)
             .mount(server)
             .await;
@@ -646,6 +922,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_turn_lost_receipt_releases_claim_without_resubmission() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/v1/works/work-1/branches/branch-1/attachments/attachment-1",
+            ))
+            .respond_with(
+                ResponseTemplate::new(409).set_body_json(json!({"code":"attachment_in_use"})),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_work_response(
+            &server,
+            "goal",
+            ResponseTemplate::new(503).set_body_string("unavailable"),
+        )
+        .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("unconfirmed")
+                && error.contains("unavailable")
+                && !error.contains("cleanup"),
+            "{error}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn work_stream_failures_release_control_before_returning_error() {
         for event_type in ["error", "run_error"] {
             let server = MockServer::start().await;
@@ -658,14 +967,116 @@ mod tests {
             let error = run_work_turn(&api, "token", "work-1", "branch-1", "Ship the feature")
                 .await
                 .expect_err("server failure must not become a successful Work turn");
-            let expected = if event_type == "error" {
-                "provider failed"
-            } else {
-                "Work turn ended with a server-reported error"
-            };
-            assert_eq!(error, expected);
+            assert!(error.contains("provider failed"), "{error}");
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn work_turn_requires_confirmed_root_completion_and_releases_once() {
+        for (run, status, expected) in [
+            ("root", "failed", "failed"),
+            ("root", "cancelled", "cancelled"),
+            ("root", "paused", "paused"),
+            ("child", "completed", "unconfirmed"),
+        ] {
+            let server = MockServer::start().await;
+            let event = json!({"type":"run_finished","run_id":run,"owner_generation":1,
+                "status":status,"index":2});
+            mount_work_turn_fixture(&server, "goal", &format!("data: {event}\n\n")).await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let error = run_work_turn(&api, "token", "work-1", "branch-1", "goal")
+                .await
+                .unwrap_err();
+            assert!(error.contains(expected), "{event}: {error}");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn work_stream_preserves_root_evidence_across_clients() {
+        let mut cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-receipts.json"
+        ))
+        .unwrap();
+        let invalid: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-invalid.json"
+        ))
+        .unwrap();
+        cases.extend(invalid.into_iter().map(|frame| json!({
+            "name": frame["type"], "text": "partial", "outcome": "unknown", "error": "Invalid Work event payload",
+            "events": [
+                {"type":"work_turn_started","schema_version":2,"work_id":"work-1","branch_id":"branch-1","run_id":"root","requires_turn_complete":false},
+                {"type":"text_delta","content":"partial"}, frame,
+                {"type":"run_finished","run_id":"root","owner_generation":4,"status":"completed"}
+            ]
+        })));
+        let server = MockServer::start().await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let request = WorkTurnRequestV1 {
+            request_id: "request-1".into(),
+            attachment_id: "attachment-1".into(),
+            message: "Continue".into(),
+        };
+        for case in cases {
+            let body = case["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            Mock::given(path("/v1/works/work-1/branches/branch-1/turns"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body + "data: [DONE]\n\n"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let stream = api.work_branch_turn_stream("token", "work-1", "branch-1", &request);
+            let reply = observe_work_stream(stream, false, |_, _| {}).await;
+            let name = &case["name"];
+            assert_eq!(reply.text, case["text"], "{name}");
+            let outcome = match reply.outcome {
+                WorkContinueOutcome::Unknown(reason) => {
+                    assert!(
+                        reason.contains(case["error"].as_str().unwrap()),
+                        "{name}: {reason}"
+                    );
+                    "unknown"
+                }
+                WorkContinueOutcome::Paused => "paused",
+                WorkContinueOutcome::Completed => "completed",
+                WorkContinueOutcome::Failed(error) => {
+                    assert!(
+                        error.contains(case["error"].as_str().unwrap()),
+                        "{name}: {error}"
+                    );
+                    "failed"
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(outcome, case["outcome"], "{name}");
+        }
+    }
+
+    async fn mount_work_snapshot(server: &MockServer, receipt: &Value, reads: u64) {
+        let mut graph = complete_graph();
+        graph.basis.goal = receipt["overview"]["goal"]["goal"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        graph.validate().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/v1/works/work-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+            .expect(reads)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/works/work-1/branches/branch-1/task-graph"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(graph))
+            .expect(1)
+            .mount(server)
+            .await;
     }
 
     #[tokio::test]
@@ -675,13 +1086,15 @@ mod tests {
 
 Done when:
 - The user accepts the result";
+        let mut receipt = observation();
+        receipt["overview"]["goal"]["goal"] = json!(goal);
         Mock::given(method("POST"))
             .and(path("/v1/works"))
             .and(header("authorization", "Bearer token"))
             .and(body_partial_json(json!({
                 "goal": goal
             })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(observation()))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&receipt))
             .expect(1)
             .mount(&server)
             .await;
@@ -690,34 +1103,294 @@ Done when:
             goal,
             concat!(
                 "data: {\"type\":\"text_delta\",\"content\":\"Working.\"}\n\n",
-                "data: {\"type\":\"run_finished\",\"status\":\"completed\"}\n\n"
+                "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"index\":2,\"owner_generation\":1,\"status\":\"completed\"}\n\n"
             ),
         )
         .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/works/work-1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(observation()))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/works/work-1/branches/branch-1/task-graph"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(complete_graph()))
-            .expect(1)
-            .mount(&server)
-            .await;
+        mount_work_snapshot(&server, &receipt, 1).await;
 
         let api = ThinClient::new(&server.uri(), None).expect("client");
         start_work(
             &api,
             "token",
             WorkStartArgs {
+                workspace: None,
+                permission_mode: None,
                 done_when: vec!["The user accepts the result".to_string()],
                 goal: vec!["Ship".into(), "the".into(), "feature".into()],
             },
         )
         .await
         .expect("Start Work journey");
+    }
+
+    #[test]
+    fn local_work_start_validates_workspace_and_headless_permission_before_network() {
+        let root = tempfile::tempdir().expect("workspace fixture");
+        let mut args = WorkStartArgs {
+            workspace: Some(root.path().join("missing")),
+            permission_mode: Some("auto".into()),
+            done_when: vec!["All tests pass".into()],
+            goal: vec!["Run".into(), "the".into(), "tests".into()],
+        };
+        let error = resolve_local_work_start(&args).expect_err("missing workspace must fail");
+        assert!(error.contains("not accessible"), "{error}");
+
+        args.workspace = Some(root.path().to_path_buf());
+        args.permission_mode = None;
+        let error = resolve_local_work_start(&args).expect_err("permission context is required");
+        assert!(error.contains("explicit --permission-mode"), "{error}");
+
+        args.permission_mode = Some("auto".into());
+        let options = resolve_local_work_start(&args).expect("valid local Work options");
+        assert_eq!(options.workspace, root.path().canonicalize().unwrap());
+        assert_eq!(options.permission_mode, "auto");
+        assert_eq!(
+            options.goal,
+            "Run the tests\n\nDone when:\n- All tests pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_work_start_binds_session_for_chat_handoff() {
+        let root = tempfile::tempdir().expect("workspace fixture");
+        let goal = format!("Run the tests for {}", "界".repeat(200));
+        let expected = format!("{goal}\n\nDone when:\n- All tests pass");
+        let options = resolve_local_work_start(&WorkStartArgs {
+            workspace: Some(root.path().to_path_buf()),
+            permission_mode: Some("deny".into()),
+            done_when: vec!["All tests pass".into()],
+            goal: vec![goal],
+        })
+        .expect("local options");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "session_id": "session-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut receipt = observation();
+        receipt["overview"]["goal"]["goal"] = json!(options.goal);
+        Mock::given(method("POST"))
+            .and(path("/v1/works/session-bindings/session-1"))
+            .and(body_partial_json(json!({
+                "goal": expected
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&receipt))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = ThinClient::new(&server.uri(), None).expect("client");
+        let local = create_work_session(&api, "token", None).await.unwrap();
+        let bound = bind_work_session(&api, None, "token", &local, &options.goal)
+            .await
+            .expect("Session-backed Work start");
+        assert_eq!(local, "session-1");
+        assert_eq!(options.goal, expected);
+        assert_eq!(options.permission_mode, "deny");
+
+        // Exercise the exact recovery command before any Chat history exists.
+        use crate::cli::cli_config::cli_args::{Cli, Command};
+        use clap::Parser;
+        let advice = bound.before_chat_error(
+            &api,
+            Some("qa space"),
+            &local,
+            "Native capacity unavailable",
+        );
+        assert!(advice.contains("Native capacity unavailable"));
+        assert!(!advice.contains(&expected));
+        let command = advice
+            .split('`')
+            .find(|s| s.contains(" work continue "))
+            .unwrap();
+        let cli = Cli::try_parse_from(shell_words::split(command).unwrap()).unwrap();
+        cli.validate_launch_options().unwrap();
+        assert_eq!(cli.profile.as_deref(), Some("qa space"));
+        assert_eq!(cli.api_url.as_deref(), Some(server.uri().as_str()));
+        let api = ThinClient::new(cli.api_url.as_deref().unwrap(), None).unwrap();
+        let Some(Command::Work(command)) = cli.command else {
+            panic!("expected a Work command");
+        };
+        mount_work_snapshot(&server, &receipt, 2).await;
+        mount_work_turn_fixture(
+            &server,
+            &expected,
+            "data: {\"type\":\"run_finished\",\"run_id\":\"root\",\"index\":2,\"owner_generation\":1,\"status\":\"completed\"}\n\n",
+        )
+        .await;
+        execute_work_command(command, "token", &api).await.unwrap();
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn local_work_start_does_not_hand_off_after_binding_failure() {
+        let root = tempfile::tempdir().expect("workspace fixture");
+        let options = resolve_local_work_start(&WorkStartArgs {
+            workspace: Some(root.path().to_path_buf()),
+            permission_mode: Some("auto".into()),
+            done_when: Vec::new(),
+            goal: vec!["Run tests".into()],
+        })
+        .expect("local options");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "session_id": "session-1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/works/session-bindings/session-1"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("workspace binding failed"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = ThinClient::new(&server.uri(), None).expect("client");
+        let id = create_work_session(&api, "token", None).await.unwrap();
+        let error = bind_work_session(&api, None, "token", &id, &options.goal)
+            .await
+            .expect_err("binding failure must prevent Chat handoff");
+        assert!(
+            error.contains("Start Work failed for Session session-1"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_goal_requires_a_current_delivery_branch_and_valid_goal_before_attach() {
+        for (branch, goal) in [("branch-2", "valid"), ("branch-1", " ")] {
+            let server = MockServer::start().await;
+            let mut receipt = observation();
+            receipt["overview"]["goal"]["goal"] = json!(goal);
+            Mock::given(method("GET"))
+                .and(path("/v1/works/work-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            continue_work(
+                &api,
+                "token",
+                WorkContinueArgs {
+                    work_id: "work-1".into(),
+                    branch: Some(branch.into()),
+                    use_goal: true,
+                    message: vec![],
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn continue_rejects_another_works_receipt_before_attaching() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/works/work-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(observation()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let error = continue_work(
+            &api,
+            "token",
+            WorkContinueArgs {
+                work_id: "work-2".into(),
+                branch: None,
+                use_goal: false,
+                message: vec!["continue".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("different Work"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_binding_never_confirms_work_even_on_replay() {
+        for (pointer, value) in [
+            ("/overview/work_id", json!("   ")),
+            ("/overview/delivery_branch/work_id", Value::Null),
+            ("/overview/delivery_branch/work_id", json!("other")),
+            ("/overview/delivery_branch/branch_id", json!(" ")),
+            ("/overview/delivery_branch/branch_id", json!("bad/id")),
+            ("/overview/delivery_branch/branch_id", json!("..")),
+            ("/overview/work_id", json!("bad/id")),
+            ("/overview/goal/goal", Value::Null),
+            ("/overview/goal/goal", json!("another goal")),
+        ] {
+            let mut receipt = observation();
+            if pointer == "/overview/work_id" {
+                receipt["overview"]["delivery_branch"]["work_id"] = value.clone();
+            }
+            *receipt.pointer_mut(pointer).unwrap() = value;
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/works/session-bindings/session-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                .expect(2)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let err = bind_work_session(&api, None, "token", "session-1", "Ship the feature")
+                .await
+                .unwrap_err();
+            assert!(err.contains("No Chat turn was sent"));
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_binding_reuses_the_session_and_exact_request_once() {
+        for recovered in [true, false] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/sessions"))
+                .respond_with(
+                    ResponseTemplate::new(201).set_body_json(json!({"session_id":"session-1"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let route = "/v1/works/session-bindings/session-1";
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(502))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let receipt = if recovered { observation() } else { json!({}) };
+            Mock::given(method("POST"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(201).set_body_json(receipt))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = ThinClient::new(&server.uri(), None).unwrap();
+            let id = create_work_session(&api, "token", None).await.unwrap();
+            let result = bind_work_session(&api, None, "token", &id, "Ship the feature").await;
+            if recovered {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().contains(" work binding session-1"));
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1].body, requests[2].body);
+        }
     }
 
     #[tokio::test]

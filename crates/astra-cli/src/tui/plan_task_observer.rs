@@ -21,7 +21,7 @@ use astra_server_types::{
 use astra_thin_client::work::{WorkTaskDeclarationStateV2, WorkTaskGraphItemKindV2};
 use astra_thin_client::{
     ThinClient, ThinClientError, WorkItemExecutionStatusV2, WorkTaskGraphBasisV2,
-    WorkTaskGraphCursorV2, WorkTaskGraphDependencyV2, WorkTaskGraphItemV2, WorkTaskGraphPageV2,
+    WorkTaskGraphDependencyV2, WorkTaskGraphItemV2, WorkTaskGraphPageV2,
 };
 use futures_util::FutureExt;
 use serde_json::{Map, Value};
@@ -719,7 +719,6 @@ async fn fetch_single_plan_projection(
                 "Task Graph moved behind the selected catalog revision".to_string(),
             ));
         }
-        validate_graph_page(&page, &work_id, &branch_id, graph_revision, 0, 0)?;
         let item_total = page.items.total;
         let dependency_total = page.dependencies.total;
         let basis = page.basis;
@@ -744,14 +743,6 @@ async fn fetch_single_plan_projection(
                 cursor.dependency_offset,
             )
             .await?;
-            validate_graph_page(
-                &continuation,
-                &work_id,
-                &branch_id,
-                graph_revision,
-                cursor.item_offset,
-                cursor.dependency_offset,
-            )?;
             if continuation.items.total != item_total
                 || continuation.dependencies.total != dependency_total
                 || continuation.basis.graph_manifest_hash != basis.graph_manifest_hash
@@ -805,36 +796,6 @@ async fn fetch_work_graph_page(
     )
     .await
     .map_err(PlanTaskFetchError::Transport)
-}
-
-fn validate_graph_page(
-    page: &WorkTaskGraphPageV2,
-    work_id: &str,
-    branch_id: &str,
-    graph_revision: i64,
-    item_offset: u16,
-    dependency_offset: u16,
-) -> Result<(), PlanTaskFetchError> {
-    page.validate()
-        .map_err(PlanTaskFetchError::InvalidResponse)?;
-    let valid = page.basis.work_id == work_id
-        && page.basis.branch_id == branch_id
-        && page.basis.graph_revision == graph_revision
-        && page.cursor
-            == (WorkTaskGraphCursorV2 {
-                graph_revision,
-                item_offset,
-                dependency_offset,
-            })
-        && page.items.offset == item_offset
-        && page.dependencies.offset == dependency_offset;
-    if valid {
-        Ok(())
-    } else {
-        Err(PlanTaskFetchError::InvalidResponse(
-            "Task Graph page violated its pinned bounded contract".to_string(),
-        ))
-    }
 }
 
 fn project_work_graph(
@@ -1563,7 +1524,7 @@ mod tests {
     #[test]
     fn canonical_work_graph_separates_goal_context_from_executable_tasks() {
         let page = graph_page();
-        validate_graph_page(&page, "work-42", "main", 7, 0, 0).expect("pinned graph page is valid");
+        page.validate().expect("pinned graph page is valid");
         let projected =
             project_work_graph(page.basis, page.items.entries, page.dependencies.entries)
                 .expect("canonical graph projects");
@@ -1643,7 +1604,7 @@ mod tests {
     fn graph_page_rejects_revision_drift_and_unknown_dependency_endpoints() {
         let mut page = graph_page();
         page.cursor.graph_revision = 8;
-        assert!(validate_graph_page(&page, "work-42", "main", 7, 0, 0).is_err());
+        assert!(page.validate().is_err());
 
         let mut page = graph_page();
         page.dependencies.entries[0].predecessor_item_id = "missing".into();

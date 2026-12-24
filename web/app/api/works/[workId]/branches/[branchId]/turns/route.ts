@@ -29,7 +29,7 @@ function invalidRequest(detail: string, status = 400) {
   );
 }
 
-function decodeTurnBody(raw: string): WorkTurnBody | null {
+function decodeTurnBody(raw: string): WorkTurnBody | "unsupported_version" | null {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -38,12 +38,15 @@ function decodeTurnBody(raw: string): WorkTurnBody | null {
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const object = value as Record<string, unknown>;
+  // A stale proxy also rejects this field under its exact request contract.
+  if (object.work_api_major !== ASTRA_WORK_API_MAJOR) return "unsupported_version";
   const fields = Object.keys(object).sort();
   if (
-    fields.length !== 3 ||
+    fields.length !== 4 ||
     fields[0] !== "attachment_id" ||
     fields[1] !== "message" ||
     fields[2] !== "request_id" ||
+    fields[3] !== "work_api_major" ||
     typeof object.request_id !== "string" ||
     typeof object.attachment_id !== "string" ||
     typeof object.message !== "string"
@@ -123,6 +126,12 @@ export async function POST(
     return invalidRequest("Work turn request is too large.", 413);
   }
   const input = decodeTurnBody(raw);
+  if (input === "unsupported_version") {
+    return NextResponse.json({
+      code: "unsupported_client_version", retryable: false,
+      detail: "Reload this page before continuing the Work.",
+    }, { status: 426 });
+  }
   if (!input) {
     return invalidRequest(
       "Work turn request must contain one bounded request_id, attachment_id, and message.",

@@ -1739,6 +1739,7 @@ async fn run_turn(
         api: turn_api,
         auth_owner: auth_owner.clone(),
         message: &message,
+        preflight_context_window: None,
         offering_id: cli_context.external.as_ref().map(|g| g.offering.as_str()),
         model: model.as_deref(),
         provider: None,

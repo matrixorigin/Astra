@@ -2282,6 +2282,677 @@ fn pipe_model_catalog() -> axum::Json<serde_json::Value> {
     }))
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_work_setup_failures_report_the_last_confirmed_side_effect() {
+    use std::{process::Stdio, sync::Arc, time::Duration};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    const ID: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    let binding = format!("/v1/works/session-bindings/{ID}");
+    for (paused, expected) in [
+        (Some("/models"), "before creating the Work session"),
+        (Some("/sessions"), "Session creation is unconfirmed"),
+        (Some(binding.as_str()), "Binding is unconfirmed"),
+        (Some("/skills"), "Work was bound"),
+        (None, "native collaborator capacity"),
+    ] {
+        let server = MockServer::start().await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        for (route, body) in [
+            ("/models", pipe_model_catalog().0),
+            ("/agents/edge", serde_json::json!({"ok":true})),
+            ("/sessions", serde_json::json!({"session_id":ID})),
+            (
+                binding.as_str(),
+                serde_json::json!({"overview":{
+                    "work_id":"work-1","goal":{"goal":"goal"},
+                    "delivery_branch":{"work_id":"work-1","branch_id":"branch-1"}
+                }}),
+            ),
+            (
+                "/skills",
+                serde_json::json!({"skills":[],"total":0,"limit":100,"next_cursor":null}),
+            ),
+        ] {
+            let received = started.clone();
+            let delay = Some(route) == paused;
+            Mock::given(path(route.to_owned()))
+                .respond_with(move |_: &wiremock::Request| {
+                    if delay {
+                        received.notify_one();
+                        ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(&body)
+                    }
+                })
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/chat/stream"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let home = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+            .env("ASTRA_API_URL", "http://127.0.0.1:1")
+            .arg("--api-url")
+            .arg(server.uri());
+        if paused.is_none() {
+            // Authenticated, but no local collaborator executable is available.
+            use astra_credentials::{CredentialStore, Profile};
+            CredentialStore::with_path(home.path().join(".astra/credentials.json"))
+                .mutate(|file| {
+                    file.profiles.insert(
+                        "personal".into(),
+                        Profile {
+                            account_id: Some("account-a".into()),
+                            access_token: Some("offline-fixture-token".into()),
+                            ..Default::default()
+                        },
+                    );
+                })
+                .unwrap();
+            cmd.args(["--profile", "personal"])
+                .env("PATH", home.path())
+                .env("ASTRA_NATIVE_COLLABORATORS", "1");
+        } else {
+            cmd.env("ASTRA_ACCESS_TOKEN", "offline-fixture-token");
+        }
+        let child = cmd
+            .args([
+                "--model",
+                "mock-model",
+                "work",
+                "start",
+                "goal",
+                "--workspace",
+                ".",
+                "--permission-mode",
+                "deny",
+            ])
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let timeout = Duration::from_secs(15);
+        if let Some(route) = paused {
+            tokio::time::timeout(timeout, started.notified())
+                .await
+                .expect(route);
+            let pid = nix::unistd::Pid::from_raw(child.id().unwrap() as i32);
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        }
+        let output = tokio::time::timeout(timeout, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            error.contains(expected) && error.contains("No Chat turn was sent"),
+            "{error}"
+        );
+        if paused == Some(binding.as_str()) {
+            assert!(
+                error.contains(&format!("--api-url={} work binding {ID}", server.uri())),
+                "{error}"
+            );
+        }
+        if matches!(paused, Some("/skills") | None) {
+            assert!(
+                error.contains(" work show work-1 --branch branch-1"),
+                "{error}"
+            );
+            assert!(
+                error.contains(" work continue work-1 --branch branch-1 --use-goal"),
+                "{error}"
+            );
+            assert!(
+                error.contains("without local --workspace or --permission-mode"),
+                "{error}"
+            );
+            assert!(!error.contains("Resume this session"), "{error}");
+            let commands: Vec<_> = error
+                .split('`')
+                .filter(|part| part.starts_with("astra "))
+                .collect();
+            assert_eq!(commands.len(), 2, "{error}");
+            for command in commands {
+                let args = shell_words::split(command).unwrap();
+                assert!(
+                    args.contains(&format!("--api-url={}", server.uri())),
+                    "{error}"
+                );
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--profile=personal"),
+                    paused.is_none()
+                );
+            }
+        }
+        if !matches!(paused, Some("/models" | "/sessions")) {
+            assert!(error.contains(ID), "{error}");
+        } else {
+            assert!(
+                !server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.url.path() == binding)
+            );
+        }
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn local_work_continue_keeps_the_root_answer_when_cleanup_fails() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    let branch = "/v1/works/work-1/branches/branch-1";
+    Mock::given(path("/v1/works/work-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "overview":{"work_id":"work-1","goal":{"goal":"goal"},
+                "delivery_branch":{"work_id":"work-1","branch_id":"branch-1"}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for response in [
+        ResponseTemplate::new(201).set_body_json(serde_json::json!({"attachment_id":"writer"})),
+        ResponseTemplate::new(503),
+    ] {
+        Mock::given(path(format!("{branch}/attachments")))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let events = [
+        serde_json::json!({"type":"work_turn_started","schema_version":2,"work_id":"work-1","branch_id":"branch-1","run_id":"root","requires_turn_complete":false}),
+        serde_json::json!({"type":"run_error","run_id":"child","message":"child diagnostic"}),
+        serde_json::json!({"type":"text_delta","content":"provisional"}),
+        serde_json::json!({"type":"text_done","full_text":"settled answer"}),
+        serde_json::json!({"type":"run_finished","run_id":"root","index":8,"owner_generation":1,"status":"completed"}),
+    ];
+    let stream: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    Mock::given(path(format!("{branch}/turns")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(stream + "data: [DONE]\n\n", "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+        .env_clear()
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+        .arg(format!("--api-url={}", server.uri()))
+        .args(["work", "continue", "work-1", "--use-goal"])
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(stderr.matches("settled answer").count(), 1, "{stderr}");
+    assert!(
+        !stderr.contains("provisional") && !stderr.contains("child diagnostic"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("turn completed") && stderr.contains("Do not resubmit"),
+        "{stderr}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn local_work_binding_lookup_is_read_only_even_without_history() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let home = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    for (status, expected) in [
+        (200, "Work work-1 · branch branch-1"),
+        (404, "No visible Work binding"),
+        (503, "Unable to verify Work binding"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/v1/works/session-bindings/session-1"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "schema_version":1,"work_id":"work-1","branch_id":"branch-1","graph_revision":7
+                })),
+            )
+            .expect(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .arg(format!("--api-url={}", server.uri()))
+            .args(["work", "binding", "session-1"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.success(), status == 200, "{output:?}");
+        let stream = if status == 200 {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        assert!(
+            String::from_utf8_lossy(stream).contains(expected),
+            "{output:?}"
+        );
+    }
+    server.verify().await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn local_work_preflight_never_creates_an_unstartable_work() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let server = MockServer::start().await;
+    Mock::given(path("/agents/edge"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/model-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "accesses":[], "offerings":[], "default_resolution":{"state":"missing"},
+            "default_offering_id":null,"next_cursor":null,"limit":50,"total":0,
+            "catalog_revision":"sha256:test","observed_at":"2026-09-21T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    for (root, credentials, expected) in [
+        (
+            std::path::PathBuf::from("state"),
+            home.path(),
+            "ASTRA_LOCAL_STATE_ROOT",
+        ),
+        (
+            home.path().join("state"),
+            std::path::Path::new("creds"),
+            "ASTRA_CLI_CREDENTIALS_DIR",
+        ),
+        (
+            home.path().join("state"),
+            home.path(),
+            "missing_model_selection",
+        ),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_CLI_CREDENTIALS_DIR", credentials)
+            .env("ASTRA_LOCAL_STATE_ROOT", root)
+            .args([
+                "work",
+                "start",
+                "goal",
+                "--workspace",
+                "project",
+                "--permission-mode",
+                "deny",
+            ])
+            .output()
+            .await
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{error}"
+        );
+    }
+    assert!(!workspace.join("state").exists());
+    server.verify().await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn local_work_checks_capacity_before_creation_and_lease_before_binding() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    for (window, native, lease_failure, expected) in [
+        (0, "0", false, "context_window"),
+        (128000, "1", false, "authenticated Session owner"),
+        (128000, "0", true, "Work was not bound"),
+    ] {
+        let server = MockServer::start().await;
+        let mut catalog = pipe_model_catalog().0;
+        catalog["items"][0]["context_window"] = serde_json::json!(window);
+        for (route, body) in [
+            ("/agents/edge", serde_json::json!({"ok":true})),
+            ("/models", catalog),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let home = tempfile::tempdir().unwrap();
+        Mock::given(path("/sessions"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":SESSION})),
+            )
+            .expect(u64::from(lease_failure))
+            .mount(&server)
+            .await;
+        if lease_failure {
+            std::fs::create_dir(home.path().join("state")).unwrap();
+            std::fs::write(home.path().join("state/sessions"), "not a directory").unwrap();
+        }
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_NATIVE_COLLABORATORS", native)
+            .args([
+                "--model",
+                "mock-model",
+                "work",
+                "start",
+                "goal",
+                "--workspace",
+                ".",
+                "--permission-mode",
+                "deny",
+            ])
+            .output()
+            .await
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{error}"
+        );
+        if lease_failure {
+            assert!(error.contains(SESSION), "{error}");
+        }
+        server.verify().await;
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| matches!(r.url.path(), "/models" | "/agents/edge" | "/sessions"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_work_admits_one_fresh_turn_without_restoring_or_recreating_the_session() {
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("selected");
+    for (dir, rule) in [
+        (home.path().join("launch"), "launch-only"),
+        (workspace.clone(), "selected-only"),
+    ] {
+        std::fs::create_dir_all(dir.join(".astra")).unwrap();
+        std::fs::write(dir.join(".astra/instructions.md"), rule).unwrap();
+    }
+    // A special file must not hold up the actual CLI or hide other rules.
+    #[cfg(unix)]
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(workspace.join(".astra/knowledge.md"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir_all(home.path().join("state")).unwrap();
+    std::fs::write(
+        home.path().join("state/settings.json"),
+        r#"{"default_model":"mock-model"}"#,
+    )
+    .unwrap();
+    // The explicit launch-relative prompt aliases the global instructions.
+    // Project instructions must still come from the selected workspace.
+    std::fs::create_dir_all(home.path().join(".astra")).unwrap();
+    std::fs::write(home.path().join(".astra/instructions.md"), "explicit-rule").unwrap();
+    std::fs::hard_link(
+        home.path().join(".astra/instructions.md"),
+        home.path().join("launch/rules.md"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
+        command
+            .env_clear()
+            .current_dir(home.path().join("launch"))
+            .env("HOME", home.path())
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", server.uri())
+            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+            .args(["--system-prompt", "@rules.md", "--name", "Build report"])
+            .args(args)
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(20), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    for args in [
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "work",
+            "start",
+            "--workspace",
+            ".",
+            "--permission-mode",
+            "deny",
+            "goal",
+        ][..],
+        &[
+            "work",
+            "start",
+            "goal",
+            "--workspace",
+            ".",
+            "--permission-mode",
+            "prompt",
+        ],
+        &["work", "start", "goal", "--permission-mode", "deny"],
+    ] {
+        let output = run(args).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--permission-mode"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    let start = [
+        "work",
+        "start",
+        "--workspace",
+        ".",
+        "--permission-mode",
+        "deny",
+    ];
+    for flags in [
+        &["--print"][..],
+        &["--continue"],
+        &["--resume", SESSION],
+        &["--session-id", SESSION],
+    ] {
+        for command in [
+            [&start[..], &["goal"]].concat(),
+            vec!["work", "continue", "work-1", "--use-goal"],
+            vec!["work", "show", "work-1"],
+        ] {
+            let output = run(&[flags, &command].concat()).await;
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.code() == Some(2)
+                    && error.contains("Work command")
+                    && error.contains(flags[0]),
+                "{error}"
+            );
+        }
+    }
+    for route in [&start[..], &start[..2]] {
+        for (goal, criterion, field) in [("  ", "passes", "goal"), ("build", "  ", "--done-when")] {
+            let output = run(&[
+                route,
+                &[goal, "--done-when", "first", "--done-when", criterion],
+            ]
+            .concat())
+            .await;
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.code() == Some(2) && error.contains(field),
+                "{error}"
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let criterion = "x".repeat(16 * 1024);
+    let output = run(&[
+        "work",
+        "start",
+        "goal",
+        "--workspace",
+        ".",
+        "--permission-mode",
+        "deny",
+        "--done-when",
+        &criterion,
+    ])
+    .await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("16384"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    for (route, body) in [
+        ("/models", pipe_model_catalog().0),
+        (
+            "/skills",
+            json!({"skills":[],"total":0,"limit":100,"next_cursor":null}),
+        ),
+        ("/agents/edge", json!({"ok":true})),
+    ] {
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/sessions"))
+        .and(body_partial_json(json!({"title":"Build report"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"session_id":SESSION})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path(format!("/v1/works/session-bindings/{SESSION}"))).and(body_partial_json(json!({"goal":"goal"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"overview":{"work_id":"work-1","goal":{"goal":"goal"},"delivery_branch":{"work_id":"work-1","branch_id":"branch-1"},"delivery":{"status":"needs_verification"}}}))).expect(1).mount(&server).await;
+    let stream = [
+        json!({"type":"session_info","session_id":SESSION,"run_id":"work-run"}),
+        json!({"type":"text_delta","content":"ok"}),
+        json!({"type":"text_done","full_text":"ok"}),
+        json!({"type":"run_finished","run_id":"work-run","owner_generation":1,"status":"completed"}),
+        json!({"type":"turn_complete","continuation_owner":"server","has_tool_calls":false,"tool_calls_count":0,"observation_tool_calls_count":0,"tools_used":[],"llm_rounds":1,"tool_ledger_receipt":astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty("work-run",1)}),
+    ].iter().map(|event| format!("data: {event}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/chat/stream"))
+        .and(body_partial_json(json!({"session_id":SESSION})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                    astra_server_types::AGENT_INTERACTION_API_MAJOR,
+                )
+                .set_body_raw(stream, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = run(&[
+        "work",
+        "start",
+        "goal",
+        "--workspace",
+        "../selected",
+        "--permission-mode",
+        "deny",
+    ])
+    .await;
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{} {:?}",
+        String::from_utf8_lossy(&output.stderr),
+        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.method.as_str() == "GET" && r.url.path().starts_with("/sessions"))
+    );
+    #[cfg(unix)]
+    assert!(String::from_utf8_lossy(&output.stderr).contains("knowledge.md"));
+    let chat = requests
+        .iter()
+        .find(|r| r.url.path() == "/chat/stream")
+        .unwrap()
+        .body_json::<serde_json::Value>()
+        .unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/models")
+            .count(),
+        1
+    );
+    assert_eq!(chat["requested_model_policy"]["mode"], "inherit");
+    assert_eq!(chat["model_selection"]["offering_id"], "pipe-offering");
+    assert_eq!(chat["message"], "goal");
+    assert_eq!(
+        chat["workspace_binding"]["root"],
+        workspace.canonicalize().unwrap().to_str().unwrap()
+    );
+    let prompt = chat["runtime_system_prompt"].as_str().unwrap();
+    assert_eq!(prompt.matches("selected-only").count(), 1);
+    assert_eq!(prompt.matches("explicit-rule").count(), 1);
+    assert!(!prompt.contains("launch-only"));
+    server.verify().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_turn_reports_interruption_reason_and_observed_rounds() {
     use astra_turn_types::interruption::{
@@ -3938,10 +4609,16 @@ async fn one_shot_commands_restore_once_after_selecting_the_session() {
             "mock-model",
             "--no-instructions",
         ]);
+        std::fs::create_dir_all(home.path().join(".astra")).unwrap();
+        std::fs::write(home.path().join(".astra/instructions.md"), "disabled-rule").unwrap();
         match mode {
             "inline" => command.args(["--session-id", SESSION, "resume one-shot route"]),
             "chat" => command.args([
+                "--system-prompt",
+                "explicit-rule",
                 "chat",
+                "--append-system-prompt",
+                "extra-rule",
                 "--session-id",
                 SESSION,
                 "--message",
@@ -3979,6 +4656,13 @@ async fn one_shot_commands_restore_once_after_selecting_the_session() {
         let requests = stream_requests.lock().unwrap();
         assert_eq!(requests.len(), index + 1, "{mode}");
         assert_eq!(requests[index]["session_id"], SESSION, "{mode}");
+        if mode == "chat" {
+            assert_eq!(
+                requests[index]["runtime_system_prompt"],
+                "explicit-rule\n\nextra-rule"
+            );
+            assert_eq!(requests[index]["message"], "resume one-shot route");
+        }
     }
 
     server.abort();

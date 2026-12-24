@@ -51,7 +51,6 @@ use astra_server_types::{
 
 const WORK_REQUEST_ID_MAX_BYTES: usize = 256;
 const WORK_CLIENT_ID_MAX_BYTES: usize = 128;
-const WORK_TURN_MESSAGE_MAX_BYTES: usize = 256 * 1024;
 const WORK_TASK_GRAPH_DEFAULT_ITEM_LIMIT: u16 = 8;
 const WORK_TASK_GRAPH_DEFAULT_DEPENDENCY_LIMIT: u16 = 128;
 const WORK_CATALOG_DEFAULT_LIMIT: u16 = 20;
@@ -358,8 +357,7 @@ fn derive_work_turn(
         || request.attachment_id.is_empty()
         || request.attachment_id.len() > 128
         || request.attachment_id.chars().any(char::is_control)
-        || request.message.trim().is_empty()
-        || request.message.len() > WORK_TURN_MESSAGE_MAX_BYTES
+        || WorkTurnRequestV1::validate_message(&request.message).is_err()
     {
         return Err(work_error(
             StatusCode::BAD_REQUEST,
@@ -554,6 +552,20 @@ fn project_work_turn_events(
     events: Vec<serde_json::Value>,
     pending_run_error: &mut Option<String>,
 ) -> Vec<serde_json::Value> {
+    // Durable delta projection discards producer identity. Scope both
+    // stored and live text before normalizing the two wire shapes.
+    let mut events = events;
+    events.retain(|event| {
+        let kind = event
+            .get("event_type")
+            .or_else(|| event.get("type"))
+            .and_then(|v| v.as_str());
+        !matches!(kind, Some("text_delta" | "assistant_delta" | "text_done"))
+            || event
+                .get("run_id")
+                .or_else(|| event.get("data")?.get("run_id"))
+                .is_none_or(|producer| producer == run_id)
+    });
     let runtime_events =
         crate::server::run::handlers::transform_stream_run_events_for_client_with_pending(
             run_id,
@@ -574,15 +586,6 @@ fn project_work_turn_events(
         if let Some(object) = event.as_object_mut() {
             object.remove("session_id");
             if text_done {
-                // Work already binds the stream to the root Run. Keep
-                // provenance for filtering, then omit it from public text.
-                if object
-                    .get("run_id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|producer| producer != run_id)
-                {
-                    continue;
-                }
                 object.remove("run_id");
             }
         }
@@ -3268,10 +3271,12 @@ pub(super) async fn post_work_branch_turn_handler(
     }
     let started = serde_json::json!({
         "type": "work_turn_started",
-        "schema_version": 1,
+        "schema_version": 2,
         "work_id": work_id,
         "branch_id": branch_id,
         "run_id": stream.run_id,
+        // Only a live execution owns a subsequent server turn_complete.
+        "requires_turn_complete": stream.event_rx.is_some() && stream.attachment_completion.is_none(),
     });
     if let Some(event_rx) = stream.event_rx.take() {
         Ok(
@@ -6830,7 +6835,7 @@ mod tests {
 
     #[test]
     fn work_protocol_major_is_exact_and_has_typed_upgrade_guidance() {
-        for invalid in [None, Some("0"), Some("1.0"), Some("2"), Some(" 1 ")] {
+        for invalid in [None, Some("0"), Some("2.0"), Some("1"), Some(" 2 ")] {
             let mut headers = HeaderMap::new();
             if let Some(value) = invalid {
                 headers.insert(WORK_API_MAJOR_HEADER, value.parse().expect("header"));
@@ -6846,7 +6851,10 @@ mod tests {
         }
 
         let mut headers = HeaderMap::new();
-        headers.insert(WORK_API_MAJOR_HEADER, "1".parse().expect("header"));
+        headers.insert(
+            WORK_API_MAJOR_HEADER,
+            WORK_API_MAJOR.parse().expect("header"),
+        );
         require_work_api_major(&headers).expect("supported version");
     }
 
@@ -7063,7 +7071,7 @@ mod tests {
             WorkTurnRequestV1 {
                 request_id: "request".to_string(),
                 attachment_id: "attachment-1".to_string(),
-                message: "x".repeat(WORK_TURN_MESSAGE_MAX_BYTES + 1),
+                message: "x".repeat(WorkTurnRequestV1::MAX_MESSAGE_BYTES + 1),
             },
         )
         .expect_err("oversized turn message");
@@ -7342,8 +7350,12 @@ mod tests {
         );
     }
     #[test]
-    fn work_turn_completion_text_is_scoped_before_public_projection() {
+    fn work_turn_text_is_scoped_before_public_projection() {
         let events = vec![
+            serde_json::json!({"event_type":"text_delta","run_id":"child","data":{"chunk":"child"}}),
+            serde_json::json!({"event_type":"assistant_delta","data":{"run_id":"child","text":"nested"}}),
+            serde_json::json!({"type":"text_delta","run_id":"child","content":"live child"}),
+            serde_json::json!({"event_type":"text_delta","run_id":"root","data":{"chunk":"root"}}),
             serde_json::json!({
                 "event_type": "text_done", "run_id": "child", "index": 1,
                 "data": {"full_text": "Stored child answer"}
@@ -7357,7 +7369,10 @@ mod tests {
         ];
         assert_eq!(
             project_work_turn_events("root", events, &mut None),
-            vec![serde_json::json!({"type": "text_done", "full_text": "Live Work answer"})]
+            vec![
+                serde_json::json!({"type":"text_delta","content":"root"}),
+                serde_json::json!({"type": "text_done", "full_text": "Live Work answer"})
+            ]
         );
     }
 

@@ -2774,8 +2774,9 @@ function containsStructuralField(value: unknown, field: string): boolean {
 
 /** Work owns its control-envelope and identity boundary. The canonical server
  * projector owns runtime publication; do not duplicate its observation catalog. */
-export function decodeWorkTurnStreamEventV1(
+export function decodeWorkTurnStreamEventV2(
   value: unknown,
+  expected?: { workId: string; branchId: string },
 ): WorkTurnStreamEvent {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("work_turn_event must be an object");
@@ -2783,19 +2784,24 @@ export function decodeWorkTurnStreamEventV1(
   if (containsStructuralField(value, "session_id")) {
     throw new TypeError("work_turn_event exposes an internal session identity");
   }
-  const type = nonEmptyString((value as WireObject).type, "work_turn_event.type");
+  const event = value as WireObject;
+  const type = nonEmptyString(event.type, "work_turn_event.type");
   if (type === "work_turn_started") {
     const object = exactObject(
       value,
-      ["type", "schema_version", "work_id", "branch_id", "run_id"],
+      ["type", "schema_version", "work_id", "branch_id", "run_id", "requires_turn_complete"],
       "work_turn_event",
     );
-    if (object.schema_version !== 1) {
+    if (object.schema_version !== 2) {
       throw new TypeError("work_turn_event.schema_version is unsupported");
+    }
+    if (expected && (object.work_id !== expected.workId || object.branch_id !== expected.branchId)) {
+      throw new TypeError("Work turn identity mismatch");
     }
     return {
       type: "work_turn_started",
-      schema_version: 1,
+      requires_turn_complete: booleanValue(object.requires_turn_complete, "work_turn_event.requires_turn_complete"),
+      schema_version: 2,
       work_id: resourceIdentity(object.work_id, "work_turn_event.work_id"),
       branch_id: resourceIdentity(object.branch_id, "work_turn_event.branch_id"),
       run_id: resourceIdentity(object.run_id, "work_turn_event.run_id"),
@@ -2826,5 +2832,49 @@ export function decodeWorkTurnStreamEventV1(
   if (type === "session_info") {
     throw new TypeError("work_turn_event exposes an internal session event");
   }
+  // Validate fields consumed as text before a preview can become the answer.
+  // Unknown observation types remain forward compatible.
+  if ((type === "text_delta" && typeof event.content !== "string") ||
+      (type === "text_done" && typeof event.full_text !== "string") ||
+      ((type === "warning" || type === "error") && typeof event.message !== "string") ||
+      (type === "turn_complete" && event.assistant_text != null && typeof event.assistant_text !== "string")) {
+    throw new TypeError(`Invalid Work ${type} text`);
+  }
+  if (type === "error" && event.action_hints != null &&
+      (!Array.isArray(event.action_hints) || event.action_hints.some(hint => typeof hint !== "string"))) {
+    throw new TypeError("Invalid Work error action hints");
+  }
+  if (type === "run_error" || type === "run_finished") {
+    for (const field of ["message", "error", "error_code"]) {
+      if (event[field] != null && typeof event[field] !== "string") {
+        throw new TypeError(`Invalid Work ${type}.${field}`);
+      }
+    }
+  }
   return value as WorkTurnStreamEvent;
+}
+
+// One decoder per connection. Only the admission envelope can bind the root.
+export function createWorkTurnDecoder(expected: { workId: string; branchId: string; runId?: string }) {
+  let root: string | undefined;
+  let textDone = false;
+  return (value: unknown): WorkTurnStreamEvent | undefined => {
+    const event = decodeWorkTurnStreamEventV2(value, expected);
+    const { type, run_id } = event as WireObject;
+    if (type === "work_turn_started") {
+      if (root || typeof run_id !== "string" || (expected.runId && expected.runId !== run_id)) {
+        throw new TypeError("Unexpected Work turn identity");
+      }
+      root = run_id;
+    } else if (!root && type !== "error") {
+      throw new TypeError("Missing Work turn admission");
+    } else if (type === "run_resumed" && run_id === root) {
+      textDone = false;
+    } else if (type === "text_delta" || type === "text_done" || type === "turn_complete") {
+      if (run_id !== undefined && run_id !== root) return undefined;
+      if (type === "text_delta" && textDone) return undefined;
+      if (type === "text_done") textDone = true;
+    }
+    return event;
+  };
 }

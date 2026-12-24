@@ -166,7 +166,7 @@ test('one Work is discoverable and observable across TUI and Web', async ({ page
             {
               headers: {
                 Authorization: `Bearer ${accessToken}`,
-                'x-astra-work-api-major': '1',
+                'x-astra-work-api-major': '2',
               },
             },
           );
@@ -205,7 +205,7 @@ test('one Work is discoverable and observable across TUI and Web', async ({ page
             {
               headers: {
                 Authorization: `Bearer ${accessToken}`,
-                'x-astra-work-api-major': '1',
+                'x-astra-work-api-major': '2',
               },
             },
           );

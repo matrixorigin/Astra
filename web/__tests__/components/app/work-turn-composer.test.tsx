@@ -1,3 +1,5 @@
+import invalidFrames from "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-invalid.json";
+import receiptCases from "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-receipts.json";
 import workProjection from "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-projection.json";
 const streamHarness = vi.hoisted(() => ({
   real: false,
@@ -164,7 +166,7 @@ test("shows hook configuration warnings and continues the same Work turn", async
   const client = streamHarness.instances[0]!;
   const message = "Hook configuration .astra/hooks.json at hooks[0].event: invalid event";
   act(() => {
-    client.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" });
+    client.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" });
     client.options.onEvent({ type: "warning", code: "hook_configuration", message });
     client.options.onEvent({ type: "text_delta", content: "answer" });
   });
@@ -272,6 +274,7 @@ test("submits one typed Work turn and applies only decoded visible text", async 
     "/api/works/work-1/branches/branch-1/turns",
   );
   expect(JSON.parse(instance.options.body)).toEqual({
+    work_api_major: "2",
     request_id: "web-work-turn:00000000-0000-4000-8000-000000000011",
     attachment_id: "attachment-1",
     message: "Inspect, plan, and begin.",
@@ -281,7 +284,8 @@ test("submits one typed Work turn and applies only decoded visible text", async 
   act(() => {
     instance.options.onEvent({
       type: "work_turn_started",
-      schema_version: 1,
+      requires_turn_complete: true,
+      schema_version: 2,
       work_id: "work-1",
       branch_id: "branch-1",
       run_id: "run-1",
@@ -671,7 +675,8 @@ test("answers a nested run approval using its own durable identity", async () =>
   act(() => {
     instance.options.onEvent({
       type: "work_turn_started",
-      schema_version: 1,
+      requires_turn_complete: true,
+      schema_version: 2,
       work_id: "work-1",
       branch_id: "branch-1",
       run_id: "root-run",
@@ -704,7 +709,7 @@ test("Work polling replaces a resolved child approval after a disconnect", async
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     instance.options.onEvent({ type: "approval_required", run_id: "child-a", request_id: "old", tool: "bash", approval_kind: "protected_bash_write", display_label: "Resolved child" });
     instance.options.onStateChange("disconnected");
   });
@@ -721,7 +726,7 @@ test("a delayed resume cannot clear a newer approval from the same child", async
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     instance.options.onEvent({ type: "approval_required", run_id: "child", request_id: "old", tool: "bash", approval_kind: "protected_bash_write", display_label: "Old approval" });
   });
   fireEvent.click(screen.getByRole("button", { name: "Allow this request" }));
@@ -749,7 +754,7 @@ test("a superseded approval is cleared immediately and cannot be restored by an 
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const { onEvent } = streamHarness.instances[0]!.options;
   act(() => {
-    onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     onEvent({
       type: "approval_required", run_id: approval.run_id, request_id: approval.request_id,
       tool: approval.tool, approval_kind: approval.approval_kind, display_label: approval.display_label,
@@ -777,7 +782,7 @@ test("a poll started before a new approval cannot erase that approval", async ()
   fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Start" } });
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
-  act(() => instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" }));
+  act(() => instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" }));
   act(() => document.dispatchEvent(new Event("visibilitychange")));
   await waitFor(() => expect(refreshInteractions).toHaveBeenCalledOnce());
   act(() => instance.options.onEvent({ type: "approval_required", run_id: "child", request_id: "new", tool: "bash", approval_kind: "standard", display_label: "New approval" }));
@@ -836,7 +841,7 @@ test("keeps unsent answers separate across concurrent Work interactions", async 
   const a = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child-a", request_id: "a", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe A" }] } };
   const b = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child-b", request_id: "b", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe B" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child-a", request_id: "a", prompt: a.prompt });
   });
   const input = screen.getByPlaceholderText("Type your answer");
@@ -870,13 +875,14 @@ test.each(["live", "replayed"])("keeps a pending answer when the Work run pauses
   const instance = streamHarness.instances[0]!;
   const interaction = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child", request_id: "question", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe the change" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: mode === "live", schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child", request_id: "question", prompt: interaction.prompt });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "unfinished answer" } });
   act(() => {
     instance.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, status: "paused", ...(mode === "replayed" ? { index: 12 } : {}) });
     if (mode === "live") instance.options.onEvent({ type: "turn_complete", continuation_owner: "server" });
+    else instance.options.onDone();
   });
   rerender(<WorkTurnComposer {...props} initialInteractions={null} />);
   expect(screen.getByPlaceholderText("Type your answer")).toHaveValue("unfinished answer");
@@ -893,7 +899,7 @@ test.each(["runtime", "unverified"] as const)("keeps a child answer when the roo
   const instance = streamHarness.instances[0]!;
   const interaction = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child", request_id: "question", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe the change" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child", request_id: "question", prompt: interaction.prompt });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "unfinished answer" } });
@@ -974,7 +980,7 @@ test("runtime cancellation removes the root question while a child remains recov
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "root", request_id: "question", prompt: { questions: [{ question: "Root question" }] } });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "root draft" } });
@@ -995,7 +1001,7 @@ test("user cancellation clears a child interaction and its draft", async () => {
   const instance = streamHarness.instances[0]!;
   const interaction = { schema_version: 1 as const, work_id: "work-1", branch_id: "branch-1", run_id: "child", request_id: "question", kind: "user_prompt" as const, prompt: { questions: [{ question: "Describe the change" }] } };
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "user_prompt_required", run_id: "child", request_id: "question", prompt: interaction.prompt });
   });
   fireEvent.change(screen.getByPlaceholderText("Type your answer"), { target: { value: "discarded answer" } });
@@ -1049,7 +1055,7 @@ test("keeps the current approval and picks up another waiting child from polling
   fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
   const instance = streamHarness.instances[0]!;
   act(() => {
-    instance.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root-run" });
     for (const [runId, requestId, label] of [["child-a", "request-a", "First"], ["child-b", "request-b", "Second"]]) {
       instance.options.onEvent({ type: "approval_required", run_id: runId, request_id: requestId, tool: "bash", approval_kind: "protected_bash_write", display_label: label });
     }
@@ -1155,7 +1161,8 @@ test("keeps the root interaction card when a child run fails", () => {
   act(() => {
     instance.options.onEvent({
       type: "work_turn_started",
-      schema_version: 1,
+      requires_turn_complete: true,
+      schema_version: 2,
       work_id: "work-1",
       branch_id: "branch-1",
       run_id: "root-run",
@@ -1191,6 +1198,7 @@ test("refreshes the Work projection once per committed Task Graph revision", () 
   const instance = streamHarness.instances[0]!;
 
   act(() => {
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({
       type: "work_task_graph_changed",
       schema_version: 1,
@@ -1212,7 +1220,7 @@ test("refreshes the Work projection once per committed Task Graph revision", () 
   expect(refresh).toHaveBeenCalledTimes(1);
 });
 
-test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "protocol failure"])("reconnects a dropped stream with the same durable request identity (prior=%s)", async (prior) => {
+test.each(["empty replay", "replayed deltas", "missing receipt", "completed receipt", "diagnostic", "5xx", "408", "protocol failure"])("reconnects a dropped stream with the same durable request identity (prior=%s)", async (prior) => {
   render(
     <StrictMode>
       <WorkTurnComposer
@@ -1229,8 +1237,8 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
   const first = streamHarness.instances[0]!;
 
   act(() => {
-    if (prior !== "5xx" && prior !== "408") first.options.onEvent({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
-    first.options.onEvent({ type: "text_delta", content: "Useful partial answer" });
+    if (prior !== "5xx" && prior !== "408") first.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    if (prior !== "5xx" && prior !== "408") first.options.onEvent({ type: "text_delta", content: "Useful partial answer" });
     if (prior === "5xx" || prior === "408") {
       // Use the same HTTP decoder the public SSE client invokes.
       void first.options.decodeHttpError(new Response("gateway unavailable", { status: prior === "5xx" ? 503 : 408 }))
@@ -1244,7 +1252,7 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
     if (prior === "completed receipt") first.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, status: "completed" });
     first.options.onStateChange("disconnected");
   });
-  expect(screen.getByText("Useful partial answer")).toBeInTheDocument();
+  if (prior !== "5xx" && prior !== "408") expect(screen.getByText("Useful partial answer")).toBeInTheDocument();
   if (prior === "5xx" || prior === "408") await waitFor(() =>
     expect(screen.getByRole("alert")).toHaveTextContent("could not be confirmed"));
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeDisabled();
@@ -1257,10 +1265,22 @@ test.each(["missing receipt", "completed receipt", "diagnostic", "5xx", "408", "
   );
   act(() => {
     const retry = streamHarness.instances[1]!;
-    retry.options.onEvent({ type: "text_done", full_text: "Durably saved answer" });
+    retry.options.onEvent({ type: "work_turn_started", requires_turn_complete: false, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
+    if (prior === "replayed deltas") {
+      retry.options.onEvent({ type: "text_delta", run_id: "child", content: "ignored" });
+      retry.options.onEvent({ type: "text_delta", content: "Useful partial answer" });
+      retry.options.onEvent({ type: "text_delta", content: " completed" });
+    } else if (prior !== "empty replay") {
+      retry.options.onEvent({ type: "text_done", full_text: "Durably saved answer" });
+    }
     retry.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, index: 12, status: "completed" });
+    retry.options.onDone();
   });
-  expect(screen.getByText("Durably saved answer")).toBeInTheDocument();
+  if (prior === "empty replay") {
+    expect(screen.queryByText("Useful partial answer")).not.toBeInTheDocument();
+  } else {
+    expect(screen.getByText(prior === "replayed deltas" ? "Useful partial answer completed" : "Durably saved answer")).toBeInTheDocument();
+  }
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
   expect(refresh).toHaveBeenCalledOnce();
 });
@@ -1347,6 +1367,7 @@ test("does not offer reconnect after an owned failed receipt", () => {
   const instance = streamHarness.instances[0]!;
 
   act(() => {
+    instance.options.onEvent({ type: "work_turn_started", requires_turn_complete: true, schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "root" });
     instance.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, status: "failed", error: "The run failed." });
     instance.options.onStateChange("disconnected");
   });
@@ -1571,6 +1592,12 @@ test("a definite pre-admission HTTP rejection releases the rejected request", as
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
 });
 
+const recovered = [
+  { type: "work_turn_started", schema_version: 2, work_id: "work-1", branch_id: "branch-1",
+    run_id: "run-1", requires_turn_complete: false },
+  ...workProjection.events,
+].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join("") + 'data: [DONE]\n\n';
+
 test.each(["live", "replay"])("the real Work stream consumes canonical producer facts through %s completion", async mode => {
   streamHarness.real = true;
   let source!: ReadableStreamDefaultController<Uint8Array>;
@@ -1582,7 +1609,7 @@ test.each(["live", "replay"])("the real Work stream consumes canonical producer 
   try {
     fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });
     fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
-    emit({ type: "work_turn_started", schema_version: 1, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" },
+    emit({ type: "work_turn_started", requires_turn_complete: mode === "live", schema_version: 2, work_id: "work-1", branch_id: "branch-1", run_id: "run-1" },
       ...workProjection.events.slice(0, -1),
       { type: "future_observation", status: "completed", graph_revision: 999 });
     await screen.findByText("Durably saved Work answer");
@@ -1590,12 +1617,11 @@ test.each(["live", "replay"])("the real Work stream consumes canonical producer 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(refresh).not.toHaveBeenCalled();
     const receipt: Record<string, unknown> = { ...workProjection.events.at(-1)! };
-    if (mode === "live") delete receipt.index;
+    if (mode === "replay") delete receipt.index;
     emit(receipt);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeDisabled();
     if (mode === "live") {
-      // The producer's live receipt must not release the request before projection.
-      await new Promise(resolve => setTimeout(resolve, 0));
-      expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeDisabled();
       emit({ type: "turn_complete", continuation_owner: "server", assistant_text: "Final Work answer" });
     }
     source.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
@@ -1620,13 +1646,11 @@ test.each([
       else {
         sent = true;
         controller.enqueue(new TextEncoder().encode(
-          'data: {"type":"work_turn_started","schema_version":1,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n'
+          'data: {"type":"work_turn_started","requires_turn_complete":true,"schema_version":2,"work_id":"work-1","branch_id":"branch-1","run_id":"run-1"}\n\n'
           + 'data: {"type":"text_delta","content":"Retained partial answer"}\n\n'));
       }
     },
   });
-  const recovered = workProjection.events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join("")
-    + 'data: [DONE]\n\n';
   const fetch = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(admitted ? new Response(first) : new Response("Gateway timeout", { status: 408 }))
     .mockResolvedValueOnce(new Response("gateway unavailable", { status }))
@@ -1719,8 +1743,6 @@ test.each(["takeover denial", "keep viewing"])("writer-conflict navigation prese
     branch_revision: 3, control_basis: { writer_epoch: 5, canonical_root_hash: null },
     created_at: "2026-08-01T00:00:00Z", completed_at: "2026-08-01T00:00:01Z",
   } });
-  const recovered = workProjection.events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join("")
-    + 'data: [DONE]\n\n';
   const fetch = vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(new Response("Gateway timeout", { status: 408 }))
     .mockResolvedValueOnce(new Response(JSON.stringify({ code: "writer_conflict", category: "conflict",
@@ -1755,4 +1777,91 @@ test.each(["takeover denial", "keep viewing"])("writer-conflict navigation prese
     expect(bodies.every(body => body.request_id === bodies[0].request_id
       && body.attachment_id === "attachment-1" && body.message === "Preserve this guidance")).toBe(true);
   } finally { rendered.unmount(); fetch.mockRestore(); }
+});
+
+test.each(["root", "child"])("delegation releases only the root interaction: %s", async (producer) => {
+  render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  const input = screen.getByRole("textbox", { name: "Guide this Work" });
+  fireEvent.change(input, { target: { value: "Continue" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+  const { options, close } = streamHarness.instances[0];
+  act(() => {
+    options.onEvent({ type: "work_turn_started", schema_version: 2, work_id: "work-1",
+      branch_id: "branch-1", run_id: "root", requires_turn_complete: false });
+    options.onEvent({ type: "approval_required", run_id: producer, request_id: "review",
+      tool: "bash", approval_kind: "standard", display_label: "Approve child action" });
+    options.onEvent({ type: "run_finished", run_id: "root", status: "delegated", owner_generation: 1 });
+  });
+  expect(close).toHaveBeenCalledOnce();
+  if (producer === "child") {
+    expect(screen.getByText("Approve child action")).toBeInTheDocument();
+    expect(input).toBeDisabled();
+    await pollInteractions([]);
+  }
+  expect(screen.queryByText("Approve child action")).not.toBeInTheDocument();
+  expect(screen.getByText(/Execution delegated/)).toBeInTheDocument();
+  expect(input).toBeEnabled();
+});
+
+test.each(receiptCases)("Work SSE preserves root evidence for $name", async ({ events, text, outcome, error }) => {
+  streamHarness.real = true;
+  const body = events.map(event => "data: " + JSON.stringify(event) + "\n\n").join("") + "data: [DONE]\n\n";
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body));
+  const rendered = render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  try {
+    const input = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(input, { target: { value: "Continue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    if (outcome === "unknown") {
+      await screen.findByRole("button", { name: "Reconnect" });
+      expect(input).toBeDisabled();
+      expect(refresh).not.toHaveBeenCalled();
+      if (error) expect(screen.getByRole("alert")).toHaveTextContent(error);
+    } else {
+      await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+      expect(input).toBeEnabled();
+      if (error) expect(screen.getByRole("alert")).toHaveTextContent(error);
+      else expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    }
+    expect(rendered.container).not.toHaveTextContent("WRONG");
+    if (text) expect(screen.getByText(text)).toBeInTheDocument();
+    else expect(rendered.container).not.toHaveTextContent("DRAFT");
+  } finally {
+    rendered.unmount();
+    fetch.mockRestore();
+  }
+});
+
+test.each([
+  { frame: '{"type":"error","code":"stream_observation_interrupted"', afterReceipt: true },
+  ...invalidFrames.map(event => ({ frame: JSON.stringify(event), afterReceipt: false })),
+])("a damaged replay frame cannot confirm Work delivery: $frame", async ({ frame, afterReceipt }) => {
+  streamHarness.real = true;
+  const payload = [
+    JSON.stringify({ type: "work_turn_started", schema_version: 2, work_id: "work-1",
+      branch_id: "branch-1", run_id: "root", requires_turn_complete: false }),
+    JSON.stringify({ type: "text_delta", content: "partial" }),
+    ...(!afterReceipt ? [frame] : []),
+    JSON.stringify({ type: "run_finished", run_id: "root", owner_generation: 4, status: "completed" }),
+    ...(afterReceipt ? [frame] : []),
+    "[DONE]",
+  ].map(frame => "data: " + frame + "\n\n").join("");
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    new Response(payload, { headers: { "Content-Type": "text/event-stream" } }),
+  );
+  try {
+    render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+    const draft = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(draft, { target: { value: "Continue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      afterReceipt ? "response delivery is unconfirmed" : "invalid Work event",
+    );
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    expect(draft).toBeDisabled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    fetch.mockRestore();
+  }
 });

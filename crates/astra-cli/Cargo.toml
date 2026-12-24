@@ -67,6 +67,7 @@ reqwest.workspace = true
 jsonwebtoken.workspace = true
 rpassword = "7.4"
 rustyline = { version = "14", features = ["with-file-history"] }
+same-file = "1.0.6"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml_ng.workspace = true
